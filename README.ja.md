@@ -63,7 +63,7 @@ TaroBird は、チャットアプリ（IM）のようなオープンソース・
 <p align="center">Bot はあなたが話しかけるだけの相手ではありません。互いに助けを求め、作業を引き継ぎ、結果を返すことができます。<br>同じコンピュータ上で動いていても、プライベートネットワーク内の別々のコンピュータで動いていても同じです。</p>
 
 <p align="center">
-  <a href="assets/product/agent-network-ja.png"><img src="assets/product/agent-network-ja.png" width="100%" alt="Bot の連携方法：1 台のコンピュータ内では、Bot 同士がメッセージを送り合い、グループを共有し、Agent Bus のワークフローを実行し、Superagent のチケットを引き受ける。複数のコンピュータ間では、許可された Bot がタスク、ファイル、結果をやり取りし、クロスホストグループに参加し、Superagent から委任された作業を受け取る"></a>
+  <a href="assets/product/agent-network-ja.png"><img src="assets/product/agent-network-ja.png" width="100%" alt="Bot の連携方法：1 台のコンピュータ内では、Bot 同士がメッセージを送り合い、グループを共有し、Team work のワークフローを実行し、Superagent のチケットを引き受ける。複数のコンピュータ間では、許可された Bot がタスク、ファイル、結果をやり取りし、クロスホストグループに参加し、Superagent から委任された作業を受け取り、ホストをまたぐ Team work のワークフローにも加わる"></a>
 </p>
 <p align="center"><sub>メッセージの経路を示した図で、実際の実行画面ではありません · 2 つの Bot 間のどの方向にも、あなたの許可が必要です</sub></p>
 

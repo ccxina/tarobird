@@ -3489,24 +3489,24 @@
     },
     {
       "path": "assets/product/agent-network-en.png",
-      "sha256": "179a53bd65426d794958af602b4906ffacd26e84df450bf741fb01d3563d1bc5",
+      "sha256": "58c20411cae79f7d35863fa71f0b160ab725849e95f151236146cd26b22b2082",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Authored 1.8.0 agent-network diagram (zh/en/ja): visual review of the exact image, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. Fictional Host and Bot names with the README preset avatars; Agent Bus replaced by Team work; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/agent-network-ja.png",
-      "sha256": "8ce9ac0b93e89c3167abf9b553b29adc6905a2455638558c13289848677384d9",
+      "sha256": "2d56f006d5f769f40c2c391875d0db741bfd8e398e31c22c501251776d6dde32",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Authored 1.8.0 agent-network diagram (zh/en/ja): visual review of the exact image, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. Fictional Host and Bot names with the README preset avatars; Agent Bus replaced by Team work; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/agent-network-zh.png",
-      "sha256": "7fcc4d67983bc6341d4a4bc0c36936c3de48850b4fbaf098b5e37011a158d674",
+      "sha256": "ed4ca7dde32ec91e527428be077416af1df15e84f080cd42c7322e3f8c068f19",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Authored 1.8.0 agent-network diagram (zh/en/ja): visual review of the exact image, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. Fictional Host and Bot names with the README preset avatars; Agent Bus replaced by Team work; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/bot-permissions-ja.png",

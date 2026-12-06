@@ -63,7 +63,7 @@ TaroBird is an open-source, self-hosted ADE (agentic development environment) th
 <p align="center">Bots are not only for you to talk to. They can ask one another for help, hand off work and send results back,<br>whether they run on the same computer or on different computers in your private network.</p>
 
 <p align="center">
-  <a href="assets/product/agent-network-en.png"><img src="assets/product/agent-network-en.png" width="100%" alt="How Bots work together: on one computer, Bots message each other, share groups, run Agent Bus workflows and take Superagent tickets; across computers, authorized Bots exchange tasks, files and results, join cross-host groups and receive delegated Superagent work"></a>
+  <a href="assets/product/agent-network-en.png"><img src="assets/product/agent-network-en.png" width="100%" alt="How Bots work together: on one computer, Bots message each other, share groups, run Team work workflows and take Superagent tickets; across computers, authorized Bots exchange tasks, files and results, join cross-host groups, receive delegated Superagent work and take part in Team work workflows that link conversations on different hosts"></a>
 </p>
 <p align="center"><sub>Illustration of the message routes, not a live run · Every direction between two Bots needs your permission</sub></p>
 

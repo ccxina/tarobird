@@ -63,7 +63,7 @@ TaroBird 是像聊天软件（IM）一样的开源、自托管 ADE（Agentic Dev
 <p align="center">Bot 不只是陪你聊天。它们可以互相求助、把工作交出去、再把结果带回来，<br>无论是在同一台电脑上，还是分布在你私有网络里的不同电脑上。</p>
 
 <p align="center">
-  <a href="assets/product/agent-network-zh.png"><img src="assets/product/agent-network-zh.png" width="100%" alt="Bot 如何协作：同一台电脑上，Bot 之间互发消息、同在一个群组、跑 Agent Bus 流程、接幕僚长的工单；跨电脑时，获授权的 Bot 之间传递任务、文件与结果，加入跨主机群组，接收幕僚长委派的工作"></a>
+  <a href="assets/product/agent-network-zh.png"><img src="assets/product/agent-network-zh.png" width="100%" alt="Bot 如何协作：同一台电脑上，Bot 之间互发消息、同在一个群组、跑 Team work 工作流、接幕僚长的工单；跨电脑时，获授权的 Bot 之间传递任务、文件与结果，加入跨主机群组，接收幕僚长委派的工作，也能被串进跨主机的 Team work 工作流"></a>
 </p>
 <p align="center"><sub>消息路径示意图，不是实际运行 · 两个 Bot 之间的每个方向都需要你授权</sub></p>
 

@@ -32,7 +32,7 @@ try {
   const remoteBot=(x,y,role,name)=>avatar(x,y,30,role)+text(x+40,y+21,name,16,'#302b27',500);
   const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-labelledby="title desc">
   <title id="title">${esc(w('How Bots work together, on one computer and across your computers','Bot 如何协作：同一台电脑，或跨多台电脑','Bot の連携：1 台のコンピュータ内でも、複数のコンピュータ間でも'))}</title>
-  <desc id="desc">${esc(w('On one computer, Bots message each other, share groups, run Agent Bus workflows and take Superagent tickets. Across computers in a private network, a coordinating Bot on Studio Mac sends tasks and files to Bots on Build PC and a server and receives their results; cross-host groups and Superagent delegation arrive in 1.7.0. Each direction needs permission from the receiving owner. Illustration only.','同一台电脑上，Bot 之间互发消息、同在群组、运行 Agent Bus 流程、接幕僚长的工单。在私有网络的多台电脑之间，工作室 Mac 上的统筹 Bot 把任务和文件交给构建 PC 与服务器上的 Bot，再收回结果；1.7.0 起支持跨主机群组与幕僚长委派。每个方向都需要接收方拥有者授权。仅为示意。','1 台のコンピュータ内では、Bot 同士がメッセージを送り合い、グループを共有し、Agent Bus のワークフローを実行し、Superagent のチケットを引き受けます。プライベートネットワーク内の複数のコンピュータ間では、スタジオ Mac の統括 Bot がビルド PC とサーバーの Bot にタスクとファイルを送り、結果を受け取ります。1.7.0 からクロスホストグループと Superagent の委任に対応。方向ごとに受信側の所有者の許可が必要です。図は例示です。'))}</desc>
+  <desc id="desc">${esc(w('On one computer, Bots message each other, share groups, run Team work workflows and take Superagent tickets. Across computers in a private network, a coordinating Bot on Studio Mac sends tasks and files to Bots on Build PC and a server and receives their results; cross-host groups and Superagent delegation arrive in 1.7.0, and from 1.8.0 a Team work workflow can link conversations on every connected host. Each direction needs permission from the receiving owner. Illustration only.','同一台电脑上，Bot 之间互发消息、同在群组、运行 Team work 工作流、接幕僚长的工单。在私有网络的多台电脑之间，工作室 Mac 上的统筹 Bot 把任务和文件交给构建 PC 与服务器上的 Bot，再收回结果；1.7.0 起支持跨主机群组与幕僚长委派，1.8.0 起 Team work 工作流可以串联所有已连接主机上的对话。每个方向都需要接收方拥有者授权。仅为示意。','1 台のコンピュータ内では、Bot 同士がメッセージを送り合い、グループを共有し、Team work のワークフローを実行し、Superagent のチケットを引き受けます。プライベートネットワーク内の複数のコンピュータ間では、スタジオ Mac の統括 Bot がビルド PC とサーバーの Bot にタスクとファイルを送り、結果を受け取ります。1.7.0 からクロスホストグループと Superagent の委任に対応し、1.8.0 からは Team work のワークフローで接続中のすべてのホストの会話をつなげます。方向ごとに受信側の所有者の許可が必要です。図は例示です。'))}</desc>
   <defs>${[['ask','#a87a56'],['reply','#788b76']].map(([id,c])=>`<marker id="${id}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M2 2 8 5 2 8" fill="none" stroke="${c}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>`).join('')}</defs>
   ${rect(0,0,W,H,'#f8f7f4',24,'#f8f7f4')}
   ${text(48,42,'TAROBIRD / AGENTS TOGETHER',14,'#8b7e71',600,'letter-spacing="2"')}
@@ -55,7 +55,7 @@ try {
   ${line('M450 374V424','ask')}${line('M490 426V376','reply')}
   ${text(80,556,w('Bots ask each other for help, then continue with the result.','Bot 互相求助，拿到结果后继续工作。','Bot 同士で助けを求め、結果を受けて作業を続けます。'),17)}
   ${chip(56,598,548,w('Bot messages · one click for all local Bots','Bot 通信 · 本机所有 Bot 一键开通','Bot 通信 · このホストの全 Bot をワンクリックで許可'),'#f4eadc','#996c48')}
-  ${chip(56,646,140,app('群组'))}${chip(208,646,150,'Agent Bus')}${chip(370,646,234,w('Superagent tickets','幕僚长工单','Superagent のチケット'))}
+  ${chip(56,646,140,app('群组'))}${chip(208,646,150,'Team work')}${chip(370,646,234,w('Superagent tickets','幕僚长工单','Superagent のチケット'))}
   ${text(56,718,w('Allow every local direction at once; revoke any one in Settings.','可一键开通本机所有方向；任一方向都能在设置里撤销。','このホストの全方向を一度に許可し、個別の方向は設定で取り消せます。'),16,'#8b7e71')}
 
   ${rect(652,168,596,572,'#f0ede7',24,'#e0dad1')}
@@ -80,10 +80,10 @@ try {
   ${text(930,404,w('Tasks + files','任务 + 文件','タスク + ファイル'),13,'#996c48',600,'text-anchor="middle"')}
   ${text(930,428,w('Results','结果','結果'),13,'#667e61',600,'text-anchor="middle"')}
   ${chip(676,598,268,w('Cross-host messages','跨主机消息','クロスホストのメッセージ'),'#f4eadc','#996c48')}${chip(956,598,268,w('Cross-host groups · 1.7.0','跨主机群组 · 1.7.0','クロスホストグループ · 1.7.0'))}
-  ${chip(676,646,548,w('Superagent delegation · 1.7.0','幕僚长跨机委派 · 1.7.0','Superagent の委任 · 1.7.0'))}
+  ${chip(676,646,268,w('Superagent delegation · 1.7.0','幕僚长跨机委派 · 1.7.0','Superagent の委任 · 1.7.0'))}${chip(956,646,268,w('Team work across hosts · 1.8.0','跨主机 Team work · 1.8.0','ホストをまたぐ Team work · 1.8.0'),'#f4eadc','#996c48')}
   ${text(676,718,w('Each direction needs permission · the receiving owner decides','每个方向都需要授权 · 由接收方主机的拥有者决定','方向ごとに許可が必要 · 受信側の所有者が決めます'),16,'#8b7e71')}
 
-  ${text(48,780,w('Illustration of the message routes, not a live run · Agent Bus runs within one host · Handed-off files are copied; workspaces never merge.','消息路径示意，不是实际运行 · Agent Bus 在同一台主机内运行 · 交出去的文件会复制到对方主机，工作区不会合并。','メッセージ経路の図で、実際の実行ではありません · Agent Bus は 1 台のホスト内で実行 · 渡したファイルはコピーされ、ワークスペースは統合されません。'),15,'#8b7e71')}
+  ${text(48,780,w('Illustration of the message routes, not a live run · Handed-off files are copied; workspaces never merge.','消息路径示意，不是实际运行 · 交出去的文件会复制到对方主机，工作区不会合并。','メッセージ経路の図で、実際の実行ではありません · 渡したファイルはコピーされ、ワークスペースは統合されません。'),15,'#8b7e71')}
   </svg>`;
   await page.setContent(`<meta charset="utf-8"><style>@font-face{font-family:Body;src:url(data:font/ttf;base64,${font})}body{margin:0}svg{display:block;font-family:Body,${locale==='ja'?'"Hiragino Sans",':''}"PingFang SC",sans-serif}</style>${svg}`);
   await page.evaluate(async()=>{await document.fonts.ready;await Promise.all([...document.querySelectorAll('image')].map(image=>new Promise((resolve,reject)=>{const probe=new Image();probe.onload=resolve;probe.onerror=reject;probe.src=image.getAttribute('href');})));});
