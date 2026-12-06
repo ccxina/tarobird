@@ -20,7 +20,7 @@ const goalField = (page: Page) => page.getByRole("textbox", { name: "Team work �
 const leaveDialog = (page: Page) => page.getByRole("dialog", { name: "有未保存的工作流修改", exact: true });
 
 function picker(page: Page) {
-  const label = { name: "切换工作流", exact: true };
+  const label = { name: "工作流菜单", exact: true };
   return page.getByRole("button", label).or(page.getByRole("combobox", label));
 }
 

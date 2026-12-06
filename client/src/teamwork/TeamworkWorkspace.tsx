@@ -31,6 +31,7 @@ import {
   Network,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Play,
   Plus,
   Radio,
@@ -281,6 +282,7 @@ export function TeamworkWorkspace({
   const workflowChoicesRequest = useRef<{ epoch: number } | undefined>(undefined);
   const workflowSwitcherId = useId();
   const workflowSwitcherTrigger = useRef<HTMLButtonElement>(null);
+  const workflowTitleInput = useRef<HTMLInputElement>(null);
   const [workflowSwitcherTarget, setWorkflowSwitcherTarget] = useState<TeamworkStorageTarget>();
   const workflowSwitcherOpen = workflowSwitcherTarget === target;
   const [currentWorkflow, setCurrentWorkflow] = useState<TeamworkWorkflow | undefined>(undefined);
@@ -1524,7 +1526,7 @@ export function TeamworkWorkspace({
   const listedCurrentWorkflow = workflows.find(item => item.id === currentWorkflow?.id);
   const showWorkflowSwitcher = (isRemoteTeamwork(target) && !!target.key) ||
     workflows.length > (listedCurrentWorkflow ? 1 : 0);
-  const workflowSwitcherLabel = t("切换工作流");
+  const workflowMenuLabel = t("工作流菜单");
   const currentWorkflowLabel = listedCurrentWorkflow?.name ?? currentWorkflow?.name ?? t("未保存工作流");
 
   // Start a draft line a little outside the pressed port circle.
@@ -1579,18 +1581,26 @@ export function TeamworkWorkspace({
           >
             {paletteOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
           </button>
-          <span className="teamwork-brand-badge">
-            <Workflow size={14} />
-            Team work
-          </span>
-          {showWorkflowSwitcher && (
+          {/* The name is the title: type to rename it. The menu beside it switches,
+              creates, renames and deletes workflows. */}
+          <div className="teamwork-name">
+            <input
+              ref={workflowTitleInput}
+              className="teamwork-title-input"
+              aria-label={t("工作流名称")}
+              value={config.name}
+              maxLength={80}
+              onChange={e => updateConfig(prev => ({ ...prev, name: e.target.value }), true, "workflow-name")}
+              placeholder={t("输入工作流名称")}
+            />
             <DesktopMenuPortalContext.Provider value>
               <button
                 ref={workflowSwitcherTrigger}
                 type="button"
                 className="teamwork-btn teamwork-switcher-trigger"
-                aria-label={workflowSwitcherLabel}
+                aria-label={workflowMenuLabel}
                 aria-description={currentWorkflowLabel}
+                title={workflowMenuLabel}
                 aria-expanded={workflowSwitcherOpen}
                 aria-controls={workflowSwitcherOpen ? workflowSwitcherId : undefined}
                 onClick={() => workflowSwitcherOpen ? setWorkflowSwitcherTarget(undefined) : openWorkflowSwitcher()}
@@ -1600,66 +1610,69 @@ export function TeamworkWorkspace({
                   openWorkflowSwitcher();
                 }}
               >
-                <span>{currentWorkflowLabel}</span>
-                <ChevronDown size={13} aria-hidden="true" />
+                <ChevronDown size={14} aria-hidden="true" />
               </button>
               <DesktopMenu
                 id={workflowSwitcherId}
-                label={workflowSwitcherLabel}
+                label={workflowMenuLabel}
                 open={workflowSwitcherOpen}
                 close={() => setWorkflowSwitcherTarget(undefined)}
                 trigger={workflowSwitcherTrigger}
                 placement="down-start"
                 className="teamwork-workflow-menu"
               >
-                {!listedCurrentWorkflow && (
-                  <button type="button" aria-current="true">
-                    <span className="desktop-menu-label">{currentWorkflowLabel}</span>
-                    <Check size={14} aria-hidden="true" />
+                {showWorkflowSwitcher && (
+                  <>
+                    <p className="desktop-menu-heading">{t("切换工作流")}</p>
+                    {!listedCurrentWorkflow && (
+                      <button type="button" aria-current="true">
+                        <span className="desktop-menu-label">{currentWorkflowLabel}</span>
+                        <Check size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                    {workflows.map(item => (
+                      <button
+                        type="button"
+                        key={item.id}
+                        aria-current={item.id === currentWorkflow?.id || undefined}
+                        onClick={() => {
+                          if (item.id !== currentWorkflow?.id) guardUnsaved(() => { void loadWorkflows(item.id); });
+                        }}
+                      >
+                        <span className="desktop-menu-label">{item.name}</span>
+                        {item.id === currentWorkflow?.id && <Check size={14} aria-hidden="true" />}
+                      </button>
+                    ))}
+                    <hr />
+                  </>
+                )}
+                <button type="button" onClick={handleCreateNew}>
+                  <Plus size={16} aria-hidden="true" />
+                  <span className="desktop-menu-label">{t("新建工作流")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    // The menu returns focus to its trigger after this handler; rename after that.
+                    window.setTimeout(() => { workflowTitleInput.current?.focus(); workflowTitleInput.current?.select(); });
+                  }}
+                >
+                  <Pencil size={16} aria-hidden="true" />
+                  <span className="desktop-menu-label">{t("重命名")}</span>
+                </button>
+                {currentWorkflow && (
+                  <button type="button" className="text-danger" disabled={running} onClick={() => { void handleDeleteWorkflow(); }}>
+                    <Trash2 size={16} aria-hidden="true" />
+                    <span className="desktop-menu-label">{t("删除工作流")}</span>
                   </button>
                 )}
-                {workflows.map(item => (
-                  <button
-                    type="button"
-                    key={item.id}
-                    aria-current={item.id === currentWorkflow?.id || undefined}
-                    onClick={() => {
-                      if (item.id !== currentWorkflow?.id) guardUnsaved(() => { void loadWorkflows(item.id); });
-                    }}
-                  >
-                    <span className="desktop-menu-label">{item.name}</span>
-                    {item.id === currentWorkflow?.id && <Check size={14} aria-hidden="true" />}
-                  </button>
-                ))}
               </DesktopMenu>
             </DesktopMenuPortalContext.Provider>
-          )}
-          <input
-            className="teamwork-title-input"
-            aria-label={t("工作流名称")}
-            value={config.name}
-            maxLength={80}
-            onChange={e => updateConfig(prev => ({ ...prev, name: e.target.value }), true, "workflow-name")}
-            placeholder={t("输入工作流名称")}
-          />
-          <button type="button" className="teamwork-btn" onClick={handleCreateNew} title={t("新建工作流")}>
-            <Plus size={14} />
-          </button>
+          </div>
           <button type="button" className="teamwork-btn" disabled={saving || !dirty} onClick={() => { void handleSave(); }}>
             {saving ? <LoaderCircle size={14} className="spin" /> : <Save size={14} />}
             {t("保存")}
           </button>
-          {currentWorkflow && (
-            <button
-              type="button"
-              className="teamwork-btn is-danger"
-              disabled={running}
-              title={t("删除工作流")}
-              onClick={() => { void handleDeleteWorkflow(); }}
-            >
-              <Trash2 size={13} />
-            </button>
-          )}
         </div>
 
         <div className="teamwork-topbar-center">
