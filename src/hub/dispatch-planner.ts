@@ -191,6 +191,22 @@ function batchRequest(request: string, assignment: string): string {
   return text;
 }
 
+/** Older plans stored the selected Host in a generated heading. Strip it only
+ * when the saved batch metadata identifies one unambiguous generated fragment. */
+export function stripLegacyBatchHost(request: string, batchIndex: number, batchTotal: number, hasItemRange: boolean): string {
+  const patterns = hasItemRange ? [
+    /(\n\n\[Batch (\d+)\/(\d+)) assigned to node [^\r\n]{1,128}(?=: complete items #\d+ to #\d+ \(\d+ (?:of \d+ total|items on this node)\)\. If the task requires output files, save them in the ticket workspace\.\]$)/gu,
+    /(\n\n\[Batch (\d+)\/(\d+)) — Host: [^\r\n]{1,128}?(?= — Items (\d+)\.\.\d+\]:\n\4\. )/gu,
+  ] : batchTotal > 1 ? [
+    /(\n\n\[Subtask (\d+)\/(\d+)) assigned to node [^\r\n]{1,128}(?=\]$)/gu,
+  ] : [];
+  const matches = patterns.flatMap(pattern => [...request.matchAll(pattern)])
+    .filter(match => match[2] === String(batchIndex + 1) && match[3] === String(batchTotal));
+  const [match, duplicate] = matches;
+  if (!match || duplicate) return request;
+  return request.slice(0, match.index) + match[1] + request.slice(match.index + match[0].length);
+}
+
 /** Plans parallel batches across eligible nodes for a multi-item or multi-part task. */
 export function planSplitBatches(
   input: DispatchSplitPlanInput,
@@ -277,7 +293,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: chunkSizes.length,
         title: `${baseTitle} (${start}-${end}/${items.length})`.slice(0, 200),
-        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} — Host: ${picked.node.hostName} — Items ${start}..${end}]:\n${slice.map((item, idx) => `${start + idx}. ${item}`).join("\n")}`),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} — Items ${start}..${end}]:\n${slice.map((item, idx) => `${start + idx}. ${item}`).join("\n")}`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -309,7 +325,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: chunkSizes.length,
         title: `${baseTitle} (#${start}-#${end})`.slice(0, 200),
-        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${count} of ${total} total). ${fileOutputGuidance}]`),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length}: complete items #${start} to #${end} (${count} of ${total} total). ${fileOutputGuidance}]`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -334,7 +350,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: count,
         title: count > 1 ? `${baseTitle} (#${start}-#${end})`.slice(0, 200) : baseTitle.slice(0, 200),
-        request: batchRequest(input.request, `[Batch ${i + 1}/${count} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${perNode} items on this node). ${fileOutputGuidance}]`),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${count}: complete items #${start} to #${end} (${perNode} items on this node). ${fileOutputGuidance}]`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -356,7 +372,7 @@ export function planSplitBatches(
         batchTotal: count,
         title: count > 1 ? `${baseTitle} (${i + 1}/${count})`.slice(0, 200) : baseTitle.slice(0, 200),
         request: count > 1
-          ? batchRequest(input.request, `[Subtask ${i + 1}/${count} assigned to node ${picked.node.hostName}]`)
+          ? batchRequest(input.request, `[Subtask ${i + 1}/${count}]`)
           : input.request,
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
