@@ -5,6 +5,7 @@ import path from "node:path";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { hashSecret } from "../src/hub/auth.js";
+import { HubGroupDiscussions } from "../src/hub/group-discussions.js";
 import { HubServer } from "../src/hub/server.js";
 import type { Conversation, Message } from "../src/client-protocol/index.js";
 import { GROUP_HANDOFF_MAX_PER_PAIR } from "../src/client-protocol/group-handoff.js";
@@ -389,6 +390,120 @@ it("shows separate project identities when one review stays open and another fin
   await hub.store.db.run("INSERT INTO message_deletions VALUES('reader',?,1)", [root.id]);
   expect(await read("reader")).toEqual([]);
   expect(await read("owner")).toHaveLength(2);
+});
+
+it.each(["legacy", "none", "recent", "all"] as const)("provides only the authorized project brief to a %s local reviewer", async binding => {
+  const publicPost = (text: string, replyTo?: string) => hub.store.sendMessage("owner", {
+    conversationId: room.id, clientMsgId: `brief_${++seq}`, text, mentions: [], attachments: [], replyTo,
+  }).then(result => result.message);
+  await publicPost("Older note before the reviewer joined.");
+  await publicPost("Recent note before the reviewer joined.");
+  const beforeJoin = await hub.store.publishBotMessage("c", {
+    conversationId: room.id, status: "complete", blocks: [{ type: "text", text: "Pre-join Bot output, even when shared." }],
+  });
+  if (binding !== "legacy") {
+    await hub.crossHostGroups.addMember("owner", room.id, {
+      botId: "a", historyVisibility: binding === "recent" ? { kind: "recent", count: 2 } : { kind: binding },
+    });
+    if (binding !== "none") {
+      // The dedicated task session does not inherit the ordinary session's
+      // transcript, even after the authorized history was delivered there.
+      const member = (await hub.crossHostGroups.getState("owner", room.id, false)).members.find(member => member.botId === "a")!;
+      await hub.crossHostGroups.markLocalHistoryBackfilled(room.id, member.memberKey, member.sessionId);
+    }
+  } else {
+    const boundary = await hub.store.db.get<{ seq: number }>("SELECT first_seq AS seq FROM message_activity WHERE message_id=?", [beforeJoin.id]);
+    await hub.store.db.run("INSERT INTO meta(key,value) VALUES(?,?)", [`group-room-joined:${room.id}:a`, String(boundary!.seq)]);
+  }
+  const approved = await publicPost("Public requirement: all routes need a regression.");
+  const hidden = await publicPost("Hidden requirement.");
+  await hub.store.db.run("INSERT INTO message_deletions VALUES('owner',?,1)", [hidden.id]);
+  if (binding === "legacy") {
+    const discussions = new HubGroupDiscussions(hub.store, { workerCapable: () => undefined, stop: async () => ({ stopped: true }) });
+    const changeMode = async (mode: "mentions" | "independent") => {
+      const current = await hub.store.groupSettings("owner", room.id);
+      await hub.store.updateGroup("owner", room.id, {
+        title: room.title, expectedTitle: room.title, botIds: room.botIds, expectedBotIds: room.botIds,
+        policy: { ...current.policy, mode }, expectedRevision: current.revision,
+      });
+      return hub.store.groupSettings("owner", room.id);
+    };
+    const settings = await changeMode("independent");
+    const { run } = await discussions.start("owner", room.id, {
+      requestId: "independent_before_review", revision: settings.revision, text: "Previous independent exercise.",
+    });
+    const step = run!.steps.find(step => step.botId === "c")!;
+    const blind = await hub.store.publishBotMessage("c", { conversationId: room.id, replyTo: step.inputMessageId!, status: "complete",
+      blocks: [{ type: "text", text: "Sealed blind answer." }],
+    });
+    await discussions.endActiveForGroup(room.id, "owner");
+    await expect(hub.store.messageForBot("a", blind.id)).rejects.toThrow("group_discussion_sealed");
+    await changeMode("mentions");
+  }
+  await post("Other reviewer instructions.", ["c"]);
+  await hub.store.publishBotMessage("c", { conversationId: room.id, status: "complete", blocks: [{ type: "text", text: "Unrelated review output." }] });
+  const other = await hub.store.createConversation("owner", [], "Other topic", "other_topic", { parentId: room.id });
+  await post("Other topic's criterion.", [], other.id);
+  const root = await post("Ask Reviewer for a release note.", ["a"]);
+  // The ordinary kickoff has already been delivered and acknowledged when the
+  // dedicated review begins. Its session has no access to the kickoff's memory.
+  await turn("a", root, "[task] @Reviewer Draft the note.");
+  const work = (await handoffs())[0]!;
+  await publicPost("Task clarification: cover the old client.", root.id);
+  await publicPost("Unrelated discussion after assignment.");
+  await publicPost("Unrelated reply to a different message.", approved.id);
+  await turn("b", await line(work.line_message_id), "Draft A.");
+  const review = (await handoffs()).at(-1)!;
+  const reviewMessage = await line(review.line_message_id);
+  await publicPost("An update that arrived after this review started.", root.id);
+  const preflight = () => hub.crossHostGroups.localDispatchBinding("a", reviewMessage, room, true, true);
+  const result = await preflight();
+  expect(result).toMatchObject({ blocked: false, groupSession: { taskId: work.id } });
+  if (result.blocked) throw new Error("Review delivery was blocked");
+  expect(result.groupSession?.contextMessages?.map(entry => entry.text)).toEqual([
+    ...(binding === "all" ? ["Older note before the reviewer joined."] : []),
+    ...(binding === "all" || binding === "recent" ? ["Recent note before the reviewer joined."] : []),
+    "Public requirement: all routes need a regression.", "Task clarification: cover the old client.",
+  ]);
+  expect("historyIncluded" in result).toBe(false);
+  await hub.store.db.run("DELETE FROM message_activity WHERE message_id=?", [reviewMessage.id]);
+  expect(await preflight()).toMatchObject({ blocked: false, groupSession: { taskId: work.id } });
+  const missingBoundary = await preflight();
+  expect(!missingBoundary.blocked && missingBoundary.groupSession?.contextMessages).toBeUndefined();
+  await hub.store.db.run("DELETE FROM conversation_members WHERE conversation_id=? AND member_type='user' AND member_id='owner'", [room.id]);
+  expect(await preflight()).toEqual({ blocked: true });
+});
+
+it("keeps link-bearing notes in a review brief when their previews arrive later", async () => {
+  const publicPost = (text: string, replyTo?: string) => hub.store.sendMessage("owner", {
+    conversationId: room.id, clientMsgId: `preview_${++seq}`, text, mentions: [], attachments: [], replyTo,
+  }).then(result => result.message);
+  const preview = (message: { id: string; previewUrl?: string | null }) => hub.store.setLinkPreview(message.id, {
+    url: message.previewUrl ?? "", status: "ready", title: "Spec", siteName: "Example", description: "",
+  } as never);
+  const granted = await publicPost("Before joining: follow https://example.com/history for every route.");
+  await hub.crossHostGroups.addMember("owner", room.id, { botId: "a", historyVisibility: { kind: "all" } });
+  const current = await publicPost("Public requirement: follow https://example.com/spec too.");
+  await publicPost("Public requirement: keep the old client working.");
+  const root = await post("Ask Reviewer for a release note.", ["a"]);
+  // The Hub fetches previews after a post is stored; a slow fetch lands
+  // after the request, and even after the review starts.
+  await preview(granted);
+  await preview(current);
+  await turn("a", root, "[task] @Reviewer Draft the note.");
+  const work = (await handoffs())[0]!;
+  const supplement = await publicPost("Task clarification: see https://example.com/old-client.", root.id);
+  await turn("b", await line(work.line_message_id), "Draft A.");
+  const reviewMessage = await line((await handoffs()).at(-1)!.line_message_id);
+  await preview(supplement);
+  const result = await hub.crossHostGroups.localDispatchBinding("a", reviewMessage, room, true, true);
+  if (result.blocked) throw new Error("Review delivery was blocked");
+  expect(result.groupSession?.contextMessages?.map(entry => entry.text)).toEqual([
+    "Before joining: follow https://example.com/history for every route.",
+    "Public requirement: follow https://example.com/spec too.",
+    "Public requirement: keep the old client working.",
+    "Task clarification: see https://example.com/old-client.",
+  ]);
 });
 
 it("closes for the public review and leaves incomplete wrapped feedback unapproved", async () => {
