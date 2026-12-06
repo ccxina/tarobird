@@ -61,11 +61,12 @@
 .sidebar-filter-measure .sidebar-filter-chip{flex:none}
 .sidebar-filter-menu{min-width:150px}
 .sidebar-filter-menu .sidebar-filter-menu-check{margin-left:auto;color:var(--accent)}
-.sidebar-unread-total,.sidebar-pending-total,.sidebar-working-total{display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:15px;padding:0 4px;border-radius:999px;background:var(--badge-unread-bg,#fcebeb);color:var(--badge-unread-fg,#b82d33);font-size:10px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums}
-/* Soft amber pill matching the Workspace's 「等你确认」 and avatar ask badge. */
-.sidebar-pending-total{background:var(--badge-pending-bg,#fdf2df);color:var(--badge-pending-fg,#8c4f00)}
-/* Soft blue pill matching Conversation Overview's 「工作中」 indicator while meeting AA contrast. */
-.sidebar-working-total{background:var(--badge-working-bg,#eaf1fe);color:var(--badge-working-fg,#1f53b5)}
+/* Desktop keeps solid count badges; the phone inbox gives the same classes soft pills (mobile-im.css). */
+.sidebar-unread-total,.sidebar-pending-total,.sidebar-working-total{display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:15px;padding:0 4px;border-radius:999px;background:#d13e42;color:#fff;font-size:10px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+/* Same amber as the Workspace's 「等你确认」, so "waiting for you" reads alike everywhere. */
+.sidebar-pending-total{background:var(--orange);color:var(--bg)}
+/* Matches Conversation Overview's blue 「工作中」 indicator while meeting AA contrast with white text. */
+.sidebar-working-total{background:#2b6ce5;color:#fff}
 @media(forced-colors:active){
   .sidebar-filter-chip[aria-pressed=true]{outline:1px solid Highlight;outline-offset:-1px}
   .sidebar-unread-total,.sidebar-pending-total,.sidebar-working-total{background:CanvasText;color:Canvas;forced-color-adjust:none}
