@@ -1,0 +1,348 @@
+/* Teamwork edit assistant.
+   A floating card in the canvas's top-left corner, away from the run bar at the
+   bottom: the assistant edits the workflow, the run bar starts it. The root lets
+   pointer events through so only the card itself covers the canvas. */
+.teamwork-assistant {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 13;
+  width: 312px;
+  max-width: calc(100% - 28px);
+  pointer-events: none;
+}
+.teamwork-assistant > * {
+  pointer-events: auto;
+}
+
+.teamwork-assistant-mark {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent, #2563eb) 13%, transparent);
+  color: var(--accent, #2563eb);
+}
+
+/* Collapsed launcher */
+.teamwork-assistant-launcher {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  max-width: 100%;
+  height: 38px;
+  padding: 0 12px 0 6px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface, #fff) 95%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.08);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.teamwork-assistant-launcher:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--surface, #fff) 95%, transparent);
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 36%, var(--border));
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.1);
+}
+.teamwork-assistant-launcher-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.teamwork-assistant-launcher-copy strong {
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.teamwork-assistant-launcher-copy span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted, #666);
+  font-size: 11.5px;
+}
+.teamwork-assistant-launcher-state {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.teamwork-assistant-launcher-state.is-busy {
+  color: var(--accent, #2563eb);
+}
+.teamwork-assistant-launcher-state.is-error {
+  color: var(--red, #dc2626);
+}
+
+/* Open card */
+.teamwork-assistant-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface, #fff) 96%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.11);
+  overflow: hidden;
+  animation: teamwork-assistant-in 160ms ease-out;
+}
+
+.teamwork-assistant-progress {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--accent, #2563eb) 14%, transparent);
+}
+.teamwork-assistant-progress::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -40%;
+  width: 40%;
+  border-radius: 2px;
+  background: var(--accent, #2563eb);
+  animation: teamwork-assistant-progress 1.15s ease-in-out infinite;
+}
+
+.teamwork-assistant-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+.teamwork-assistant-heading {
+  flex: 1;
+  min-width: 0;
+}
+.teamwork-assistant-heading h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+.teamwork-assistant-heading p {
+  margin: 1px 0 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted, #666);
+}
+.teamwork-assistant-icon-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  margin: -2px -4px 0 0;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted, #666);
+}
+.teamwork-assistant-icon-btn:hover:not(:disabled) {
+  background: var(--hover, rgba(0, 0, 0, 0.05));
+  color: var(--text);
+}
+
+.teamwork-assistant-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--muted, #666);
+}
+.teamwork-assistant-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.teamwork-assistant-label {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+.teamwork-assistant-host {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.teamwork-assistant-select,
+.teamwork-assistant-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+}
+.teamwork-assistant-select {
+  height: 30px;
+  padding: 0 8px;
+  text-overflow: ellipsis;
+}
+.teamwork-assistant-input {
+  display: block;
+  min-height: 62px;
+  max-height: 168px;
+  padding: 7px 9px;
+  resize: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.teamwork-assistant-select:focus,
+.teamwork-assistant-input:focus {
+  outline: none;
+  border-color: var(--accent, #2563eb);
+}
+.teamwork-assistant-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.teamwork-assistant-input[readonly] {
+  color: var(--muted, #666);
+}
+
+.teamwork-assistant-scope {
+  margin: -2px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted, #777);
+}
+
+.teamwork-assistant-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.teamwork-assistant-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted, #666);
+}
+.teamwork-assistant-status svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.teamwork-assistant-status > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.teamwork-assistant-status.is-busy {
+  color: var(--text);
+}
+.teamwork-assistant-status.is-busy svg {
+  color: var(--accent, #2563eb);
+}
+.teamwork-assistant-status.is-done svg {
+  color: var(--green, #16a34a);
+}
+.teamwork-assistant-status.is-error {
+  color: var(--red, #dc2626);
+}
+
+/* A tinted button, so the run bar's solid "Start" stays the only primary action. */
+.teamwork-assistant-send {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 38%, var(--border));
+  background: color-mix(in srgb, var(--accent, #2563eb) 11%, var(--surface, #fff));
+  color: var(--accent, #2563eb);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+.teamwork-assistant-send:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent, #2563eb) 18%, var(--surface, #fff));
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 55%, var(--border));
+}
+.teamwork-assistant-send:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.teamwork-assistant-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@keyframes teamwork-assistant-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes teamwork-assistant-progress {
+  to {
+    left: 100%;
+  }
+}
+
+@media (max-width: 640px) {
+  .teamwork-assistant {
+    top: 10px;
+    left: 10px;
+    right: 10px;
+    width: auto;
+    max-width: none;
+  }
+  .teamwork-assistant-launcher {
+    height: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .teamwork-assistant-card {
+    animation: none;
+  }
+  .teamwork-assistant-progress::after {
+    left: 0;
+    width: 100%;
+    animation: none;
+    opacity: 0.6;
+  }
+}

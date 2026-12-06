@@ -39,7 +39,7 @@ import { queueRequest } from "../prompt-queue-request.js";
 import { runProse } from "../run-presentation.js";
 import { checkTeamworkCrossHostPermissions } from "./permissions.js";
 
-function hasActiveRunCard(blocks: readonly Block[]): boolean {
+export function hasActiveRunCard(blocks: readonly Block[]): boolean {
   return blocks.some(block => {
     if (block.type !== "card") return false;
     const summary = anyRun(block);
@@ -64,7 +64,7 @@ type TeamworkConnection = NonNullable<AdhdHost["connection"]>;
 
 // v1.7.0 renders the final foreground body as top-level markdown, before the
 // folded process panel. It predates the run_final_answer element name.
-function legacyForegroundReply(replies: readonly Message[]) {
+export function legacyForegroundReply(replies: readonly Message[]) {
   for (const reply of [...replies].reverse()) {
     const card = reply.blocks.find(block => block.type === "card" && nativeRun(block)?.phase === "done");
     if (card?.type !== "card") continue;
@@ -330,7 +330,7 @@ function messageVisibleText(message: Message): string {
   return blocksText(message.blocks).trim();
 }
 
-function repliesToInput(messages: readonly Message[], clientMsgId: string, botId: string): Message[] {
+export function repliesToInput(messages: readonly Message[], clientMsgId: string, botId: string): Message[] {
   const input = messages.find(message => message.authorType === "user" && message.clientMsgId === clientMsgId);
   if (!input) return [];
   return messages.filter(message =>

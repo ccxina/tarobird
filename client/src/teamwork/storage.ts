@@ -235,6 +235,7 @@ export async function readTeamworkDetail(workflowId: string, target = teamworkSt
 export async function createTeamworkWorkflow(
   config: TeamworkWorkflowConfig,
   target = teamworkStorageTarget(),
+  requestId = newLocalId("twreq"),
 ): Promise<TeamworkWorkflow> {
   const scope = requireScope(target);
   const connection = writableHub(target);
@@ -242,7 +243,7 @@ export async function createTeamworkWorkflow(
     const created = teamworkWorkflowSchema.parse(
       await connection.http("/api/teamworks", {
         method: "POST",
-        body: JSON.stringify({ requestId: newLocalId("twreq"), config }),
+        body: JSON.stringify({ requestId, config }),
       }),
     );
     requireScope(target);

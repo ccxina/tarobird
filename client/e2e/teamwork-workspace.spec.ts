@@ -40,6 +40,74 @@ test.describe("Team work visual multi-session workflow canvas", () => {
     await server.close();
   });
 
+  test("the assistant creates, revises and saves a canvas independently of the run goal", async ({ page }) => {
+    await page.addInitScript(() => {
+      const inputs: Array<{ text: string; conversationId: string }> = [];
+      Object.assign(window, { assistantInputs: inputs });
+      window.addEventListener("teamwork-fixture-saved", e => Object.assign(window, { lastAssistantWorkflow: (e as CustomEvent).detail }));
+      window.addEventListener("teamwork-assistant-input", e => inputs.push((e as CustomEvent).detail));
+    });
+    await page.goto(baseUrl + "?blank=1&assistant=1");
+    const panel = page.getByRole("region", { name: "工作流编辑助手" });
+    const choose = panel.getByRole("combobox");
+    await choose.selectOption({ label: "Codex 架构师 · 架构方案评审" });
+    const goal = page.getByRole("textbox", { name: "Team work 总任务目标" });
+    await goal.fill("运行时才交给成员的目标");
+    const request = panel.getByRole("textbox");
+    await request.fill("请让 Codex 架构师给 Claude 构建审阅派任务，画好把图交回来。");
+    const send = panel.getByRole("button", { name: "交给 Bot 修改" });
+    const inputs = () => page.evaluate(() => (window as unknown as { assistantInputs: Array<{ text: string; conversationId: string }> }).assistantInputs);
+    const answer = (patch: object) => page.evaluate(value => window.dispatchEvent(new CustomEvent("teamwork-assistant-answer", {
+      detail: { text: JSON.stringify(value), authorId: "bot_codex" },
+    })), patch);
+    await send.click();
+    await expect.poll(async () => (await inputs()).length).toBe(1);
+    const first = (await inputs())[0]!;
+    expect(first.conversationId).toBe("conv_arch");
+    expect(first.text).not.toContain("运行时才交给成员的目标");
+    const roster = JSON.parse(first.text.split("Available matching participants: ")[1]!.split("\n")[0]!) as Array<{ ref: string; bot: string; chat?: string }>;
+    const ref = (bot: string) => roster.find(p => p.bot === bot && !p.chat)!.ref;
+    await answer({ name: "图片接力", nodes: [
+      { id: "assign", participant: ref("Codex 架构师") }, { id: "draw", participant: ref("Claude 构建审阅") },
+      { id: "return", participant: ref("Codex 架构师") }],
+      edges: [{ id: "out", fromNodeId: "assign", toNodeId: "draw" }, { id: "back", fromNodeId: "draw", toNodeId: "return" }] });
+    await expect(page.locator(".teamwork-node")).toHaveCount(3);
+    const saved = await page.evaluate(() => (window as unknown as { lastAssistantWorkflow: import("../../src/client-protocol/teamwork.js").TeamworkWorkflow }).lastAssistantWorkflow);
+    expect(saved.nodes[0]!.conversationId).toBeTruthy();
+    expect(saved.nodes[2]!.conversationId).toBe(saved.nodes[0]!.conversationId);
+    expect(saved.latestRun).toBeUndefined();
+    await expect(request).toHaveValue("");
+    await expect(goal).toHaveValue("运行时才交给成员的目标");
+    await request.fill("每次生成两张。");
+    await send.click();
+    await expect.poll(async () => (await inputs()).length).toBe(2);
+    expect((await inputs())[1]!.text).toContain('"id":"draw"');
+    await answer({ nodes: [{ id: "draw", role: "每次生成两张" }] });
+    await expect(request).toHaveValue("");
+    await expect(goal).toHaveValue("运行时才交给成员的目标");
+    await expect(page.locator(".teamwork-node")).toHaveCount(3);
+    await page.getByTestId("remount").click();
+    await expect(page.getByRole("textbox", { name: "工作流名称" })).toHaveValue("图片接力");
+    await expect(page.locator(".teamwork-node")).toHaveCount(3);
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
+  });
+
+  test("an assistant reply cannot overwrite manual edits made while waiting", async ({ page }) => {
+    await page.goto(baseUrl + "?blank=1&assistant=1");
+    const panel = page.getByRole("region", { name: "工作流编辑助手" });
+    await panel.getByRole("combobox").selectOption({ label: "Codex 架构师 · 架构方案评审" });
+    await panel.getByRole("textbox").fill("帮我起个名字");
+    await panel.getByRole("button", { name: "交给 Bot 修改" }).click();
+    const name = page.getByRole("textbox", { name: "工作流名称" });
+    await name.fill("我手动起的名字");
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("teamwork-assistant-answer", {
+      detail: { text: '{"name":"迟到的修改"}', authorId: "bot_codex" },
+    })));
+    await expect(panel.getByText("画布已发生变化，请根据最新画布重新提交要求。")).toBeVisible();
+    await expect(name).toHaveValue("我手动起的名字");
+    await expect(panel.getByRole("textbox")).toHaveValue("帮我起个名字");
+  });
+
   test("grant reads ignore drag and equivalent host rerenders, but react to authorization inputs and poll", async ({ page }) => {
     await page.clock.install();
     await page.addInitScript(() => {

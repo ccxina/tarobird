@@ -469,6 +469,18 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
           createdAt: Date.now(),
           blocks: [{ type: "text", text: String(frame.text ?? "") }],
         });
+        if (query.has("assistant") && String(frame.clientMsgId).startsWith("twedit_")) {
+          window.dispatchEvent(new CustomEvent("teamwork-assistant-input", { detail: { text: frame.text, conversationId: convId } }));
+          window.addEventListener("teamwork-assistant-answer", event => {
+            const { text, authorId } = (event as CustomEvent<{ text: string; authorId: string }>).detail;
+            list.push({ id: "reply_" + userMsgId, conversationId: convId, authorId,
+              authorType: "bot", replyTo: userMsgId, status: "complete", version: 1, createdAt: Date.now(),
+              blocks: [{ type: "text", text }] });
+            notify();
+          }, { once: true });
+          notify();
+          return;
+        }
         if (boundTitles) {
           list.push({
             id: `reply_${userMsgId}`, conversationId: convId, authorType: "bot", authorId: String((frame.mentions as string[])[0]),
@@ -638,6 +650,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
             updatedAt: Date.now(),
           };
           workflowStore = [created, ...workflowStore];
+          window.dispatchEvent(new CustomEvent("teamwork-fixture-saved", { detail: created }));
           return created;
         }
         return { items: workflowStore };
@@ -660,6 +673,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
             updatedAt: Date.now(),
           };
           workflowStore = [updated, ...workflowStore.filter(w => w.id !== id)];
+          window.dispatchEvent(new CustomEvent("teamwork-fixture-saved", { detail: updated }));
           return updated;
         }
         if (init?.method === "DELETE") {
