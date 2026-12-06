@@ -1,14 +1,14 @@
 .agent-bus-entry{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border);border-radius:8px;padding:7px 9px;background:var(--bg);color:var(--text);font-size:11px;white-space:nowrap}
 .agent-bus-entry:hover,.agent-bus-entry[aria-expanded=true]{color:var(--accent,var(--blue));background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent,var(--blue)) 28%,var(--border))}
-.brand>.agent-bus-entry{margin-left:auto;flex:none;height:26px;min-width:0;padding:0 8px 0 7px;gap:5px;border:1px solid color-mix(in srgb,var(--text) 16%,transparent);border-radius:999px;background:var(--raised,var(--bg));color:var(--text);box-shadow:var(--elev-1,0 1px 2px rgba(0,0,0,.04));transition:background var(--t-fast,120ms) var(--ease,ease),border-color var(--t-fast,120ms) var(--ease,ease),color var(--t-fast,120ms) var(--ease,ease)}
+.brand>.agent-bus-entry{margin-left:auto;flex:none;height:26px;min-width:0;padding:0 8px 0 7px;gap:5px;border:.5px solid color-mix(in srgb,var(--text) 12%,transparent);border-radius:999px;background:var(--raised,var(--bg));color:var(--text);transition:background var(--t-fast,120ms) var(--ease,ease),border-color var(--t-fast,120ms) var(--ease,ease),color var(--t-fast,120ms) var(--ease,ease)}
 .brand>.agent-bus-entry:hover:not(:disabled),.brand>.agent-bus-entry[aria-expanded=true]{color:var(--accent,var(--blue));background:var(--accent-soft,var(--canvas-hover));border-color:color-mix(in srgb,var(--accent,var(--blue)) 28%,var(--border))}
 .brand>.agent-bus-entry:disabled{opacity:.45;cursor:default}
 .brand>.agent-bus-entry:focus-visible{outline:2px solid var(--focus,var(--accent));outline-offset:2px}
-:root[data-palette=cli] .brand>.agent-bus-entry{border-radius:0;box-shadow:none}
+:root[data-palette=cli] .brand>.agent-bus-entry{border-radius:0}
 .teamwork-flow-glyph{flex:none;display:block}
 .teamwork-entry-divider{width:1px;height:11px;flex:none;background:currentColor;opacity:.2}
 .teamwork-entry-label{font-size:10.5px;font-weight:800;line-height:1;letter-spacing:.01em}
-.brand>.agent-bus-entry+.sidebar-create-trigger{margin-left:0}
+.brand>.agent-bus-entry+.sidebar-create-trigger{margin-left:-8px}
 .agent-bus-list,.teamwork-list{min-width:0;overflow:visible;font-size:12px}
 .agent-bus-group-heading{display:flex;align-items:center;min-width:0}
 .agent-bus-group-heading>.folder-heading{flex:1;min-width:0;width:auto}

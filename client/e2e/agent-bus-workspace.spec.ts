@@ -3104,6 +3104,15 @@ test("the sidebar brand row renders the Flow · TW pill cleanly across themes an
       expect(createBox!.x + createBox!.width).toBeLessThanOrEqual(brandBox!.x + brandBox!.width + 1);
     };
 
+    // The pill reads as a light hairline chip that sits right next to ＋, not a raised button.
+    const glyphGap = async () => {
+      const [entryBox, glyphBox] = await Promise.all([entry.boundingBox(), create.locator("svg").boundingBox()]);
+      return glyphBox!.x - (entryBox!.x + entryBox!.width);
+    };
+    await expect(entry).toHaveCSS("box-shadow", "none");
+    expect(await glyphGap()).toBeGreaterThanOrEqual(4);
+    expect(await glyphGap()).toBeLessThanOrEqual(8);
+
     await checkNoOverlap();
     await page.screenshot({ path: info.outputPath("flow-tw-light.png"), animations: "disabled" });
 
@@ -3122,6 +3131,7 @@ test("the sidebar brand row renders the Flow · TW pill cleanly across themes an
       document.documentElement.dataset.windowChrome = "mac-overlay";
     });
     await checkNoOverlap();
+    expect(await glyphGap()).toBeLessThanOrEqual(8);
     const wmLeft = await wordmark.evaluate(node => node.getBoundingClientRect().left);
     expect(wmLeft).toBeGreaterThanOrEqual(88);
 
