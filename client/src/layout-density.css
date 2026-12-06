@@ -1,11 +1,11 @@
 /* Density changes component geometry, never the viewport, OS insets or reading
-   font. Standard deliberately retains the existing layout in every palette. */
-.density-preview[data-density=standard]{--density-home-title:27px;--density-row-gap:12px;--density-row-height:72px;--density-row-padding:10px;--density-avatar:48px;--density-row-title:16px;--density-row-preview:14px}
+   font. Standard reflects the default phone hierarchy across every palette. */
+.density-preview[data-density=standard]{--density-home-title:22px;--density-row-gap:12px;--density-row-height:68px;--density-row-padding:9px;--density-avatar:48px;--density-row-title:15px;--density-row-preview:13px}
 :root[data-density=compact],.density-preview[data-density=compact]{
-  --density-home-title:22px;--density-row-title:14px;--density-row-preview:12.5px;
-  --density-row-time:11px;--density-row-gap:10px;--density-row-height:60px;--density-row-padding:6px;--density-avatar:40px;
+  --density-home-title:20px;--density-row-title:14px;--density-row-preview:12.5px;
+  --density-row-time:11.5px;--density-row-gap:10px;--density-row-height:60px;--density-row-padding:6px;--density-avatar:40px;
   --density-titlebar:44px;--density-header-bottom:6px;--density-chip-font:13px;--density-tab-height:52px;
-  --density-cell-height:48px;--density-cell-font:14px;--density-me-title:19px;
+  --density-cell-height:46px;--density-cell-font:14px;--density-me-title:16px;
   --density-chat-header:56px;--density-message-top:3px;--density-message-bottom:4px;
   --density-desktop-title:13px;--density-desktop-preview:11.5px;--density-desktop-row-padding:2px;--density-desktop-inbox:56px;--density-desktop-inbox-padding:6px;
   --density-settings-row-padding:8px;
@@ -14,14 +14,14 @@
    readability adjustment local, including previews and narrow windows. */
 :root[data-platform=ios][data-density=compact],
 :root[data-platform=ios] .density-preview[data-density=compact]{
-  --density-home-title:24px;--density-row-title:16px;--density-row-preview:14px;
-  --density-row-time:12px;--density-row-gap:12px;--density-row-height:64px;--density-row-padding:8px;--density-avatar:44px;
+  --density-home-title:22px;--density-row-title:15px;--density-row-preview:13px;
+  --density-row-time:11.5px;--density-row-gap:12px;--density-row-height:64px;--density-row-padding:8px;--density-avatar:44px;
 }
 :root[data-density=comfortable],.density-preview[data-density=comfortable]{
-  --density-home-title:30px;--density-row-title:17px;--density-row-preview:15px;
-  --density-row-time:13px;--density-row-gap:14px;--density-row-height:84px;--density-row-padding:14px;--density-avatar:56px;
-  --density-titlebar:60px;--density-header-bottom:14px;--density-chip-font:15px;--density-tab-height:64px;
-  --density-cell-height:64px;--density-cell-font:17px;--density-me-title:23px;
+  --density-home-title:25px;--density-row-title:16px;--density-row-preview:14px;
+  --density-row-time:12.5px;--density-row-gap:14px;--density-row-height:80px;--density-row-padding:13px;--density-avatar:56px;
+  --density-titlebar:56px;--density-header-bottom:14px;--density-chip-font:15px;--density-tab-height:64px;
+  --density-cell-height:58px;--density-cell-font:16px;--density-me-title:19px;
   --density-chat-header:72px;--density-message-top:8px;--density-message-bottom:10px;
   --density-desktop-title:14.5px;--density-desktop-preview:13px;--density-desktop-row-padding:6px;--density-desktop-inbox:76px;--density-desktop-inbox-padding:14px;
   --density-settings-row-padding:16px;

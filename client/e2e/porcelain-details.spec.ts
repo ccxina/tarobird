@@ -591,7 +591,7 @@ async function signalPaint(page: Page, selector: string) {
   });
 }
 
-test('phone unread avatars stay red while the aggregate follows the optional accent', async ({ page, browserName }, info) => {
+test('phone unread avatars and tab aggregate stay unified red across palettes', async ({ page, browserName }, info) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await fixture(page, async (hub, chat) => {
     const head = await hub.store.db.get<{ seq: number }>('SELECT MAX(seq) AS seq FROM events');
@@ -605,10 +605,8 @@ test('phone unread avatars stay red while the aggregate follows the optional acc
         await page.evaluate(values => Object.assign(document.documentElement.dataset, values), { platform, palette: 'mono', theme, monoAccent });
         const badge = await signalPaint(page, avatar), summary = await signalPaint(page, total);
         expect(badge.background).toEqual([209, 62, 66]); expect(badge.foreground).toEqual([255, 255, 255]);
+        expect(summary.background).toEqual([209, 62, 66]); expect(summary.foreground).toEqual([255, 255, 255]);
         expect(badge.ratio).toBeGreaterThanOrEqual(4.5); expect(summary.ratio).toBeGreaterThanOrEqual(4.5);
-        if (monoAccent === 'none') expect(summary.background).toEqual([115, 115, 115]);
-        else if (monoAccent === 'warm-gray') { expect(summary.background).toEqual([231, 226, 220]); expect(summary.foreground).toEqual([81, 76, 69]); }
-        else expect(summary.background).not.toEqual([115, 115, 115]);
         await expect(page.locator(total).filter({ visible: true })).toHaveText('1');
         if (monoAccent === 'mist' && theme !== 'system') await page.screenshot({ path: info.outputPath(`unread-${platform}-${theme}.png`), animations: 'disabled' });
       }
@@ -617,6 +615,7 @@ test('phone unread avatars stay red while the aggregate follows the optional acc
     for (const palette of ['white-violet', 'white-orange', 'cli', 'pixel', 'tty', 'paper', 'agent']) {
       await page.evaluate(palette => Object.assign(document.documentElement.dataset, { palette, theme: 'light' }), palette);
       expect((await signalPaint(page, avatar)).background).toEqual([209, 62, 66]);
+      expect((await signalPaint(page, total)).background).toEqual([209, 62, 66]);
     }
     await page.setViewportSize({ width: 1360, height: 900 });
     // Desktop uses a dot but keeps the real count available to assistive tools.

@@ -25,12 +25,12 @@
   :root dialog.preferences-dialog:modal{position:fixed;inset:var(--shell-top,0px) 0 auto;width:100%;max-width:none;height:var(--shell-height,100dvh);max-height:var(--shell-height,100dvh);margin:0;border:0;border-radius:0;padding-left:var(--app-safe-left,0px);padding-right:var(--app-safe-right,0px);animation:none}
   /* Keep the top inset on wide touch screens too; the desktop theme header
      rule must not overwrite this when the phone rotates past 760px. */
-  :root .preferences-dialog>.preferences-header{min-height:64px;padding:calc(8px + var(--app-safe-top)) 12px 8px}
+  :root .preferences-dialog>.preferences-header{min-height:56px;padding:calc(6px + var(--app-safe-top)) 12px 6px}
   .preferences-header h2{order:0}
-  .preferences-header{min-height:64px;padding:calc(8px + var(--app-safe-top)) 12px 8px}
-  .settings-navigation{width:100%;padding:12px 16px;border:0;background:var(--bg)}
-  /* Match the regular-weight entries on the preceding Me page. */
-  .preferences-dialog .settings-navigation strong{font-weight:400}
+  .preferences-header{min-height:56px;padding:calc(6px + var(--app-safe-top)) 12px 6px}
+  .settings-navigation{width:100%;padding:12px 16px;border:0;background:var(--canvas)}
+  /* Match the medium-weight entries on the preceding Me page. */
+  .preferences-dialog .settings-navigation strong{font-weight:500}
   .settings-navigation>button{min-height:80px;margin:0;padding:16px 8px;border-bottom:1px solid var(--border);border-radius:0;gap:16px}.settings-navigation>button[aria-current=page]{color:var(--text);background:transparent}
   .settings-navigation>button>span:not(.settings-unsaved-dot){flex:1;min-width:0}.settings-navigation small{display:block;margin-top:6px;line-height:1.5;color:var(--grey);font-size:12px}.settings-navigation strong{font-size:16px}.settings-chevron{display:block;color:var(--grey)}
   .settings-overview .settings-content{display:none}.settings-detail .settings-navigation{display:none}
