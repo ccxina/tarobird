@@ -177,6 +177,18 @@
   font-size: 12px;
   z-index: 10;
 }
+.teamwork-cycle-notice {
+  overflow-wrap: anywhere;
+}
+.teamwork-cycle-message {
+  max-height: 6em;
+  overflow: auto;
+}
+.teamwork-cycle-action {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+}
 .teamwork-perm-title {
   display: inline-flex;
   align-items: center;
@@ -548,6 +560,10 @@
   border-color: #ef4444;
   color: #dc2626;
 }
+.teamwork-edge-pill.is-unbounded-cycle {
+  border-color: #e09220;
+  border-style: dashed;
+}
 .teamwork-edge-pill.is-stopped,
 .teamwork-edge-pill.is-disconnected {
   border-style: dashed;
@@ -774,8 +790,8 @@
   position: absolute;
   top: 14px;
   right: 14px;
-  width: 336px;
-  max-height: calc(100% - 110px);
+  width: min(336px, calc(100% - 28px));
+  max-height: calc(100% - var(--teamwork-command-height, 76px) - 40px);
   overflow-y: auto;
   border-radius: 14px;
   border: 1px solid var(--border);
@@ -851,19 +867,46 @@
 
 .teamwork-command-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 8px;
 }
-.teamwork-goal-input {
+.teamwork-command-row > svg {
+  align-self: center;
+}
+.teamwork-goal-editor {
   flex: 1;
+  display: grid;
   min-width: 0;
-  height: 36px;
-  padding: 0 12px;
+}
+.teamwork-goal-editor::after,
+.teamwork-goal-input {
+  grid-area: 1 / 1;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 36px;
+  max-height: inherit;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  font: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.teamwork-goal-editor::after {
+  /* Measure wrapping, including a final empty line, without moving the caret. */
+  content: attr(data-goal) " ";
+  visibility: hidden;
+  overflow: hidden;
+}
+.teamwork-goal-input {
+  width: 100%;
+  resize: none;
+  overflow-y: auto;
   border-radius: 10px;
-  border: 1px solid var(--border);
+  border-color: var(--border);
   background: var(--bg);
   color: var(--text);
-  font-size: 13px;
 }
 .teamwork-goal-input:focus {
   outline: none;

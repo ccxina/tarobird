@@ -275,6 +275,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   teamwork list | show ID
   teamwork create --from FILE [--request-id ID]
   teamwork update ID --from FILE --revision REV
+    create / update 可保存草稿。运行前需修复无次数上限的循环。
   teamwork run ID [--text-file FILE] [--revision REV] [--request-id ID]
   teamwork stop ID --run RUN_ID [--request-id ID]
   teamwork delete ID --revision REV --yes

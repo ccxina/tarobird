@@ -21,6 +21,7 @@ import "../../src/porcelain-details.css";
 
 const query = new URLSearchParams(location.search);
 const boundTitles = query.get("boundTitles") === "1";
+const draftFixture = query.get("draftFixture") === "1";
 const watchRun = query.get("watchRun") === "1";
 const legacyStorage = query.get("legacyStorage") === "1";
 const nodeChats = query.get("nodeChats");
@@ -39,7 +40,7 @@ const hostIdSrv = botMessageHostId(pkSrv);
 let grantRev = 1;
 const revHex = (n: number) => n.toString(16).padStart(64, "0");
 const winGrants: Array<{ sourceHost: string; sourceBot: string; targetBot: string }> =
-  query.get("liveRun") === "1" || nodeChats
+  query.get("liveRun") === "1" || nodeChats || draftFixture
     ? [{ sourceHost: hostIdMac, sourceBot: "bot_codex", targetBot: "bot_claude" }]
     : [];
 
@@ -48,7 +49,7 @@ const makeBot = (id: string, name: string, engine: string): Bot =>
 
 const macBots = [makeBot("bot_codex", "Codex 架构师", "codex"), makeBot("bot_kimi", "Kimi 总结员", "kimi")];
 // The title scenario's text-only worker does not emit a Claude run journal.
-const winBots = [makeBot("bot_claude", "Claude 构建审阅", boundTitles ? "codex" : "claude")];
+const winBots = [makeBot("bot_claude", "Claude 构建审阅", boundTitles || draftFixture ? "codex" : "claude")];
 const srvBots = [makeBot("bot_ds", "DeepSeek 数据分析", "deepseek")];
 
 type FixtureMessage = Record<string, unknown>;
@@ -323,6 +324,11 @@ if (layoutScenario) {
     mergePolicy: "all" as const, maxRounds: 2, payloadMode: "full_reply" as const, curveStyle: "auto" as const,
   });
   const scenarios: Record<string, Pick<TeamworkWorkflow, "layoutPreset" | "nodes" | "edges">> = {
+    cycles: {
+      layoutPreset: "ring",
+      nodes: [node("a", "拟定方案", 480, 60), node("b", "审查方案", 160, 420), node("c", "整理结果", 800, 420)],
+      edges: [edge("a", "b"), edge("b", "a"), edge("b", "c"), edge("c", "b")],
+    },
     row: {
       layoutPreset: "horizontal",
       nodes: [node("a", "发布纪要", 80, 220), node("b", "代码评审", 500, 220), node("c", "需求拆解", 920, 220)],
@@ -441,7 +447,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
     isReadOnly: false,
     state: {
       status: online ? "online" : "offline",
-      user: { id: "owner", name: "Owner", role: "owner" },
+      user: { id: query.get("fixtureOwner") ?? "owner", name: "Owner", role: "owner" },
       bots,
       deletedBots: [],
       avatars: [],
@@ -476,11 +482,11 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
           createdAt: Date.now(),
           blocks: [{ type: "text", text: String(frame.text ?? "") }],
         });
-        if (boundTitles) {
+        if (boundTitles || draftFixture) {
           list.push({
             id: `reply_${userMsgId}`, conversationId: convId, authorType: "bot", authorId: String((frame.mentions as string[])[0]),
             replyTo: userMsgId, status: "complete", version: 1, createdAt: Date.now(),
-            blocks: [{ type: "text", text: "Fixture output" }],
+            blocks: [{ type: "text", text: draftFixture ? "LGTM. Synthetic check complete." : "Fixture output" }],
           });
           window.dispatchEvent(new CustomEvent("teamwork-title-dispatch", { detail: convId }));
           notify();
@@ -810,7 +816,7 @@ if (boundTitles) {
   }
 }
 teamworkRuntime.setHostsProvider(() => hosts);
-const fixtureTarget = teamworkStorageTarget(hosts[0]?.connection);
+const fixtureTarget = teamworkStorageTarget(hosts[query.get("fixtureHost") === "win" ? 1 : 0]?.connection);
 if (legacyStorage && fixtureTarget.key) {
   const key = `tarobird:teamwork:workflows:v1:${fixtureTarget.key}`;
   if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(seededWorkflows));
@@ -885,7 +891,9 @@ function AppFixture() {
     };
   }, []);
   if (query.get("shortcuts") === "1") return <KeyboardShortcutsSettings active />;
-  if (closed) return <div data-testid="closed-state">closed</div>;
+  if (closed) return <div data-testid="closed-state">
+    {draftFixture ? <button onClick={() => setClosed(false)}>Reopen fixture</button> : "closed"}
+  </div>;
   if (boundTitles && opened) return (
     <div>
       <span data-testid="opened-conv">{opened}</span>

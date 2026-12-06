@@ -11,7 +11,7 @@ import {
   teamworkStartRunSchema,
   teamworkStopRunSchema,
   teamworkUpdateSchema,
-  teamworkWorkflowConfigSchema,
+  teamworkDraftConfigSchema,
   teamworkWorkflowSchema,
 } from "../client-protocol/teamwork.js";
 import type { LocalHostClient } from "./client.js";
@@ -74,7 +74,7 @@ export async function runTeamworkCommand(
   }
   if (command === "update") {
     const revision = idSchema.parse(required(options.revision, "缺少 --revision。"));
-    const config = teamworkWorkflowConfigSchema.parse(
+    const config = teamworkDraftConfigSchema.parse(
       JSON.parse(await readInput(required(options.from, "缺少 --from 配置文件。"), 512 * 1024)),
     );
     const input = teamworkUpdateSchema.parse({ revision, config });
@@ -83,7 +83,7 @@ export async function runTeamworkCommand(
 
   const requestId = idSchema.parse(options["request-id"] ?? randomUUID());
   if (command === "create") {
-    const config = teamworkWorkflowConfigSchema.parse(
+    const config = teamworkDraftConfigSchema.parse(
       JSON.parse(await readInput(required(options.from, "缺少 --from 配置文件。"), 512 * 1024)),
     );
     const input = teamworkCreateSchema.parse({ requestId, config });

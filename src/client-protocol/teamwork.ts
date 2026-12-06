@@ -98,7 +98,7 @@ export const teamworkEdgeSchema = z.object({
 }).strict();
 export type TeamworkEdge = z.infer<typeof teamworkEdgeSchema>;
 
-export const teamworkWorkflowConfigSchema = z.object({
+export const teamworkDraftConfigSchema = z.object({
   name: z.string().trim().min(1).max(TEAMWORK_NAME_MAX),
   description: z.string().trim().max(500).default(""),
   triggerMode: teamworkTriggerModeSchema.default("manual"),
@@ -106,6 +106,7 @@ export const teamworkWorkflowConfigSchema = z.object({
   layoutPreset: teamworkLayoutPresetSchema.default("free"),
   nodes: z.array(teamworkNodeSchema).max(TEAMWORK_MAX_NODES),
   edges: z.array(teamworkEdgeSchema).max(TEAMWORK_MAX_EDGES),
+  draftGoal: z.string().max(TEAMWORK_GOAL_MAX).optional(),
 }).strict().superRefine((config, ctx) => {
   const nodeIds = new Set<string>();
   for (const node of config.nodes) {
@@ -138,24 +139,39 @@ export const teamworkWorkflowConfigSchema = z.object({
     }
     edgePairs.add(pair);
   }
-  // Every ordinary edge must belong to a DAG. An explicit review edge is
-  // the only way to close a cycle, because the runners bound its rounds.
+});
+
+/** An ordinary edge lies on a cycle if its destination can reach its source
+ * without using a bounded review edge. Include every such edge, even across
+ * several independent or overlapping cycles. */
+export function teamworkUnboundedCycles(config: Pick<z.infer<typeof teamworkDraftConfigSchema>, "nodes" | "edges">) {
   const downstream = new Map(config.nodes.map(node => [node.id, [] as string[]]));
-  const indegree = new Map(config.nodes.map(node => [node.id, 0]));
-  for (const edge of config.edges) {
-    if (edge.relation === "review_loop" || !nodeIds.has(edge.fromNodeId) || !nodeIds.has(edge.toNodeId)) continue;
-    downstream.get(edge.fromNodeId)!.push(edge.toNodeId);
-    indegree.set(edge.toNodeId, indegree.get(edge.toNodeId)! + 1);
-  }
-  const ready = [...indegree.keys()].filter(id => indegree.get(id) === 0);
-  for (let i = 0; i < ready.length; i++) {
-    for (const target of downstream.get(ready[i]!)!) {
-      const remaining = indegree.get(target)! - 1;
-      indegree.set(target, remaining);
-      if (remaining === 0) ready.push(target);
+  const ordinary = config.edges.filter(edge =>
+    edge.relation !== "review_loop" && downstream.has(edge.fromNodeId) && downstream.has(edge.toNodeId),
+  );
+  for (const edge of ordinary) downstream.get(edge.fromNodeId)!.push(edge.toNodeId);
+  const paths = new Map<string, Map<string, string | undefined>>();
+  for (const nodeId of downstream.keys()) {
+    const predecessors = new Map<string, string | undefined>([[nodeId, undefined]]);
+    // Map iterators also visit entries added during this breadth-first traversal.
+    for (const id of predecessors.keys()) {
+      for (const target of downstream.get(id)!) {
+        if (!predecessors.has(target)) predecessors.set(target, id);
+      }
     }
+    paths.set(nodeId, predecessors);
   }
-  if (ready.length !== indegree.size) {
+  return ordinary.flatMap(edge => {
+    const predecessors = paths.get(edge.toNodeId)!;
+    if (!predecessors.has(edge.fromNodeId)) return [];
+    const nodeIds: string[] = [];
+    for (let id: string | undefined = edge.fromNodeId; id !== undefined; id = predecessors.get(id)) nodeIds.push(id);
+    return [{ edge, nodeIds: [...nodeIds.reverse(), edge.toNodeId] }];
+  });
+}
+
+export const teamworkWorkflowConfigSchema = teamworkDraftConfigSchema.superRefine((config, ctx) => {
+  if (teamworkUnboundedCycles(config).length) {
     ctx.addIssue({ code: "custom", message: "teamwork_unbounded_cycle", path: ["edges"] });
   }
 });
@@ -272,7 +288,7 @@ export const teamworkRunSchema = teamworkRunSnapshotSchema.transform(
   run => run.status === "stopped" ? settleStoppedTeamworkRun(run) : run,
 );
 
-export const teamworkWorkflowSchema = teamworkWorkflowConfigSchema.extend({
+export const teamworkWorkflowSchema = teamworkDraftConfigSchema.extend({
   id: idSchema,
   revision: idSchema,
   createdAt: z.number().int(),
@@ -289,12 +305,12 @@ export type TeamworkDetail = z.infer<typeof teamworkDetailSchema>;
 
 export const teamworkCreateSchema = z.object({
   requestId: idSchema.optional(),
-  config: teamworkWorkflowConfigSchema,
+  config: teamworkDraftConfigSchema,
 }).strict();
 
 export const teamworkUpdateSchema = z.object({
   revision: idSchema,
-  config: teamworkWorkflowConfigSchema,
+  config: teamworkDraftConfigSchema,
 }).strict();
 
 export const teamworkDeleteSchema = z.object({

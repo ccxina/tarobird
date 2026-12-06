@@ -48,11 +48,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  TEAMWORK_GOAL_MAX,
   TEAMWORK_MAX_EDGES,
   TEAMWORK_MAX_NODES,
   TEAMWORK_REVIEW_ERRORS,
   teamworkDependencies,
-  teamworkWorkflowConfigSchema,
+  teamworkDraftConfigSchema,
+  teamworkUnboundedCycles,
   type TeamworkCurveStyle,
   type TeamworkEdge,
   type TeamworkEdgeRelation,
@@ -77,6 +79,7 @@ import { isDispatcher } from "../dispatcher.js";
 import { t, useLocale } from "../i18n.js";
 import { browserPeerRouteUnavailable } from "../host-connections.js";
 import { browserPeerRouteGuidance, browserPeerRouteLabel } from "../browser-peer-routes.js";
+import { HubHttpError } from "../http-error.js";
 import { topologyRelation } from "../../../src/client-protocol/teamwork-relations.js";
 import {
   computeEdgeDragPreview,
@@ -271,7 +274,7 @@ export function TeamworkWorkspace({
   const [workflows, setWorkflows] = useState<TeamworkWorkflow[]>([]);
   const [currentWorkflow, setCurrentWorkflow] = useState<TeamworkWorkflow | undefined>(undefined);
   const [config, setConfig] = useState<TeamworkWorkflowConfig>(() => emptyWorkflowConfig());
-  const [dirty, setDirty] = useState(false);
+  const [graphDirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [statusBanner, setStatusBanner] = useState("");
@@ -285,6 +288,7 @@ export function TeamworkWorkspace({
 
   // Canvas viewport state
   const stageRef = useRef<HTMLDivElement>(null);
+  const commandBarRef = useRef<HTMLDivElement>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [viewport, setViewport] = useState({ x: 36, y: 24, zoom: 1 });
   const [panning, setPanning] = useState(false);
@@ -317,8 +321,7 @@ export function TeamworkWorkspace({
   undoStackRef.current = undoStack;
   const redoStackRef = useRef(redoStack);
   redoStackRef.current = redoStack;
-  const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
+  const dirtyRef = useRef(false);
   const [spacePressed, setSpacePressed] = useState(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<{ run: () => void } | undefined>(undefined);
 
@@ -342,6 +345,15 @@ export function TeamworkWorkspace({
 
   // Execution state backed by App-global persistent teamworkRuntime (survives closing Team work!)
   const [goal, setGoal] = useState("");
+  const [cleanGoal, setCleanGoal] = useState("");
+  const goalRef = useRef("");
+  const composingGoal = useRef(false);
+  const dirty = graphDirty || goal !== cleanGoal;
+  dirtyRef.current = dirty;
+  const [blockedByCycle, setBlockedByCycle] = useState(false);
+  const cycles = useMemo(() => teamworkUnboundedCycles(config), [config.nodes, config.edges]);
+  const cycleEdgeIds = useMemo(() => new Set(cycles.map(({ edge }) => edge.id)), [cycles]);
+  const cycle = cycles.find(({ edge }) => edge.id === selectedEdgeId) ?? cycles.at(-1);
   const [activeRun, setActiveRun] = useState<TeamworkRun | undefined>(undefined);
   const [runHistory, setRunHistory] = useState<TeamworkRun[]>([]);
   const [runStorageFailure, setRunStorageFailure] = useState(false);
@@ -446,15 +458,7 @@ export function TeamworkWorkspace({
     const chosen = (selectId ? list.find(w => w.id === selectId) : undefined) ?? list[0];
     if (chosen) {
       setCurrentWorkflow(chosen);
-      const nextConfig: TeamworkWorkflowConfig = {
-        name: chosen.name,
-        description: chosen.description,
-        triggerMode: chosen.triggerMode,
-        questionPolicy: chosen.questionPolicy,
-        layoutPreset: chosen.layoutPreset,
-        nodes: chosen.nodes,
-        edges: chosen.edges,
-      };
+      const nextConfig = workflowConfig(chosen);
       configRef.current = nextConfig;
       undoStackRef.current = [];
       redoStackRef.current = [];
@@ -467,7 +471,11 @@ export function TeamworkWorkspace({
       setGuides([]);
       setConnectingFrom(undefined);
       setKeyboardConnectFrom(undefined);
-      setGoal("");
+      goalRef.current = chosen.draftGoal ?? "";
+      setGoal(goalRef.current);
+      setCleanGoal(goalRef.current);
+      setStatusBanner("");
+      setBlockedByCycle(false);
       setErrorBanner("");
       const liveRun = teamworkRuntime.getRun(target, chosen.id);
       const detail = await readTeamworkDetail(chosen.id, target);
@@ -626,13 +634,23 @@ export function TeamworkWorkspace({
 
   // Track stage size for live MiniMap viewport rect on mount & resize.
   useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
-    const syncSize = () => setStageSize({ width: el.clientWidth, height: el.clientHeight });
-    syncSize();
+    const stage = stageRef.current;
+    const commandBar = commandBarRef.current;
+    if (!stage || !commandBar) return;
+    const syncStage = () => setStageSize({ width: stage.clientWidth, height: stage.clientHeight });
+    const reserveCommandBarSpace = () =>
+      stage.style.setProperty("--teamwork-command-height", `${commandBar.offsetHeight}px`);
+    syncStage();
+    reserveCommandBarSpace();
     if (typeof ResizeObserver !== "undefined") {
-      const observer = new ResizeObserver(syncSize);
-      observer.observe(el);
+      const observer = new ResizeObserver(entries => {
+        for (const { target } of entries) {
+          if (target === stage) syncStage();
+          else reserveCommandBarSpace();
+        }
+      });
+      observer.observe(stage);
+      observer.observe(commandBar, { box: "border-box" });
       return () => observer.disconnect();
     }
   }, []);
@@ -777,44 +795,61 @@ export function TeamworkWorkspace({
     };
   }, []);
 
-  // Save workflow to Hub (with local fallback)
-  const handleSave = useCallback(async (): Promise<TeamworkWorkflow | undefined> => {
+  // Persist the editor's snapshot without admitting a run.
+  const handleSave = useCallback(async (saveGoal = true): Promise<TeamworkWorkflow | undefined> => {
     if (savingRef.current) return undefined;
-    if (!config.name.trim()) {
+    const snapshot = configRef.current;
+    const savedGoal = goalRef.current;
+    if (!snapshot.name.trim()) {
       setErrorBanner(t("请输入工作流名称"));
       return undefined;
     }
+    const parsed = teamworkDraftConfigSchema.safeParse({
+      ...snapshot,
+      draftGoal: saveGoal ? savedGoal || undefined : currentWorkflow?.draftGoal,
+    });
+    if (!parsed.success) {
+      setErrorBanner(t("工作流无法保存，请检查节点和连线设置后重试。"));
+      return undefined;
+    }
     savingRef.current = true;
+    const epoch = workflowEpochRef.current;
     setSaving(true);
     setErrorBanner("");
     setStatusBanner("");
     try {
-      const parsed = teamworkWorkflowConfigSchema.parse(config);
-      let saved: TeamworkWorkflow;
-      if (currentWorkflow) {
-        saved = await updateTeamworkDraft(currentWorkflow, parsed, target);
-      } else {
-        saved = await createTeamworkWorkflow(parsed, target);
-      }
+      const saved = currentWorkflow
+        ? await updateTeamworkDraft(currentWorkflow, parsed.data, target)
+        : await createTeamworkWorkflow(parsed.data, target);
+      if (workflowEpochRef.current !== epoch) return undefined;
       setCurrentWorkflow(saved);
-      // Reflect any binding merged after a conflict without replacing edits
-      // the user made while the save was in flight.
-      if (configRef.current === config) {
-        setConfig(workflowConfig(saved));
-        setDirty(false);
-      }
-      setStatusBanner(t("Team work 工作流已保存"));
       const list = await listTeamworkWorkflows(target);
+      if (workflowEpochRef.current !== epoch) return undefined;
       setWorkflows(list);
+      // Keep the editor open when it has newer edits than the saved snapshot.
+      if (configRef.current !== snapshot || goalRef.current !== savedGoal) {
+        setErrorBanner(t("保存期间又有修改，请再次保存。"));
+        return undefined;
+      }
+      const savedConfig = workflowConfig(saved);
+      configRef.current = savedConfig;
+      setConfig(savedConfig);
+      setDirty(false);
+      if (saveGoal) {
+        setCleanGoal(savedGoal);
+        setStatusBanner(teamworkUnboundedCycles(saved).length || saved.draftGoal
+          ? t("Team work 草稿已保存")
+          : t("Team work 工作流已保存"));
+      }
       return saved;
     } catch (err) {
-      setErrorBanner(workflowError(err, t("保存工作流失败")));
+      if (workflowEpochRef.current === epoch) setErrorBanner(workflowError(err, t("保存工作流失败")));
       return undefined;
     } finally {
       savingRef.current = false;
       setSaving(false);
     }
-  }, [config, currentWorkflow, target]);
+  }, [currentWorkflow, target]);
 
   const resetToBlankWorkflow = useCallback(() => {
     workflowEpochRef.current += 1;
@@ -832,7 +867,12 @@ export function TeamworkWorkspace({
     setGuides([]);
     setConnectingFrom(undefined);
     setKeyboardConnectFrom(undefined);
+    goalRef.current = "";
     setGoal("");
+    setCleanGoal("");
+    setBlockedByCycle(false);
+    setErrorBanner("");
+    setStatusBanner("");
     setUndoStack([]);
     setRedoStack([]);
     setViewport({ x: 36, y: 24, zoom: 1 });
@@ -1148,12 +1188,23 @@ export function TeamworkWorkspace({
 
   // Run workflow (on-demand OR watch)
   const handleStartRun = async () => {
-    if (startingRunRef.current) return;
-    if (config.nodes.length === 0) {
+    if (startingRunRef.current || savingRef.current) return;
+    const snapshot = configRef.current;
+    const enteredGoal = goalRef.current;
+    const runGoal = enteredGoal.trim();
+    if (cycle) {
+      setBlockedByCycle(true);
+      setSelectedNodeId(undefined);
+      setSelectedEdgeId(cycle.edge.id);
+      setErrorBanner("");
+      return;
+    }
+    setBlockedByCycle(false);
+    if (snapshot.nodes.length === 0) {
       setErrorBanner(t("请先从左侧拖入至少一个会话或 Bot 到画布。"));
       return;
     }
-    if (config.triggerMode === "manual" && !goal.trim()) {
+    if (snapshot.triggerMode === "manual" && !runGoal) {
       setErrorBanner(t("请先在底部输入本次 Team work 的总任务目标。"));
       return;
     }
@@ -1162,21 +1213,27 @@ export function TeamworkWorkspace({
     const epoch = workflowEpochRef.current;
     try {
       const checks = await refreshPermissions();
-      if (!checks || workflowEpochRef.current !== epoch) return;
+      if (!checks || workflowEpochRef.current !== epoch || configRef.current !== snapshot || goalRef.current !== enteredGoal) return;
       if (checks.some(check => check.status !== "allowed")) {
         setErrorBanner(t("存在未授权的跨主机连线，请先在上方勾选开启对应 Bot/Host 方向的跨主机通信。"));
         return;
       }
       setErrorBanner("");
-      const saved = dirty || !currentWorkflow ? await handleSave() : currentWorkflow;
+      // A run's input is transient unless the owner explicitly saves it as a draft.
+      const saved = graphDirty || !currentWorkflow ? await handleSave(false) : currentWorkflow;
       if (!saved || workflowEpochRef.current !== epoch) return;
-      const run = await teamworkRuntime.start(target, saved.id, workflowConfig(saved), goal.trim());
+      const run = await teamworkRuntime.start(target, saved.id, workflowConfig(saved), runGoal);
       if (workflowEpochRef.current !== epoch || startingRunRef.current !== launch) return;
+      setCleanGoal(enteredGoal);
       setActiveRun(run);
       setRunHistory(prev => [run, ...prev.filter(item => item.id !== run.id)].slice(0, 20));
     } catch (err) {
       if (workflowEpochRef.current === epoch && startingRunRef.current === launch) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        if (err instanceof HubHttpError && err.code === "teamwork_unbounded_cycle") {
+          setErrorBanner(t("任务没有启动。主机上的工作流包含无次数上限的循环，请重新打开并检查连线。"));
+        } else {
+          setErrorBanner(err instanceof Error ? err.message : String(err));
+        }
       }
     } finally {
       if (startingRunRef.current === launch) startingRunRef.current = undefined;
@@ -1204,6 +1261,10 @@ export function TeamworkWorkspace({
   const handleRetryNode = async (nodeId: string) => {
     if (!currentWorkflow || activeRun?.status !== "failed" || running) return;
     const epoch = workflowEpochRef.current;
+    if (cycles.length) {
+      setBlockedByCycle(true);
+      return;
+    }
     setErrorBanner("");
     try {
       await teamworkRuntime.retryNode(target, currentWorkflow, activeRun, nodeId);
@@ -1236,6 +1297,12 @@ export function TeamworkWorkspace({
     return conversation?.title ? { ...node, conversationTitle: conversation.title } : node;
   }), [config.nodes, readyHosts]);
 
+
+  const canvasNodeLabel = (id: string) => {
+    const node = displayNodes.find(item => item.id === id);
+    return node?.conversationTitle || node?.botName || "";
+  };
+  const cycleEdgeLabel = cycle ? `${canvasNodeLabel(cycle.edge.fromNodeId)} → ${canvasNodeLabel(cycle.edge.toNodeId)}` : "";
 
   // Rendered card boxes: edges join the port circles drawn on each card,
   // and a card grows when it shows a role, an output excerpt or an approval.
@@ -1580,6 +1647,22 @@ export function TeamworkWorkspace({
         </div>
       )}
 
+      {cycle && !pendingLeaveAction && (
+        <div className="teamwork-perm-bar teamwork-cycle-notice" role={blockedByCycle ? "alert" : "status"}>
+          <span className="teamwork-cycle-message">
+            {blockedByCycle && <strong>{t("任务没有启动。")} </strong>}
+            {t("{0} 会循环交接，没有次数上限。请打开「{1}」连线，在「会话关系」里选「审查回路」并设置「最大返工次数」，或删除这条线。也可以先保存草稿。", cycle.nodeIds.map(canvasNodeLabel).join(" → "), cycleEdgeLabel)}
+            {" "}{t("修改后请检查是否还有其他循环。")}
+          </span>
+          <button type="button" className="teamwork-btn teamwork-cycle-action" onClick={() => {
+            setSelectedNodeId(undefined);
+            setSelectedEdgeId(cycle.edge.id);
+          }}>
+            {t("打开连线 {0}", cycleEdgeLabel)}
+          </button>
+        </div>
+      )}
+
       {!pendingLeaveAction && (visibleError || statusBanner) && (
         <div
           className="teamwork-perm-bar"
@@ -1876,7 +1959,7 @@ export function TeamworkWorkspace({
                 <button
                   key={`pill-${edge.id}`}
                   type="button"
-                  className={`teamwork-edge-pill is-${status} ${isSelected ? "is-selected" : ""}`}
+                  className={`teamwork-edge-pill is-${status} ${isSelected ? "is-selected" : ""} ${cycleEdgeIds.has(edge.id) ? "is-unbounded-cycle" : ""}`}
                   style={{ left: geom.labelX, top: geom.labelY }}
                   onClick={e => {
                     e.stopPropagation();
@@ -2131,7 +2214,7 @@ export function TeamworkWorkspace({
                   </button>
                 </header>
                 <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                  <strong>{fromNode?.botName}</strong> ({fromNode?.hostName}) → <strong>{toNode?.botName}</strong> ({toNode?.hostName})
+                  <strong>{canvasNodeLabel(selectedEdge.fromNodeId)}</strong> ({fromNode?.hostName}) → <strong>{canvasNodeLabel(selectedEdge.toNodeId)}</strong> ({toNode?.hostName})
                 </div>
 
                 {permCheck && (
@@ -2471,22 +2554,37 @@ export function TeamworkWorkspace({
           </div>
 
           {/* Floating Bottom Command Bar */}
-          <div className="teamwork-command-bar">
+          <div className="teamwork-command-bar" ref={commandBarRef}>
             <div className="teamwork-command-row">
               <MessageSquare size={16} style={{ color: "var(--muted)", flexShrink: 0 }} />
-              <input
-                className="teamwork-goal-input"
-                aria-label={t("Team work 总任务目标")}
-                value={goal}
-                disabled={running}
-                onChange={e => setGoal(e.target.value)}
-                onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !running) void handleStartRun(); }}
-                placeholder={
-                  config.triggerMode === "watch"
-                    ? t("输入可选初始任务，或直接启动常驻监听流…")
-                    : t("输入本次 Team work 的总任务目标，按连线自动接力执行…")
-                }
-              />
+              <div className="teamwork-goal-editor" data-goal={goal} style={{ maxHeight: Math.max(36, Math.min(220, stageSize.height * 0.36)) }}>
+                <textarea
+                  className="teamwork-goal-input"
+                  aria-label={t("Team work 总任务目标")}
+                  rows={1}
+                  maxLength={TEAMWORK_GOAL_MAX}
+                  value={goal}
+                  disabled={running}
+                  onChange={e => {
+                    goalRef.current = e.target.value;
+                    setGoal(e.target.value);
+                    setStatusBanner("");
+                  }}
+                  onCompositionStart={() => { composingGoal.current = true; }}
+                  onCompositionEnd={() => { composingGoal.current = false; }}
+                  onKeyDown={e => {
+                    if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing ||
+                      e.nativeEvent.keyCode === 229 || composingGoal.current) return;
+                    e.preventDefault();
+                    if (!e.repeat && !running) void handleStartRun();
+                  }}
+                  placeholder={
+                    config.triggerMode === "watch"
+                      ? t("输入可选初始任务，或直接启动常驻监听流…")
+                      : t("输入本次 Team work 的总任务目标，按连线自动接力执行…")
+                  }
+                />
+              </div>
               {running ? (
                 <button type="button" className="teamwork-btn is-danger" onClick={handleStopRun}>
                   <Square size={13} />
