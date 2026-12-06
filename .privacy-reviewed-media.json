@@ -3825,24 +3825,24 @@
     },
     {
       "path": "assets/product/plugins-zh.png",
-      "sha256": "37b0109bfb2b3fc0d58ca5855fbfacfd63da76db9311d05cd12fc518ec850fa1",
+      "sha256": "9607b64613b3adfffdba0c8de9c15f72d2775595c519a7c36ff82918af05703a",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed the 1.8.0 Plugin Marketplace capture (zh/en/ja): visual review of the exact still, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. One disposable loopback Hub with fictional names; official catalog entries only; nothing installed; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/plugins-en.png",
-      "sha256": "a420164463d937ae6f0e09e87f90fe3da4415689465702a9d1d87161436e1ac9",
+      "sha256": "d643c65902e14d8231072bfc324aef6337bf887763c28ea6c69101bf5762fb97",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed the 1.8.0 Plugin Marketplace capture (zh/en/ja): visual review of the exact still, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. One disposable loopback Hub with fictional names; official catalog entries only; nothing installed; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/plugins-ja.png",
-      "sha256": "b10f6284a24add4e7d1c79e21edd6abb670be0c653c03832b901d88406c453ae",
+      "sha256": "e4c054a6db625e4802b7b9c92584386cbcba2247e420048f9fb8e231cf3f5a31",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed the 1.8.0 Plugin Marketplace capture (zh/en/ja): visual review of the exact still, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. One disposable loopback Hub with fictional names; official catalog entries only; nothing installed; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/video-ja-thumb.jpg",

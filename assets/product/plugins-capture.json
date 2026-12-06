@@ -1,12 +1,12 @@
 {
-  "sourceRevision": "7a87006f7da7e7b0571d4bacba8c8a42c7118b72",
+  "sourceRevision": "34425f9fa226cf2b8b9158b0b26dbe06ec18ab36",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-CtIkm6k5.js",
-    "sha256": "9ced2f6b289513cdc71b3de1a2ce900528fcb7c3efa9d2d42fa9b1b671603bb4",
-    "indexSha256": "db3c2af5cbc6050910bb7c3326dbfa460c047c8e8d35478f0c2898c90af0ce41"
+    "file": "assets/index-BLj2BQIV.js",
+    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
+    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
   },
-  "captured": "2026-11-29T15:40:24.330Z",
+  "captured": "2026-12-06T23:39:26.958Z",
   "source": "Real Plugin Marketplace (Discover) on one disposable Host with fictional names. Nothing installed; no model execution.",
   "images": [
     {
@@ -49,7 +49,7 @@
           ]
         }
       ],
-      "sha256": "37b0109bfb2b3fc0d58ca5855fbfacfd63da76db9311d05cd12fc518ec850fa1"
+      "sha256": "9607b64613b3adfffdba0c8de9c15f72d2775595c519a7c36ff82918af05703a"
     },
     {
       "file": "plugins-en.png",
@@ -91,7 +91,7 @@
           ]
         }
       ],
-      "sha256": "a420164463d937ae6f0e09e87f90fe3da4415689465702a9d1d87161436e1ac9"
+      "sha256": "d643c65902e14d8231072bfc324aef6337bf887763c28ea6c69101bf5762fb97"
     },
     {
       "file": "plugins-ja.png",
@@ -133,7 +133,7 @@
           ]
         }
       ],
-      "sha256": "b10f6284a24add4e7d1c79e21edd6abb670be0c653c03832b901d88406c453ae"
+      "sha256": "e4c054a6db625e4802b7b9c92584386cbcba2247e420048f9fb8e231cf3f5a31"
     }
   ]
 }
