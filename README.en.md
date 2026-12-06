@@ -12,6 +12,7 @@ The English overview is now the main [README](README.md). It is kept current the
 - [ADHD workspace](README.md#adhd-workspace): desktop multi-conversation board, independent inputs and display settings
 - [Agents working together](README.md#agents-together): Bots messaging each other on one computer and across computers, cross-host groups, Superagent delegation and permissions
 - [Overview](README.md#overview): every conversation by host and state
+- [Team work](README.md#teamwork-workspace): visual workflows that connect conversations across your hosts
 - [Conversation workspace](README.md#workspace-rail): environment, tasks, files and Bot messages beside a chat
 - [Bot isolation and sharing](docs/details.md#bot-isolation-and-sharing): conversation context, shared persona and files, session recovery and access boundaries
 - [Product guide](docs/product-guide.md): flows, setting scopes, sync and current limitations

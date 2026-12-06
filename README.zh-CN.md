@@ -37,7 +37,7 @@ TaroBird 是像聊天软件（IM）一样的开源、自托管 ADE（Agentic Dev
   </tr>
   <tr>
     <td valign="top"><b>Agent 之间互相沟通</b><br>Bot 之间可以互发消息、托付任务、回传结果，同一台电脑或跨电脑都行。</td>
-    <td valign="top"><b>群组与多 Bot 协作</b><br>多 Bot 同群、按话题讨论，群成员可来自不同主机，也可用 Team work（原 Agent Bus 升级）编排跨主机可视化工作流。</td>
+    <td valign="top"><b>群组与多 Bot 协作</b><br>多 Bot 同群、按话题讨论，群成员可来自不同主机，也可用 Team work 把各主机上的对话连成可视化工作流。</td>
     <td valign="top"><b>全览与 ADHD</b><br>按主机和状态看全部对话，或让最多 12 个对话同屏并行。</td>
   </tr>
 </table>
@@ -77,7 +77,7 @@ TaroBird 是像聊天软件（IM）一样的开源、自托管 ADE（Agentic Dev
 - **请另一个 Bot 帮忙。** 直接对 Bot 说“请审阅 Bot 检查一下这份草稿”。请求和回复都以消息往来，发起的 Bot 拿到结果后继续工作。
 - **一键让本机 Bot 互通。** 授权按方向生效。会话工作区的 **Bot 通信** 标签可以一键开通本机所有 Bot 相互通信；需要收回某个方向时，在 **设置 → Bot 消息授权** 里撤销。
 - **每次往来都看得到。** 同一个标签列出每个 Bot 托付了什么、对方回了什么、谁来找这边帮忙，以及每条消息的送达状态，没有暗箱操作。
-- **还有更多协作方式。** 把几个 Bot 拉进[群组](#group-chats)，在 [Team work](#teamwork-workspace)（原 Agent Bus 入口升级，内含旧版 Agent Bus 过渡入口）中拖拽编排跨主机可视化流程，或把目标交给[幕僚长](#chancellor)，由它拆成工单分给其他 Bot。
+- **还有更多协作方式。** 把几个 Bot 拉进[群组](#group-chats)，用 [Team work](#teamwork-workspace) 把任意主机上的对话连成可视化流程，或把目标交给[幕僚长](#chancellor)，由它拆成工单分给其他 Bot。
 
 <h3 align="center">跨多台电脑</h3>
 
@@ -98,7 +98,7 @@ TaroBird 是像聊天软件（IM）一样的开源、自托管 ADE（Agentic Dev
 </p>
 <p align="center"><sub>隔离主机上的真实设置与签名授权，使用虚构演示数据，未运行模型 · 也可通过 <a href="docs/details.zh-CN.md#bot-给-bot-派任务支持跨主机">CLI 授权</a></sub></p>
 
-Team work 画布已全面支持网络内跨主机多会话协作，并在界面内提供按 Bot/Host 方向精确勾选开启跨主机通信；原 Agent Bus 保留过渡入口。[Team work 设计文档](docs/teamwork-design.md) · [授权与恢复](docs/client/cross-host-message-permissions.md) · [组网设置](docs/details.zh-CN.md#私有网络) · [命令与投递规则](docs/details.zh-CN.md#bot-给-bot-派任务支持跨主机)
+Team work 工作流可以用到私有网络内每台已连接主机上的对话；缺少的通信方向可以直接在画布上勾选放行。[Team work 设计文档](docs/teamwork-design.md) · [授权与恢复](docs/client/cross-host-message-permissions.md) · [组网设置](docs/details.zh-CN.md#私有网络) · [命令与投递规则](docs/details.zh-CN.md#bot-给-bot-派任务支持跨主机)
 
 <a id="adhd-workspace"></a>
 <h3 align="center">ADHD · 多对话并行面板</h3>
@@ -125,18 +125,19 @@ Team work 画布已全面支持网络内跨主机多会话协作，并在界面�
 <a id="teamwork-workspace"></a>
 <a id="agent-bus-workspace"></a>
 <h3 align="center">Team work · 跨主机可视化多会话工作流</h3>
-<p align="center">把网络内任意主机的已有会话或 Bot 拖进大画布，用自适应动态连线串联起协作工作流。<br>原 Agent Bus 位置升级为 Team work，并在界面内保留旧版 Agent Bus 过渡入口。</p>
+<p align="center">从侧栏打开 Flow · TW，把任意已连接主机上的对话或 Bot 拖进画布，再把各步骤连起来。<br>给工作流写好总任务目标即可运行；保存后可以换一份新简报再次运行。</p>
 
 <p align="center">
   <a href="assets/product/agent-bus-zh.png"><img src="assets/product/agent-bus-demo-zh.gif" width="100%" alt="Agent Bus 演示：已保存的产品简报流程与三个成员面板；切到「配置」查看每个环节的 Bot 与任务，再回到「运行」查看 Codex 协调、Kimi 已完成、Claude 正在写简报"></a>
 </p>
 <p align="center"><sub>桌面端 · macOS / Windows · 上图为旧版 Agent Bus 演示；新版 Team work 完整规范见 <a href="docs/teamwork-design.md">Team work 设计文档</a></sub></p>
 
-- **自由拖入会话或 Bot（跨网络全主机）。** 拖入已有会话直接复用上下文，拖入 Bot 自动在对应主机新建专属对话；支持网络内所有可见主机的会话与 Bot。
+- **任意主机的对话或 Bot。** 已有对话保留原来的上下文；拖入的 Bot 会在工作流运行时，在它所在的主机上建一个专属对话。
+- **让 Bot 帮你搭。** 可以让 Bot 帮你搭建或调整工作流：它只改画布上的节点和连线，不会开始执行。
 - **点击连线在线上安排任务。** 支持顶部总任务输入 + 点击任意连线编辑交接指令与关系（串联交接、并行分发、多路汇聚、有界审查回路），支持按次触发任务流（默认）与常驻监听流。
-- **乱中整齐的摆放与自适应动态连线。** 平时可自由拖拽（带轻磁吸对齐与防重叠），并可一键平滑切换横向流、竖向流、环形围坐与自由微整；连线按距离与拓扑自动在直线、平滑曲线与双向分离弧间切换，执行中带流动光效，清晰区分待机、运行中、已完成、未授权、失败与断开连接状态。
-- **跨主机精确方向就地勾选放行。** 检测到不同主机 Bot 间未开启跨主机通信时，连线和权限栏直接提示并支持按 `源 Host/Bot → 目标 Host/Bot` 精确勾选开启。
-- **工作流内自主回答 `AskUserQuestion`。** 默认策略会自动回答受支持的提问卡，并保留假设供事后查阅。需要人工回答时，可选暂停策略。[Team work 设计文档](docs/teamwork-design.md) · [旧版 Agent Bus 说明](docs/client/agent-bus-workspace-2026-10-18.md)
+- **排布与动态连线。** 卡片可自由拖动、带磁吸对齐，也可一键切换横向流、竖向流、环形围坐或自由微整。步骤运行时连线会流动，并区分运行中、已完成、未授权、失败和断开连接等状态。
+- **跨主机授权就地完成。** 缺少的 `源 Host/Bot → 目标 Host/Bot` 方向会标在对应连线上，在 Team work 里勾选即可放行；所有方向都已允许时，权限栏显示为绿色。
+- **工作流内自主回答 `AskUserQuestion`。** 默认策略会自动回答受支持的提问卡，并保留假设供事后查阅。需要人工回答时，可选暂停策略。原先单主机的 Agent Bus 仍可在 Team work 里打开。[Team work 设计文档](docs/teamwork-design.md) · [Agent Bus 说明](docs/client/agent-bus-workspace-2026-10-18.md)
 
 <p align="center"><sub>截图为真实界面，使用演示数据 · <a href="assets/product/README.md">截图来源</a> · <a href="docs/client/adhd-board-2026-10-17.md">ADHD 设计与验证</a></sub></p>
 
@@ -253,16 +254,24 @@ Team work 画布已全面支持网络内跨主机多会话协作，并在界面�
 
 - **工单可见。** 排队、进行中、待回答与待验收的工单一目了然，可打开任一工单的执行对话。
 - **节奏由你定。** 先确认分工再派出，或让它自行派出；可设置允许使用的引擎和同时进行的工单上限，随时暂停、取消或补充要求。
-- **各有分工。** 幕僚长负责拆解与派发；Agent Bus 执行你预先定义的流程；ADHD 用于同时查看多个对话。
+- **各有分工。** 幕僚长负责拆解与派发；Team work 执行你预先定义的流程；ADHD 用于同时查看多个对话。
 
 <a id="whats-new"></a>
+### 1.8 新功能
+
+- **Team work。** 用任意主机上的对话搭建可复用的[工作流](#teamwork-workspace)，也可以让 Bot 和你一起设计。
+- **项目群组。** 可以把其他主机的 Bot 设为默认发言人、点名某个成员，并从群组设置打开工作事项；迟到的回复会回到原来的讨论里。
+- **按对话设置模型与思考强度。** 每个对话可以单独设置模型和思考强度；跟随 Bot 默认值的对话会同步 Bot 的修改。
+- **插件。** 刷新官方插件市场即可发现新插件和更新，可在插件卡片上直接卸载，也可以安装本地插件包做测试。
+- **侧栏。** 筛选为「全部」「未读」「待处理」「工作中」；在搜索框里输入即可找到对话，按回车搜索消息。
+
 ### 1.6 与 1.7 的其他新功能
 
 - **分叉与回退。** 从某条消息分叉出新对话，或把对话回退到之前的某一刻，由支持该能力的引擎原生完成。
 - **/restart。** 重启对话的引擎进程，会话保持不变。
 - **思考摘要。** 回复生成时，实时查看它的思考摘要。
 - **主机工具。** 在 App 里打开主机终端、查看主机资源；引擎命令缺失时给出诊断。
-- **收件箱筛选。** 「待处理」列出等你回答的对话，「本主机」只看当前这台电脑。
+- **收件箱筛选。** 「待处理」列出等你回答的对话。
 - **日文界面。** App 可跟随系统语言，也可手动选择中文、英文或日文。
 - **更多连接方式。** 使用网页版客户端，或用你自己的 Cloudflare Tunnel 连到主机。
 - **引擎。** 新增 oh-my-pi（omp）原生引擎；Kimi 的任务清单在自动续写中保持同步；Antigravity 可查看 /swarm 看板和任务。
@@ -454,7 +463,7 @@ TaroBird 是开源、自托管的 AI 智能体 IM，也是一个聊天式的 ADE
 <details>
 <summary><b>和其他在手机上用编程智能体的 App 有什么不同？</b></summary>
 
-很多同类 App 一次只管一个智能体。TaroBird 像聊天软件管理联系人一样管理多个智能体：每个官方 CLI 是一个 Bot，多个 Bot 可以进同一个群讨论，桌面端的 Agent Bus 可以编排多 Bot 流程，不同电脑上的 Bot 在你授权后还能互相派活。它是自托管的聊天式 ADE，桌面和手机共用同一个 IM 式界面。
+很多同类 App 一次只管一个智能体。TaroBird 像聊天软件管理联系人一样管理多个智能体：每个官方 CLI 是一个 Bot，多个 Bot 可以进同一个群讨论，桌面端的 Team work 可以把各主机上的对话连成可视化流程，不同电脑上的 Bot 在你授权后还能互相派活。它是自托管的聊天式 ADE，桌面和手机共用同一个 IM 式界面。
 
 </details>
 
@@ -487,9 +496,9 @@ Bot、对话和文件保存在你自己的主机上。引擎处理的提示词�
 </details>
 
 <details>
-<summary><b>群组、Agent Bus、全览和 ADHD 模式是什么？</b></summary>
+<summary><b>群组、Team work、全览和 ADHD 模式是什么？</b></summary>
 
-群组把多个 Bot 放进同一段对话，支持话题和讨论模式，桌面和手机都能进入；从 1.7.0 起，群成员可以来自其他主机。Agent Bus 是桌面端的可视化流程，每一步指定同一台主机上的一个 Bot。全览按主机和状态列出全部对话；ADHD 模式是桌面端（macOS / Windows）的看板，最多同时并排 12 个对话。
+群组把多个 Bot 放进同一段对话，支持话题和讨论模式，桌面和手机都能进入；从 1.7.0 起，群成员可以来自其他主机。Team work 是桌面端的可视化工作流，每一步可以是任意主机上的对话；原先单主机的 Agent Bus 仍可在其中打开。全览按主机和状态列出全部对话；ADHD 模式是桌面端（macOS / Windows）的看板，最多同时并排 12 个对话。
 
 </details>
 

@@ -37,7 +37,7 @@ TaroBird is an open-source, self-hosted ADE (agentic development environment) th
   </tr>
   <tr>
     <td valign="top"><b>Agents talk to each other</b><br>Bots message, delegate and reply to one another, on one computer or across your computers.</td>
-    <td valign="top"><b>Groups and collaboration</b><br>Multi-Bot groups with topics, across hosts too, plus visual cross-host workflows with Team work (evolving Agent Bus).</td>
+    <td valign="top"><b>Groups and collaboration</b><br>Multi-Bot groups with topics, across hosts too, plus Team work: visual workflows that connect conversations across your hosts.</td>
     <td valign="top"><b>Overview and ADHD</b><br>See every conversation by host and state, or keep up to 12 side by side.</td>
   </tr>
 </table>
@@ -77,7 +77,7 @@ TaroBird is an open-source, self-hosted ADE (agentic development environment) th
 - **Ask another Bot.** Tell a Bot to bring in a colleague: “ask the review Bot to check this draft”. The request and the answer travel as messages, and the asking Bot continues with the result.
 - **One click for the whole computer.** Permissions are per direction. The **Bot Comms** tab of the conversation workspace can allow every Bot on this host to message every other one in one step; revoke any direction in **Settings → Bot message permissions**.
 - **See every exchange.** The same tab lists what each Bot asked, what came back, requests from other Bots and each delivery state, so nothing happens out of sight.
-- **More ways to team up.** Put several Bots in a [group](#group-chats), build a cross-host visual workflow in [Team work](#agent-bus-workspace) (with a transition entry to legacy Agent Bus), or give a goal to a [Superagent](#chancellor) that splits it into tickets for other Bots.
+- **More ways to team up.** Put several Bots in a [group](#group-chats), connect conversations from any of your hosts into a visual workflow with [Team work](#teamwork-workspace), or give a goal to a [Superagent](#chancellor) that splits it into tickets for other Bots.
 
 <h3 align="center">Across your computers</h3>
 
@@ -98,7 +98,7 @@ TaroBird is an open-source, self-hosted ADE (agentic development environment) th
 </p>
 <p align="center"><sub>Real settings and signed authorization with disposable hosts and fictional data; no model ran · Also available through <a href="docs/details.md#bot-to-bot-tasks-across-hosts">CLI authorization</a></sub></p>
 
-Team work workflows span every connected host in your private network with exact Bot/Host directional permission checkboxes inline; legacy Agent Bus remains accessible inside Team work during transition. [Team work design](docs/teamwork-design.md) · [Permissions and recovery](docs/client/cross-host-message-permissions.md) · [Network setup](docs/details.md#private-network) · [Commands and delivery guarantees](docs/details.md#bot-to-bot-tasks-across-hosts)
+Team work workflows can use conversations on every connected host in your private network, and a missing direction can be allowed with a checkbox right on the canvas. [Team work design](docs/teamwork-design.md) · [Permissions and recovery](docs/client/cross-host-message-permissions.md) · [Network setup](docs/details.md#private-network) · [Commands and delivery guarantees](docs/details.md#bot-to-bot-tasks-across-hosts)
 
 <a id="adhd-workspace"></a>
 <h3 align="center">ADHD · Parallel conversation workspace</h3>
@@ -125,18 +125,19 @@ Team work workflows span every connected host in your private network with exact
 <a id="teamwork-workspace"></a>
 <a id="agent-bus-workspace"></a>
 <h3 align="center">Team work · Visual cross-host multi-session workflow</h3>
-<p align="center">Drag existing conversations or Bots from any connected host onto one expressive canvas, connect them with adaptive animated lines, and orchestrate work end to end.<br>Replaces the Agent Bus entry position while keeping a built-in transition entry to legacy Agent Bus.</p>
+<p align="center">Open Flow · TW in the sidebar, drag conversations or Bots from any connected host onto the canvas and connect the steps.<br>Give the workflow an overall goal and run it; save it and run it again with a new brief.</p>
 
 <p align="center">
   <a href="assets/product/agent-bus-en.png"><img src="assets/product/agent-bus-demo-en.gif" width="100%" alt="Agent Bus demo: a saved Product brief workflow with three member panes; the Configuration tab shows each step's Bot and task, then the Run tab shows Codex coordinating, Kimi's step complete and Claude writing the brief"></a>
 </p>
 <p align="center"><sub>Desktop · macOS / Windows · Legacy Agent Bus preview shown while Team work canvas evolves · <a href="docs/teamwork-design.md">Team work specification</a></sub></p>
 
-- **Drag conversations or Bots across your network.** Dropping an existing conversation reuses its context; dropping a Bot automatically creates a dedicated conversation on its host. Works across all hosts in your private network.
+- **Conversations or Bots from any host.** An existing conversation keeps its context; a Bot gets its own conversation on its host when the workflow runs.
+- **Design it with a Bot.** Have a Bot build or adjust the workflow: it edits only the cards and connections on the canvas and does not start a run.
 - **Arrange tasks right on the connecting lines.** Click any edge to set its handoff prompt, relationship (`handoff`, parallel `broadcast`, `merge` with all/any join, or bounded `review_loop`), and run either on-demand (`manual`) or as a persistent listener (`watch`).
-- **Ordered freedom & adaptive animated connections.** Drag freely with magnetic snap guides and soft anti-overlap, or switch smoothly between Horizontal Flow, Vertical Flow, Ring/Roundtable, and Tidy Freeform. Connections adapt dynamically between straight lines, smooth Bezier curves, and twin review arcs with live flowing execution animations and distinct states for running, completed, missing permission, failed, and disconnected sessions.
-- **Inline exact-direction cross-host permissions.** Missing cross-host Bot/Host directions are flagged directly on the edge and can be authorized via checkbox right inside Team work.
-- **Autonomous `AskUserQuestion` resolution.** The default workflow policy answers supported question cards and records assumptions for review. Choose the pause policy when a human should answer. [Team work design](docs/teamwork-design.md) · [Legacy Agent Bus design](docs/client/agent-bus-workspace-2026-10-18.md)
+- **Layouts and live connections.** Drag cards freely with snap guides, or switch to the Horizontal, Vertical, Ring or Tidy layout. Lines animate while a step runs and show running, completed, missing permission, failed and disconnected states.
+- **Cross-host permissions in place.** A missing Bot/Host direction is flagged on its connection and can be allowed with a checkbox inside Team work; the permission bar turns green once every direction is allowed.
+- **Autonomous `AskUserQuestion` resolution.** The default workflow policy answers supported question cards and records assumptions for review. Choose the pause policy when a human should answer. The earlier single-host Agent Bus is still available inside Team work. [Team work design](docs/teamwork-design.md) · [Agent Bus design](docs/client/agent-bus-workspace-2026-10-18.md)
 
 <p align="center"><sub>Actual UI with demonstration data · <a href="assets/product/README.md">Screenshot provenance</a> · <a href="docs/client/adhd-board-2026-10-17.md">ADHD design and verification</a></sub></p>
 
@@ -253,16 +254,24 @@ Team work workflows span every connected host in your private network with exact
 
 - **Visible tickets.** See queued, active, waiting and ready-for-review tickets, and open any ticket's worker conversation.
 - **You set the pace.** Approve each plan or let it dispatch on its own; choose the allowed engines and how many tickets run at once. Pause, cancel or add context at any time.
-- **Pick the right tool.** A Superagent plans and delegates; Agent Bus runs a workflow you define; ADHD keeps several conversations in view.
+- **Pick the right tool.** A Superagent plans and delegates; Team work runs a workflow you define; ADHD keeps several conversations in view.
 
 <a id="whats-new"></a>
+### New in 1.8
+
+- **Team work.** Build reusable [workflows](#teamwork-workspace) from conversations on any of your hosts, or have a Bot design one with you.
+- **Project groups.** Choose a remote Bot as the default speaker, address a specific member, and open work items from group settings. Late replies appear in the original discussion.
+- **Model and effort per conversation.** Each conversation can set its own model and reasoning effort; conversations that follow the Bot default pick up its changes.
+- **Plugins.** Refresh the official marketplace for new plugins and updates, uninstall from a plugin's card, or install a local plugin package for testing.
+- **Sidebar.** Filters are All, Unread, Pending and Working. Typing in the search box finds conversations; press Enter to search messages.
+
 ### Also new in 1.6 and 1.7
 
 - **Fork and rewind.** Fork a conversation from a message or rewind it to an earlier point, natively in engines that support it.
 - **/restart.** Restart a conversation's engine process and keep its session.
 - **Thinking summary.** Follow a reply's reasoning summary as it streams.
 - **Host tools.** Open a host terminal from the App, see the host's resources, and get a diagnosis when an engine's command is missing.
-- **Inbox filters.** Pending shows chats waiting for your answer; This host keeps the list to the computer you are on.
+- **Inbox filters.** Pending shows chats waiting for your answer.
 - **Japanese interface.** The App follows the system language or lets you choose Chinese, English or Japanese.
 - **More ways to connect.** Use the web client, or route your own Cloudflare Tunnel to a host.
 - **Engines.** oh-my-pi (omp) joins the native engines; Kimi task lists stay in sync across automatic continuations; Antigravity shows its /swarm board and tasks.
@@ -454,7 +463,7 @@ Yes. TaroBird runs the official `kimi`, `dsh`, `agy` and `pi` CLIs, plus oh-my-p
 <details>
 <summary><b>How is TaroBird different from other phone apps for coding agents?</b></summary>
 
-Many of them focus on one agent at a time. TaroBird manages several agents the way a messaging app manages contacts: each official CLI is a Bot, Bots can join one group and discuss, Agent Bus runs visual multi-Bot workflows on desktop, and Bots on different computers can hand work to each other once you allow it. It is self-hosted, and it is a chat-style ADE: desktop and phone share one IM-style interface.
+Many of them focus on one agent at a time. TaroBird manages several agents the way a messaging app manages contacts: each official CLI is a Bot, Bots can join one group and discuss, Team work connects conversations on any of your hosts into visual workflows on desktop, and Bots on different computers can hand work to each other once you allow it. It is self-hosted, and it is a chat-style ADE: desktop and phone share one IM-style interface.
 
 </details>
 
@@ -487,9 +496,9 @@ Bots, conversations and files are stored on your own hosts. Prompts and files an
 </details>
 
 <details>
-<summary><b>What are groups, Agent Bus, Overview and ADHD mode?</b></summary>
+<summary><b>What are groups, Team work, Overview and ADHD mode?</b></summary>
 
-Groups put several Bots in one conversation, with topics and discussion modes, on desktop and phone; from 1.7.0 their members can come from other hosts. Agent Bus is a visual desktop workflow that assigns each step to a Bot on one host. Overview lists every conversation by host and state, and ADHD mode is a desktop board (macOS / Windows) with up to 12 conversations side by side.
+Groups put several Bots in one conversation, with topics and discussion modes, on desktop and phone; from 1.7.0 their members can come from other hosts. Team work is a visual desktop workflow whose steps can be conversations on any of your hosts; the earlier single-host Agent Bus is still available inside it. Overview lists every conversation by host and state, and ADHD mode is a desktop board (macOS / Windows) with up to 12 conversations side by side.
 
 </details>
 
