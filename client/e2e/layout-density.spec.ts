@@ -32,11 +32,11 @@ for (const platform of ['web', 'android', 'ios']) test(`${platform} keeps its ow
     await expect(page.locator('html')).toHaveAttribute('data-platform', platform);
     await page.evaluate(() => document.documentElement.style.setProperty('--safe-area-inset-bottom', '34px'));
     const row = mobileHome(page).locator(`[data-conversation-id="${chat.id}"]`);
-    const compact = platform === 'ios' ? { avatar: 44, title: 16, preview: 14, height: 64, gap: 12, padding: 8 } : { avatar: 40, title: 14, preview: 12.5, height: 60, gap: 10, padding: 6 };
+    const compact = platform === 'ios' ? { avatar: 44, title: 15, preview: 13, height: 64, gap: 12, padding: 8 } : { avatar: 40, title: 14, preview: 12.5, height: 60, gap: 10, padding: 6 };
     for (const density of ['compact', 'standard', 'comfortable', 'compact'] as const) {
       await openSettings(page);
       await page.getByRole('radio', { name: { compact: '紧凑', standard: '标准', comfortable: '宽松' }[density]!, exact: true }).check();
-      const expected = density === 'compact' ? compact : density === 'standard' ? { avatar: 48, title: 16, preview: 14, height: 72, gap: 12, padding: 10 } : { avatar: 56, title: 17, preview: 15, height: 84, gap: 14, padding: 14 };
+      const expected = density === 'compact' ? compact : density === 'standard' ? { avatar: 48, title: 15, preview: 13, height: 68, gap: 12, padding: 9 } : { avatar: 56, title: 16, preview: 14, height: 80, gap: 14, padding: 13 };
       await expect(page.locator('.density-preview-avatar').first()).toHaveCSS('width', `${expected.avatar * .75}px`);
       await closeSettings(page); await openMobileHome(page);
       await mobileHome(page).getByRole('navigation', { name: '主导航' }).getByRole('button', { name: /^消息/ }).click();

@@ -80,12 +80,15 @@ for (const width of [1360, 320]) test(`settings language changes preserve drafts
       expect(await actions.getByRole('button',{name:'Open connection settings',exact:true}).locator('.action-label').evaluate(e=>e.scrollWidth<=e.clientWidth+1)).toBe(true);
       await expect(actions.getByRole('button',{name:'Stop current turn',exact:true})).toHaveAccessibleDescription(/No reply appears to be running/);
       // A clipped grid row can escape the panel even when the document itself
-      // has no horizontal overflow. Check the actual action rows and chevrons.
+      // has no horizontal overflow. Check the actual action rows and right-aligned chevrons.
       expect(await actions.locator('.mobile-chat-action-list').evaluateAll(groups=>groups.every(group=>
         [...group.querySelectorAll('button')].every(button=>{
           const panel=group.getBoundingClientRect(),row=button.getBoundingClientRect();
           return row.right<=panel.right+1 && row.left>=panel.left-1 &&
-            [...button.querySelectorAll('.action-chevron')].every(icon=>icon.getBoundingClientRect().right<=row.right-8);
+            [...button.querySelectorAll('.action-chevron')].every(icon=>{
+              const box=icon.getBoundingClientRect();
+              return box.right<=row.right-8 && box.right>=row.right-22;
+            });
         })))).toBe(true);
       await page.screenshot({path:info.outputPath('actions-320-english-dark.png')});
     }

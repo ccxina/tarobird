@@ -3,28 +3,28 @@
 /* Action sheets (聊天操作, 已归档对话) read as grouped lists on raised panels.
    Navigation rows carry a trailing value and chevron; run-control rows carry a
    one-line note saying what the action will actually do. */
-.mobile-chat-action-list { display:grid; gap:0; overflow:hidden; border-radius:16px; background:var(--raised); box-shadow:var(--elev-1); }
+.mobile-chat-action-list { display:grid; gap:0; overflow:hidden; border-radius:14px; background:var(--raised); box-shadow:var(--elev-1); }
 .mobile-chat-action-list + .mobile-chat-action-list { margin-top:12px; }
-.mobile-chat-action-list > button { min-width:0; min-height:52px; justify-content:flex-start; gap:14px; padding:0 16px; border:0; border-radius:0; text-align:left; font-size:15.5px; font-weight:500; color:var(--text); }
-.mobile-chat-action-list > button + button { box-shadow:inset 0 1px 0 var(--border); }
-.mobile-chat-action-list > button > svg { flex-shrink:0; width:20px; height:20px; color:var(--grey); }
+.mobile-chat-action-list > button { min-width:0; min-height:48px; justify-content:flex-start; gap:12px; padding:0 14px; border:0; border-radius:0; text-align:left; font-size:15px; font-weight:500; color:var(--text); }
+.mobile-chat-action-list > button + button { box-shadow:inset 0 1px 0 var(--rule-soft, var(--border)); }
+.mobile-chat-action-list > button > svg { flex-shrink:0; width:18px; height:18px; color:var(--grey); }
 .mobile-chat-action-list > button:hover:not(:disabled), .mobile-chat-action-list > button:active:not(:disabled) { background:var(--hover); }
 .mobile-chat-action-list > button > .action-label { flex:1 1 auto; min-width:0; padding-block:8px; overflow-wrap:anywhere; white-space:normal; line-height:1.4; }
-.mobile-chat-action-list > button > .action-value { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; font-weight:400; font-variant-numeric:tabular-nums; color:var(--muted); }
-.mobile-chat-action-list > button > svg.action-chevron { width:18px; height:18px; margin-left:-8px; color:var(--muted); }
-.mobile-chat-action-list > button.action-with-note { align-items:flex-start; padding-block:14px; }
-.mobile-chat-action-list > button.action-with-note > svg { margin-top:1px; }
-.mobile-chat-action-list .action-text { display:grid; gap:3px; min-width:0; }
-.mobile-chat-action-list .action-text > small { font-size:12.5px; font-weight:400; line-height:1.45; white-space:normal; color:var(--muted); }
+.mobile-chat-action-list > button > .action-value { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13.5px; font-weight:400; font-variant-numeric:tabular-nums; color:var(--muted); }
+.mobile-chat-action-list > button > svg.action-chevron { width:16px; height:16px; margin-left:auto; color:var(--muted); }
+.mobile-chat-action-list > button.action-with-note { align-items:center; padding-block:11px; }
+.mobile-chat-action-list > button.action-with-note > svg { margin-top:0; }
+.mobile-chat-action-list .action-text { display:grid; flex:1 1 auto; gap:2px; min-width:0; }
+.mobile-chat-action-list .action-text > small { font-size:12px; font-weight:400; line-height:1.45; white-space:normal; color:var(--muted); }
 .mobile-chat-action-list > p { margin:0; padding:16px; }
 /* Message sheet (消息操作): a two-line preview names the target message; its rows
    reuse the chat action list. The export link and its error stay in the list. */
-.message-sheet-preview { display:grid; gap:2px; margin:0 0 12px; padding:10px 16px 12px; border-radius:16px; background:var(--surface-alt); }
-.message-sheet-preview > small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12.5px; color:var(--muted); }
-.message-sheet-preview > p { display:-webkit-box; margin:0; overflow:hidden; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow-wrap:anywhere; font-size:14.5px; line-height:1.5; color:var(--text); }
-.message-sheet-list > * + :is(a,button) { box-shadow:inset 0 1px 0 var(--border); }
-.message-sheet-list > a { display:flex; align-items:center; gap:14px; min-width:0; min-height:52px; padding:0 16px; font-size:15.5px; font-weight:500; color:var(--text); text-decoration:none; }
-.message-sheet-list > a > svg { flex-shrink:0; width:20px; height:20px; color:var(--grey); }
+.message-sheet-preview { display:grid; gap:2px; margin:0 0 12px; padding:10px 14px 12px; border-radius:14px; background:var(--raised); box-shadow:0 0 0 1px var(--rule-soft, var(--border)); }
+.message-sheet-preview > small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--muted); }
+.message-sheet-preview > p { display:-webkit-box; margin:0; overflow:hidden; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow-wrap:anywhere; font-size:14px; line-height:1.5; color:var(--text); }
+.message-sheet-list > * + :is(a,button) { box-shadow:inset 0 1px 0 var(--rule-soft, var(--border)); }
+.message-sheet-list > a { display:flex; align-items:center; gap:12px; min-width:0; min-height:48px; padding:0 14px; font-size:15px; font-weight:500; color:var(--text); text-decoration:none; }
+.message-sheet-list > a > svg { flex-shrink:0; width:18px; height:18px; color:var(--grey); }
 .message-sheet-list > a:hover, .message-sheet-list > a:active { background:var(--hover); }
 .message-sheet-list > a > .action-label { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .message-sheet-list > button[aria-disabled=true] { cursor:progress; }

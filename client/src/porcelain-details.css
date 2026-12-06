@@ -212,14 +212,14 @@
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) :is(.composer,.side-compose,.group-discussion-dialog) .attachment-draft-file:not(.audio-draft) .draft-file-name{display:flex}
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) :is(.composer,.side-compose,.group-discussion-dialog) .attachment-draft-file:not(.audio-draft) .draft-file-name>small{display:none}
 }
-/* Attach sheet: the same grouped list as the long-press sheet. */
+/* Attach sheet: the same raised grouped list on the canvas sheet as the long-press sheet. */
 @media(max-width:760px){
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list{gap:0;padding:0;border-radius:14px;background:var(--canvas)}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list>button{position:relative;min-height:52px;padding:0 16px;font-size:16px;font-weight:500;border-radius:0}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list{gap:0;padding:0;border-radius:14px;background:var(--raised);box-shadow:0 0 0 1px var(--rule-soft,var(--border))}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list>button{position:relative;min-height:48px;padding:0 14px;font-size:15px;font-weight:500;border-radius:0}
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list>button:first-child{border-radius:14px 14px 0 0}
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list>button:last-child{border-radius:0 0 14px 14px}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list>button+button::before{content:"";position:absolute;top:0;right:0;left:56px;height:1px;background:var(--border)}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list>button>span{flex:0 0 24px;width:24px;height:24px;background:transparent;color:var(--grey)}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list>button+button::before{content:"";position:absolute;top:0;right:0;left:44px;height:1px;background:var(--rule-soft,var(--border))}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .attachment-source-list>button>span{flex:0 0 22px;width:22px;height:22px;background:transparent;color:var(--grey)}
 }
 
 /* Search results lead with the message; the repeated conversation name becomes a small label. */
@@ -354,14 +354,14 @@
 @media(max-width:760px){
   /* Header actions are glyphs with a full tap area, not filled discs. */
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-icon-button{background:transparent;box-shadow:none;color:var(--text)}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-icon-button svg{width:24px;height:24px}
-  /* Filters are words: the current one turns ink with a short thin accent line just beneath; no pill. */
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-icon-button svg{width:20px;height:20px}
+  /* Filters are words: the current one turns ink with a crisp accent line just beneath; no pill. */
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-filters{gap:0}
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip{--mh-chip-give:8px;min-width:44px;padding:0 4px;border-radius:0;color:var(--muted)}
   /* The first word lines up with the title: no flexible padding before it. */
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip:first-child{--mh-chip-give-start:0px;padding-left:4px}
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip[aria-pressed='true']{background-color:transparent;color:var(--text)}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip[aria-pressed='true']::after{content:"";position:absolute;bottom:4px;left:50%;width:12px;height:1.5px;margin-left:-6px;border-radius:1px;background:var(--accent)}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip[aria-pressed='true']::after{content:"";position:absolute;bottom:4px;left:50%;width:18px;height:2px;margin-left:-9px;border-radius:2px;background:var(--accent)}
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-chip:not([aria-pressed='true']):is(:hover,:active){background-color:transparent;color:var(--grey)}
   /* Bot tab: quiet ringed "New chat", lighter gears. */
   :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-new-chat{background:transparent;box-shadow:inset 0 0 0 1px var(--border);color:var(--grey);font-weight:500}
@@ -372,15 +372,16 @@
     :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-bot-row .mh-new-chat svg{color:inherit}
     :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-bot-row .mh-new-chat:active{background-color:var(--surface)}
   }
-  /* Me card is flat; no accent wash. */
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-me-card{background-image:none;background-color:var(--raised);box-shadow:0 0 0 1px var(--border)}
-  /* Grouped action sheets: a filled list, separators start after the icon. */
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-chat-action-list{border:0;box-shadow:none;background:var(--canvas);border-radius:14px}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-chat-action-list>button{position:relative}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-chat-action-list>button+button{box-shadow:none}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-chat-action-list>button+button::before{content:"";position:absolute;top:0;right:0;left:56px;height:1px;background:var(--border);pointer-events:none}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-conversation-action-title{font-size:17px}
-  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-conversation-actions{padding-bottom:max(16px,env(safe-area-inset-bottom))}
+  /* Me cards sit raised on the subtle canvas, matching Settings. */
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-me-card,
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-home .mh-group{background-image:none;background-color:var(--raised);box-shadow:0 0 0 1px var(--rule-soft,var(--border))}
+  /* Grouped action sheets: raised cards on the canvas sheet, separators start after the icon. */
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-chat-action-list{border:0;box-shadow:0 0 0 1px var(--rule-soft,var(--border));background:var(--raised);border-radius:14px}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-chat-action-list>:is(button,a){position:relative}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-chat-action-list>*+:is(button,a){box-shadow:none}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-chat-action-list>*+:is(button,a)::before{content:"";position:absolute;top:0;right:0;left:44px;height:1px;background:var(--rule-soft,var(--border));pointer-events:none}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-conversation-action-title{font-size:16px}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .mobile-conversation-actions{padding-bottom:max(16px,var(--app-safe-bottom))}
 }
 /* Phone 运行状态: white grouped cards on the canvas. Refresh is a small pill, the Hub entries are one
    list with chevrons, each instance is one card with its avatar inline, and its actions are soft tiles. */
@@ -418,8 +419,8 @@
    The splitter keeps only its hover and drag highlight. */
 @media(min-width:761px){:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .app-shell>.sidebar>.sidebar-resize-handle::before{background:transparent}}
 
-/* With no accent selected, retain the quieter grey aggregate count. */
-:root[data-palette=mono] .mobile-home .mh-tab-badge{background:var(--mono-summary-bg,#737373);color:var(--mono-summary-ink,#fff)}
+/* Unify the phone bottom-tab unread count with the list avatar red badge across palettes. */
+:root[data-palette=mono] .mobile-home .mh-tab-badge{background:#d13e42;color:#fff}
 /* ---------- 12. Craft pass (second review) ---------- */
 /* Elevation ink follows the violet neutrals instead of the old warm brown. */
 :root[data-palette=white-violet]{
@@ -518,7 +519,7 @@
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .message.bot .markdown blockquote{border-left-color:var(--mono-mark)}
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .message.bot .markdown a:not([class]){color:color-mix(in srgb,var(--mono-mark) 62%,var(--text))}
 /* The working signals follow the chosen accent too: the reply status, the typing dots, the run spinner and the active filter. */
-:root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]){--mono-signal:color-mix(in srgb,var(--mono-mark) 85%,var(--text))}
+:root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]){--mono-signal:color-mix(in srgb,var(--mono-mark) 65%,var(--text))}
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .connection-pill.online svg{color:color-mix(in srgb,var(--mono-mark) 62%,var(--text))}
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) :is(.header-activity:not([data-offline]),.user-reply-state.is-replying){color:color-mix(in srgb,var(--mono-mark) 62%,var(--text))}
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .header-activity:not([data-offline]) .activity-dot,:root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .header-activity:not([data-offline]) .activity-dot::after{background:var(--mono-signal)}
