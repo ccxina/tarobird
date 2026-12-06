@@ -132,6 +132,48 @@ describe("Team work adaptive edge geometry", () => {
     for (const p of samplePath(layout.get("ca")!.d)) expect(insideBox(p, stacked[1])).toBe(false);
   });
 
+  it("runs the last stretch into a port straight, so the arrowhead lies along the line", () => {
+    const inward = { top: { x: 0, y: 1 }, right: { x: -1, y: 0 }, bottom: { x: 0, y: -1 }, left: { x: 1, y: 0 } } as const;
+    // Angle between the port's direction and the line over its last 16px,
+    // about the length of an arrowhead.
+    const endAngle = (points: Array<{ x: number; y: number }>, side: keyof typeof inward, outgoing: boolean) => {
+      const path = outgoing ? [...points].reverse() : points;
+      const end = path[path.length - 1]!;
+      let i = path.length - 2;
+      while (i > 0 && Math.hypot(end.x - path[i]!.x, end.y - path[i]!.y) < 16) i--;
+      const dx = end.x - path[i]!.x;
+      const dy = end.y - path[i]!.y;
+      const n = outgoing ? { x: -inward[side].x, y: -inward[side].y } : inward[side];
+      // An outgoing line is walked backwards, so it runs into the card.
+      const dot = ((outgoing ? -dx : dx) * n.x + (outgoing ? -dy : dy) * n.y) / Math.hypot(dx, dy);
+      return (Math.acos(Math.min(1, Math.max(-1, dot))) * 180) / Math.PI;
+    };
+    const h = 113;
+    const layouts = [
+      // Two cards stacked, joined both ways.
+      { boxes: [{ id: "b", x: 0, y: 0, w: NODE_WIDTH, h }, { id: "c", x: 0, y: 260, w: NODE_WIDTH, h }], others: [makeEdge("bc", "b", "c")] },
+      // Two inputs join B, B hands off to C below it, and C loops back.
+      {
+        boxes: [
+          { id: "a", x: 0, y: 0, w: NODE_WIDTH, h },
+          { id: "d", x: 440, y: 0, w: NODE_WIDTH, h },
+          { id: "b", x: 0, y: 260, w: NODE_WIDTH, h },
+          { id: "c", x: 0, y: 520, w: NODE_WIDTH, h },
+        ],
+        others: [makeEdge("ab", "a", "b"), makeEdge("db", "d", "b"), makeEdge("bc", "b", "c")],
+      },
+    ];
+    for (const { boxes, others } of layouts) {
+      const loop = { ...makeEdge("cb", "c", "b"), relation: "review_loop" as const };
+      const geom = computeEdgeLayout(boxes, [...others, loop]).get("cb")!;
+      expect(geom.kind).toBe("bezier");
+      const points = [{ x: geom.startX, y: geom.startY }, ...samplePath(geom.d)];
+      expect(endAngle(points, geom.toSide, false), `${geom.fromSide}→${geom.toSide} end`).toBeLessThan(12);
+      expect(endAngle(points, geom.fromSide, true), `${geom.fromSide}→${geom.toSide} start`).toBeLessThan(12);
+      for (const p of points) for (const box of boxes) expect(insideBox(p, box)).toBe(false);
+    }
+  });
+
   it("keeps the two directions of a review loop apart", () => {
     const boxes = [
       { id: "a", x: 100, y: 100, w: NODE_WIDTH, h: NODE_CARD_HEIGHT },
