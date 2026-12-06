@@ -252,6 +252,7 @@ export function planSplitBatches(
   }
 
   const baseTitle = (input.title ?? input.request.split(/\r?\n/, 1)[0]?.slice(0, 80) ?? "Task").trim();
+  const fileOutputGuidance = "If the task requires output files, save them in the ticket workspace.";
   const batches: DispatchSplitBatch[] = [];
 
   let plannedTotalItems = parsed.totalItems;
@@ -308,7 +309,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: chunkSizes.length,
         title: `${baseTitle} (#${start}-#${end})`.slice(0, 200),
-        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${count} of ${total} total). Write output files into the ticket workspace and summarize what you produced.]`),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${chunkSizes.length} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${count} of ${total} total). ${fileOutputGuidance}]`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
@@ -333,7 +334,7 @@ export function planSplitBatches(
         batchIndex: i,
         batchTotal: count,
         title: count > 1 ? `${baseTitle} (#${start}-#${end})`.slice(0, 200) : baseTitle.slice(0, 200),
-        request: batchRequest(input.request, `[Batch ${i + 1}/${count} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${perNode} items on this node). Write output files into the ticket workspace and summarize what you produced.]`),
+        request: batchRequest(input.request, `[Batch ${i + 1}/${count} assigned to node ${picked.node.hostName}: complete items #${start} to #${end} (${perNode} items on this node). ${fileOutputGuidance}]`),
         hostId: picked.node.hostId,
         hostName: picked.node.hostName,
         engine,
