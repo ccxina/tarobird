@@ -24,3 +24,12 @@ export function parseBackgroundArtifactCall(name: string, args: unknown, callId:
     if (parsed.success) return { name, arguments: parsed.data, callId };
   }
 }
+
+export function backgroundArtifactPaths(calls: readonly BackgroundArtifactCall[]): string[] {
+  const paths: string[] = [];
+  for (const call of calls) {
+    if (call.name === "app_send_file") paths.push(call.arguments.path);
+    else if (call.name === "app_send_batch") for (const artifact of call.arguments.artifacts) paths.push(artifact.path);
+  }
+  return paths;
+}

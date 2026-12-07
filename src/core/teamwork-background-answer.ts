@@ -1,11 +1,15 @@
 import { EngineIncompleteResponseError, withFailedTurnUsage, type CodexAdapterResponse, type EngineStreamEvent } from "../codex/adapter.js";
 import type { CoreBridgeLike } from "./types.js";
+import { backgroundArtifactPaths } from "./app-artifact-args.js";
+import { stripAlreadyDeliveredAppArtifacts } from "./app-delivery.js";
+import { hostT } from "../locales/index.js";
+import { ENGINE_DEFAULT_INACTIVITY_TIMEOUT_MS } from "../codex/engine-timeouts.js";
 
-const REVIEW_WAIT_MS = 120_000;
 const ANSWER_TOOLS = new Set(["Bash", "Agent", "Task"]);
 
 type Notification = Extract<EngineStreamEvent, { type: "task_notification" }>;
 type TurnInput = Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0];
+type TurnResponse = Awaited<ReturnType<CoreBridgeLike["handleAuthorizedMessage"]>>;
 
 export class TeamworkBackgroundAnswerError extends EngineIncompleteResponseError {
   constructor() {
@@ -17,7 +21,7 @@ export class TeamworkBackgroundAnswerError extends EngineIncompleteResponseError
  * A foreground draft or a command exit alone is not a reviewed deliverable. */
 export async function awaitTeamworkBackgroundAnswer(
   input: TurnInput,
-  run: (input: TurnInput) => Promise<CodexAdapterResponse>,
+  run: (input: TurnInput) => Promise<TurnResponse>,
   beginReviewedAnswer: () => void,
 ): Promise<CodexAdapterResponse> {
   const calls = new Map<string, { detached: boolean; taskId?: string }>();
@@ -29,7 +33,7 @@ export async function awaitTeamworkBackgroundAnswer(
   const artifacts = new AbortController();
   const teamworkBackgroundArtifactSignal = signal ? AbortSignal.any([signal, artifacts.signal]) : artifacts.signal;
   const pending = () => [...calls.values()].some(call => call.detached || call.taskId !== undefined);
-  let foreground: CodexAdapterResponse | undefined;
+  let foreground: TurnResponse | undefined;
   let waiting = false;
   let observing = true;
   let failure = false;
@@ -60,6 +64,7 @@ export async function awaitTeamworkBackgroundAnswer(
       if (call && !call.taskId && !tasks.has(event.taskId) && !reports.has(event.taskId)) {
         call.taskId = event.taskId;
         tasks.set(event.taskId, event.toolUseId);
+        wake?.();
       }
     } else if (event.type === "task_notification" && event.origin === "bound" && event.taskId && event.status !== "update") {
       const callId = tasks.get(event.taskId);
@@ -87,38 +92,67 @@ export async function awaitTeamworkBackgroundAnswer(
       const sessionId = foreground.sessionId;
       void Promise.resolve().then(() => deliver?.({ type: "background_review_wait", status: "started", sessionId })).catch(() => undefined);
       await new Promise<void>(resolve => {
+        let launchTimer: ReturnType<typeof setTimeout> | undefined;
         const finish = () => {
-          clearTimeout(timer);
+          clearTimeout(launchTimer);
           signal?.removeEventListener("abort", finish);
           wake = undefined;
           resolve();
         };
-        const timer = setTimeout(finish, REVIEW_WAIT_MS);
         signal?.addEventListener("abort", finish, { once: true });
-        wake = () => { if (failure || !pending()) finish(); };
+        wake = () => {
+          if (failure || !pending()) { finish(); return; }
+          // An identified native job and its review follow Claude's own terminal
+          // events. Silence is normal for a render and never expires that job.
+          if (tasks.size) {
+            clearTimeout(launchTimer);
+            launchTimer = undefined;
+          } else if (launchTimer === undefined) {
+            // No native start receipt exists for the remaining launch intent.
+            // Bound only this unconfirmed state so an orphan cannot hang the node.
+            launchTimer = setTimeout(finish, ENGINE_DEFAULT_INACTIVITY_TIMEOUT_MS);
+          }
+        };
         if (signal?.aborted) finish();
         else wake();
       });
     }
     signal?.throwIfAborted();
     if (failure || pending()) throw new TeamworkBackgroundAnswerError();
-    if (!reports.size) return foreground;
+    const { publishTeamworkBackgroundArtifacts, ...response } = foreground;
+    if (!reports.size) return response;
 
+    const queuedPaths = new Set([...reports.values()].flatMap(report => backgroundArtifactPaths(report.backgroundArtifacts ?? [])));
+    // A successful individual review is held until every owned review is ready.
+    // Publish each native group before allowing the final answer to trigger handoff.
+    for (const [taskId, report] of reports) {
+      if (!report.backgroundArtifacts?.length) continue;
+      signal?.throwIfAborted();
+      const published = await publishTeamworkBackgroundArtifacts?.(report).catch(() => undefined);
+      if (published) reports.set(taskId, published);
+      if (!published || published.note === "artifact_delivery_unconfirmed") {
+        failure = true;
+        signal?.throwIfAborted();
+        throw new TeamworkBackgroundAnswerError();
+      }
+    }
+    const text = await stripAlreadyDeliveredAppArtifacts([...reports.values()]
+      .flatMap(report => [...(report.teamworkArtifactDirectives ?? []), report.text])
+      .filter(Boolean).join("\n\n"), [], queuedPaths);
+    signal?.throwIfAborted();
     beginReviewedAnswer();
     for (const taskId of reports.keys()) consumed.add(taskId);
-    const text = [...reports.values()]
-      .flatMap(report => [...(report.teamworkArtifactDirectives ?? []), report.text])
-      .filter(Boolean).join("\n\n");
-    return { ...foreground, text };
+    return { ...response, text: text || (queuedPaths.size ? hostT(input.locale, "附件已发送。") : "") };
   } catch (error) {
     throw withFailedTurnUsage(error, foreground?.usage);
   } finally {
     artifacts.abort();
     observing = false;
     const waitStatus = failure || pending() || signal?.aborted ? "cancelled" : "finished";
-    const deliveries = [...reports].map(([taskId, report]) => Promise.resolve().then(() => deliver?.(
-      { ...report, settlesCurrentTurn: consumed.has(taskId) },
-    )));
+    const deliveries = [...reports].map(async ([taskId, { backgroundArtifacts, ...report }]) => deliver?.({
+      ...report, settlesCurrentTurn: consumed.has(taskId),
+      ...(backgroundArtifacts?.length ? { note: "artifact_delivery_unconfirmed" as const } : {}),
+    }));
     if (waiting) deliveries.push(Promise.resolve().then(() => deliver?.({ type: "background_review_wait", status: waitStatus, sessionId: foreground?.sessionId })));
     // On stop or failure, buffered reviews remain visible in the original chat.
     // On success, the normal answer path delivers their content once.

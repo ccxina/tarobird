@@ -35,6 +35,7 @@ import { TEAMWORK_HANDOFF_ATTACHMENT_LIMIT, type TeamworkHandoffIntent } from ".
 import { TEAMWORK_BACKGROUND_CAPABILITY } from "../../../src/client-protocol/teamwork-turn.js";
 import { t } from "../i18n.js";
 import { uploadFile } from "../files.js";
+import { imageExportFilename } from "../image-export.js";
 import { nativeQuestionData, type QuestionData } from "../question-draft.js";
 import { queueRequest } from "../prompt-queue-request.js";
 import { runProse } from "../run-presentation.js";
@@ -183,24 +184,24 @@ export interface TeamworkArtifactRef {
 function extractMessageArtifacts(messages: readonly Message[], hostPublicKey: string): TeamworkArtifactRef[] {
   const seen = new Set<string>();
   const out: TeamworkArtifactRef[] = [];
-  const visitBlock = (block: Block, conversationId: string) => {
-    if ((block.type === "file" || block.type === "image") && block.attachmentId && !seen.has(block.attachmentId)) {
-      seen.add(block.attachmentId);
-      const name = "name" in block && typeof block.name === "string" && block.name.trim()
-        ? block.name.trim()
-        : block.type === "image"
-          ? `${block.attachmentId}.png`
-          : `${block.attachmentId}.bin`;
-      const mime = "mime" in block && typeof block.mime === "string" && block.mime.trim()
-        ? block.mime.trim()
-        : block.type === "image"
-          ? "image/png"
-          : "application/octet-stream";
-      out.push({ id: block.attachmentId, name, mime, hostPublicKey, conversationId });
+  const add = (id: string, conversationId: string, name: string | undefined, mime: string) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    out.push({ id, name: name?.trim() || `${id}.${mime.startsWith("image/") ? "png" : "bin"}`, mime, hostPublicKey, conversationId });
+  };
+  const visitImages = (elements: CardElement[], conversationId: string) => {
+    for (const element of elements) {
+      if (element.type === "image" && element.attachmentId) add(element.attachmentId, conversationId, element.name, "image/png");
+      if (element.children) visitImages(element.children, conversationId);
     }
   };
-  for (const msg of messages) {
-    for (const block of msg.blocks) visitBlock(block, msg.conversationId);
+  for (const { blocks, conversationId } of messages) {
+    for (const block of blocks) {
+      if (block.type === "file") add(block.attachmentId, conversationId, block.name, block.mime);
+      else if (block.type === "image") add(block.attachmentId, conversationId, block.title, "image/png");
+      else if (block.type === "audio") add(block.attachmentId, conversationId, block.name, "application/octet-stream");
+      else if (block.type === "card") visitImages(block.elements, conversationId);
+    }
   }
   return out;
 }
@@ -583,7 +584,9 @@ export class TeamworkOrchestrator {
         // Same-conversation references above need no upload. New uploads use
         // the shared file API, which cannot create a zero-byte attachment.
         if (blob.size === 0) throw new Error(t("上传接口不支持复制空文件：{0}", label));
-        const file = new File([blob], art.name, { type: art.mime || blob.type || "application/octet-stream" });
+        const mime = blob.type || art.mime || "application/octet-stream";
+        const name = art.mime.startsWith("image/") ? imageExportFilename(art.name, mime) : art.name;
+        const file = new File([blob], name, { type: mime });
         const uploadedId = await uploadFile(connection, targetConversationId, file, () => {}, { signal }).catch(cause => {
           signal.throwIfAborted();
           throw new Error(t("附件上传失败：{0}", label), { cause });

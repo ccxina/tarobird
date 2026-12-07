@@ -878,7 +878,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const blocks: Block[] = input.caption ? [{ type: "text", text: input.caption }] : [];
     for (const artifact of uploaded) {
       if (artifact.kind === "image") {
-        const image = { type: "image" as const, attachmentId: artifact.attachmentId, text: artifact.caption || artifact.name };
+        const image = { type: "image" as const, attachmentId: artifact.attachmentId, name: artifact.name, text: artifact.caption || artifact.name };
         const previous = blocks.at(-1);
         if (previous?.type === "card") previous.elements.push(image);
         else blocks.push({ type: "card", elements: [image] });

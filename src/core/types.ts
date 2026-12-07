@@ -1,5 +1,5 @@
 import type { NativeInputAction, NativeInputCapability, NativeInputControlResult, NativeInputObserver } from "../client-protocol/native-input.js";
-import type { ClaudeNativeGoalReceipt, ClaudeNativeGoalUpdate } from "../codex/claude-native-goal.js";
+import type { ClaudeNativeGoalUpdate } from "../codex/claude-native-goal.js";
 import type { SteeringApplication } from "../client-protocol/steering-outcome.js";
 import type {
   CardActionEvent,
@@ -9,6 +9,7 @@ import type {
 } from "./channel-events.js";
 
 import type {
+  CodexAdapterResponse,
   CodexThreadGoal,
   AppPlatformTools,
   EngineApprovalDecision,
@@ -221,7 +222,11 @@ export interface CoreBridgeLike {
     onEngineInputCommitted?: () => void;
     /** Opt-in: only Hub user message turns with rollbackable receipts may defer pre-engine. */
     allowPreEngineDefer?: boolean;
-  }): Promise<{ text: string; finalTextScope?: "turn" | "segment"; nativeGoal?: ClaudeNativeGoalReceipt; appDeliveries?: AppDeliveryReceipt[]; usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; costUsd?: number } }>;
+  }): Promise<CodexAdapterResponse & {
+    appDeliveries?: AppDeliveryReceipt[];
+    /** Publishes a confirmed Teamwork review through its original Gateway reply. */
+    publishTeamworkBackgroundArtifacts?: (report: Extract<EngineStreamEvent, { type: "task_notification" }>) => Promise<Extract<EngineStreamEvent, { type: "task_notification" }>>;
+  }>;
   validateCodexThread?(
     threadId: string,
     input?: { workspaceOverride?: string },

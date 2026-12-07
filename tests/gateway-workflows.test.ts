@@ -1,6 +1,6 @@
 import type { CodexAdapter, EngineStreamEvent } from "../src/codex/adapter.js";
 import { backgroundTaskNotice } from "../src/client-protocol/background-task.js";
-import { forwardedBlocks } from "../src/client-protocol/forwarding.js";
+import { forwardedBlocks, messageAttachmentIds } from "../src/client-protocol/forwarding.js";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -180,6 +180,8 @@ it.each([
   "App workflow", "App workflow without a confirmed review", "App workflow on older Host",
   "ordinary native single", "ordinary native gallery", "ordinary native mixed", "ordinary native cancelled", "ordinary native stopped", "ordinary native failed task", "ordinary native missing",
   "App workflow native file", "App workflow missing native file", "Host workflow native file", "Host workflow missing native file",
+  "App workflow native batch", "Host workflow native batch", "Host workflow native batch missing", "Host workflow native batch failed sibling", "Host workflow native batch aborted review", "Host workflow native batch stopped workflow",
+  "App workflow native batch over signed limit", "Host workflow native batch over handoff limit",
 ] as const)("routes the Claude background result to its owner (%s)", async scenario => {
   const author = await hub.store.createConversation("owner", ["alpha"], "Author", "author_fixture");
   const reader = await hub.store.createConversation("owner", ["alpha"], "Reader", "reader_fixture");
@@ -188,7 +190,10 @@ it.each([
     kill: () => { child.emit("close", 0); },
   });
   const ordinaryArtifacts = scenario.startsWith("ordinary native");
-  const nativeFile = ordinaryArtifacts || scenario.includes("native file");
+  const teamworkBatch = scenario.includes("native batch");
+  const overHandoffLimit = scenario.endsWith("over handoff limit");
+  const largeBatch = overHandoffLimit || scenario.endsWith("over signed limit");
+  const nativeFile = ordinaryArtifacts || teamworkBatch || scenario.includes("native file");
   const started = vi.fn();
   const nativeResponses: Array<{ response: { request_id: string; response: { mcp_response: {
     result: { isError?: boolean; content: Array<{ text: string }> };
@@ -229,15 +234,19 @@ it.each([
   const appRead = Promise.withResolvers<void>();
   const otherEntered = Promise.withResolvers<void>();
   const otherRelease = Promise.withResolvers<void>();
+  const authorReview = Promise.withResolvers<void>();
   let legacyTaskRunning = true;
   let taskReads = 0;
   const fixtureSession = "3d8d6d42-74a0-4df0-8f90-21d4817fa195";
   try {
     await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "claude", locale: "en" }));
-    gateway = await attachGateway({ ...options(), engine: "claude", runtime: createCoreServiceRuntime(), bridge: {
+    gateway = await attachGateway({ ...options(), engine: "claude", runtime: createCoreServiceRuntime({
+      prepareVideoInput: async () => ({ mode: "direct", durationSeconds: null, framePaths: [] }),
+    }), bridge: {
       listTasks: async ({ conversationKey }) => {
         expect(conversationKey).toBe(buildCoreConversationKey(author.id));
         taskReads++;
+        if (scenario.endsWith("stopped workflow")) return { supported: true, foregroundStopScope: "subagents", tasks: [] };
         return { supported: true, tasks: legacyTaskRunning
           ? [{ id: "live_task", label: "Another pending report", kind: "shell", mode: "background", status: "running", canStop: true, updatedAt: Date.now() }]
           : [] };
@@ -251,15 +260,19 @@ it.each([
         if (input.conversationKey === buildCoreConversationKey(reader.id)) {
           readInputs.push(input.text);
           if (nativeFile) {
-            expect(input.files).toHaveLength(1);
-            const contents = await readFile(input.files[0]!, "utf8");
-            consumedFiles.push(contents);
-            return { text: contents };
+            expect(input.files).toHaveLength(largeBatch ? 17 : teamworkBatch ? 5 : 1);
+            const contents = await Promise.all(input.files.map(file => readFile(file, "utf8")));
+            consumedFiles.push(...contents);
+            return { text: contents.join("\n") };
           }
           return { text: "Reader finished." };
         }
         const result = await adapter.sendUserMessage(fixtureSession, {
-          text: input.text, files: [], onEngineEvent: input.onEngineEvent, abortSignal: input.abortSignal,
+          text: input.text, files: [], abortSignal: input.abortSignal,
+          onEngineEvent: async event => {
+            await input.onEngineEvent?.(event);
+            if (event.type === "task_notification" && event.taskId === "author-task" && event.backgroundArtifacts?.length) authorReview.resolve();
+          },
           ...(nativeFile ? {
             inputOwnerKey: input.conversationKey, appPlatformTools: input.appPlatformTools,
             teamworkBackgroundArtifactSignal: input.teamworkBackgroundArtifactSignal,
@@ -375,7 +388,7 @@ it.each([
     }
     launch("call-author");
     if (scenario !== "late start") startTask();
-    if (scenario === "unconfirmed with late sibling") {
+    if (scenario === "unconfirmed with late sibling" || scenario === "Host workflow native batch failed sibling") {
       launch("call-sibling");
       startTask("sibling-task", "call-sibling");
     }
@@ -477,9 +490,9 @@ it.each([
     if (nativeFile) {
       const unrelated = await hub.store.createConversation("owner", ["alpha"], "Unrelated", "unrelated_fixture");
       const workspace = path.join(stateDir, "workspace");
-      if (ordinaryArtifacts) {
+      if (ordinaryArtifacts || teamworkBatch) {
         await mkdir(workspace, { recursive: true });
-        const kinds = scenario.endsWith("gallery") ? Array<string>(5).fill("image")
+        const kinds = largeBatch ? Array<string>(17).fill("file") : scenario.endsWith("gallery") ? Array<string>(5).fill("image")
           : scenario.endsWith("single") ? ["file"] : ["file", "image", "video", "audio", "image"];
         const artifacts = kinds.map((kind, i) => ({
           path: path.join(workspace, `sample-${i}.${kind === "image" ? "png" : kind === "video" ? "mp4" : kind === "audio" ? "mp3" : "txt"}`),
@@ -489,7 +502,7 @@ it.each([
         if (scenario.endsWith("missing")) artifacts[1]!.path = path.join(workspace, "missing.txt");
         const name = kinds.length === 1 ? "app_send_file" : "app_send_batch";
         const args = kinds.length === 1 ? artifacts[0]! : { artifacts, caption: "Review output" };
-        if (scenario.endsWith("mixed")) {
+        if (scenario.endsWith("mixed") || scenario === "Host workflow native batch") {
           await hub.store.sendMessage("owner", { conversationId: unrelated.id, clientMsgId: "other_input",
             text: "Keep a different conversation active", attachments: [] });
           await otherEntered.promise;
@@ -515,15 +528,69 @@ it.each([
         await until(async () => !!received("replay"));
         for (const denied of ["child", "recipient", "foreign"]) expect(received(denied)?.isError).toBe(true);
         if (status === "stopped") expect(received("send")?.isError).toBe(true);
-        else expect(received("send")?.content[0]?.text).toContain("Queued");
+        else {
+          expect(received("send")?.content[0]?.text).toContain("Queued");
+          expect(received("send")?.content[0]?.text).toContain("No publication receipt yet");
+        }
         expect(received("replay")).toEqual(received("send"));
         const sent = async () => (await replies()).filter(message => message.blocks.some(block =>
           block.type === "file" || block.type === "audio" || block.type === "card" && block.elements.some(e => e.type === "image")));
         expect(await sent()).toHaveLength(0);
+        expect(readInputs).toEqual([]);
+        if (scenario.endsWith("stopped workflow")) {
+          expect(await hub.teamworkRunner.stop("owner", workflow.id, run!.id, { cancellationReceipt: true }))
+            .toMatchObject({ status: "stopped", cancellation: { unsupported: 0 } });
+        }
         const terminal = { type: "result", subtype: "success", task_id: "author-task",
-          is_error: scenario.endsWith("cancelled"), result: status === "stopped" ? "Review finished" : `Review finished\n[send-file:${workspace}/./${path.basename(artifacts[0]!.path)}]`, origin: { kind: "task-notification" } };
+          is_error: scenario.endsWith("cancelled") || scenario.endsWith("aborted review"),
+          ...(scenario === "App workflow native batch" ? {} : {
+            result: status === "stopped" ? "Review finished" : `Review finished\n[send-file:${workspace}/./${path.basename(artifacts[0]!.path)}]`,
+          }), origin: { kind: "task-notification" } };
         frame(terminal);
         frame(terminal);
+        if (scenario.endsWith("failed sibling")) {
+          await authorReview.promise;
+          expect(await sent()).toHaveLength(0);
+          expect(readInputs).toEqual([]);
+          finishTask("failed", "sibling-task", "call-sibling");
+          frame({ type: "user", origin: { kind: "task-notification" }, message: { content: [{
+            type: "text", text: "<task-notification><task-id>sibling-task</task-id><status>failed</status></task-notification>",
+          }] } });
+          frame({ ...terminal, is_error: true, task_id: "sibling-task", result: "Sibling review failed" });
+        }
+        if (teamworkBatch) {
+          if (!appRun) await until(async () => (await snapshot()).status !== "running");
+          const outcome = appRun ? await appRun : await snapshot();
+          rpc("late", args);
+          await until(async () => !!received("late"));
+          expect(received("late")?.isError).toBe(true);
+          if (scenario.endsWith("missing") || scenario.endsWith("failed sibling") || scenario.endsWith("aborted review") || scenario.endsWith("stopped workflow")) {
+            expect(outcome.status).toBe(scenario.endsWith("stopped workflow") ? "stopped" : "failed");
+            expect(readInputs).toEqual([]);
+            expect(await sent()).toHaveLength(0);
+            return;
+          }
+          expect(outcome.nodeStates.author?.status).toBe("completed");
+          const readerMessages = (await hub.store.snapshot("owner", reader.id)).messages.filter(message => message.authorType === "user");
+          if (overHandoffLimit) {
+            expect(outcome.status).toBe("failed");
+            expect(outcome.nodeStates.reader).toMatchObject({ status: "failed", error: "teamwork_attachment_limit_exceeded" });
+            expect(readerMessages).toHaveLength(0);
+            expect(readInputs).toEqual([]);
+          } else {
+            expect(outcome.nodeStates.reader, JSON.stringify(outcome.nodeStates.reader)).toMatchObject({ status: "completed" });
+            expect(outcome.status).toBe("completed");
+            expect(readInputs).toHaveLength(1);
+            expect(readInputs[0]).not.toContain(interim);
+            expect(readerMessages).toHaveLength(1);
+            const receivedFiles = await Promise.all([...messageAttachmentIds(readerMessages[0]!.blocks)].map(async id => {
+              const attachment = await hub.attachments.download({ userId: "owner" }, id);
+              return readFile(attachment.path, "utf8");
+            }));
+            expect(receivedFiles).toEqual(artifacts.map(artifact => artifact.caption));
+            expect(consumedFiles.sort()).toEqual([...receivedFiles].sort());
+          }
+        }
         if (scenario.endsWith("missing") || scenario.endsWith("cancelled") || scenario.endsWith("stopped")) {
           await until(async () => (await replies()).some(message => JSON.stringify(message.blocks).includes("Review finished")));
           expect(await sent()).toHaveLength(0);
