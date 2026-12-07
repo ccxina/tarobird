@@ -134,6 +134,82 @@ async function send(conversationId: string, text: string, clientMsgId: string) {
 function buttons(message: Message): CardElement[] { const walk = (elements: CardElement[]): CardElement[] => elements.flatMap((item) => [item, ...walk(item.children ?? [])]); return message.blocks.flatMap((block) => block.type === "card" ? walk(block.elements).filter((element) => element.type === "button") : []); }
 async function tap(message: Message, button: CardElement, receiptId: string, values: Record<string, string> = {}) { return gateway!.transport.onCall!("interaction", { receiptId, conversationId: message.conversationId, messageId: message.id, userId: "owner", actionId: button.actionId!, value: button.value ?? {}, values }); }
 
+it("distinguishes the exact App Teamwork input's execution, queue, cancellation and missing evidence", async () => {
+  const runtime = createCoreServiceRuntime();
+  const release = Promise.withResolvers<void>();
+  const engine = vi.fn<CoreBridgeLike["handleAuthorizedMessage"]>(async () => {
+    await release.promise;
+    return { text: "Video rendered" };
+  });
+  gateway = await attachGateway({ ...options(), runtime, bridge: { handleAuthorizedMessage: engine } });
+  try {
+    const chat = await hub.store.createConversation("owner", ["alpha"], "Rendering", "teamwork_running");
+    const otherChat = await hub.store.createConversation("owner", ["alpha"], "Other conversation", "teamwork_other");
+    const owner = testDevice("tw_status_owner");
+    const member = testDevice("tw_status_member");
+    await hub.store.db.run("INSERT INTO users VALUES('member','Member','member')");
+    await bootstrapTrusted(hub.auth, deviceFields(owner));
+    await bootstrapTrusted(hub.auth, deviceFields(member), "member");
+    const [ownerLogin, memberLogin] = await Promise.all([loginFor(hub.auth, owner), loginFor(hub.auth, member)]);
+    const dispatch = (clientMsgId: string) => fetch(`${hub.url}/api/teamworks/dispatch`, {
+      method: "POST", headers: { Authorization: `Bearer ${ownerLogin.token}` },
+      body: JSON.stringify({ conversationId: chat.id, clientMsgId, targetBot: "alpha", text: "Render a video", attachments: [] }),
+    });
+    const read = (clientMsgId: string, conversationId = chat.id, token = ownerLogin.token, botId = "alpha") =>
+      fetch(`${hub.url}/api/teamworks/input-status?${new URLSearchParams({ clientMsgId, conversationId, botId })}`,
+        { headers: { Authorization: `Bearer ${token}` } });
+    expect((await dispatch("render_first")).status).toBe(200);
+    await until(async () => engine.mock.calls.length === 1);
+    expect((await dispatch("render_queued")).status).toBe(200);
+    expect(await (await read("render_first")).json()).toEqual({ state: "running" });
+    expect(await (await read("render_queued")).json()).toEqual({ state: "queued" });
+    expect(await (await read("render_first", otherChat.id)).json()).toEqual({ state: "inactive" });
+    expect(await (await read("render_first", chat.id, ownerLogin.token, "other_bot")).json()).toEqual({ state: "inactive" });
+    expect((await read("render_first", chat.id, memberLogin.token)).status).toBe(403);
+    const onCall = gateway.transport.onCall!;
+    const timedOut = vi.spyOn(gateway.transport, "onCall").mockImplementation(async (method, ...args) => {
+      if (method === "teamwork.inputStatus") throw new Error("gateway_call_timeout");
+      return onCall(method, ...args);
+    });
+    expect(await (await read("render_first")).json()).toEqual({ state: "unknown" });
+    timedOut.mockRestore();
+    expect(await (await read("render_first")).json()).toEqual({ state: "running" });
+
+    const probeEntered = Promise.withResolvers<void>();
+    const returnProbe = Promise.withResolvers<void>();
+    const pauseProbe = vi.spyOn(gateway.transport, "onCall").mockImplementation(async (method, ...args) => {
+      const result = await onCall(method, ...args);
+      if (method === "teamwork.inputStatus") {
+        probeEntered.resolve();
+        await returnProbe.promise;
+      }
+      return result;
+    });
+    const pendingState = read("render_first");
+    try {
+      await probeEntered.promise;
+      await hub.store.db.run("DELETE FROM conversation_members WHERE conversation_id=? AND member_type='user' AND member_id='owner'", [chat.id]);
+    } finally {
+      returnProbe.resolve();
+      pauseProbe.mockRestore();
+    }
+    expect((await pendingState).status).toBe(403);
+    await hub.store.db.run("INSERT INTO conversation_members(conversation_id,member_type,member_id) VALUES(?,'user','owner')", [chat.id]);
+
+    runtime.activeRuns.get(buildCoreConversationKey(chat.id))!.abortController.abort();
+    expect(await (await read("render_first")).json()).toEqual({ state: "inactive" });
+
+    const queuedId = (await hub.store.snapshot("owner", chat.id)).messages.find(message => message.clientMsgId === "render_queued")!.id;
+    await hub.store.db.run("UPDATE deliveries SET status='cancelled' WHERE message_id=? AND dispatched=0", [queuedId]);
+    // A locally queued delivery might already have crossed into the Gateway.
+    // In that case a queue-card cancellation must also stop affirming its liveness.
+    runtime.chatQueue.cancel(buildCoreConversationKey(chat.id), queuedId);
+    expect(await (await read("render_queued")).json()).toEqual({ state: "inactive" });
+  } finally {
+    release.resolve();
+  }
+});
+
 it.each(["direct", "group"] as const)("admits an App Teamwork dispatch only from the owner and to the selected member (%s)", async type => {
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('beta','Beta',?)", [hashSecret(secret)]);
   const conversation = await hub.store.createConversation("owner", type === "group" ? ["alpha", "beta"] : ["alpha"],

@@ -29,7 +29,7 @@ import {
 } from "../client-protocol/teamwork.js";
 import type { TeamworkTurn } from "../client-protocol/teamwork-turn.js";
 import { isTeamworkAuditText } from "../client-protocol/teamwork-question.js";
-import { TeamworkReplyInactivity, teamworkReplyContent } from "../client-protocol/teamwork-progress.js";
+import { TeamworkReplyInactivity, teamworkReplyContent, type TeamworkInputStatus } from "../client-protocol/teamwork-progress.js";
 import { teamworkReplyFailed, teamworkReplyText } from "../client-protocol/teamwork-reply.js";
 import { botMessageInputClientId, messageHostId, teamworkProgressSchema, type BotMessages } from "./bot-messages.js";
 import type { HubAttachments } from "./attachments.js";
@@ -41,6 +41,14 @@ const TURN_OUTCOME_GRACE_MS = 3000;
 const REMOTE_POLL_MAX_MS = 30_000;
 const LOCAL_HANDOFF_ATTACHMENT_LIMIT = 16;
 const remoteConversationList = z.object({ conversations: z.array(z.object({ id: idSchema })) });
+
+function temporaryPeerReadFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.message === "bot_message_reply_interrupted" || "code" in error && [
+    "bot_message_transport_timeout", "bot_message_transfer_busy", "bot_message_peer_unavailable_or_upgrade_required",
+    "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EPIPE", "EAI_AGAIN",
+  ].includes(String(error.code));
+}
 
 function hasActiveRunCard(blocks: readonly Block[], onlyScoped = false): boolean {
   return blocks.some(block => {
@@ -60,6 +68,7 @@ export interface HubTeamworkRunnerHooks {
   cancelWork?: (scopeId: string) => Promise<TeamworkCancellation>;
   onConversationsCreated: (userId: string, conversations: Conversation[]) => void;
   onBotDispatchNeeded: (botId: string) => void;
+  readInputStatus?: (botId: string, conversationId: string, messageId: string) => Promise<TeamworkInputStatus>;
 }
 
 type InputReceipt = { lastInputClientMsgId?: string; lastInputMessageId?: string };
@@ -245,7 +254,8 @@ export class HubTeamworkRunner {
     const inactivity = new TeamworkReplyInactivity();
     const pollMs = Math.max(10, this.hooks.pollMs ?? HUB_POLL_MS);
     let firstProvisionalFailureAt: number | undefined;
-    while (!signal.aborted && inactivity.remainingMs) {
+    let checkedExecution = false;
+    while (!signal.aborted) {
       await sleep(Math.min(pollMs, inactivity.remainingMs), undefined, { signal });
       const { delivery, rows } = await this.store.db.serial(async () => ({
         delivery: await this.store.db.get<{ status: string; outcome_json: string | null }>(
@@ -304,7 +314,11 @@ export class HubTeamworkRunner {
           // workflow outcome. Give that receipt a bounded opportunity to arrive.
           const now = Date.now();
           firstProvisionalFailureAt ??= now;
-          if (now - firstProvisionalFailureAt < TURN_OUTCOME_GRACE_MS) continue;
+          const graceRemaining = TURN_OUTCOME_GRACE_MS - (now - firstProvisionalFailureAt);
+          if (graceRemaining > 0) {
+            if (!inactivity.remainingMs) await sleep(Math.min(pollMs, graceRemaining), undefined, { signal });
+            continue;
+          }
         }
         throw new Error("bot_turn_failed");
       }
@@ -321,6 +335,16 @@ export class HubTeamworkRunner {
           messageId: completed[completed.length - 1]!.row.id,
           localAttachmentIds: [...allAttachmentIds],
         };
+      }
+      if (inactivity.remainingMs) {
+        checkedExecution = false;
+      } else if (checkedExecution || !this.hooks.readInputStatus) {
+        break;
+      } else {
+        const state = await this.hooks.readInputStatus(node.botId, conversationId, sent.message.id);
+        signal.throwIfAborted();
+        // Reread after a negative probe: a terminal reply may have arrived while it ran.
+        checkedExecution = !inactivity.keepWaiting(state);
       }
     }
     throw new Error(signal.aborted ? "teamwork_stopped" : "node_reply_timeout");
@@ -512,33 +536,47 @@ export class HubTeamworkRunner {
 
     while (!signal.aborted) {
       const remainingAtRequest = inactivity.remainingMs;
-      const waited = (await botMessages.local(
-        {
-          operation: "wait",
-          requestId: newId("twxwait"),
-          host: targetHostId,
-          bot: node.botId,
-          conversation: remoteConvId,
-          data: {
-            messageId: sendRes.messageId,
-            teamworkReply: true,
-            teamworkProgress: true,
-            waitMs: this.hooks.pollMs === undefined ? Math.min(6_000, remainingAtRequest) : 0,
-          },
-        },
-        sourceBot,
-        guard,
-        true,
-      )) as {
+      let waited: {
         status?: string;
         messageId?: string;
+        botId?: string;
+        conversationId?: string;
         text?: string;
         teamworkText?: string;
         teamworkFailed?: boolean;
         teamworkProgress?: unknown;
+        teamworkInputStatus?: unknown;
         pendingApproval?: unknown;
         files?: RemoteReplyFile["file"][];
       };
+      try {
+        waited = (await botMessages.local(
+          {
+            operation: "wait",
+            requestId: newId("twxwait"),
+            host: targetHostId,
+            bot: node.botId,
+            conversation: remoteConvId,
+            data: {
+              messageId: sendRes.messageId,
+              teamworkReply: true,
+              teamworkProgress: true,
+              ...(!remainingAtRequest ? { teamworkExecution: true } : {}),
+              waitMs: this.hooks.pollMs === undefined ? Math.min(6_000, remainingAtRequest) : 0,
+            },
+          },
+          sourceBot,
+          guard,
+          true,
+        )) as typeof waited;
+      } catch (error) {
+        // The remote input already has a receipt. Retry only the read, never the dispatch.
+        signal.throwIfAborted();
+        if (!temporaryPeerReadFailure(error)) throw error;
+        await sleep(pollMs, undefined, { signal });
+        if (this.hooks.pollMs === undefined) pollMs = Math.min(pollMs * 2, REMOTE_POLL_MAX_MS);
+        continue;
+      }
       signal.throwIfAborted();
       const progress = teamworkProgressSchema.safeParse(waited?.teamworkProgress);
       if (progress.success && waited.messageId === sendRes.messageId) {
@@ -581,6 +619,10 @@ export class HubTeamworkRunner {
       }
       if (waited?.status === "failed" || waited?.status === "error" || waited?.status === "cancelled" || waited?.status === "uncertain") {
         throw new Error(`cross_host_turn_${waited.status}`);
+      }
+      if (!remainingAtRequest && waited?.status === "pending"
+        && waited.messageId === sendRes.messageId && waited.conversationId === remoteConvId && waited.botId === node.botId) {
+        inactivity.keepWaiting(waited.teamworkInputStatus);
       }
       if (!inactivity.remainingMs) {
         // A pending snapshot requested before the deadline can reach us

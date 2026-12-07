@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { EngineTask, EngineTaskSnapshot } from "../client-protocol/engine-tasks.js";
+import type { TeamworkInputStatus } from "../client-protocol/teamwork-progress.js";
 import { teamworkStopInputSchema, type TeamworkWorkerStop, type TeamworkWorkOutcome, type TeamworkTaskStopReceipt } from "../client-protocol/teamwork-stop.js";
 import { stopCoreRunForMessage } from "../core/card-actions.js";
 import { buildCoreConversationKey, stableCoreNumericId } from "../core/message-normalizer.js";
@@ -14,11 +15,30 @@ function mayBeRunning(task: EngineTask): boolean {
   return task.status === "running" || task.status === "unknown";
 }
 
+/** An exact Core run or a native, attributed task can keep its Teamwork input alive. */
+export async function gatewayTeamworkInputStatus(bridge: CoreBridgeLike, channel: GatewayChannel, runtime: CoreServiceRuntime, raw: unknown): Promise<TeamworkInputStatus> {
+  const { conversationId, messageId } = teamworkStopInputSchema.parse(raw);
+  const coreKey = buildCoreConversationKey(conversationId);
+  const active = [runtime.activeRuns.get(coreKey), ...(runtime.concurrentRuns.get(coreKey) ?? [])]
+    .find(run => run?.sourceMessageId === messageId);
+  const controller = channel.teamworkTurn(conversationId, messageId)?.controller ?? active?.abortController;
+  const cancelled = () => controller?.signal.aborted || runtime.chatQueue.isCancelled(coreKey, messageId);
+  if (cancelled()) return "inactive";
+  if (active && channel.isInputProcessing(conversationId, messageId)) return "running";
+  if (channel.isInputQueued(conversationId, messageId)) return "queued";
+  const conversationKey = channel.teamworkEngineSession(conversationId, messageId) ?? coreKey;
+  const snapshot = await bridge.listTasks?.({ conversationKey, chatId: stableCoreNumericId(conversationKey) });
+  if (cancelled()) return "inactive";
+  const tasks = snapshot?.supported ? snapshot.tasks.filter(task => task.mode === "background" && engineTaskInput(task) === messageId) : [];
+  if (tasks.some(task => task.status === "running")) return "running";
+  return tasks.some(task => task.status === "unknown") ? "unknown" : "inactive";
+}
+
 export function gatewayTeamworkStop(bridge: CoreBridgeLike, channel: GatewayChannel, runtime: CoreServiceRuntime, stateDir: string, engine = "") {
   const receipts = new GatewayReceipts(stateDir);
   return async (raw: unknown): Promise<TeamworkWorkerStop> => {
     const { conversationId, messageId } = teamworkStopInputSchema.parse(raw);
-    const conversationKey = channel.teamworkEngineSession(messageId) ?? buildCoreConversationKey(conversationId);
+    const conversationKey = channel.teamworkEngineSession(conversationId, messageId) ?? buildCoreConversationKey(conversationId);
     const scope = { conversationKey, chatId: stableCoreNumericId(conversationKey) };
     const turn = channel.teamworkTurn(conversationId, messageId);
     const controller = turn?.controller;

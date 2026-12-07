@@ -1,4 +1,5 @@
 import { emptyTeamworkCancellation, TEAMWORK_STOP_CAPABILITY, teamworkHostKeySchema, teamworkStopInputSchema } from "../client-protocol/teamwork-stop.js";
+import { TEAMWORK_INPUT_STATUS_CAPABILITY, type TeamworkInputStatus } from "../client-protocol/teamwork-progress.js";
 import { HubTeamworkStop } from "./teamwork-stop.js";
 import { antigravityFamily, antigravityPresets } from "../client-protocol/antigravity-presets.js";
 import { readDiscussionFile, receiveDiscussionFiles } from "./group-discussion-files.js";
@@ -207,7 +208,7 @@ function gatewayWorkbenchMetadata<T extends { workbench?: WorkbenchContext }>(me
   const { workbench, ...rest } = metadata, { openTarget: _opener, ...context } = workbench;
   return (workbenchOpenerOnly(workbench) ? rest : { ...rest, workbench: context }) as T;
 }
-type BotConnection = { teamworkStop: boolean; codexPicker: boolean; modelRefresh: boolean; externalRouteAlertUnconfigured: boolean; canvasAgent: boolean; audioRecording: boolean; botSteer: boolean; steeringWorkbench: boolean; engineQuota: boolean; engineQuotaAccountMatch: boolean; contextUsage: boolean; history: boolean; designOpen: boolean; nativeInput: boolean; nativeReviewInput: boolean; engineTasks: boolean; piSession: boolean; speedSettings: boolean; ws: WebSocket; botId: string; queueCapable: boolean; queuePull: boolean; queueAdvertised: boolean; botMessages: boolean; agentBus: boolean; groupDiscussion: boolean; remoteGroupDiscussion: boolean; groupHandoffs: boolean; groupProjectTasks: boolean; groupRoomMemberIdentity: boolean; voicePolicy: boolean; widgetPolicy: boolean; replayQueue: boolean; ready: boolean };
+type BotConnection = { teamworkStop: boolean; teamworkInputStatus: boolean; codexPicker: boolean; modelRefresh: boolean; externalRouteAlertUnconfigured: boolean; canvasAgent: boolean; audioRecording: boolean; botSteer: boolean; steeringWorkbench: boolean; engineQuota: boolean; engineQuotaAccountMatch: boolean; contextUsage: boolean; history: boolean; designOpen: boolean; nativeInput: boolean; nativeReviewInput: boolean; engineTasks: boolean; piSession: boolean; speedSettings: boolean; ws: WebSocket; botId: string; queueCapable: boolean; queuePull: boolean; queueAdvertised: boolean; botMessages: boolean; agentBus: boolean; groupDiscussion: boolean; remoteGroupDiscussion: boolean; groupHandoffs: boolean; groupProjectTasks: boolean; groupRoomMemberIdentity: boolean; voicePolicy: boolean; widgetPolicy: boolean; replayQueue: boolean; ready: boolean };
 type QueueTakeResult = { payload: { message: Message } & Record<string, unknown>; peerProjectTask?: true; reviewResume?: true };
 type Rpc = { resolve: (value: Json) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; ws: WebSocket };
 export interface HubTlsListener { exposure?: ListenerExposure; host: string; port: number; tls: TlsOptions; managed?: boolean }
@@ -638,6 +639,7 @@ export class HubServer {
       dispatch: botId => this.scheduleDispatch(botId),
     });
     this.botMessages.stopTeamwork = (work, validate) => this.teamworkStop.stop(work, validate);
+    this.botMessages.readTeamworkInputStatus = (botId, conversationId, messageId) => this.readTeamworkInputStatus(botId, conversationId, messageId);
     let retryingTeamworkStops = false;
     const teamworkRetry = setInterval(() => {
       if (retryingTeamworkStops || this.stopping) return;
@@ -656,6 +658,7 @@ export class HubServer {
       trackRun: work => this.trackTask(work.catch(() => options.onWarning?.("teamwork_run_failed"))),
       onConversationsCreated: (userId, conversations) => conversationsCreated(userId, conversations),
       onBotDispatchNeeded: (botId) => this.scheduleDispatch(botId),
+      readInputStatus: this.botMessages.readTeamworkInputStatus,
       cancelWork: scopeId => this.teamworkStop.stop({ sourceKey: auth.publicKey, scopeId }),
     });
     this.groupDiscussions = new HubGroupDiscussions(store, {
@@ -2025,6 +2028,30 @@ export class HubServer {
       this.pendingRpc.set(id, { resolve, reject, timer, ws: connection.ws }); this.send(connection.ws, { v: 1, type: "instance.call", id, method, params, timeoutMs });
     });
   }
+  private async readTeamworkInputStatus(botId: string, conversationId: string, messageId: string): Promise<TeamworkInputStatus> {
+    const readDelivery = () => this.store.db.serial(() => this.store.db.get<{ status: "pending" | "accepted"; dispatched: number }>(`
+      SELECT d.status,d.dispatched FROM deliveries d JOIN messages m ON m.id=d.message_id
+      JOIN bots b ON b.id=d.bot_id AND b.deleted_at IS NULL
+      LEFT JOIN teamwork_inputs i ON i.message_id=d.message_id AND i.bot_id=d.bot_id
+      WHERE d.bot_id=? AND m.conversation_id=? AND m.id=? AND m.status!='deleted'
+        AND d.status IN ('pending','accepted')
+        AND (m.teamwork_background=1 OR m.teamwork_context_json IS NOT NULL OR i.message_id IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM teamwork_stops s WHERE s.source_key=i.source_key AND s.scope_id=i.scope_id)`,
+    [botId, conversationId, messageId]));
+    const delivery = await readDelivery();
+    if (!delivery) return "inactive";
+    if (delivery.status === "pending" && !delivery.dispatched) return "queued";
+    const connection = this.bots.get(botId);
+    if (!connection?.ready) return "unknown";
+    if (!connection.teamworkInputStatus) return "inactive";
+    const state = await this.callBot(botId, "teamwork.inputStatus", { conversationId, messageId }, 4_000).catch(() => "unknown");
+    const latest = await readDelivery();
+    if (!latest) return "inactive";
+    if (latest.status === "pending" && !latest.dispatched) return "queued";
+    if (this.bots.get(botId) !== connection || connection.ws.readyState !== WebSocket.OPEN) return "unknown";
+    if (state === "running" || state === "queued" || state === "inactive") return state;
+    return "unknown";
+  }
   private async replayAbandonedBusStops(connection: BotConnection): Promise<void> {
     const active = () => !this.stopping && this.bots.get(connection.botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
     for (const stop of await this.agentBuses.abandonedStops(connection.botId)) {
@@ -2233,7 +2260,7 @@ export class HubServer {
           botId = frame.botId; if (frame.capabilities?.includes(FRAGMENT_CAPABILITY)) this.fragmentSockets.add(ws); clearTimeout(timeout); this.bots.get(botId)?.ws.close(4000, "replaced");
           const queueAdvertised = frame.capabilities?.includes(PROMPT_QUEUE_CAPABILITY) ?? false;
           const queueCapable = queueAdvertised && supportsPromptQueueEngine(frame.engine);
-          const connection: BotConnection = { teamworkStop: frame.capabilities?.includes(TEAMWORK_STOP_CAPABILITY) ?? false, codexPicker: frame.capabilities?.includes(CODEX_PICKER_CATALOG_CAPABILITY) ?? false, modelRefresh: frame.capabilities?.includes(MODEL_REFRESH_CAPABILITY) ?? false, externalRouteAlertUnconfigured: frame.capabilities?.includes(EXTERNAL_ROUTE_ALERT_UNCONFIGURED) ?? false, canvasAgent: frame.capabilities?.includes(CANVAS_AGENT_HOST_CAPABILITY) ?? false, audioRecording: frame.capabilities?.includes(AUDIO_RECORDING_CAPABILITY) ?? false, botSteer: frame.capabilities?.includes(BOT_MESSAGE_STEER_CAPABILITY) ?? false, steeringWorkbench: frame.capabilities?.includes(STEERING_WORKBENCH_CAPABILITY) ?? false, engineQuota: frame.capabilities?.includes(ENGINE_QUOTA_CAPABILITY) ?? false, engineQuotaAccountMatch: frame.capabilities?.includes(ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY) ?? false, contextUsage: frame.capabilities?.includes(CONTEXT_USAGE_CAPABILITY) ?? false, history: frame.capabilities?.includes(CONVERSATION_HISTORY_CAPABILITY) ?? false, designOpen: frame.capabilities?.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY) ?? false, nativeInput: frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) ?? false, nativeReviewInput: (frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) && frame.capabilities.includes(NATIVE_REVIEW_INPUT_CAPABILITY)) ?? false, engineTasks: frame.capabilities?.includes(ENGINE_TASKS_CAPABILITY) ?? false, piSession: frame.engine === "pi" && (frame.capabilities?.includes(PI_SESSION_CAPABILITY) ?? false), speedSettings: frame.capabilities?.includes(SPEED_SETTINGS_CAPABILITY) ?? false, ws, botId, widgetPolicy: frame.capabilities?.includes(WIDGET_POLICY_CAPABILITY) ?? false, voicePolicy: frame.capabilities?.includes(VOICE_POLICY_CAPABILITY) ?? false, queueAdvertised, queueCapable, queuePull: frame.capabilities?.includes(PROMPT_QUEUE_PULL_CAPABILITY) ?? false, botMessages: frame.capabilities?.includes("bot-messages.v1") ?? false, agentBus: frame.capabilities?.includes(AGENT_BUS_WORKER_CAPABILITY) ?? false, groupProjectTasks: frame.capabilities?.includes(GROUP_PROJECT_TASKS_CAPABILITY) ?? false, groupHandoffs: frame.capabilities?.includes(GROUP_HANDOFFS_CAPABILITY) ?? false, groupRoomMemberIdentity: frame.capabilities?.includes(GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY) ?? false, groupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_WORKER_CAPABILITY) ?? false, remoteGroupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY) ?? false, replayQueue: true, ready: false };
+          const connection: BotConnection = { teamworkInputStatus: frame.capabilities?.includes(TEAMWORK_INPUT_STATUS_CAPABILITY) ?? false, teamworkStop: frame.capabilities?.includes(TEAMWORK_STOP_CAPABILITY) ?? false, codexPicker: frame.capabilities?.includes(CODEX_PICKER_CATALOG_CAPABILITY) ?? false, modelRefresh: frame.capabilities?.includes(MODEL_REFRESH_CAPABILITY) ?? false, externalRouteAlertUnconfigured: frame.capabilities?.includes(EXTERNAL_ROUTE_ALERT_UNCONFIGURED) ?? false, canvasAgent: frame.capabilities?.includes(CANVAS_AGENT_HOST_CAPABILITY) ?? false, audioRecording: frame.capabilities?.includes(AUDIO_RECORDING_CAPABILITY) ?? false, botSteer: frame.capabilities?.includes(BOT_MESSAGE_STEER_CAPABILITY) ?? false, steeringWorkbench: frame.capabilities?.includes(STEERING_WORKBENCH_CAPABILITY) ?? false, engineQuota: frame.capabilities?.includes(ENGINE_QUOTA_CAPABILITY) ?? false, engineQuotaAccountMatch: frame.capabilities?.includes(ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY) ?? false, contextUsage: frame.capabilities?.includes(CONTEXT_USAGE_CAPABILITY) ?? false, history: frame.capabilities?.includes(CONVERSATION_HISTORY_CAPABILITY) ?? false, designOpen: frame.capabilities?.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY) ?? false, nativeInput: frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) ?? false, nativeReviewInput: (frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) && frame.capabilities.includes(NATIVE_REVIEW_INPUT_CAPABILITY)) ?? false, engineTasks: frame.capabilities?.includes(ENGINE_TASKS_CAPABILITY) ?? false, piSession: frame.engine === "pi" && (frame.capabilities?.includes(PI_SESSION_CAPABILITY) ?? false), speedSettings: frame.capabilities?.includes(SPEED_SETTINGS_CAPABILITY) ?? false, ws, botId, widgetPolicy: frame.capabilities?.includes(WIDGET_POLICY_CAPABILITY) ?? false, voicePolicy: frame.capabilities?.includes(VOICE_POLICY_CAPABILITY) ?? false, queueAdvertised, queueCapable, queuePull: frame.capabilities?.includes(PROMPT_QUEUE_PULL_CAPABILITY) ?? false, botMessages: frame.capabilities?.includes("bot-messages.v1") ?? false, agentBus: frame.capabilities?.includes(AGENT_BUS_WORKER_CAPABILITY) ?? false, groupProjectTasks: frame.capabilities?.includes(GROUP_PROJECT_TASKS_CAPABILITY) ?? false, groupHandoffs: frame.capabilities?.includes(GROUP_HANDOFFS_CAPABILITY) ?? false, groupRoomMemberIdentity: frame.capabilities?.includes(GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY) ?? false, groupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_WORKER_CAPABILITY) ?? false, remoteGroupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY) ?? false, replayQueue: true, ready: false };
           // Reserve socket ownership before awaiting SQLite. Concurrent hellos
           // must replace this exact socket, not both replace its predecessor.
           this.bots.set(botId, connection);
@@ -4729,6 +4756,26 @@ export class HubServer {
         const { message, titledConversation } = await this.botMessages.admitTeamworkDispatch(userId, await this.jsonBody(req), validateInQueue);
         if (titledConversation) await this.broadcastConversation(titledConversation, client => client.conversationIds.has(titledConversation.id));
         await reply(200, { messageId: message.id });
+        return;
+      }
+      if (req.method === "GET" && route === "/api/teamworks/input-status") {
+        await requireOwner();
+        const { conversationId, botId, clientMsgId } = z.object({
+          conversationId: idSchema, botId: idSchema, clientMsgId: idSchema,
+        }).strict().parse(Object.fromEntries(url.searchParams));
+        const input = await serial(async () => {
+          await this.store.requireMember(userId, conversationId);
+          return this.store.db.get<{ id: string }>(`
+            SELECT m.id FROM messages m
+            WHERE m.conversation_id=? AND m.author_type='user' AND m.author_id=? AND m.client_msg_id=? AND m.status!='deleted'`,
+          [conversationId, userId, clientMsgId]);
+        });
+        const state = input ? await this.readTeamworkInputStatus(botId, conversationId, input.id) : "inactive";
+        // A permission change during the worker RPC must not disclose its result.
+        await serial(async () => {
+          await this.store.requireMember(userId, conversationId);
+          this.json(res, 200, { state });
+        });
         return;
       }
       if (req.method === "POST" && (route === "/api/teamworks/attest" || route === "/api/teamworks/handoff")) {

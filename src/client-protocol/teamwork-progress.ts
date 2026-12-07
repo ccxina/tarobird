@@ -4,6 +4,11 @@ import { runPlanPreview } from "./run-plan.js";
 import { runThinkingPreview } from "./run-thinking.js";
 import { isTeamworkAuditText } from "./teamwork-question.js";
 
+export type TeamworkInputStatus = "running" | "queued" | "unknown" | "inactive";
+export const TEAMWORK_INPUT_STATUS_CAPABILITY = "teamwork.input-status.v1";
+
+// After this much visible silence, the waiter checks whether this exact input is still running.
+// A confirmed running input starts a fresh observation window.
 const INACTIVITY_MS = 15 * 60_000;
 
 export class TeamworkReplyInactivity {
@@ -16,6 +21,18 @@ export class TeamworkReplyInactivity {
 
   renew(): void {
     this.deadline = Date.now() + INACTIVITY_MS;
+  }
+
+  keepWaiting(state: unknown): boolean {
+    if (state === "unknown") {
+      // An inconclusive read needs a fresh check soon, without dispatching again.
+      this.deadline = Date.now() + 15_000;
+    } else if (state === "running" || state === "queued") {
+      this.renew();
+    } else {
+      return false;
+    }
+    return true;
   }
 
   observe(id: string, version: number, readContent: () => string | undefined): void {

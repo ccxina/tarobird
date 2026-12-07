@@ -35,6 +35,7 @@ function fixture(mode: "watch" | "manual" = "watch", reverse = false) {
     connection: {
       state: { status: "online" },
       cache: { messages: async (id: string) => [...messages[id]!] },
+      http: vi.fn(async (_path: string) => ({ state: "inactive" })),
       send, subscribe: () => () => undefined,
       createConversation: vi.fn(),
     },
@@ -298,6 +299,92 @@ it("accepts a final status with unchanged text on the inactivity deadline", asyn
     status: "completed",
     nodeStates: { a: { status: "completed", outputExcerpt: "Final answer" } },
   });
+});
+
+it.each(["matching input", "different input"] as const)("checks the owning Host when an App node goes quiet (%s)", async ownership => {
+  const { workflow, messages, host, send, start } = fixture("manual");
+  workflow.nodes = workflow.nodes.slice(0, 1);
+  workflow.edges = [];
+  host.connection.http.mockImplementation(async path => {
+    const url = new URL(path, "http://fixture");
+    const currentInput = ownership === "matching input" ? messages.conv_a![0]!.clientMsgId : "other_input";
+    return { state: url.pathname === "/api/teamworks/input-status"
+      && url.searchParams.get("conversationId") === "conv_a" && url.searchParams.get("botId") === "bot_a"
+      && url.searchParams.get("clientMsgId") === currentInput ? "running" : "inactive" };
+  });
+  const started = start("Render the video");
+  await vi.advanceTimersByTimeAsync(0);
+  const quietWindow = 15 * 60_000;
+  await vi.advanceTimersByTimeAsync(quietWindow - 1);
+  expect(host.connection.http).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(host.connection.http).toHaveBeenCalledTimes(1);
+  if (ownership === "different input") {
+    expect((await started).nodeStates.a?.error).toBe("node_reply_timeout");
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(quietWindow * 9);
+  expect(host.connection.http).toHaveBeenCalledTimes(10);
+  messages.conv_a!.push(message("video_done", "conv_a", { replyTo: messages.conv_a![0]!.id }));
+  await vi.advanceTimersByTimeAsync(1200);
+  expect((await started).nodeStates.a).toMatchObject({ status: "completed", outputExcerpt: "video_done" });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the same queued App input when a status read briefly loses its connection", async () => {
+  const { workflow, host, messages, start, send } = fixture("manual");
+  workflow.nodes = workflow.nodes.slice(0, 1);
+  workflow.edges = [];
+  host.connection.http.mockRejectedValueOnce(new TypeError("fetch failed")).mockResolvedValueOnce({ state: "queued" });
+  const started = start("Render the video");
+  await vi.advanceTimersByTimeAsync(15 * 60_000);
+  expect(host.connection.http).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(16_000);
+  expect(host.connection.http).toHaveBeenCalledTimes(2);
+  messages.conv_a!.push(message("video_done", "conv_a", { replyTo: messages.conv_a![0]!.id }));
+  await vi.advanceTimersByTimeAsync(1200);
+  expect((await started).status).toBe("completed");
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("accepts the final reply that reaches the App during the deadline probe", async () => {
+  const { workflow, messages, host, start } = fixture("manual");
+  workflow.nodes = workflow.nodes.slice(0, 1);
+  workflow.edges = [];
+  const probe = deferred<{ state: string }>();
+  host.connection.http.mockReturnValue(probe.promise);
+  const started = start("Render the video");
+  await vi.advanceTimersByTimeAsync(15 * 60_000);
+  expect(host.connection.http).toHaveBeenCalledTimes(1);
+  messages.conv_a!.push(message("video_done", "conv_a", { replyTo: messages.conv_a![0]!.id }));
+  probe.resolve({ state: "inactive" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect((await started).nodeStates.a).toMatchObject({ status: "completed", outputExcerpt: "video_done" });
+});
+
+it.each([true, false])("keeps an expired approval blocked only when its input is still active (%s)", async active => {
+  const { orchestrator, workflow, messages, host, callbacks, start } = fixture("manual");
+  workflow.nodes = workflow.nodes.slice(0, 1);
+  workflow.edges = [];
+  host.connection.http.mockResolvedValue({ state: active ? "running" : "inactive" });
+  const started = start("Render the video");
+  await vi.advanceTimersByTimeAsync(0);
+  messages.conv_a!.push(message("permission", "conv_a", {
+    replyTo: messages.conv_a![0]!.id,
+    blocks: [{ type: "card", elements: [{ type: "button", actionId: "approve", text: "Allow once",
+      value: { cctb_lark: "approval", requestId: "render_permission", decision: "allow_once" } }] }],
+  }));
+  await vi.advanceTimersByTimeAsync(16 * 60_000);
+  expect(host.connection.http).toHaveBeenCalledTimes(1);
+  if (active) {
+    expect(callbacks.onRunUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
+      nodeStates: expect.objectContaining({ a: expect.objectContaining({ status: "blocked" }) }),
+    }));
+    orchestrator.stop();
+    expect((await started).status).toBe("stopped");
+  } else {
+    expect((await started).nodeStates.a?.error).toBe("node_reply_timeout");
+  }
 });
 
 it.each(["before", "during", "stalled"] as const)("settles the deadline with a slow cache read (%s)", async timing => {

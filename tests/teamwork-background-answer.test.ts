@@ -51,6 +51,17 @@ it("bounds an unconfirmed launch and leaves a late report visible in its convers
   expect(h.delivered).toHaveBeenLastCalledWith(review);
 });
 
+it("still detects a missing sibling launch after a long confirmed task settles", async () => {
+  const h = start(true);
+  await h.observe({ type: "tool_use", toolName: "Bash", toolUseId: "missing-launch", toolInput: { run_in_background: true } });
+  await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+  await h.observe(review);
+  expect(h.answered).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(ENGINE_DEFAULT_INACTIVITY_TIMEOUT_MS);
+  await expect(h.result).rejects.toBeInstanceOf(TeamworkBackgroundAnswerError);
+  expect(h.answered).not.toHaveBeenCalled();
+});
+
 it("fails promptly if the native owner exits without a reviewed result", async () => {
   const h = start(true);
   await vi.advanceTimersByTimeAsync(0);

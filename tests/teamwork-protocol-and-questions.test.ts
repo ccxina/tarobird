@@ -445,6 +445,65 @@ describe("Team work headless CLI and Hub runner", () => {
     }
   });
 
+  it.each(["matching input", "different input"] as const)("probes the exact quiet local input (%s)", async ownership => {
+    const dir = mkdtempSync(path.join(tmpdir(), "teamwork-quiet-local-"));
+    tempDirs.push(dir);
+    const store = await HubStore.open(dir);
+    const workflows = new HubTeamworkWorkflows(store);
+    const node = sampleNodes()[0]!;
+    let liveMessageId = "other_input";
+    const readInputStatus = vi.fn(async (_botId: string, _conversationId: string, messageId: string) => messageId === liveMessageId ? "running" as const : "inactive" as const);
+    let work: Promise<void> | undefined;
+    const runner = new HubTeamworkRunner(store, workflows, {
+      localPublicKey: node.hostPublicKey, pollMs: 10, readInputStatus,
+      onConversationsCreated: () => {}, onBotDispatchNeeded: () => {},
+      trackRun: task => { work = task; },
+    });
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES(?,?,?)", [node.botId, "Bot", "fixture"]);
+      const conversation = await store.createConversation("owner", [node.botId], "Work", "quiet_work", { type: "direct" });
+      const workflow = await workflows.create("owner", {
+        config: { name: "Work", nodes: [{ ...node, conversationId: conversation.id }], edges: [] },
+      });
+      const run = await runner.start("owner", workflow.id, { goal: "Render the video" });
+      const current = async () => (await workflows.detail("owner", workflow.id)).runs.find(item => item.id === run.id);
+      await expect.poll(async () => (await current())?.nodeStates[node.id]?.lastInputMessageId).toBeDefined();
+      const messageId = (await current())!.nodeStates[node.id]!.lastInputMessageId!;
+      if (ownership === "matching input") liveMessageId = messageId;
+      const quietWindow = 15 * 60_000;
+      now += quietWindow - 1;
+      expect((await current())?.status).toBe("running");
+      expect(readInputStatus).not.toHaveBeenCalled();
+      now++;
+      await expect.poll(() => readInputStatus.mock.calls.length).toBe(1);
+      expect(readInputStatus).toHaveBeenLastCalledWith(node.botId, conversation.id, messageId);
+      if (ownership === "different input") {
+        await expect.poll(async () => (await current())?.nodeStates[node.id]?.error).toBe("node_reply_timeout");
+        return;
+      }
+      // Hours of silence, with each new window verified against the same input.
+      for (let i = 2; i <= 10; i++) {
+        now += quietWindow;
+        await expect.poll(() => readInputStatus.mock.calls.length).toBe(i);
+      }
+      expect((await current())?.status).toBe("running");
+      liveMessageId = "other_input";
+      await store.publishBotMessage(node.botId, {
+        conversationId: conversation.id, replyTo: messageId, blocks: [{ type: "text", text: "Video rendered" }],
+      });
+      await store.acknowledgeDelivery(node.botId, messageId);
+      await expect.poll(async () => (await current())?.status).toBe("completed");
+      expect(readInputStatus).toHaveBeenCalledTimes(10);
+    } finally {
+      runner.close();
+      await work;
+      clock.mockRestore();
+      await store.db.close();
+    }
+  });
+
   it.each(["completed", "failed", "stopped"] as const)(
     "keeps a local Teamwork turn alive while its reply changes, then becomes %s",
     async terminal => {

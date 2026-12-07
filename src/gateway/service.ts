@@ -1,5 +1,5 @@
 import type { AppPlatformTools, EngineStreamEvent } from "../codex/adapter.js";
-import { gatewayTeamworkStop } from "./teamwork-stop.js";
+import { gatewayTeamworkInputStatus, gatewayTeamworkStop } from "./teamwork-stop.js";
 import { buildEngineEnvironment } from "../core/engine-factory.js";
 import { gatewayConversationHistory } from "./conversation-history.js";
 import { CONVERSATION_HISTORY_CAPABILITY, historyAnchorEvidenceSchema } from "../client-protocol/conversation-history.js";
@@ -555,6 +555,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     if (method === "quota.get") { if (!quotas) throw new Error("quota_engine_unavailable"); return z.json().parse(await quotas(raw)); }
     if (method === "quota.accountProof") { if (!quotas) throw new Error("quota_engine_unavailable"); return z.json().parse(quotas.accountProof(raw)); }
     if (method === "teamwork.stopInput") return z.json().parse(await stopTeamwork(raw));
+    if (method === "teamwork.inputStatus") return gatewayTeamworkInputStatus(bridge, channel, runtime, raw);
     if (method === "tasks.list" || method === "tasks.stop" || method === "tasks.recover") return z.json().parse(await engineTasks(method, raw));
     if (method === "context.usage") return z.json().parse(await contextUsage(raw));
     if (method === "pi.session.get" || method === "pi.session.set") return z.json().parse(await piSession(method, raw));
