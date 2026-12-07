@@ -813,8 +813,14 @@ export class HubServer {
   }
   private attachListener(server: Server, host: string, port: number, tls: boolean, instance: boolean, exposure?: ListenerExposure, managed = false, authority?: string, edgeProxy = false): void {
     assertSafeBind(host, tls, exposure);
+    // Keep idle HTTP/1.1 connections warm to match client connection pools (60 s)
+    // and avoid repeating full double-TLS relay handshakes after brief pauses.
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 70_000;
     this.listeners.push({ server, host, port, tls, instance, ...(edgeProxy ? { edgeProxy: true } : {}), managed, ...(authority ? { authority } : {}) });
     server.on("connection", (socket) => {
+      try { socket.setNoDelay?.(true); } catch { /* closed */ }
+      try { socket.setKeepAlive?.(true, 15_000); } catch { /* closed */ }
       this.connections.add(socket);
       socket.once("close", () => this.connections.delete(socket));
     });

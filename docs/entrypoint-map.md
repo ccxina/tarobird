@@ -1,5 +1,20 @@
 # Entrypoint Map
 
+VPS relay stability and throughput (#731): `src/relay/protocol.ts`,
+`src/relay/server.ts`, `src/relay/managed-server.ts` and `src/relay/tunnel.ts`
+add authenticated rate-limited control takeover (`ControlTakeoverLimiter`,
+preserving already-paired streams and resetting stale UDP leases), non-destructive
+Host control reconnect, `TCP_NODELAY` + 15 s TCP keep-alive (`tuneRelaySocket`),
+and an ALPN-negotiated standby data tunnel pool (`tarocub-relay-control-v4` /
+`tarocub-relay-pool-v1`, backward compatible with v1–v3 peers). `src/hub/server.ts`
+aligns listener HTTP `keepAliveTimeout` (65 s) / `headersTimeout` (70 s) with
+`TCP_NODELAY` + TCP keep-alive; `src/hub/attachments.ts` stages chunk temp files
+outside the per-attachment serial lock; `client/src/files.ts` uploads up to 3
+chunks concurrently (`UPLOAD_CONCURRENCY`) with WebCrypto SHA-256 fast path and
+coordinated retry reconciliation. CLI and headless Hosts share the exact same
+`RelayTunnel`, `RelayServer` and `HubAttachments` paths with no new CLI flags.
+Regressions: `tests/relay-resilience-and-pool.test.ts`, `tests/upload-concurrency.test.ts`.
+
 [Pi native engine](client/pi-engine.md) maps the native RPC adapter, shared
 discovery, provider/model selection, session controls and permission bridge.
 Pi is available for ordinary Bots, not Superagent creation or conversion.
