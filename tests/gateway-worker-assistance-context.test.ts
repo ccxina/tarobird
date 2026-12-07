@@ -83,5 +83,7 @@ it.each(["codex", "claude", "deepseek", "kimi", "antigravity"] as const)("delive
   expect(seen).toHaveLength(3);
   expect(seen[2]!.appPlatformTools?.executionInstructions).toBeUndefined();
   expect(seen[2]!.turnInstructions).not.toContain("Worker assistance (host-owned)");
-  expect(seen[2]!.engineOverride).toBeUndefined();
+  // The ordinary Antigravity conversation retains its own session marker.
+  // No worker ticket's model or effort may carry over.
+  expect(seen[2]!.engineOverride).toEqual(engine === "antigravity" ? { antigravityConversation: true } : undefined);
 }, 30_000);

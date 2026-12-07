@@ -44,7 +44,7 @@ it.each([false, true])("drops a closed authentication attempt without changing l
   const get = hub.store.db.get.bind(hub.store.db);
   vi.spyOn(hub.store.db, "get").mockImplementation(async (sql, params) => {
     const row = await get(sql, params);
-    if (sql === "SELECT secret_hash FROM bots WHERE id=? AND deleted_at IS NULL") { entered.resolve(); await release.promise; }
+    if (sql === "SELECT secret_hash,model FROM bots WHERE id=? AND deleted_at IS NULL") { entered.resolve(); await release.promise; }
     return row;
   });
   const status = vi.spyOn(hub.store, "botStatus");

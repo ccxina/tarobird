@@ -37,9 +37,12 @@ mod tests {
         assert_eq!(response("/widget-sandbox.html").status(), 200);
         assert_eq!(response("/plugin-sandbox.html").status(), 200);
         assert_eq!(response("/api/credentials").status(), 404);
-        for path in ["/widget-sandbox.html", "/plugin-sandbox.html"] {
+        for (path, expected) in [
+            ("/widget-sandbox.html", "sandbox=\"allow-scripts\""),
+            ("/plugin-sandbox.html", "sandbox=\"allow-scripts allow-forms\""),
+        ] {
             let html = String::from_utf8(response(path).into_body()).unwrap();
-            assert!(html.contains("sandbox=\"allow-scripts\""), "{path}");
+            assert!(html.contains(expected), "{path}");
             assert!(!html.contains("allow-same-origin"), "{path}");
         }
         let plugin_csp = response("/plugin-sandbox.html")

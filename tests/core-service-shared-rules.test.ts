@@ -1375,7 +1375,7 @@ describe("core service shared rules (compatibility profile)", () => {
     channel.send = vi.fn(async (...args: Parameters<typeof send>) => { order.push("reply"); return await send(...args); }) as typeof send;
     try {
       await handleCoreMessage({ channel, bridge, runtime: createCoreServiceRuntime(), stateDir, message: fakeLarkMessage({ messageId: "om_restart", content: "/restart" }) });
-      expect(order).toEqual(["swarm:swarm:zh", "close", "reply"]);
+      expect(order).toEqual(["swarm:conversation:zh", "close", "reply"]);
       expect(sentPayloads(channel)).toContain("旧进程已结束，会话已保留，下次发消息时启动。");
     } finally {
       await rm(stateDir, { recursive: true, force: true });
