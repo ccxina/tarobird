@@ -246,7 +246,7 @@ final class HubScreenSession {
         else if(type.equals("renew")) { keys(command,"type sessionId generation leaseId frameSequence challenge",""); token(command,"leaseId"); token(command,"challenge"); integer(command,"frameSequence",1,0xffffffffL); if(!canControl||!inputFocused||!visible) throw controlEnded(); }
         else if(type.equals("input")) { validateInput(command); if(!canControl||!inputFocused||!visible) throw controlEnded(); }
         // heldMs: how long the page held the frame, from a viewer that named its capacity.
-        else if(type.equals("rtc-promote")) { keys(command,"type sessionId generation nonce frameSequence",""); token(command,"nonce"); integer(command,"frameSequence",1,0xffffffffL); if(!visible) throw invalid(); }
+        else if(type.equals("rtc-promote")) { keys(command,"type sessionId generation nonce frameSequence","activate"); token(command,"nonce"); integer(command,"frameSequence",1,0xffffffffL); if(!visible||(command.has("activate")&&!bool(command,"activate"))) throw invalid(); }
         else if(type.equals("ack")) { keys(command,"type sessionId generation frameSequence","heldMs"); integer(command,"frameSequence",1,0xffffffffL); if(command.has("heldMs")) integer(command,"heldMs",0,2000); }
         else if(Arrays.asList("release","disconnect","keyframe").contains(type)) { keys(command,"type sessionId generation",""); if(!type.equals("keyframe")) { inputFocused=false; canControl=false; } }
         else throw invalid();

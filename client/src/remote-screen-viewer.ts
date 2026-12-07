@@ -227,7 +227,7 @@ export class RemoteScreenViewer {
         videoElement: this.videoElement,
         onVideoRetire: (video, width, height) => this.snapshotRtcToCanvas(video, width, height),
         canBackgroundUpgrade: () => !this.controlRequested && !this.state.controlling && !this.state.pending && this.visible && !this.disposed,
-        commitProbe: (nonce, frameSequence) => this.send({ type: "rtc-promote", nonce, frameSequence }),
+        commitProbe: (nonce, frameSequence, activate) => this.send({ type: "rtc-promote", nonce, frameSequence, ...(activate ? { activate } : {}) }),
         onTrying: () => { if (!this.disposed && this.visible && !this.rtcActive) this.update({ rtcProgress: "trying" }); },
         onInputChannel: open => {
           if (!open || !this.lease || this.leaseInputTransport === "udp_datachannel") {
@@ -475,6 +475,10 @@ export class RemoteScreenViewer {
         const remaining = Math.max(0, Math.min(SCREEN_FRAME_FRESH_MS, event.expiresAt - this.estServerNow(now)));
         this.picture = { sequence: event.frameSequence, expiresAt: event.expiresAt, at: now, localExpiresAt: now + remaining };
         this.update({ fresh: remaining > 0 });
+        if (remaining === 0 && this.controlWait) {
+          this.armControlWait(SCREEN_CONTROL_CONFIRM_GRACE_MS);
+          return;
+        }
       }
       this.settleControlWait();
     } else if (event.type === "frame-ready") {

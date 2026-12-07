@@ -32,7 +32,7 @@ export type ScreenRtcReceiverOptions = {
   canBackgroundUpgrade?: () => boolean;
   /** Called when an automatic UDP recovery retry starts. */
   onTrying?: () => void;
-  commitProbe?: (nonce: string, frameSequence: number) => boolean;
+  commitProbe?: (nonce: string, frameSequence: number, activate?: true) => boolean;
 };
 
 type ReadyProbeFrame = { picture: CanvasImageSource; width: number; height: number };
@@ -491,6 +491,10 @@ export class ScreenRtcReceiver {
     const p = this.probe;
     if (!p?.finishCommit || p.nonce !== nonce || p.confirmed !== sequence) return false;
     const finish = p.finishCommit;
+    if (accepted && !this.options.commitProbe?.(nonce, sequence, true)) {
+      finish(false);
+      return false;
+    }
     if (accepted) this.promoteProbe(p);
     finish(accepted);
     return true;

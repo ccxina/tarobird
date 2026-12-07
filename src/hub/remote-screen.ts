@@ -25,6 +25,7 @@ type RtcRelay = {
 };
 type Rtc = {
   nonce: string; mode: ScreenRtcMode; readyAt: number; deadline: number; offer?: string; activeAt?: number; lastFrame: number;
+  approvedFrame?: { sequence: number; generation: number };
   relay?: ScreenUdpLease; targetIce?: ScreenRtcIce; finish?: (sdp?: string) => void;
 };
 
@@ -558,12 +559,20 @@ export class HubRemoteScreen {
       const next = live.rtcProbe, old = live.rtc, frame = live.frames.get(input.frameSequence);
       const result = { type: "rtc-promotion", sessionId, generation: live.value.generation, nonce: input.nonce,
         frameSequence: input.frameSequence, streamGeneration: live.streamGeneration };
-      if (!next || next.nonce !== input.nonce || !old || old.mode !== "relay" || !live.visible
-        || live.lease || live.pendingControl || !frame?.confirmed || frame.rtc !== next
-        || frame.streamGeneration !== live.streamGeneration || this.now() - frame.captureMs > SCREEN_FRAME_FRESH_MS) {
-        if (!live.control?.send(result)) this.closeSession(sessionId, "screen_control_backpressure");
+      const eligible = next?.nonce === input.nonce && old?.mode === "relay" && live.visible && !live.lease && !live.pendingControl;
+      if (!input.activate) {
+        if (eligible && frame?.confirmed && frame.rtc === next && frame.streamGeneration === live.streamGeneration
+          && this.now() - frame.captureMs <= SCREEN_FRAME_FRESH_MS) {
+          next.approvedFrame = { sequence: input.frameSequence, generation: live.streamGeneration };
+          next.deadline = this.now() + RTC_PREPARE_MS;
+          if (!live.control?.send({ ...result, expiresAt: frame.captureMs + SCREEN_FRAME_FRESH_MS })) this.closeSession(sessionId, "screen_control_backpressure");
+        } else if (!live.control?.send(result)) this.closeSession(sessionId, "screen_control_backpressure");
         return;
       }
+      // The old media and target encoder stay active until the viewer receives
+      // the decision, including when that return leg is slower than the media watchdog.
+      if (!eligible || next.approvedFrame?.sequence !== input.frameSequence || next.approvedFrame.generation !== live.streamGeneration) return;
+      next.approvedFrame = undefined;
       // This shares the ordered control socket with Start, release and visibility.
       // A cancelled or delayed probe never takes down the playing relay.
       live.rtc = next;
@@ -576,9 +585,6 @@ export class HubRemoteScreen {
         this.closeSession(sessionId, "screen_service_offline"); return;
       }
       this.toService({ type: "rtc-close", sessionId, nonce: old.nonce });
-      if (!live.control?.send({ ...result, expiresAt: frame.captureMs + SCREEN_FRAME_FRESH_MS })) {
-        this.closeSession(sessionId, "screen_control_backpressure");
-      }
       return;
     }
     if (input.type === "visibility") {

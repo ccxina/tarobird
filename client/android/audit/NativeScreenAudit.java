@@ -181,6 +181,7 @@ public final class NativeScreenAudit {
             reject(()->transport.screenSend(id,command(good,"control").put("frameSequence",1)),"viewOnlyControlRejected");
             JSONObject promote=command(good,"rtc-promote").put("nonce",String.join("",Collections.nCopies(43,"p"))).put("frameSequence",0x80000001L);
             transport.screenSend(id,promote);
+            transport.screenSend(id,new JSONObject(promote.toString()).put("activate",true));
             reject(()->transport.screenSend(id,new JSONObject(promote.toString()).put("nonce","invalid")),"invalidRtcPromotionNonceRejected");
             transport.screenSend(id,command(good,"keyframe"));
             reject(()->transport.screenSend(id,command(good,"keyframe").put("generation","stale")),"generationMismatchRejected");

@@ -557,7 +557,14 @@ it("HubRemoteScreen allows concurrent direct probe on active relay only when tar
   expect(serviceCommands.some(c => c.type === "rtc-activate" && c.nonce === okProbe.nonce)).toBe(false);
   screen.viewerCommand(join.session.id, { type: "rtc-promote", sessionId: join.session.id, generation: join.session.generation, nonce: failedProbe.nonce, frameSequence: directSeq });
   expect(relayCloses).toHaveLength(0);
-  screen.viewerCommand(join.session.id, { type: "rtc-promote", sessionId: join.session.id, generation: join.session.generation, nonce: okProbe.nonce, frameSequence: directSeq });
+  const promote = { type: "rtc-promote", sessionId: join.session.id, generation: join.session.generation, nonce: okProbe.nonce, frameSequence: directSeq };
+  screen.viewerCommand(join.session.id, { ...promote, activate: true });
+  screen.viewerCommand(join.session.id, promote);
+  expect(relayCloses).toHaveLength(0);
+  // The approval can take longer than a frame's input freshness window. The
+  // viewer keeps receiving relay frames and only its final decision retires it.
+  now += 2300;
+  screen.viewerCommand(join.session.id, { ...promote, activate: true });
   expect(relayCloses).toHaveLength(1);
   expect(serviceCommands.filter(c => c.type === "reset")).toHaveLength(0);
   expect(serviceCommands.some(c => c.type === "rtc-activate" && c.nonce === okProbe.nonce)).toBe(true);

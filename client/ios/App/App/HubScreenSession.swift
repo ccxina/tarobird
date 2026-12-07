@@ -324,8 +324,8 @@ final class HubScreenSession: @unchecked Sendable {
             try validateInput(command)
             guard canControl, inputFocused, visible else { throw HubNetworkError(Self.controlEnded) }
         case "rtc-promote":
-            try Self.keys(command, "type sessionId generation nonce frameSequence")
-            guard visible, let nonce = command["nonce"] as? String, Self.ticket(nonce),
+            try Self.keys(command, "type sessionId generation nonce frameSequence", "activate")
+            guard visible, command["activate"] == nil || Self.boolean(command["activate"]) == true, let nonce = command["nonce"] as? String, Self.ticket(nonce),
                   Self.revision(command["frameSequence"]) else { throw HubNetworkError("screen_command_invalid") }
         case "ack":
             // `heldMs`: how long the page held the frame, from a viewer that named its capacity.

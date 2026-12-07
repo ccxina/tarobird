@@ -584,6 +584,8 @@ final class ScreenClock: @unchecked Sendable {
         try await reject("generationMismatchRejected") { _ = try await call(transport, "screenSend", ["id": id, "command": stale]) }
         var promote = command(good, "rtc-promote", ["nonce": String(repeating: "p", count: 43), "frameSequence": 0x80000001])
         _ = try await call(transport, "screenSend", ["id": id, "command": promote])
+        promote["activate"] = true
+        _ = try await call(transport, "screenSend", ["id": id, "command": promote])
         promote["nonce"] = "invalid"
         try await reject("invalidRtcPromotionNonceRejected") { _ = try await call(transport, "screenSend", ["id": id, "command": promote]) }
         _ = try await call(transport, "screenSend", ["id": id, "command": command(good, "keyframe")])

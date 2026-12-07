@@ -160,7 +160,7 @@ export type ScreenInput = z.infer<typeof screenInputSchema>;
 export const screenViewerCommandSchema = z.discriminatedUnion("type", [
   screenInputSchema,
   z.object({ type: z.literal("control"), sessionId: idSchema, generation: idSchema, frameSequence: revision }).strict(),
-  z.object({ type: z.literal("rtc-promote"), sessionId: idSchema, generation: idSchema, nonce: token, frameSequence: revision }).strict(),
+  z.object({ type: z.literal("rtc-promote"), sessionId: idSchema, generation: idSchema, nonce: token, frameSequence: revision, activate: z.literal(true).optional() }).strict(),
   z.object({ type: z.literal("renew"), sessionId: idSchema, generation: idSchema, leaseId: token, frameSequence: revision, challenge: token }).strict(),
   z.object({ type: z.literal("release"), sessionId: idSchema, generation: idSchema }).strict(),
   z.object({ type: z.literal("visibility"), sessionId: idSchema, generation: idSchema, visible: z.boolean() }).strict(),
