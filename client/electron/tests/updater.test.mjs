@@ -36,7 +36,7 @@ const settle = () => delay(5);
 
 test('commands keep the Tauri names and map to fixed native methods with only opaque IDs', async () => {
   const f = fixture();
-  assert.deepEqual([...UPDATE_COMMANDS].sort(), ['github_update_check', 'github_update_close', 'github_update_info', 'github_update_install',
+  assert.deepEqual([...UPDATE_COMMANDS].sort(), ['github_update_check', 'github_update_close', 'github_update_download', 'github_update_info', 'github_update_install',
     'github_update_login_cancel', 'github_update_login_poll', 'github_update_login_start', 'github_update_logout', 'restart_client']);
   const poll = f.service.request('github_update_login_poll', { flowId: 'flow-1' });
   await settle();
@@ -125,7 +125,7 @@ test('native error codes pass through; anything else becomes a generic failure',
   const second = f.service.request('github_update_logout', {});
   await settle();
   f.reply({ id: 2, error: 'github_update_keychain' });
-  f.reply({ id: 1, error: 'Keychain item /Users/x failed: secret=abc' });
+  f.reply({ id: 1, error: 'Keychain item /isolated/x failed: secret=abc' });
   await assert.rejects(second, error => error.message === 'github_update_keychain');
   await assert.rejects(first, error => error.message === 'github_update_failed');
 });
@@ -346,4 +346,56 @@ test('failed editor preparation or a retired document has no installer side effe
   service.beforeInstall = () => new Promise(resolve => { finish = resolve; });
   const pending = service.request('github_update_install', { offerId: 'two' }, () => active);active = false;finish();
   await assert.rejects(pending, /native_document_retired/);assert.deepEqual(calls, [false, false]);
+});
+
+test('background download streams progress without beforeInstall, runtime locks, restart, quit or recovery fence', async () => {
+  const f = fixture();
+  let prepared = 0;
+  f.service.beforeInstall = () => { prepared++; };
+  const download = f.service.request('github_update_download', { offerId: 'offer-1' });
+  await settle();
+  assert.equal(f.updater.downloading, true);
+  assert.equal(f.updater.installing, false);
+  assert.equal(prepared, 0);
+  // Runtime helpers stay unblocked while downloading in the background.
+  assert.doesNotThrow(() => f.updater.guardRuntime());
+  // Competing update mutations are busy, while cancellation stays open.
+  await assert.rejects(f.service.request('github_update_check', {}), /github_update_busy/);
+  f.reply({ event: 'progress', offerId: 'offer-1', data: { event: 'Started', data: { contentLength: 100 } } });
+  f.reply({ event: 'progress', offerId: 'offer-1', data: { event: 'Progress', data: { chunkLength: 60 } } });
+  f.reply({ event: 'progress', offerId: 'offer-1', data: { event: 'Finished' } });
+  f.reply({ id: 1, result: { offerId: 'offer-1', version: '1.2.4', staged: true } });
+  const result = await download;
+  assert.deepEqual(result, { offerId: 'offer-1', version: '1.2.4', staged: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.updater.downloading, false);
+  assert.equal(f.updater.installing, false);
+  assert.equal(f.updater.handoff, false);
+  assert.equal(f.updater.restartRequired, false);
+  assert.equal(f.relaunched(), 0);
+  assert.equal(f.quits(), 0);
+  assert.equal(prepared, 0);
+  // A crash during a background download never trips the recovery fence.
+  const second = f.service.request('github_update_download', { offerId: 'offer-2' });
+  await settle();
+  f.children[0].emit('close', 1);
+  await assert.rejects(second, /github_update_failed/);
+  assert.equal(f.updater.recoveryRequired, false);
+  assert.equal(f.updater.downloading, false);
+  assert.doesNotThrow(() => f.updater.guardRuntime());
+});
+
+test('background download can be cancelled via close without recovery fence', async () => {
+  const f = fixture();
+  const download = f.service.request('github_update_download', { offerId: 'offer-1' });
+  await settle();
+  const close = f.service.request('github_update_close', { offerId: 'offer-1' });
+  await settle();
+  assert.deepEqual(f.requests.map(request => request.method), ['download', 'close']);
+  f.reply({ id: 2, result: null });
+  await close;
+  f.reply({ id: 1, error: 'github_update_cancelled' });
+  await assert.rejects(download, /github_update_cancelled/);
+  assert.equal(f.updater.downloading, false);
+  assert.equal(f.updater.recoveryRequired, false);
 });

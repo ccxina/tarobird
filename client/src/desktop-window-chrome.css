@@ -46,7 +46,7 @@
    Native hit regions ignore z-index: exclude only the visible notice rectangle
    so its close button and text work while the remaining title bar still drags.
    A modal makes the notice inert; it must not cut into that modal's handles. */
-:root[data-desktop-engine="electron"]:not(:has(dialog:modal)) .host-error { -webkit-app-region: no-drag; app-region: no-drag; }
+:root[data-desktop-engine="electron"]:not(:has(dialog:modal)) :is(.host-error, .desktop-update-toast) { -webkit-app-region: no-drag; app-region: no-drag; }
 /* The expanded or full-screen remote screen covers the conversation header,
    a title-bar handle, without being its child. Exclude the visible viewer so
    Start control and the rest of its toolbar take clicks instead of starting a

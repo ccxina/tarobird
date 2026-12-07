@@ -192,7 +192,7 @@ import { OperationsPanel } from "./OperationsPanel.js";
 import { Terminal as TerminalIcon } from "lucide-react";
 import { TerminalPanel } from "./TerminalPanel.js";
 import { MobileResourcesDialog, ResourcesManagerDialog, ResourcesTriggerButton, useAnyHostResourcesAvailable } from "./ResourcesPanel.js";
-import { startDesktopUpdateChecks } from "./DesktopUpdates.js";
+import { DesktopUpdateNotice, startDesktopUpdateChecks } from "./DesktopUpdates.js";
 import { installPushActions } from "./notifications.js";
 import { runtimeHostId } from "./host-registry.js";
 import { ListenerScope } from "./listener-scope.js";
@@ -1079,6 +1079,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     if (action.kind === "select" && action.conversationId !== undefined) { setFocusTarget(action.messageId ? { conversationId: action.conversationId, messageId: action.messageId } : undefined); if (!action.messageId) { followLatest.current = true; setShowLatest(false); } setSelected(action.conversationId); if (!pane) shell?.selection(action.conversationId); closeSearch(); setSidebar(false); }
     else if (action.kind === "archive-selection") { const next = selectionAfterArchive(selected, action.conversationIds ?? [], conversations, navigationItems({ connection, bots: state.bots, conversations }, preferences.showDisconnectedBots).conversations, activity); if (next !== undefined) { setSelected(next); if (!pane) shell?.selection(next); setFocusTarget(undefined); closeSearch(); } }
     else if (action.kind === "connection-settings") { setSettingsSection("connection"); setSettings(true); }
+    else if (action.kind === "app-settings") { setSettingsFromMenu(false); setSettingsSection("general"); setSettings(true); }
     else if (action.kind === "bot-capabilities" && action.botId) { setDetailBot(action.botId); setCapabilities(true); }
     else if (action.kind === "bot-operations" && action.botId) { const bot = state.bots.find(bot => bot.id === action.botId); if (bot) { setOperationBot({ botId: bot.id, name: labels.get(bot.id) ?? bot.name, view: "dashboard" }); setOperations(true); } }
     else if (action.kind === "bot-settings" && action.botId) { setSidebar(true); setMobileTab("bots"); showBotSettings([action.botId], null); }
@@ -2683,6 +2684,14 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const dockedPanelHidesSidebar = shortAndroidLayout && (workbenchVisible && !workbenchExpanded || filesVisible);
   const panelHidesSidebar = workspaceHidesSidebar || dockedPanelHidesSidebar;
   const sidebarEffectivelyCollapsed = wideSidebarCollapsed || detailsHideSidebar || panelHidesSidebar;
+  const updateFooterVisible = visible && !pane && !phone && !sidebarEffectivelyCollapsed;
+  const reportUpdateFooterVisibility = shell?.updateFooterVisibility;
+  const workspaceHostId = shell?.host.id;
+  useLayoutEffect(() => {
+    if (!workspaceHostId || !updateFooterVisible) return;
+    reportUpdateFooterVisibility?.(workspaceHostId, true);
+    return () => reportUpdateFooterVisibility?.(workspaceHostId, false);
+  }, [reportUpdateFooterVisibility, updateFooterVisible, workspaceHostId]);
   const handleWideSidebarToggle = () => {
     if (workspaceHidesSidebar) {
       const covered = workspaceCovers.current.get(rightModeScope);
@@ -2746,7 +2755,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       else if (tool === "operations") setOperations(true);
       else if (tool === "resources") { resourcesReturnFocus.current = workspaceTrigger.current; setResourcesOpen(true); }
       else if (tool === "archives") setArchives(true);
-    }}/></Sidebar>{sidebar && <button className="sidebar-backdrop" aria-label={t("关闭会话列表")} onClick={() => setSidebar(false)}/>}</>}
+    }} updateStatusVisible={updateFooterVisible}/></Sidebar>{sidebar && <button className="sidebar-backdrop" aria-label={t("关闭会话列表")} onClick={() => setSidebar(false)}/>}</>}
   {phone && <Suspense fallback={<div className="mobile-home loading-screen" role="status">{t("正在打开 TaroBird…")}</div>}><MobileHome showDisconnectedBots={preferences.showDisconnectedBots} changeShowDisconnectedBots={showDisconnectedBots => setPreferences({ ...preferences, showDisconnectedBots })} density={preferences.layoutDensity} groupByHost={preferences.sidebarGroupByHost} changeGroupByHost={sidebarGroupByHost => setPreferences({ ...preferences, sidebarGroupByHost })} notice={visible && sidebar && (shell?.networkNotice || share.entry) ? <>{shell?.networkNotice}{share.entry}</> : undefined} hosts={shell?.mobileHosts({ conversations, bots: navigationBots, activity, pins, globalPins }) ?? [{ id: "local", name: t("我的主机"), connection, conversations, bots: navigationBots, activity, pins, globalPins }]} registeredHostCount={shell?.registeredHostCount} hostFilter={shell?.hostFilter} hostFilterOptions={shell?.hostFilterOptions} changeHostFilter={shell?.changeMobileHostFilter} activeHostId={shell?.host.id ?? "local"} activeConversation={shell?.activeConversation ?? { hostId: "local", conversationId: selected }} visible={visible && sidebar} scrollPositions={mobileScroll} inbox={mobileInbox} updateInbox={updateMobileInbox} tab={mobileTab} setTab={setMobileTab}
     archived={(hostId, ids) => { if (shell) shell.conversationsArchived(hostId, ids); else { const next = selectionAfterArchive(selected, ids, conversations, navigationItems({ connection, bots: state.bots, conversations }, preferences.showDisconnectedBots).conversations, activity); if (next !== undefined) { setSelected(next); setFocusTarget(undefined); closeSearch(); } } }}
     select={(hostId, id, messageId) => { if (shell) shell.mobileSelect(hostId, { kind: "select", conversationId: id, messageId }); else { setFocusTarget(messageId ? { conversationId: id, messageId } : undefined); setSelected(id); closeSearch(); setSidebar(false); } }}
@@ -3055,5 +3064,6 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   {newBot && <NewBot hostName={shell?.host.name} localHost={(shell?.localHost ?? pane?.localHost)} setup={(bot, features) => { setNewBot(false); setCapabilityHelp({ bot, request: { botId: bot.id, kind: "integrations", features } }); }} connection={connection} close={() => setNewBot(false)} chat={(bot) => { setNewBot(false); report(connection.createConversation({ v: 1, type: "conversation.create", conversationType: "direct", botIds: [bot.id], title: t("与 {0} 的新对话", bot.name).slice(0, 256), titleFromFirstPrompt: true, clientActionId: `first_${bot.id}` }).then((conversation) => { selectCreatedConversation(conversation); setSidebar(false); closeSearch(); if (!phone) pendingComposerFocus.current = conversation.id; })); }}/>}
   {scheduledTasks && visible && <ScheduledTasks connection={connection} bots={state.bots} conversations={listedChats} initialBot={activeBot?.id} startCreating={scheduledTasks === "create"} close={() => setScheduledTasks(undefined)} newBot={() => { setScheduledTasks(undefined); if (shell) shell.create("bot"); else setNewBot(true); }} openConversation={id => { setScheduledTasks(undefined); shell?.conversationOpened(); selectChat(id); }}/> }
   {newChat && <NewConversation hostName={shell?.host.name} connection={connection} bots={state.bots} request={newChat} close={() => setNewChat(undefined)} newBot={() => { setNewChat(undefined); if (shell) shell.create("bot"); else setNewBot(true); }} created={(conversation) => { setConversations((old) => [...old.filter((c) => c.id !== conversation.id), conversation]); selectCreatedConversation(conversation); setNewChat(undefined); setSidebar(false); closeSearch(); setFocusTarget(undefined); if (!phone) pendingComposerFocus.current = conversation.id; }}/>}
+  {!shell && !pane && <DesktopUpdateNotice hasSidebarFooter={updateFooterVisible} onOpenSettings={() => { setSettingsFromMenu(false); setSettingsSection("general"); setSettings(true); }}/>}
   </div></BotReferences></AvatarProvider></RuntimeHostContext.Provider></RuntimeHostActiveContext.Provider></DesktopMenuPortalContext.Provider></NativeInputContext.Provider></WorkbenchEntryContext.Provider></RunChangesEntryContext.Provider></GroupMentionLabelsContext.Provider></GroupSessionNavigationContext.Provider>;
 }

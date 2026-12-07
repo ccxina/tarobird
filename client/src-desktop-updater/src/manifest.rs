@@ -1,7 +1,7 @@
 //! The tauri-plugin-updater manifest format (static `platforms` map or a
 //! dynamic `url`/`signature` pair). Existing releases and the release scripts
 //! keep producing it, so the Tauri App can update to the Electron App and back.
-use crate::policy;
+use crate::{policy, signature::MAX_SIGNATURE_BYTES};
 use serde_json::Value;
 
 pub const MAX_NOTES_BYTES: usize = 64 * 1024;
@@ -115,7 +115,7 @@ pub fn parse(manifest: &Value, targets: &[String]) -> Result<Release, String> {
     let signature = platform
         .get("signature")
         .and_then(Value::as_str)
-        .filter(|signature| !signature.is_empty() && signature.len() <= 4096)
+        .filter(|signature| !signature.is_empty() && signature.len() <= MAX_SIGNATURE_BYTES)
         .ok_or_else(fail)?;
     Ok(Release {
         version,
