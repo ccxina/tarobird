@@ -10,6 +10,9 @@ export const SCREEN_RTC_H264_CONTROL_CAPABILITY = "screen-rtc-h264-v1";
 /** Target & Host support authenticated WebRTC DataChannel ephemeral input. */
 export const SCREEN_RTC_INPUT_FEATURE = "screen.rtc-input-v1";
 export const SCREEN_RTC_INPUT_CONTROL_CAPABILITY = "screen-rtc-input-v1";
+/** Target & Host support non-disruptive direct-path probing while relay is active. */
+export const SCREEN_RTC_PROBE_FEATURE = "screen.rtc-probe-v1";
+export const SCREEN_RTC_PROBE_CONTROL_CAPABILITY = "screen-rtc-probe-v1";
 /** DataChannel label for authenticated low-latency remote input. */
 export const SCREEN_RTC_INPUT_CHANNEL = "screen-input";
 /** Legacy software VP8 HD frame-rate cap; hardware H.264 uses SCREEN_RTC_HD_H264_MAX_FPS. */

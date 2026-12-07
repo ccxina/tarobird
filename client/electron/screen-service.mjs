@@ -4,7 +4,7 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
 import { SCREEN_CONTROL_CURSOR_CAPABILITY, SCREEN_SERVICE_CURSOR_FEATURE, screenPointerShapeSchema, SCREEN_CONTROL_ADAPTIVE_CAPABILITY, SCREEN_CONTROL_QHD_CAPABILITY, SCREEN_CONTROL_QUALITY_CAPABILITY, SCREEN_CONTROL_RATE_CAPABILITY, SCREEN_CONTROL_WINDOWS_CAPABILITY, SCREEN_MAX_CONTROL_BYTES, SCREEN_MAX_VIEWERS, SCREEN_SERVICE_ADAPTIVE_FEATURE, SCREEN_SERVICE_FLIGHT_FEATURE, SCREEN_SERVICE_PACE_FEATURE, SCREEN_SERVICE_QHD_FEATURE, SCREEN_SERVICE_QUALITY_FEATURE, screenDesktopSchema, screenInputSchema, screenServiceCommandSchema, screenServiceEventSchema } from '../../src/client-protocol/remote-screen.ts';
-import { SCREEN_RTC_CONTROL_CAPABILITY, SCREEN_RTC_FEATURE, SCREEN_RTC_H264_CONTROL_CAPABILITY, SCREEN_RTC_H264_FEATURE, SCREEN_RTC_HD_CONTROL_CAPABILITY, SCREEN_RTC_HD_FEATURE, SCREEN_RTC_INPUT_CONTROL_CAPABILITY, SCREEN_RTC_INPUT_FEATURE, SCREEN_RTC_SEQUENCE_START, screenRtcFrameSchema } from '../../src/client-protocol/screen-rtc.ts';
+import { SCREEN_RTC_CONTROL_CAPABILITY, SCREEN_RTC_FEATURE, SCREEN_RTC_H264_CONTROL_CAPABILITY, SCREEN_RTC_H264_FEATURE, SCREEN_RTC_HD_CONTROL_CAPABILITY, SCREEN_RTC_HD_FEATURE, SCREEN_RTC_INPUT_CONTROL_CAPABILITY, SCREEN_RTC_INPUT_FEATURE, SCREEN_RTC_PROBE_CONTROL_CAPABILITY, SCREEN_RTC_PROBE_FEATURE, SCREEN_RTC_SEQUENCE_START, screenRtcFrameSchema } from '../../src/client-protocol/screen-rtc.ts';
 import { SCREEN_DEFAULT_QUALITY, SCREEN_LEGACY_FPS, screenQualityProfile } from '../../src/client-protocol/screen-quality.ts';
 import { ScreenGeometry, encodeSize } from './screen-geometry.mjs';
 import { HeldJournal, readHeldJournal } from './screen-held-journal.mjs';
@@ -252,6 +252,7 @@ export class ScreenService {
         ...(rtc && capabilities.includes(SCREEN_RTC_HD_CONTROL_CAPABILITY) ? [SCREEN_RTC_HD_FEATURE] : []),
         ...(this.#hostRtcH264 ? [SCREEN_RTC_H264_FEATURE] : []),
         ...(rtc && capabilities.includes(SCREEN_RTC_INPUT_CONTROL_CAPABILITY) ? [SCREEN_RTC_INPUT_FEATURE] : []),
+        ...(rtc && capabilities.includes(SCREEN_RTC_PROBE_CONTROL_CAPABILITY) ? [SCREEN_RTC_PROBE_FEATURE] : []),
       ] : undefined;
       try { this.#send(ws, { type: 'hello', ticket: ticket.ticket, desktop: this.#desktop(), ...(features ? { features } : {}) }); }
       catch { this.#wsFailure ??= 'screen_desktop_invalid'; ws.terminate(); }
@@ -328,13 +329,21 @@ export class ScreenService {
       case 'start': return this.#startSession(c);
       case 'rtc-offer':
         if (!record || record.paused || !this.capture.rtc?.(c)) this.#emit({ type: 'rtc-failed', sessionId: c.sessionId, nonce: c.nonce });
-        else record.rtcNonce = c.nonce;
+        else {
+          record.rtcNonces = record.activeRtcNonce ? new Set([record.activeRtcNonce, c.nonce]) : new Set([c.nonce]);
+        }
         return;
       case 'rtc-activate':
       case 'rtc-close':
-        if (!record || record.rtcNonce !== c.nonce) return;
+        if (!record || !record.rtcNonces?.has(c.nonce)) return;
         this.capture.rtc?.(c);
-        if (c.type === 'rtc-close') record.rtcNonce = undefined;
+        if (c.type === 'rtc-activate') {
+          record.activeRtcNonce = c.nonce;
+          record.rtcNonces = new Set([c.nonce]);
+        } else {
+          record.rtcNonces.delete(c.nonce);
+          if (record.activeRtcNonce === c.nonce) record.activeRtcNonce = undefined;
+        }
         return;
       case 'stop': if (record) this.#end(record.session.id, c.reason, false); return;
       case 'pause':
@@ -343,7 +352,7 @@ export class ScreenService {
         // resumes with that same announced generation. Only a resume while
         // paused, to a newer generation, restarts the stream: a repeated
         // resume never restarts the same reference chain.
-        if (c.paused) { this.#releaseFor(record, 'screen_lease_invalid'); record.paused = true; record.pauseGeneration = c.streamGeneration; record.ledger.clear(); this.#reconcile(record); return; }
+        if (c.paused) { this.#releaseFor(record, 'screen_lease_invalid'); record.paused = true; record.pauseGeneration = c.streamGeneration; record.rtcNonces?.clear(); record.activeRtcNonce = undefined; record.ledger.clear(); this.#reconcile(record); return; }
         if (!record.paused || c.streamGeneration <= record.streamGeneration) return;
         record.paused = false; record.streamGeneration = c.streamGeneration; record.ledger.clear();
         this.#reconcile(record); return;
@@ -439,11 +448,17 @@ export class ScreenService {
     switch (message.type) {
       case 'rtc-answer':
       case 'rtc-failed':
-        if (!record.paused && record.rtcNonce === message.nonce) this.#emit(message);
+        if (!record.paused && record.rtcNonces?.has(message.nonce)) {
+          if (message.type === 'rtc-failed') {
+            record.rtcNonces.delete(message.nonce);
+            if (record.activeRtcNonce === message.nonce) record.activeRtcNonce = undefined;
+          }
+          this.#emit(message);
+        }
         return;
       case 'rtc-frame': {
         const parsed = screenRtcFrameSchema.safeParse(message);
-        if (!parsed.success || record.paused || record.rtcNonce !== message.nonce || message.streamGeneration !== record.streamGeneration) return;
+        if (!parsed.success || record.paused || !record.rtcNonces?.has(message.nonce) || message.streamGeneration !== record.streamGeneration) return;
         const captureMono = this.monotonic() - Math.max(0, this.wall() - message.captureMs);
         record.ledger.set(message.frameSequence, { captureMs: message.captureMs, captureMono, streamGeneration: message.streamGeneration,
           geometryRevision: record.display.revision, displayId: record.display.id, confirmed: false });
@@ -461,7 +476,7 @@ export class ScreenService {
         // Enforces the exact same Hub-issued lease, leaseReady marker, single-transport
         // per lease, local-takeover, freshness, geometry, and sequence invariants as TCP
         // control input, plus a bounded rate cap that never drops key/button releases.
-        if (record.paused || !record.rtcNonce || record.rtcNonce !== message.nonce) return;
+        if (record.paused || !(record.activeRtcNonce ? record.activeRtcNonce === message.nonce : record.rtcNonces?.has(message.nonce))) return;
         const parsed = screenInputSchema.safeParse(message.input);
         if (!parsed.success) return;
         const c = parsed.data;
@@ -485,7 +500,7 @@ export class ScreenService {
       case 'rtc-input-closed': {
         // If a DataChannel-pinned control lease loses its DataChannel, immediately
         // settle/release the lease so held keys and buttons are lifted cleanly.
-        if (record.rtcNonce === message.nonce && this.input.lease?.sessionId === record.session.id && this.#leaseInputChannel === 'dc') {
+        if ((record.activeRtcNonce ? record.activeRtcNonce === message.nonce : record.rtcNonces?.has(message.nonce)) && this.input.lease?.sessionId === record.session.id && this.#leaseInputChannel === 'dc') {
           this.input.release('screen_lease_invalid');
         }
         return;

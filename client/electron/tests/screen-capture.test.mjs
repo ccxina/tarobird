@@ -13,7 +13,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
 
 /** Fake browser APIs: encoders record encodes; tests emit their output. */
-function browser({ configGate } = {}) {
+function browser({ configGate, rtcEnv } = {}) {
   const sent = [], encoders = [], frames = [], timers = [];
   let clock = 1_800_000_000_000, perf = 0, pushFrame;
   class Encoder {
@@ -34,7 +34,7 @@ function browser({ configGate } = {}) {
   }
   const core = createCaptureCore({ send: m => sent.push(m), getDisplayMedia: async () => ({ getVideoTracks: () => [track], getTracks: () => [track] }),
     VideoEncoder: Encoder, VideoFrame: class { constructor() { this.close = () => {}; } }, OffscreenCanvas: class { getContext() { return { drawImage() {} }; } },
-    MediaStreamTrackProcessor: Processor, writeScreenFrame, now: () => Math.round(clock), perf: () => perf,
+    MediaStreamTrackProcessor: Processor, writeScreenFrame, now: () => Math.round(clock), perf: () => perf, ...(rtcEnv ? { rtcEnv } : {}),
     timers: { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {}, setInterval: () => 0, clearInterval() {} } });
   return { core, sent, encoders, frames, track, frame, push: value => { const p = pushFrame; pushFrame = undefined; p?.(value); },
     advance: ms => { perf += ms; clock += ms; }, timers };
@@ -1283,4 +1283,157 @@ for (const [sourceName, sampleCount, arrivalMs] of [
   sender.sample(source, now, 1);
   await tick();
   assert.equal(frames, 61);
+});
+
+test('ScreenCaptureCore preserves active UDP stream during concurrent direct probe, cleans failed probe, and promotes verified probe', async () => {
+  const peers = [];
+  const rtcEnv = {
+    RTCPeerConnection: class {
+      constructor() {
+        this.connectionState = 'connected';
+        this.iceGatheringState = 'complete';
+        this.closed = false;
+        this.transceivers = [];
+        peers.push(this);
+      }
+      async setRemoteDescription() {}
+      addTrack(track) {
+        const sender = {
+          track,
+          getParameters: () => ({ encodings: [{}] }),
+          setParameters: async () => {},
+          createEncodedStreams: () => ({
+            readable: new ReadableStream({ start() {} }),
+            writable: new WritableStream({ write() {} }),
+          }),
+        };
+        this.transceivers.push({ sender, setCodecPreferences() {} });
+        return sender;
+      }
+      getTransceivers() { return this.transceivers; }
+      async createAnswer() { return { type: 'answer', sdp: 'v=0\nm=video 9 UDP/TLS/RTP/SAVPF 96\na=sendonly\na=fingerprint:sha-256 ' + Array(32).fill('11').join(':') + '\na=candidate:1 1 udp 1 192.168.1.2 5555 typ host\n' }; }
+      async setLocalDescription(desc) { this.localDescription = desc; }
+      async getStats() { return new Map(); }
+      close() { this.closed = true; this.connectionState = 'closed'; }
+    },
+    RTCRtpSender: { getCapabilities: () => ({ codecs: [{ mimeType: 'video/VP8' }] }) },
+    MediaStreamTrackGenerator: class {
+      constructor() { this.writable = new WritableStream({ write() {} }); }
+      stop() {}
+    },
+    MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
+    TransformStream,
+  };
+  const b = browser({ rtcEnv });
+  await start(b);
+  const offerSdp = 'v=0\nm=video 9 UDP/TLS/RTP/SAVPF 96\na=recvonly\na=fingerprint:sha-256 ' + Array(32).fill('22').join(':') + '\na=candidate:1 1 udp 1 192.168.1.3 5555 typ host\n';
+  const relayNonce = 'r'.repeat(43), probe1Nonce = 'p'.repeat(43), probe2Nonce = 'q'.repeat(43);
+
+  await b.core.handle({ type: 'rtc-offer', sessionId: 's1', nonce: relayNonce, mode: 'lan', sdp: offerSdp });
+  await tick();
+  await b.core.handle({ type: 'rtc-activate', sessionId: 's1', nonce: relayNonce });
+  const session = b.core.sessions.get('s1');
+  assert.equal(session.rtcOnly, true);
+  assert.equal(session.rtc.command.nonce, relayNonce);
+  assert.equal(peers[0].closed, false);
+
+  // Concurrent probe arrives while relay is active: MUST NOT close active relay sender!
+  await b.core.handle({ type: 'rtc-offer', sessionId: 's1', nonce: probe1Nonce, mode: 'lan', sdp: offerSdp });
+  await tick();
+  assert.equal(session.rtc.command.nonce, relayNonce);
+  assert.equal(session.rtcProbe.command.nonce, probe1Nonce);
+  assert.equal(peers[0].closed, false);
+  assert.equal(peers[1].closed, false);
+
+  // Closing the failed probe closes ONLY probe1; active relay remains untouched!
+  await b.core.handle({ type: 'rtc-close', sessionId: 's1', nonce: probe1Nonce });
+  assert.equal(session.rtc.command.nonce, relayNonce);
+  assert.equal(session.rtcProbe, undefined);
+  assert.equal(session.rtcOnly, true);
+  assert.equal(peers[0].closed, false);
+  assert.equal(peers[1].closed, true);
+
+  // Second probe succeeds and activates: promotes probe2, closes old relay cleanly!
+  await b.core.handle({ type: 'rtc-offer', sessionId: 's1', nonce: probe2Nonce, mode: 'lan', sdp: offerSdp });
+  await tick();
+  await b.core.handle({ type: 'rtc-activate', sessionId: 's1', nonce: probe2Nonce });
+  assert.equal(session.rtc.command.nonce, probe2Nonce);
+  assert.equal(session.rtcProbe, undefined);
+  assert.equal(session.rtcOnly, true);
+  assert.equal(peers[0].closed, true);
+  assert.equal(peers[2].closed, false);
+
+  await b.core.handle({ type: 'stop', sessionId: 's1' });
+});
+
+test('ScreenService ignores rtc-input and rtc-input-closed from a non-active direct probe while an active relay lease is running', async t => {
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { ScreenService } = await import('../screen-service.mjs');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'screen-svc-probe-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(path.join(dir, 'screen-desktop.json'), JSON.stringify({ format: 1, desktopId: 'desktop-probe' }));
+  let controlWs, captureCb;
+  class FakeWS extends EventEmitter {
+    static OPEN = 1;
+    constructor(url) {
+      super(); this.url = url; this.readyState = 1; this.bufferedAmount = 0; this.sent = [];
+      if (url.endsWith('/target')) controlWs = this;
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(data, cb) { this.sent.push(typeof data === 'string' ? JSON.parse(data) : data); if (typeof cb === 'function') cb(); }
+    close() { this.readyState = 3; this.emit('close', 1000, Buffer.from('')); }
+    terminate() { this.close(); }
+    receive(obj) { this.emit('message', Buffer.from(JSON.stringify(obj)), false); }
+  }
+  const display = { id: 1, bounds: { x: 0, y: 0, width: 1280, height: 720 }, scaleFactor: 1, rotation: 0, label: 'Display' };
+  const posted = [];
+  const service = new ScreenService({
+    platform: 'darwin', stateDir: dir, WebSocketClass: FakeWS,
+    electron: { screen: Object.assign(new EventEmitter(), { getAllDisplays: () => [display] }), powerMonitor: new EventEmitter(), shell: {},
+      systemPreferences: { getMediaAccessStatus: () => 'granted', isTrustedAccessibilityClient: () => true } },
+    addon: {
+      screenMouse: (...a) => posted.push(['mouse', ...a]), screenScroll() {}, screenKey: (...a) => posted.push(['key', ...a]), screenText() {},
+      screenSession: () => ({ available: true, onConsole: true, locked: false, unique: '00000000-0000-0000-0000-000000000001', audit: 1 }),
+      screenDisplayUuid: () => 'display-probe', screenCursor: () => ({ x: 0, y: 0 }), screenReleaseAll: () => 0,
+      screenMonitorStart() {}, screenMonitorPoll: () => ({ alive: true, failed: false, foreign: 0, interrupted: 0 }), screenMonitorStop() {},
+    },
+    hostControl: { ticket: async () => ({ ticket: 'T'.repeat(43), instancePort: 1, capabilities: ['screen-quality-v1', 'screen-rtc-v1', 'screen-rtc-input-v1', 'screen-rtc-probe-v1'] }) },
+    captureHost: ({ onMessage }) => { captureCb = onMessage; return { start: async () => {}, reset: () => true, pause: () => true, credit() {}, keyframe() {}, stop() {}, close() {}, rtc: () => true }; },
+  });
+  t.after(() => service.dispose());
+  await service.start();
+  await tick();
+  controlWs.receive({ type: 'registered', epoch: 'ep1', serverTime: Date.now() });
+  const hello = controlWs.sent.find(m => m.type === 'hello');
+  assert.ok(hello.features.includes('screen.rtc-probe-v1'));
+
+  const session = { id: 's_probe', desktopId: 'desktop-probe', deviceId: 'v1', deviceName: 'V', generation: 'g1', controlAllowed: true, state: 'viewing', createdAt: 1,
+    display: { id: 'display-probe', nativeId: '1', name: 'Display', revision: 1, x: 0, y: 0, width: 1280, height: 720, scale: 1, rotation: 0 } };
+  controlWs.receive({ type: 'start', session, mediaTicket: 'M'.repeat(43), streamGeneration: 1, codecs: ['vp8'] });
+  await tick();
+  const relayNonce = 'r'.repeat(43), probeNonce = 'p'.repeat(43);
+  const validOfferSdp = 'v=0\nm=video 9 UDP/TLS/RTP/SAVPF 96\na=recvonly\na=fingerprint:sha-256 ' + Array(32).fill('aa').join(':') + '\na=candidate:1 1 udp 1 127.0.0.1 5555 typ host';
+  controlWs.receive({ type: 'rtc-offer', sessionId: session.id, nonce: relayNonce, mode: 'lan', sdp: validOfferSdp });
+  controlWs.receive({ type: 'rtc-activate', sessionId: session.id, nonce: relayNonce });
+  const now = Date.now();
+  captureCb({ type: 'rtc-frame', sessionId: session.id, nonce: relayNonce, streamGeneration: 1, frameSequence: SCREEN_RTC_SEQUENCE_START, rtpTimestamp: 100, captureMs: now });
+  controlWs.receive({ type: 'ack', sessionId: session.id, frameSequence: SCREEN_RTC_SEQUENCE_START, streamGeneration: 1 });
+  const leaseId = 'L'.repeat(43);
+  controlWs.receive({ type: 'lease', sessionId: session.id, generation: 'g1', leaseId, expiresAt: now + 6000, frameSequence: SCREEN_RTC_SEQUENCE_START, streamGeneration: 1 });
+  for (let i = 0; i < 40 && !controlWs.sent.some(m => m.type === 'lease-ready'); i++) await new Promise(r => setTimeout(r, 15));
+  assert.ok(controlWs.sent.some(m => m.type === 'lease-ready'));
+
+  const mkInput = (seq, event) => ({ type: 'input', sessionId: session.id, desktopId: 'desktop-probe', generation: 'g1', displayId: 'display-probe', displayRevision: 1, leaseId, sequence: seq, frameSequence: SCREEN_RTC_SEQUENCE_START, expiresAt: now + 2000, event });
+  captureCb({ type: 'rtc-input', sessionId: session.id, nonce: relayNonce, input: mkInput(1, { kind: 'key', code: 'ShiftLeft', down: true }) });
+  assert.equal(posted.length, 1);
+
+  // Concurrent probe opens, then fails and fires rtc-input + rtc-input-closed with probeNonce:
+  // MUST NOT inject input or release the active relay's control lease!
+  controlWs.receive({ type: 'rtc-offer', sessionId: session.id, nonce: probeNonce, mode: 'lan', sdp: validOfferSdp });
+  captureCb({ type: 'rtc-input', sessionId: session.id, nonce: probeNonce, input: mkInput(2, { kind: 'key', code: 'KeyA', down: true }) });
+  assert.equal(posted.length, 1, 'non-active probe cannot inject rtc-input');
+  captureCb({ type: 'rtc-input-closed', sessionId: session.id, nonce: probeNonce });
+  assert.ok(service.input.lease, 'non-active probe DC close must not release active relay lease');
 });

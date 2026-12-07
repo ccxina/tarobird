@@ -388,11 +388,14 @@ it("paces DataChannel input at 8 ms / 10 ms while keeping TCP move + wheel withi
     expect((dcMoves().at(-1)?.event as { x: number }).x).toBe(1);
 
     viewer.wheel({ kind: "wheel", x: 0.5, y: 0.5, dx: 0, dy: 20 });
-    viewer.wheel({ kind: "wheel", x: 0.5, y: 0.5, dx: 0, dy: 30 });
-    expect(dcWheels()).toHaveLength(0);
-    vi.advanceTimersByTime(10);
     expect(dcWheels()).toHaveLength(1);
-    expect((dcWheels()[0]?.event as { dy: number }).dy).toBe(50);
+    expect((dcWheels()[0]?.event as { dy: number }).dy).toBe(20);
+    viewer.wheel({ kind: "wheel", x: 0.5, y: 0.5, dx: 0, dy: 30 });
+    viewer.wheel({ kind: "wheel", x: 0.5, y: 0.5, dx: 0, dy: 15 });
+    expect(dcWheels()).toHaveLength(1);
+    vi.advanceTimersByTime(10);
+    expect(dcWheels()).toHaveLength(2);
+    expect((dcWheels()[1]?.event as { dy: number }).dy).toBe(45);
     viewer.dispose();
   } finally {
     vi.useRealTimers();
