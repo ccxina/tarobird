@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  catalogV1CapabilitySchema,
   comparePluginVersions,
   pluginManifestSchema,
   pluginPlatformSchema,
@@ -45,7 +46,17 @@ export type OfficialPluginCompatibility = z.infer<typeof officialPluginCompatibi
 export const officialPluginManifestSchema = pluginManifestSchema.refine(
   (manifest) => manifest.official === true,
   "official_catalog_entry_must_be_official",
-);
+).superRefine((manifest, ctx) => {
+  for (const [index, capability] of manifest.capabilities.entries()) {
+    if (!catalogV1CapabilitySchema.safeParse(capability).success) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["capabilities", index],
+        message: `Plugin ${manifest.id} requests ${capability}, which official-catalog-v1 cannot distribute to older readers. Use a local plugin package.`,
+      });
+    }
+  }
+});
 
 export const officialPluginCatalogEntrySchema = z.object({
   manifest: officialPluginManifestSchema,

@@ -6,7 +6,8 @@ export const PLUGIN_HOST_PROTOCOL = "tarobird.plugin.v1" as const;
 export const pluginPlatformSchema = z.enum(["desktop", "phone"]);
 export type PluginPlatform = z.infer<typeof pluginPlatformSchema>;
 
-export const pluginCapabilitySchema = z.enum([
+// Released v1 clients parse the entire marketplace catalog with this fixed vocabulary.
+export const catalogV1CapabilitySchema = z.enum([
   "theme.read",
   "storage.device",
   "credentials.device",
@@ -16,6 +17,10 @@ export const pluginCapabilitySchema = z.enum([
   "workbench.canvas",
   "chat.draft",
   "canvas.agent",
+]);
+
+export const pluginCapabilitySchema = z.enum([
+  ...catalogV1CapabilitySchema.options,
   "runtime.wasm",
 ]);
 export type PluginCapability = z.infer<typeof pluginCapabilitySchema>;
