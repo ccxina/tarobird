@@ -37,6 +37,8 @@ export interface UpdateState {
   bytes?: number;
   total?: number;
   error?: string;
+  /** Monotonic ID set when a download or install fails with a user-actionable error, so outside-Settings notices never miss fast/batched failures. */
+  actionErrorId?: number;
 }
 const privateErrors = new Set(["design_not_saved", "github_update_login_required", "github_update_denied", "github_update_expired", "github_update_network", "github_update_configuration", "github_update_repo_unavailable", "github_update_signature", "github_update_invalid_offer", "github_update_redownload_required", "github_update_cancelled", "github_update_browser", "github_update_response", "github_update_manifest", "github_update_keychain", "github_update_install", "github_update_busy", "github_update_bounds", "github_update_failed", "github_update_host", "github_update_permissions", "github_update_recovery", "github_update_installed_host_failed"]);
 /** Native private-update failures are stable codes; never render native response detail. */
@@ -46,7 +48,7 @@ export function githubUpdateError(error: unknown): string {
 }
 /** No automatic install: discovery, background download and installation have separate entrypoints. */
 export class UpdateController {
-  state: UpdateState = { phase: "initial" }; private offer: UpdateOffer | null = null; private pending: Promise<void> | undefined;
+  state: UpdateState = { phase: "initial" }; private offer: UpdateOffer | null = null; private pending: Promise<void> | undefined; private nextErrorId = 0;
   private listeners = new Set<() => void>();
   constructor(private backend: UpdateBackend) {}
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
@@ -55,9 +57,10 @@ export class UpdateController {
   private formatError(error: unknown) {
     return this.state.provider === "github" ? githubUpdateError(error) : error instanceof Error ? error.message : String(error);
   }
-  private fail(error: unknown) {
+  private fail(error: unknown, fromAction = false) {
     const message = this.formatError(error);
-    this.set({ ...this.state, phase: message === "github_update_recovery" ? "recovery-required" : message === "github_update_login_required" ? "login-required" : "error", ...(message === "github_update_login_required" ? { authenticated: false, login: undefined } : {}), installStage: undefined, readyPromptVisible: false, error: message });
+    const recordActionError = fromAction && message !== "github_update_cancelled" && message !== "github_update_recovery" && message !== "github_update_installed_host_failed";
+    this.set({ ...this.state, phase: message === "github_update_recovery" ? "recovery-required" : message === "github_update_login_required" ? "login-required" : "error", ...(message === "github_update_login_required" ? { authenticated: false, login: undefined } : {}), installStage: undefined, readyPromptVisible: false, error: message, actionErrorId: recordActionError ? ++this.nextErrorId : undefined });
   }
   check(): Promise<void> {
     if (this.pending) return this.pending;
@@ -68,7 +71,7 @@ export class UpdateController {
     const previousStaged = this.state.phase === "ready" && this.offer?.staged
       ? { offer: this.offer, version: this.state.nextVersion, promptVisible: Boolean(this.state.readyPromptVisible) }
       : undefined;
-    this.set({ ...this.state, phase: "checking", nextVersion: undefined, notes: undefined, error: undefined });
+    this.set({ ...this.state, phase: "checking", nextVersion: undefined, notes: undefined, error: undefined, actionErrorId: undefined });
     let info: UpdateInfo | undefined;
     try {
       info = await this.backend.info();
@@ -140,18 +143,18 @@ export class UpdateController {
     this.pending = this.performDownload(this.offer).finally(() => { this.pending = undefined; }); return this.pending;
   }
   private async performDownload(offer: UpdateOffer) {
-    this.set({ ...this.state, phase: "downloading", installStage: "downloading", bytes: 0, total: undefined, readyPromptVisible: false, error: undefined });
+    this.set({ ...this.state, phase: "downloading", installStage: "downloading", bytes: 0, total: undefined, readyPromptVisible: false, error: undefined, actionErrorId: undefined });
     try {
       await offer.download!((event) => {
         if (event.event === "Started") this.set({ ...this.state, total: event.data.contentLength });
         if (event.event === "Progress") this.set({ ...this.state, bytes: (this.state.bytes ?? 0) + event.data.chunkLength });
       }, { timeout: 0 });
       offer.staged = true;
-      this.set({ ...this.state, phase: "ready", installStage: undefined, readyPromptVisible: true, error: undefined });
+      this.set({ ...this.state, phase: "ready", installStage: undefined, readyPromptVisible: true, error: undefined, actionErrorId: undefined });
     } catch (error) {
       this.offer = null;
       if (githubUpdateError(error) !== "github_update_cancelled") await offer.close().catch(() => undefined);
-      this.fail(error);
+      this.fail(error, true);
     }
   }
   dismissReadyPrompt() {
@@ -166,7 +169,7 @@ export class UpdateController {
   }
   private async performInstall(offer: UpdateOffer) {
     const wasStaged = Boolean(offer.staged || this.state.phase === "ready");
-    this.set({ ...this.state, phase: "installing", installStage: wasStaged ? "waiting" : "downloading", readyPromptVisible: false, error: undefined, bytes: wasStaged ? this.state.bytes : 0 });
+    this.set({ ...this.state, phase: "installing", installStage: wasStaged ? "waiting" : "downloading", readyPromptVisible: false, error: undefined, actionErrorId: undefined, bytes: wasStaged ? this.state.bytes : 0 });
     let keepStagedOffer = false;
     try {
       // The native updater verifies the pinned signing key before installation.
@@ -177,18 +180,19 @@ export class UpdateController {
         if (event.event === "Started") this.set({ ...this.state, total: event.data.contentLength });
         if (event.event === "Progress") this.set({ ...this.state, bytes: (this.state.bytes ?? 0) + event.data.chunkLength });
       }, { timeout: 300_000 });
-      this.set({ ...this.state, phase: "installed", installStage: undefined, readyPromptVisible: false });
+      this.set({ ...this.state, phase: "installed", installStage: undefined, readyPromptVisible: false, actionErrorId: undefined });
     } catch (error) {
       const code = githubUpdateError(error);
       if (code === "github_update_recovery") {
-        this.set({ ...this.state, phase: "recovery-required", installStage: undefined, readyPromptVisible: false, error: "github_update_recovery" });
+        this.set({ ...this.state, phase: "recovery-required", installStage: undefined, readyPromptVisible: false, error: "github_update_recovery", actionErrorId: undefined });
       } else if (code === "github_update_installed_host_failed") {
-        this.set({ ...this.state, phase: "restart-required", installStage: undefined, readyPromptVisible: false, error: "github_update_installed_host_failed" });
+        this.set({ ...this.state, phase: "restart-required", installStage: undefined, readyPromptVisible: false, error: "github_update_installed_host_failed", actionErrorId: undefined });
       } else if (wasStaged && !["github_update_redownload_required", "github_update_signature", "github_update_invalid_offer"].includes(code)) {
         // Staged file on disk remains verified; let the user retry without re-downloading.
         keepStagedOffer = true;
-        this.set({ ...this.state, phase: "ready", installStage: undefined, readyPromptVisible: false, error: this.formatError(error) });
-      } else this.fail(error);
+        const message = this.formatError(error);
+        this.set({ ...this.state, phase: "ready", installStage: undefined, readyPromptVisible: false, error: message, actionErrorId: code === "github_update_cancelled" ? undefined : ++this.nextErrorId });
+      } else this.fail(error, true);
     } finally {
       if (!keepStagedOffer) {
         this.offer = null;

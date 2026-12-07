@@ -152,5 +152,26 @@ describe("Electron update backend", () => {
     await pending;
     expect(closeCalls).toBe(1);
     expect(controller.state).toMatchObject({ phase: "ready", error: "github_update_cancelled", nextVersion: "1.2.4" });
+    expect(controller.state.actionErrorId).toBeUndefined();
+  });
+
+  it("increments actionErrorId on immediate staged install failures (design_not_saved -> retryable, redownload_required -> error)", async () => {
+    let installError = "design_not_saved";
+    const bridge = {
+      invoke: async <T,>(command: string): Promise<T> => {
+        if (command === "github_update_info") return { configured: true, version: "1.2.3", provider: "github", authenticated: true, staged: { offerId: "offer-1", version: "1.2.4", staged: true } } as T;
+        if (command === "github_update_check") return { offerId: "offer-1", version: "1.2.4", staged: true } as T;
+        if (command === "github_update_install") throw new Error(installError);
+        return null as T;
+      },
+      on: () => () => undefined,
+    };
+    const controller = new UpdateController(createElectronUpdateBackend(() => bridge as never));
+    await controller.check();
+    await controller.install();
+    expect(controller.state).toMatchObject({ phase: "ready", error: "design_not_saved", actionErrorId: 1 });
+    installError = "github_update_redownload_required";
+    await controller.install();
+    expect(controller.state).toMatchObject({ phase: "error", error: "github_update_redownload_required", actionErrorId: 2 });
   });
 });

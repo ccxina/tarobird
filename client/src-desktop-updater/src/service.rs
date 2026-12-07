@@ -340,7 +340,10 @@ fn staged_filename(version: &str) -> String {
 }
 
 fn clear_staged(work_dir: &Path) {
-    let _ = std::fs::remove_dir_all(staged_dir(work_dir));
+    let dir = staged_dir(work_dir);
+    if std::fs::remove_dir_all(&dir).is_err() {
+        let _ = std::fs::remove_file(&dir);
+    }
 }
 
 fn read_staged_metadata(work_dir: &Path) -> Option<StagedMetadata> {
@@ -487,7 +490,7 @@ impl Service {
 
     async fn inspect_staged_on_disk(&self) -> Option<StagedMetadata> {
         let dir = staged_dir(&self.args.work_dir);
-        if !dir.exists() {
+        if std::fs::symlink_metadata(&dir).is_err() {
             return None;
         }
         let Some(meta) = read_staged_metadata(&self.args.work_dir) else {

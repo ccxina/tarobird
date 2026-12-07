@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { Download, X } from "lucide-react";
 import { t, useLocale } from "./i18n.js";
@@ -101,19 +101,12 @@ export function DesktopUpdateNotice({ hasSidebarFooter = true, onOpenSettings }:
   useLocale();
   const state = useDesktopUpdateState();
   const settingsOpen = useSyncExternalStore(subscribeSettingsPanel, settingsPanelOpen);
-  const [backgroundError, setBackgroundError] = useState<string>();
-  const lastPhase = useRef(state.phase);
+  const [dismissedErrorId, setDismissedErrorId] = useState<number>();
   useEffect(() => {
-    const prev = lastPhase.current;
-    lastPhase.current = state.phase;
-    if (settingsOpen) { setBackgroundError(undefined); return; }
-    if (state.phase === "downloading" || state.phase === "installing") { setBackgroundError(undefined); return; }
-    if ((prev === "downloading" || prev === "installing") && state.error && state.error !== "github_update_cancelled" && state.phase !== "restart-required" && state.phase !== "recovery-required") {
-      setBackgroundError(state.error);
-    } else if (!state.error) {
-      setBackgroundError(undefined);
+    if (settingsOpen && state.actionErrorId !== undefined) {
+      setDismissedErrorId(state.actionErrorId);
     }
-  }, [state.phase, state.error, settingsOpen]);
+  }, [settingsOpen, state.actionErrorId]);
   if (!isDesktop() || settingsOpen) return null;
   if (state.phase === "ready" && state.readyPromptVisible) {
     return <div className="desktop-update-toast" role="status" aria-live="polite">
@@ -155,24 +148,27 @@ export function DesktopUpdateNotice({ hasSidebarFooter = true, onOpenSettings }:
       <span className="desktop-update-toast-text">{updateErrorMessage("github_update_recovery")}</span>
     </div>;
   }
-  if (backgroundError) {
+  if (state.actionErrorId !== undefined && state.actionErrorId !== dismissedErrorId && state.error) {
     return <div className="desktop-update-toast is-error" role="alert">
-      <span className="desktop-update-toast-text">{updateErrorMessage(backgroundError)}</span>
+      <span className="desktop-update-toast-text">{updateErrorMessage(state.error)}</span>
       <div className="desktop-update-toast-actions">
-        {state.phase === "ready" && <button type="button" className="primary" onClick={() => { setBackgroundError(undefined); void updater.install(); }}>{t("立即重启更新")}</button>}
-        <button type="button" onClick={() => setBackgroundError(undefined)}>{t("关闭")}</button>
+        {state.phase === "ready" && <button type="button" className="primary" onClick={() => { setDismissedErrorId(state.actionErrorId); void updater.install(); }}>{t("立即重启更新")}</button>}
+        <button type="button" onClick={() => setDismissedErrorId(state.actionErrorId)}>{t("关闭")}</button>
       </div>
     </div>;
   }
   return null;
 }
-export function DesktopUpdates() {
+export function DesktopUpdates({ visible = true }: { visible?: boolean } = {}) {
   useLocale(); const state = useDesktopUpdateState();
   const [login] = useState(() => new GitHubUpdateLoginController({ invoke, open: openDesktopUrl, authorized: () => updater.check() }));
   const loginState = useSyncExternalStore(login.subscribe, login.snapshot);
   const [accountBusy, setAccountBusy] = useState(false), [accountError, setAccountError] = useState<string>();
   const [confirmInstall, setConfirmInstall] = useState(false);
-  useEffect(() => registerSettingsPanel(), []);
+  useLayoutEffect(() => {
+    if (!visible) return;
+    return registerSettingsPanel();
+  }, [visible]);
   useEffect(() => () => { void login.cancel(); }, [login]);
   if (!isDesktop()) return null;
   const busy = state.phase === "checking" || state.phase === "downloading" || state.phase === "installing" || accountBusy;
@@ -208,10 +204,10 @@ export function DesktopUpdates() {
       {state.nextVersion && <p>{t("新版本 {0}", state.nextVersion)}</p>}
       {state.notes && <pre className="update-notes">{state.notes}</pre>}
       {state.phase === "available" && state.canBackgroundDownload && <>
-        <button className="primary" onClick={() => { void updater.download(); }}>{t("下载更新")}</button>
+        <button className="primary" disabled={busy || updateBlocked} onClick={() => { void updater.download(); }}>{t("下载更新")}</button>
         <p className="muted">{t("下载会在后台进行，可关闭设置继续聊天。")}</p>
       </>}
-      {state.phase === "available" && !state.canBackgroundDownload && <button className="primary" onClick={() => setConfirmInstall(true)}>{t("下载并安装")}</button>}
+      {state.phase === "available" && !state.canBackgroundDownload && <button className="primary" disabled={busy || updateBlocked} onClick={() => setConfirmInstall(true)}>{t("下载并安装")}</button>}
       {confirmInstall && state.phase === "available" && !state.canBackgroundDownload && <CreationDialog title={t("安装 TaroBird {0}", state.nextVersion ?? "")} close={() => setConfirmInstall(false)} closeLabel={t("取消")} showHost={false} className="confirmation-dialog">
         <p>{t("更新会替换应用，保留聊天记录、Bot 和配对。请先保存当前操作，安装后重新启动应用。")}</p>
         <footer><button onClick={() => setConfirmInstall(false)}>{t("稍后再说")}</button><button className="primary" onClick={() => { setConfirmInstall(false); void updater.install(); }}>{t("开始更新")}</button></footer>

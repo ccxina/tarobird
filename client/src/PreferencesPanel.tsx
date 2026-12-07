@@ -567,7 +567,7 @@ export function PreferencesPanel({ connection, preferences, update, close, forge
               </div>}
             </div>)}
           </fieldset>
-          <DesktopPreferences/><DesktopUpdates/><AndroidUpdates/>
+          <DesktopPreferences/><DesktopUpdates visible={section === "general" && (!phone || !overview)}/><AndroidUpdates/>
           <SettingsGroupHeading scope="device">{t("扩展与插件")}</SettingsGroupHeading>
           <div className="settings-group">
             <div className="settings-row">

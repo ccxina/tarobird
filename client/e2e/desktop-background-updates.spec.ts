@@ -19,9 +19,10 @@ test.beforeAll(async () => {
       <div id="notice-root"></div>
     </div>
     <script type="module">
-      import React, { useState } from 'react';
+      import React, { useRef, useState } from 'react';
       import { createRoot } from 'react-dom/client';
-      import { DesktopUpdates, DesktopUpdateSidebarStatus, DesktopUpdateNotice, startDesktopUpdateChecks } from '/src/DesktopUpdates.tsx';
+      import { DesktopUpdates, DesktopUpdateNotice, startDesktopUpdateChecks } from '/src/DesktopUpdates.tsx';
+      import { WorkspaceFooter } from '/src/WorkspaceFooter.tsx';
       import { setLocale } from '/src/i18n.ts';
       import '/src/styles.css';
       import '/src/brand-theme.css';
@@ -32,13 +33,30 @@ test.beforeAll(async () => {
 
       function Harness() {
         const [settingsOpen, setSettingsOpen] = useState(true);
+        const [updatesTabVisible, setUpdatesTabVisible] = useState(true);
         const [sidebarOpen, setSidebarOpen] = useState(true);
+        const triggerRef = useRef(null);
         f.setSettingsOpen = setSettingsOpen;
+        f.setUpdatesTabVisible = setUpdatesTabVisible;
         f.setSidebarOpen = setSidebarOpen;
         return React.createElement(React.Fragment, null,
-          sidebarOpen && React.createElement(DesktopUpdateSidebarStatus, { onOpenSettings: () => setSettingsOpen(true) }),
-          settingsOpen && React.createElement('section', { className: 'settings-panel' }, React.createElement(DesktopUpdates)),
-          React.createElement(DesktopUpdateNotice, { hasSidebarFooter: sidebarOpen, onOpenSettings: () => setSettingsOpen(true) }),
+          React.createElement(WorkspaceFooter, {
+            hostName: 'Mac Studio',
+            status: 'online',
+            archivedCount: 0,
+            menuId: 'bg-wf-menu',
+            menuOpen: false,
+            trigger: triggerRef,
+            toggleMenu: () => {},
+            closeMenu: () => {},
+            open: (tool) => { if (tool === 'settings') { setUpdatesTabVisible(true); setSettingsOpen(true); } },
+            updateStatusVisible: sidebarOpen,
+          }),
+          settingsOpen && React.createElement('section', { className: 'settings-panel' }, React.createElement(DesktopUpdates, { visible: updatesTabVisible })),
+          React.createElement(DesktopUpdateNotice, {
+            hasSidebarFooter: sidebarOpen,
+            onOpenSettings: () => { setUpdatesTabVisible(true); setSettingsOpen(true); },
+          }),
         );
       }
 
@@ -78,8 +96,10 @@ test.beforeEach(async ({ page }) => {
       },
       finishDownload: undefined as undefined | (() => void),
       failDownload: undefined as undefined | ((err: string) => void),
+      failDownloadImmediately: "",
       finishInstall: undefined as undefined | (() => void),
       failInstall: undefined as undefined | ((err: string) => void),
+      failInstallImmediately: "",
     };
     browser.tarobotDesktop = {
       version: 1,
@@ -108,6 +128,11 @@ test.beforeEach(async ({ page }) => {
           return { offerId: "offer-1", version: "1.2.4", body: "Background release notes", ...(f.staged ? { staged: true } : {}) };
         }
         if (command === "github_update_download") {
+          if (f.failDownloadImmediately) {
+            const err = f.failDownloadImmediately;
+            f.failDownloadImmediately = "";
+            throw new Error(err);
+          }
           return new Promise((resolve, reject) => {
             f.finishDownload = () => {
               f.staged = true;
@@ -118,6 +143,12 @@ test.beforeEach(async ({ page }) => {
           });
         }
         if (command === "github_update_install") {
+          if (f.failInstallImmediately) {
+            const err = f.failInstallImmediately;
+            f.failInstallImmediately = "";
+            if (err === "github_update_redownload_required") f.staged = false;
+            throw new Error(err);
+          }
           return new Promise((resolve, reject) => {
             f.finishInstall = () => {
               f.staged = false;
@@ -133,6 +164,7 @@ test.beforeEach(async ({ page }) => {
           return null;
         }
         if (command === "restart_client") { f.restarts++; return null; }
+        if (command === "net_document") return null;
         throw new Error(`Unexpected command: ${command}`);
       },
     };
@@ -213,7 +245,7 @@ test("cancelling background download outside Settings sends close without instal
   await expect(page.locator(".desktop-update-sidebar-status")).toContainText("25%");
   await page.getByRole("button", { name: "取消下载", exact: true }).click();
   await expect(page.locator(".desktop-update-sidebar-status")).toHaveCount(0);
-  expect(await page.evaluate(() => (window as any).bgUpdateFixture.calls.map((c: any) => c.command))).toEqual([
+  expect(await page.evaluate(() => (window as any).bgUpdateFixture.calls.map((c: any) => c.command).filter((cmd: string) => cmd.startsWith("github_update_")))).toEqual([
     "github_update_info", "github_update_check", "github_update_download", "github_update_close",
   ]);
 
@@ -238,4 +270,72 @@ test("cancelling background download outside Settings sends close without instal
   await expect(page.locator(".desktop-update-toast")).toContainText("TaroBird 1.2.4 をダウンロード済み");
   await expect(page.getByRole("button", { name: "今すぐ再起動して更新", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "あとで", exact: true })).toBeVisible();
+});
+
+test("WorkspaceFooter ready dot, collapsed-sidebar View button, fast outside-Settings errors, hidden Settings tab, and narrow dark mode all behave cleanly", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.setViewportSize({ width: 760, height: 640 });
+
+  // 1. Start background download, close Settings, collapse sidebar -> click "查看" to jump back into Settings.
+  await page.getByRole("button", { name: "下载更新", exact: true }).click();
+  await page.evaluate(() => {
+    const f = (window as any).bgUpdateFixture;
+    f.setSettingsOpen(false);
+    f.setSidebarOpen(false);
+    f.emit("offer-1", { event: "Started", data: { contentLength: 100 } });
+    f.emit("offer-1", { event: "Progress", data: { chunkLength: 50 } });
+  });
+  await expect(page.locator(".desktop-update-toast")).toContainText("50%");
+  await page.locator(".desktop-update-toast").getByRole("button", { name: "查看", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "应用更新" })).toBeVisible();
+
+  // 2. Close Settings, finish download -> WorkspaceFooter Settings button gets ready dot and stays after clicking "稍后".
+  await page.evaluate(() => {
+    const f = (window as any).bgUpdateFixture;
+    f.setSidebarOpen(true);
+    f.setSettingsOpen(false);
+    f.finishDownload();
+  });
+  const settingsBtn = page.locator('[data-settings-entry="settings"]');
+  await expect(settingsBtn).toHaveAttribute("data-update-ready", "true");
+  await expect(settingsBtn.locator(".update-ready-dot")).toBeVisible();
+
+  // 3. Clicking "立即重启更新" on the toast when install immediately rejects with design_not_saved MUST surface the error toast (not vanish silently).
+  await page.evaluate(() => { (window as any).bgUpdateFixture.failInstallImmediately = "design_not_saved"; });
+  await page.locator(".desktop-update-toast").getByRole("button", { name: "立即重启更新", exact: true }).click();
+  const errorToast = page.locator(".desktop-update-toast.is-error");
+  await expect(errorToast).toContainText("设计尚未保存");
+  await expect(errorToast.getByRole("button", { name: "立即重启更新", exact: true })).toBeVisible();
+  expect(await errorToast.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+
+  // 4. Retrying directly from the error toast when staged file is invalid (github_update_redownload_required) clears ready state and removes retry button.
+  await page.evaluate(() => { (window as any).bgUpdateFixture.failInstallImmediately = "github_update_redownload_required"; });
+  await errorToast.getByRole("button", { name: "立即重启更新", exact: true }).click();
+  await expect(errorToast).toContainText("已下载的更新文件已失效");
+  await expect(errorToast.getByRole("button", { name: "立即重启更新", exact: true })).toHaveCount(0);
+  await expect(settingsBtn).not.toHaveAttribute("data-update-ready", "true");
+  await errorToast.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(errorToast).toHaveCount(0);
+
+  // 5. Errors seen while Settings General tab is visible must NOT replay as a toast when Settings closes.
+  await settingsBtn.click();
+  await page.getByRole("button", { name: "检查更新", exact: true }).click();
+  await page.evaluate(() => { (window as any).bgUpdateFixture.failDownloadImmediately = "github_update_network"; });
+  await page.getByRole("button", { name: "下载更新", exact: true }).click();
+  await expect(page.locator(".desktop-updates").getByRole("alert")).toContainText("无法连接 GitHub");
+  await page.evaluate(() => (window as any).bgUpdateFixture.setSettingsOpen(false));
+  await expect(page.locator(".desktop-update-toast")).toHaveCount(0);
+
+  // 6. A background download error occurring while Settings is open on ANOTHER tab (updatesTabVisible = false) still surfaces outside General.
+  await settingsBtn.click();
+  await page.getByRole("button", { name: "检查更新", exact: true }).click();
+  await page.getByRole("button", { name: "下载更新", exact: true }).click();
+  await page.evaluate(() => { (window as any).bgUpdateFixture.setUpdatesTabVisible(false); });
+  await expect(page.locator(".desktop-update-sidebar-status")).toBeVisible();
+  await page.evaluate(() => {
+    const f = (window as any).bgUpdateFixture;
+    f.failDownload("github_update_network");
+    f.setSettingsOpen(false);
+  });
+  await expect(page.locator(".desktop-update-toast.is-error")).toContainText("无法连接 GitHub");
 });
