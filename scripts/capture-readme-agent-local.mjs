@@ -115,7 +115,8 @@ try {
       await rail.getByRole('tab', { name: new RegExp(label('Bot 通信')) }).click();
       const mesh = rail.locator('.workspace-mesh-row'), card = rail.locator('.workspace-comm-card');
       await expect(mesh).toContainText(label('本机所有 Bot 相互通信'));
-      await expect(mesh).toContainText(label('本机 {0} 个 Bot · 已开通 {1}/{2} 条授权', 7, 0, 42));
+      // 1.8 also counts each Bot's grant to its own other conversations: 7 × 7 directions.
+      await expect(mesh).toContainText(label('本机 {0} 个 Bot · 已开通 {1}/{2} 条授权（含自身其他对话）', 7, 0, 49));
       await expect(card).toHaveCount(0);
       const quiet = async () => { await page.evaluate(() => { document.activeElement instanceof HTMLElement && document.activeElement.blur(); }); await page.mouse.move(0, 0); };
       await page.evaluate(async () => { await document.fonts.ready; await Promise.all([...document.images].filter(img => img.getClientRects().length).map(img => img.decode().catch(() => {}))); });
@@ -130,7 +131,7 @@ try {
         // 1. The App's one-click row allows every direction between this Host's Bots.
         await mesh.getByRole('button', { name: label('一键开通'), exact: true }).click();
         await expect(rail.locator('.workspace-mesh-row.is-done')).toContainText(label('本机所有 Bot 已相互通信'));
-        await expect(rail.locator('.workspace-mesh-feedback')).toHaveText(label('已开通：本机 {0} 个 Bot 可以相互发消息。', 7));
+        await expect(rail.locator('.workspace-mesh-feedback')).toHaveText(label('已开通：本机 {0} 个 Bot 可以相互发消息（含自身其他对话）。', 7));
         await quiet(); await page.waitForTimeout(1600);
         // 2. The coordinator asks the review Bot, through the Hub's local Bot-message path, and says so in the chat.
         //    It names the new conversation (the resolve option the Bot CLI offers); the Hub's default name is Chinese only.

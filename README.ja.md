@@ -63,7 +63,7 @@ TaroBird は、チャットアプリ（IM）のようなオープンソース・
 <p align="center">Bot はあなたが話しかけるだけの相手ではありません。互いに助けを求め、作業を引き継ぎ、結果を返すことができます。<br>同じコンピュータ上で動いていても、プライベートネットワーク内の別々のコンピュータで動いていても同じです。</p>
 
 <p align="center">
-  <a href="assets/product/agent-network-ja.png"><img src="assets/product/agent-network-ja.png" width="100%" alt="Bot の連携方法：1 台のコンピュータ内では、Bot 同士がメッセージを送り合い、グループを共有し、Agent Bus のワークフローを実行し、Superagent のチケットを引き受ける。複数のコンピュータ間では、許可された Bot がタスク、ファイル、結果をやり取りし、クロスホストグループに参加し、Superagent から委任された作業を受け取る"></a>
+  <a href="assets/product/agent-network-ja.png"><img src="assets/product/agent-network-ja.png" width="100%" alt="Bot の連携方法：1 台のコンピュータ内では、Bot 同士がメッセージを送り合い、グループを共有し、Team work のワークフローを実行し、Superagent のチケットを引き受ける。複数のコンピュータ間では、許可された Bot がタスク、ファイル、結果をやり取りし、クロスホストグループに参加し、Superagent から委任された作業を受け取り、ホストをまたぐ Team work のワークフローにも加わる"></a>
 </p>
 <p align="center"><sub>メッセージの経路を示した図で、実際の実行画面ではありません · 2 つの Bot 間のどの方向にも、あなたの許可が必要です</sub></p>
 
@@ -128,9 +128,9 @@ Team work のワークフローでは、プライベートネットワーク内�
 <p align="center">サイドバーの Flow · TW を開き、接続中のどのホストの会話や Bot でもキャンバスにドラッグして、ステップをつなぎます。<br>ワークフローに全体目標を入れて実行し、保存すれば新しい指示で何度でも実行できます。</p>
 
 <p align="center">
-  <a href="assets/product/agent-bus-ja.png"><img src="assets/product/agent-bus-demo-ja.gif" width="100%" alt="Agent Bus のデモ：保存済みの「プロダクト概要」ワークフローと 3 つのメンバーペイン。「設定」タブに各ステップの Bot とタスクが表示され、続いて「実行」タブで、Codex が調整し、Kimi のステップが完了し、Claude が概要を書いている様子が表示される"></a>
+  <a href="assets/product/teamwork-ja.png"><img src="assets/product/teamwork-demo-ja.gif" width="100%" alt="Team work のデモ：サイドバーの Flow · TW から Team work を開く。保存済みの「プロダクトブリーフ」ワークフローが、2 台のホストにある 4 つの会話を受け渡しの線とレビューループでつなぐ。全体目標を入力して実行すると、各カードが実行中から完了へ進む"></a>
 </p>
-<p align="center"><sub>デスクトップ専用 · macOS / Windows · 実際の画面、デモデータ、模擬的な実行状態 · <a href="assets/product/agent-bus-ja.png">ワークフローの原寸画像</a> · <a href="assets/product/agent-bus-setup-ja.png">メンバー設定</a></sub></p>
+<p align="center"><sub>デスクトップ専用 · macOS / Windows · 実際の画面とデモデータ。Bot の返信は台本で、モデルは実行していません · <a href="assets/product/teamwork-ja.png">原寸画像</a> · <a href="docs/teamwork-design.md">Team work 仕様</a></sub></p>
 
 - **どのホストの会話や Bot でも。** 既存の会話はそのままの文脈で参加し、Bot はワークフローの実行時に、そのホスト上に専用の会話が作られます。
 - **Bot と一緒に設計。** Bot にワークフローの作成・調整を任せられます。Bot が変更するのはキャンバス上のノードと接続だけで、実行は始めません。
@@ -217,16 +217,24 @@ Team work のワークフローでは、プライベートネットワーク内�
 
 <a id="plugins"></a>
 <h3 align="center">プラグイン · 必要なものを追加</h3>
-<p align="center">プラグインマーケットは、サイドバー、会話のヘッダー、Workbench の + メニュー、設定から開けます。スマートフォンでは「マイページ」から開きます。<br>公式プラグインはワンステップでインストールでき、各プラグインはそれぞれのサンドボックスで動作します。</p>
+<p align="center">プラグインマーケットは、サイドバー、会話のヘッダー、Workbench の + メニュー、設定から開けます。スマートフォンでは「マイページ」から開きます。<br>公式プラグインはワンステップでインストールでき、各プラグインはそれぞれのサンドボックスで動作します。カタログを更新すれば、App を更新しなくても新しいプラグインと更新を入手できます。</p>
 
 <p align="center">
-  <a href="assets/product/plugins-ja.png"><img src="assets/product/plugins-ja.png" width="85%" alt="プラグインマーケット：「探す」「インストール済み」「開発者」のタブとカテゴリの絞り込み、公式の Infinite Canvas と Quick Scratchpad、サードパーティ製プラグインは初期設定で無効という案内"></a>
+  <a href="assets/product/plugins-ja.png"><img src="assets/product/plugins-ja.png" width="85%" alt="カタログ更新後のプラグインマーケット：「探す」「インストール済み（3）」「開発者」のタブ、「カタログを更新」と「ファイルからインストール」のボタン、プラグインごとのアイコンが付いた公式プラグインのセクション。インストール済みの Calculator のカードには「開く」と「アンインストール」があり、Infinite Canvas、Quick Scratchpad、Currency Converter にはバージョン、サイズ、必要な機能が表示される"></a>
 </p>
-<p align="center"><sub>実際の UI とデモデータ · このキャプチャではプラグインをインストールしていません</sub></p>
+<p align="center"><sub>実際の UI とデモデータ · 署名付きの公式カタログを更新し、撮影前に Weather、Calculator、Drawing Board をインストール</sub></p>
 
-- **公式プラグイン。** Infinite Canvas は basketikun によるキャンバス型ワークベンチで、会話の Bot と連携します（デスクトップ）。Quick Scratchpad はサイドパネルのメモ帳です（デスクトップとスマートフォン）。
-- **検証とサンドボックス。** インストールのたびに SHA-256 を照合し、公式プラグインには署名があります。各プラグインは隔離されて動作し、宣言した機能とネットワークドメインだけを使えます。インストール前にあなたが確認します。
-- **サードパーティ製は初期設定で無効。** コミュニティのプラグインは許可するまでインストールできません。開発者はデスクトップでローカルフォルダからプラグインを読み込めます。
+<p align="center">
+  <img src="assets/product/plugins-demo-ja.gif" width="100%" alt="会話のサイドパネルで使う 3 つの公式プラグイン：天気は都市を検索して予報を表示し、電卓は式を計算し、描画ボードは水面と山と太陽を描く">
+</p>
+<p align="center"><sub>デスクトップ · 実際の画面 · 公式カタログからインストール · 天気は Open-Meteo のライブデータ</sub></p>
+
+- **公式プラグイン。** 内蔵：Infinite Canvas は basketikun によるキャンバス型ワークベンチで、会話の Bot と連携します（デスクトップ）。Quick Scratchpad はサイドパネルのメモ帳です（デスクトップとスマートフォン）。公式カタログ（デスクトップ）：Calculator、Currency Converter、Weather、Dictionary、Stock Quotes、Drawing Board、Image Compressor。
+- **App を更新せずに新しいプラグインと更新。** 1.8 から、「カタログを更新」で署名付きの公式カタログを取得し、新しいプラグインや新しいバージョンがそのまま表示されます。自動でインストールや更新はされず、そのたびに権限を確認します。
+- **わかりやすいカード。** 公式とサードパーティ製はセクションが分かれ、カードにはバージョン、サイズ、必要な機能が表示されます。インストール済みのプラグインはカードから直接アンインストールできます。公式プラグインにはそれぞれのアイコンがあり、マーケット、会話のヘッダー、サイドパネル、Workbench の項目、スマートフォンのプラグインシートに表示されます。
+- **ファイルからインストール。** デスクトップでは、受け取ったプラグインファイルをインストールできます。公式カタログの SHA-256 と一致する公式リリースか、発行元が署名したプレビューパッケージに限ります。[しくみ](docs/client/official-plugin-catalog-publishing.md#install-a-plugin-received-as-a-file)
+- **検証とサンドボックス。** インストールのたびに SHA-256 を照合し、公式プラグインには署名があります。各プラグインは隔離されて動作し、宣言した機能とネットワークドメインだけを使えます。インストール前にあなたが確認します。デスクトップ App では、プラグインは自分のフォームを送信し、許可したドメインにアクセスできます。Cookie や認証情報は送られません。
+- **サードパーティ製は初期設定で無効。** サードパーティ製プラグインは初期設定で無効で、このバージョンは審査されていないサードパーティ製プラグインを実行しません。開発者はデスクトップで開発者モードをオンにし、ローカルフォルダからプラグインを読み込めます。
 
 <a id="remote-screen"></a>
 <h3 align="center">画面制御 · 別の Mac を操作、スマートフォンからも表示</h3>

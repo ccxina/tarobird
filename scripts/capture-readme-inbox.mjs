@@ -17,7 +17,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { captureProvenance } from './readme-provenance.mjs';
 import { pairReadmeDevice, prepareReadmePairing } from './readme-pairing.mjs';
-import { anyReadmeLabel, compactReadmeBots, readmeAvatars, readmeBrowserLocale, readmeLocaleArgs, readmePreferences, readmeAppearance, readmeText, visibleReadmeAvatars } from './readme-appearance.mjs';
+import { anyReadmeLabel, compactReadmeBots, readmeAvatars, readmeBrowserLocale, readmeLocaleArgs, readmePreferences, readmeAppearance, readmeText, visibleReadmeAvatars, readmeFixtureProbe } from './readme-appearance.mjs';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -212,9 +212,8 @@ async function capture(browser, locale, work) {
       page.on('console', message => {
         if (message.type() !== 'error') return;
         const at = new URL(message.location().url || hub.url).pathname, text = message.text();
-        // Database-only demo Bots have no runtime and the disposable Hub has no
-        // Bot manager: task/steer/collaboration probes answer 409/503/403.
-        const probe = (/ (409|503) /.test(text) && /^\/api\/conversations\/[^/]+\/(tasks|steer)$/.test(at)) || (/ 403 /.test(text) && /^\/api\/bots\/[^/]+\/collaboration$/.test(at)) ? `${text.match(/(403|409|503)/)[1]} ${at.split('/').at(-1)}` : '';
+        // Runtime-less fixture Bots answer the client's capability probes; count them, never hide others.
+        const probe = readmeFixtureProbe(text, at);
         if (probe) fixtureProbes[probe] = (fixtureProbes[probe] ?? 0) + 1; else errors.push(`${text} @ ${at}`);
       });
     }

@@ -99,3 +99,21 @@ export async function compactReadmeBots(page, activeBotId) {
   while (await toggles.count()) await toggles.first().click();
   await page.locator('.sidebar .bot-tree').first().scrollIntoViewIfNeeded();
 }
+
+// Fixture Bots are database rows without a connected runtime, and the disposable
+// Hub has no Bot manager. Capability probes from the real client therefore answer
+// with these statuses. Return a counter key for a known probe; '' for anything
+// else, which the caller must treat as an error.
+export function readmeFixtureProbe(text, at) {
+  if (!/^Failed to load resource: /.test(text)) return '';
+  const status = text.match(/ (403|404|409|503) /)?.[1];
+  if (!status) return '';
+  if ((status === '409' || status === '503') && /^\/api\/conversations\/[^/]+\/(tasks|steer)$/.test(at)) return `${status} ${at.split('/').at(-1)}`;
+  if (status === '403' && /^\/api\/bots\/[^/]+\/collaboration$/.test(at)) return '403 collaboration';
+  if (status === '404' && /^\/api\/engine-quotas\/[^/]+$/.test(at)) return '404 engine-quotas';
+  // 1.8 speed settings: GET /api/bots/:id/speed answers 503 without a live runtime.
+  if (status === '503' && /^\/api\/bots\/[^/]+\/speed$/.test(at)) return '503 speed';
+  // Codex model catalogue for a Codex card or pane: 503 without a live runtime.
+  if (status === '503' && /^\/api\/bots\/[^/]+\/codex-model$/.test(at)) return '503 codex-model';
+  return '';
+}

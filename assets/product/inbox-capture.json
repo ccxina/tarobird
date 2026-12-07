@@ -1,13 +1,13 @@
 {
-  "clientVersion": "1.7.0",
-  "sourceRevision": "7bd0ee3aef58a8eb93941a153a26b8ce0e2ef6d5",
+  "clientVersion": "1.8.0",
+  "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-CtIkm6k5.js",
-    "sha256": "9ced2f6b289513cdc71b3de1a2ce900528fcb7c3efa9d2d42fa9b1b671603bb4",
-    "indexSha256": "db3c2af5cbc6050910bb7c3326dbfa460c047c8e8d35478f0c2898c90af0ce41"
+    "file": "assets/index-BLj2BQIV.js",
+    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
+    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
   },
-  "captured": "2026-11-29T14:15:10.376Z",
+  "captured": "2026-12-06T23:17:03.189Z",
   "source": "Built shared client in two browser contexts (desktop and phone) paired with an isolated loopback Hub. Conversations are synthetic; the phone message is typed in the real composer and the single Bot reply comes from a scripted gateway bridge. No model call, approval, repository operation or native-device acceptance.",
   "animations": [
     {
@@ -47,7 +47,7 @@
           "peach-patch-cat"
         ]
       },
-      "duration": 12.86,
+      "duration": 12.75,
       "fps": 10,
       "size": {
         "width": 1280,
@@ -84,33 +84,34 @@
           "action": "Desktop: Bots"
         },
         {
-          "at": 4.65,
+          "at": 4.63,
           "action": "Desktop: Chats"
         },
         {
-          "at": 6,
+          "at": 5.97,
           "action": "Phone: open Launch plan"
         },
         {
-          "at": 7.38,
+          "at": 7.34,
           "action": "Phone: type and send a continuation"
         },
         {
-          "at": 8.95,
+          "at": 8.83,
           "action": "Desktop: the phone message arrives in the open conversation"
         },
         {
-          "at": 10.26,
+          "at": 10.14,
           "action": "Scripted Bot reply shown on both devices"
         }
       ],
       "consoleErrors": 0,
       "fixtureCapabilityProbes": {
         "409 tasks": 2,
-        "503 steer": 2
+        "503 steer": 2,
+        "503 speed": 3
       },
-      "bytes": 1173079,
-      "sha256": "6167fb895ba015f5a23f2f89726e07cf0f72991f441f3c6773ec67adbcd3b341"
+      "bytes": 1399365,
+      "sha256": "39b8b65d458a3f6f04bb63f6d803e8139cdaf6948ee85a8648741f8740a06705"
     },
     {
       "file": "inbox-demo-ja.gif",
@@ -149,7 +150,7 @@
           "peach-patch-cat"
         ]
       },
-      "duration": 12.81,
+      "duration": 12.72,
       "fps": 10,
       "size": {
         "width": 1280,
@@ -186,33 +187,34 @@
           "action": "Desktop: Bot 別"
         },
         {
-          "at": 4.64,
+          "at": 4.63,
           "action": "Desktop: チャット別"
         },
         {
-          "at": 5.99,
+          "at": 5.97,
           "action": "Phone: open リリース計画"
         },
         {
-          "at": 7.37,
+          "at": 7.34,
           "action": "Phone: type and send a continuation"
         },
         {
-          "at": 8.89,
+          "at": 8.8,
           "action": "Desktop: the phone message arrives in the open conversation"
         },
         {
-          "at": 10.21,
+          "at": 10.12,
           "action": "Scripted Bot reply shown on both devices"
         }
       ],
       "consoleErrors": 0,
       "fixtureCapabilityProbes": {
         "409 tasks": 2,
+        "503 speed": 3,
         "503 steer": 2
       },
-      "bytes": 1396419,
-      "sha256": "6420b9dfbc63cb36bb64a394c1e08a85b8fdabfa415df5cd86dc33944fa54143"
+      "bytes": 1380860,
+      "sha256": "e7dff475bbefb11ef6332c9225fff3752d3099f4836533a29e6fa97724067d3e"
     },
     {
       "file": "inbox-demo-zh.gif",
@@ -251,7 +253,7 @@
           "peach-patch-cat"
         ]
       },
-      "duration": 12.5,
+      "duration": 12.39,
       "fps": 10,
       "size": {
         "width": 1280,
@@ -288,33 +290,34 @@
           "action": "Desktop: 按 Bot"
         },
         {
-          "at": 4.66,
+          "at": 4.63,
           "action": "Desktop: 按对话"
         },
         {
-          "at": 6,
+          "at": 5.97,
           "action": "Phone: open 发布计划"
         },
         {
-          "at": 7.39,
+          "at": 7.32,
           "action": "Phone: type and send a continuation"
         },
         {
-          "at": 8.59,
+          "at": 8.48,
           "action": "Desktop: the phone message arrives in the open conversation"
         },
         {
-          "at": 9.89,
+          "at": 9.79,
           "action": "Scripted Bot reply shown on both devices"
         }
       ],
       "consoleErrors": 0,
       "fixtureCapabilityProbes": {
         "409 tasks": 2,
-        "503 steer": 2
+        "503 steer": 2,
+        "503 speed": 4
       },
-      "bytes": 1100550,
-      "sha256": "c7536b52b674b2908a1e2f9ef4b0d6e03326c13657ee958c573e9bf29fd1afa3"
+      "bytes": 1258705,
+      "sha256": "1616f80aeaf7ae752b9bf8054a59af09023a24754952e0acb119716fca27325c"
     }
   ]
 }

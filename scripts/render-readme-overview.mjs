@@ -15,10 +15,15 @@ if(!source?.includes('.noindex/'))throw new Error('DEMO_KEEP must be an isolated
 const run=promisify(execFile),hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 // [source, zh, en, ja caption, offset, seconds, crop]. The Workbench canvas
 // chapter was dropped when the product removed the canvas (#89).
+// Team work chapter window (seconds into teamwork-demo-*.mp4): from typing the goal to every card completed.
+const TEAMWORK_OFFSET=Number(process.env.README_TEAMWORK_OFFSET??4.8),TEAMWORK_SECONDS=Number(process.env.README_TEAMWORK_SECONDS??12.4);
+// GIF palette size; 1.8 overview uses 144 to stay near the 3.5 MB README budget.
+const OVERVIEW_COLORS=Number(process.env.README_OVERVIEW_COLORS??144);
 const chapters=[
  ['inbox-demo','桌面与手机 · 按对话或 Bot 整理','Desktop and phone · Organize by chat or Bot','デスクトップとスマホ · チャット別・Bot 別に整理',0,14,'crop=iw:ih-48:0:48,'],
  ['adhd-demo','ADHD · 多个对话，同时跟进','ADHD · Keep several conversations in view.','ADHD · 複数の会話を、同時に追う。',0,9.5,''],
- ['agent-bus-demo','Agent Bus · 把工作交给团队','Agent Bus · Put your team to work.','Agent Bus · チームに仕事を任せる。',0,7,''],
+ // 1.8: Team work replaces the Agent Bus chapter; start just before the run so the cards finish on screen.
+ ['teamwork-demo','Team work · 把工作交给团队','Team work · Put your team to work.','Team work · チームに仕事を任せる。',TEAMWORK_OFFSET,TEAMWORK_SECONDS,''],
  ['browser-demo','工作台 · 打开网页，阅读资料','Workbench · Open a webpage and explore.','Workbench · Web ページを開いて読み進める。',0,9,''],
  ['workbench-tools-demo','侧边工作台 · 白板与笔记','Side panel · Whiteboard and notes','サイドパネル · ホワイトボードとメモ',0,6.6,''],
  ['screen-demo','屏幕控制 · 查看与接管','Screen control · View and interact.','リモート画面 · 見て、操作する。',0,4.3,''],
@@ -46,7 +51,7 @@ try{
    const movie=path.join(work,'overview.mp4');
    await run('ffmpeg',['-y','-v','error','-f','concat','-safe','0','-i',path.join(work,'clips.txt'),'-c','copy','-movflags','+faststart',movie]);
    const palette=path.join(work,'palette.png'),file=`demo-${locale}.gif`;
-   await run('ffmpeg',['-y','-v','error','-i',movie,'-vf','palettegen=max_colors=192:stats_mode=diff',palette]);
+   await run('ffmpeg',['-y','-v','error','-i',movie,'-vf',`palettegen=max_colors=${OVERVIEW_COLORS}:stats_mode=diff`,palette]);
    await run('ffmpeg',['-y','-v','error','-i',movie,'-i',palette,'-lavfi','paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle','-loop','0',path.join(output,file)]);
    await copyFile(movie,path.join(source,`overview-${locale}.mp4`));
    const bytes=await readFile(path.join(output,file));images.push({file,locale,duration:start,fps:8,size:{width:1280,height:864},scenes,bytes:bytes.length,sha256:hash(bytes)});

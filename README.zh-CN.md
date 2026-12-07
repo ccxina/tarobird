@@ -63,7 +63,7 @@ TaroBird 是像聊天软件（IM）一样的开源、自托管 ADE（Agentic Dev
 <p align="center">Bot 不只是陪你聊天。它们可以互相求助、把工作交出去、再把结果带回来，<br>无论是在同一台电脑上，还是分布在你私有网络里的不同电脑上。</p>
 
 <p align="center">
-  <a href="assets/product/agent-network-zh.png"><img src="assets/product/agent-network-zh.png" width="100%" alt="Bot 如何协作：同一台电脑上，Bot 之间互发消息、同在一个群组、跑 Agent Bus 流程、接幕僚长的工单；跨电脑时，获授权的 Bot 之间传递任务、文件与结果，加入跨主机群组，接收幕僚长委派的工作"></a>
+  <a href="assets/product/agent-network-zh.png"><img src="assets/product/agent-network-zh.png" width="100%" alt="Bot 如何协作：同一台电脑上，Bot 之间互发消息、同在一个群组、跑 Team work 工作流、接幕僚长的工单；跨电脑时，获授权的 Bot 之间传递任务、文件与结果，加入跨主机群组，接收幕僚长委派的工作，也能被串进跨主机的 Team work 工作流"></a>
 </p>
 <p align="center"><sub>消息路径示意图，不是实际运行 · 两个 Bot 之间的每个方向都需要你授权</sub></p>
 
@@ -128,9 +128,9 @@ Team work 工作流可以用到私有网络内每台已连接主机上的对话�
 <p align="center">从侧栏打开 Flow · TW，把任意已连接主机上的对话或 Bot 拖进画布，再把各步骤连起来。<br>给工作流写好总任务目标即可运行；保存后可以换一份新简报再次运行。</p>
 
 <p align="center">
-  <a href="assets/product/agent-bus-zh.png"><img src="assets/product/agent-bus-demo-zh.gif" width="100%" alt="Agent Bus 演示：已保存的产品简报流程与三个成员面板；切到「配置」查看每个环节的 Bot 与任务，再回到「运行」查看 Codex 协调、Kimi 已完成、Claude 正在写简报"></a>
+  <a href="assets/product/teamwork-zh.png"><img src="assets/product/teamwork-demo-zh.gif" width="100%" alt="Team work 演示：从侧栏的 Flow · TW 进入 Team work；已保存的「产品简报」工作流用交接连线和审阅回环连起两台主机上的四个对话；填写总目标后开始执行，卡片依次从运行中变为已完成"></a>
 </p>
-<p align="center"><sub>桌面端 · macOS / Windows · 上图为旧版 Agent Bus 演示；新版 Team work 完整规范见 <a href="docs/teamwork-design.md">Team work 设计文档</a></sub></p>
+<p align="center"><sub>桌面端 · macOS / Windows · 真实界面与演示数据；Bot 回复为预设脚本，未运行模型 · <a href="assets/product/teamwork-zh.png">查看原图</a> · <a href="docs/teamwork-design.md">Team work 设计文档</a></sub></p>
 
 - **任意主机的对话或 Bot。** 已有对话保留原来的上下文；拖入的 Bot 会在工作流运行时，在它所在的主机上建一个专属对话。
 - **让 Bot 帮你搭。** 可以让 Bot 帮你搭建或调整工作流：它只改画布上的节点和连线，不会开始执行。
@@ -217,16 +217,24 @@ Team work 工作流可以用到私有网络内每台已连接主机上的对话�
 
 <a id="plugins"></a>
 <h3 align="center">插件 · 需要什么就装什么</h3>
-<p align="center">从侧栏、对话顶栏、工作台的 + 菜单或设置里打开插件市场，手机上在「我的」里。<br>官方插件一键安装，每个插件都在自己的沙箱里运行。</p>
+<p align="center">从侧栏、对话顶栏、工作台的 + 菜单或设置里打开插件市场，手机上在「我的」里。<br>官方插件一键安装，每个插件都在自己的沙箱里运行；刷新目录就能拿到新插件和更新，不用升级 App。</p>
 
 <p align="center">
-  <a href="assets/product/plugins-zh.png"><img src="assets/product/plugins-zh.png" width="85%" alt="插件市场：探索、已安装、开发者三个标签和分类筛选，官方的无限画布与速记面板插件，以及第三方插件默认关闭的提示"></a>
+  <a href="assets/product/plugins-zh.png"><img src="assets/product/plugins-zh.png" width="85%" alt="刷新目录后的插件市场：探索、已安装（3）、开发者三个标签，「刷新目录」和「从文件安装」按钮，官方插件分区里每个插件都有自己的图标；已安装的计算器卡片上有「打开」和「卸载」，无限画布、速记面板和汇率换算显示版本、大小和所需能力"></a>
 </p>
-<p align="center"><sub>真实界面、演示数据 · 截图时未安装任何插件</sub></p>
+<p align="center"><sub>真实界面、演示数据 · 已刷新带签名的官方插件目录，截图前安装了天气、计算器和绘画板</sub></p>
 
-- **官方插件。** 无限画布：basketikun 的完整画布工作台，可与对话里的 Bot 联动（桌面端）；速记面板：侧边栏记事本（桌面和手机）。
-- **校验加沙箱。** 每次安装都核对 SHA-256，官方插件带签名；每个插件隔离运行，只能用它声明的能力和网络域名，安装前由你确认。
-- **第三方默认关闭。** 社区插件要你允许后才能安装；开发者可以在桌面端从本地文件夹加载插件。
+<p align="center">
+  <img src="assets/product/plugins-demo-zh.gif" width="100%" alt="会话侧栏里的三个官方插件：天气查询城市并显示预报，计算器算出一个表达式，绘画板画出水面、山和太阳">
+</p>
+<p align="center"><sub>桌面端 · 真实界面 · 从官方插件目录安装 · 天气为 Open-Meteo 实时数据</sub></p>
+
+- **官方插件。** 内置：无限画布，basketikun 的完整画布工作台，可与对话里的 Bot 联动（桌面端）；速记面板，侧边栏记事本（桌面和手机）。官方目录（桌面端）：计算器、汇率换算、天气、词典、股票行情、绘画板、图片压缩与转换。
+- **新插件和更新不用等 App。** 从 1.8 起，「刷新目录」会拉取带签名的官方目录，新插件和新版本直接出现，不用升级 App。不会自动安装或自动更新，每次安装和更新都先让你确认权限。
+- **卡片更清楚。** 官方插件和第三方插件分区显示；卡片上写明版本、大小和所需能力，已安装的插件可以直接在卡片上卸载。每个官方插件都有自己的图标，插件市场、对话顶栏、侧边面板、工作台入口和手机插件面板里都能看到。
+- **从文件安装。** 桌面端可以安装收到的插件文件：与官方目录 SHA-256 一致的官方发布文件，或发布方签名的预览包。[说明](docs/client/official-plugin-catalog-publishing.md#install-a-plugin-received-as-a-file)
+- **校验加沙箱。** 每次安装都核对 SHA-256，官方插件带签名；每个插件隔离运行，只能用它声明的能力和网络域名，安装前由你确认。在桌面 App 里，插件可以提交自己的表单、访问你批准的域名，不会带上 Cookie 或登录凭据。
+- **第三方默认关闭。** 第三方插件默认关闭，这一版也不运行未经审核的第三方插件；开发者可以在桌面端开启开发者模式，从本地文件夹加载插件。
 
 <a id="remote-screen"></a>
 <h3 align="center">屏幕控制 · 操作另一台 Mac，手机上也能看</h3>

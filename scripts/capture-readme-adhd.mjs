@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { captureProvenance } from './readme-provenance.mjs';
 import { recordReadmeMotion } from './readme-motion.mjs';
 import { pairReadmeDevice, prepareReadmePairing } from './readme-pairing.mjs';
-import { anyReadmeLabel, readmeAvatars, readmeBrowserLocale, readmeLocaleArgs, readmePreferences, readmeAppearance, readmeText, visibleReadmeAvatars } from './readme-appearance.mjs';
+import { anyReadmeLabel, readmeAvatars, readmeBrowserLocale, readmeLocaleArgs, readmePreferences, readmeAppearance, readmeText, visibleReadmeAvatars, readmeFixtureProbe } from './readme-appearance.mjs';
 import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -105,10 +105,9 @@ try {
       page.on('console', message => {
         if (message.type() !== 'error') return;
         const at = new URL(message.location().url || hub.url).pathname, text = message.text();
-        // Fixture Bots are database rows without a connected runtime, so the
-        // pane's task/steer capability probes answer 409/503. Count, never hide others.
-        if (/^Failed to load resource: .* (409|503) /.test(text) && /^\/api\/conversations\/[^/]+\/(tasks|steer)$/.test(at)) fixtureProbes[`${text.match(/(409|503)/)[1]} ${at.split('/').at(-1)}`] = (fixtureProbes[`${text.match(/(409|503)/)[1]} ${at.split('/').at(-1)}`] ?? 0) + 1;
-        else errors.push(`${text} @ ${at}`);
+        // Runtime-less fixture Bots answer the client's capability probes; count them, never hide others.
+        const probe = readmeFixtureProbe(text, at);
+        if (probe) fixtureProbes[probe] = (fixtureProbes[probe] ?? 0) + 1; else errors.push(`${text} @ ${at}`);
       });
       await page.goto(hub.url);
       await page.getByLabel(anyReadmeLabel('主机名称')).fill(data.host);

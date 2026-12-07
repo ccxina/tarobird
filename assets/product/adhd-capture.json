@@ -1,101 +1,15 @@
 {
-  "clientVersion": "1.7.0",
-  "sourceRevision": "7bd0ee3aef58a8eb93941a153a26b8ce0e2ef6d5",
+  "clientVersion": "1.8.0",
+  "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-CtIkm6k5.js",
-    "sha256": "9ced2f6b289513cdc71b3de1a2ce900528fcb7c3efa9d2d42fa9b1b671603bb4",
-    "indexSha256": "db3c2af5cbc6050910bb7c3326dbfa460c047c8e8d35478f0c2898c90af0ce41"
+    "file": "assets/index-BLj2BQIV.js",
+    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
+    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
   },
-  "captured": "2026-11-29T14:16:33.890Z",
+  "captured": "2026-12-06T23:14:13.495Z",
   "source": "Built shared desktop client; isolated loopback Hub; synthetic Bots, replies, streaming state and draft. No model invoked, no native-device acceptance.",
   "images": [
-    {
-      "file": "adhd-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1920,
-        "height": 900
-      },
-      "scale": 2,
-      "palette": "mono",
-      "monoAccent": "warm-gray",
-      "theme": "light",
-      "accentFill": "#e7e2dc",
-      "layoutSwitches": [
-        {
-          "width": 263,
-          "buttons": [
-            {
-              "label": "按 Bot",
-              "width": 64.890625,
-              "fits": true
-            },
-            {
-              "label": "按对话",
-              "width": 66.1875,
-              "fits": true
-            },
-            {
-              "label": "ADHD",
-              "width": 65.734375,
-              "fits": true
-            },
-            {
-              "label": "全览",
-              "width": 54.1875,
-              "fits": true
-            }
-          ]
-        }
-      ],
-      "visibleAvatars": [
-        "mini-bluebird",
-        "mini-matcha",
-        "mini-clownfish",
-        "mini-octopus",
-        "cream-bunny",
-        "peach-patch-cat",
-        "pastel-fox"
-      ],
-      "firstBotAvatar": {
-        "botId": "demo-adhd-codex-0",
-        "avatar": "pastel-fox"
-      },
-      "availableBots": 7,
-      "selectedConversations": 4,
-      "panes": 4,
-      "columns": 4,
-      "rows": 1,
-      "fontSize": 13,
-      "paneBounds": [
-        {
-          "x": 300,
-          "y": 58,
-          "width": 394.5,
-          "height": 832
-        },
-        {
-          "x": 704.5,
-          "y": 58,
-          "width": 394.5,
-          "height": 832
-        },
-        {
-          "x": 1109,
-          "y": 58,
-          "width": 394.5,
-          "height": 832
-        },
-        {
-          "x": 1513.5,
-          "y": 58,
-          "width": 394.5,
-          "height": 832
-        }
-      ],
-      "sha256": "bd03302f67b50f9c71cc0969ec1e13c4af6f80b7843540baa1caa950a040ecfb"
-    },
     {
       "file": "adhd-en.png",
       "locale": "en",
@@ -180,7 +94,93 @@
           "height": 832
         }
       ],
-      "sha256": "e892d9f7adcf01678eb6de5d6490437d6dc1f36d1b7aea03920fe5e0755fc629"
+      "sha256": "340375d842d4235908eeaa14ffa7bafca08dbe957bcd0285887b77699c6a5f84"
+    },
+    {
+      "file": "adhd-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1920,
+        "height": 900
+      },
+      "scale": 2,
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 263,
+          "buttons": [
+            {
+              "label": "按 Bot",
+              "width": 64.890625,
+              "fits": true
+            },
+            {
+              "label": "按对话",
+              "width": 66.1875,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 65.734375,
+              "fits": true
+            },
+            {
+              "label": "全览",
+              "width": 54.1875,
+              "fits": true
+            }
+          ]
+        }
+      ],
+      "visibleAvatars": [
+        "mini-bluebird",
+        "mini-matcha",
+        "mini-clownfish",
+        "mini-octopus",
+        "cream-bunny",
+        "peach-patch-cat",
+        "pastel-fox"
+      ],
+      "firstBotAvatar": {
+        "botId": "demo-adhd-codex-0",
+        "avatar": "pastel-fox"
+      },
+      "availableBots": 7,
+      "selectedConversations": 4,
+      "panes": 4,
+      "columns": 4,
+      "rows": 1,
+      "fontSize": 13,
+      "paneBounds": [
+        {
+          "x": 300,
+          "y": 58,
+          "width": 394.5,
+          "height": 832
+        },
+        {
+          "x": 704.5,
+          "y": 58,
+          "width": 394.5,
+          "height": 832
+        },
+        {
+          "x": 1109,
+          "y": 58,
+          "width": 394.5,
+          "height": 832
+        },
+        {
+          "x": 1513.5,
+          "y": 58,
+          "width": 394.5,
+          "height": 832
+        }
+      ],
+      "sha256": "b03ccf88f1c84e3f9197636c0541563a9df5777cdfc6f4167f29237628d0cc3c"
     },
     {
       "file": "adhd-ja.png",
@@ -266,88 +266,28 @@
           "height": 832
         }
       ],
-      "sha256": "d248ab8f9769f9f1cc0e570f010c4fd5957dad0fbacf1751b850e9b21a60856f"
+      "sha256": "9dcfd9d3dcce2052e4efcd04bc1b3408b69903cdfe6bf8be9cca9aa713501738"
     }
   ],
-  "animationClientVersion": "1.7.0",
+  "animationClientVersion": "1.8.0",
   "animationProvenance": {
-    "sourceRevision": "7bd0ee3aef58a8eb93941a153a26b8ce0e2ef6d5",
+    "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
     "sourceDirty": true,
     "clientEntry": {
-      "file": "assets/index-CtIkm6k5.js",
-      "sha256": "9ced2f6b289513cdc71b3de1a2ce900528fcb7c3efa9d2d42fa9b1b671603bb4",
-      "indexSha256": "db3c2af5cbc6050910bb7c3326dbfa460c047c8e8d35478f0c2898c90af0ce41"
+      "file": "assets/index-BLj2BQIV.js",
+      "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
+      "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
     }
   },
-  "animationsCaptured": "2026-11-29T14:16:33.890Z",
+  "animationsCaptured": "2026-12-06T23:14:13.495Z",
   "animationSource": "Real built shared desktop client driven by Playwright clicks in the conversation list and pane header; isolated loopback Hub; synthetic Bots and replies. No model invoked; not native-device acceptance.",
   "animations": [
     {
-      "file": "adhd-demo-zh.gif",
-      "frames": 42,
-      "duration": 8.612,
-      "bytes": 457543,
-      "sha256": "7276990ad09a4b14615258dc39d450afa911015d65bd3f3db36d2b19ea3550bc",
-      "locale": "zh",
-      "viewport": {
-        "width": 1600,
-        "height": 900
-      },
-      "scale": 1.5,
-      "listMode": "conversations",
-      "startPanes": 2,
-      "endPanes": 4,
-      "columns": 4,
-      "fontSize": 13,
-      "consoleErrors": 0,
-      "fixtureCapabilityProbes": {
-        "409 tasks": 23,
-        "503 steer": 22
-      },
-      "actions": [
-        "Check pane 3 in the conversation list",
-        "Check pane 4 in the conversation list",
-        "放大此面板 (发布计划)",
-        "回到面板总览"
-      ],
-      "palette": "mono",
-      "monoAccent": "warm-gray",
-      "theme": "light",
-      "accentFill": "#e7e2dc",
-      "layoutSwitches": [
-        {
-          "width": 263,
-          "buttons": [
-            {
-              "label": "按 Bot",
-              "width": 64.890625,
-              "fits": true
-            },
-            {
-              "label": "按对话",
-              "width": 66.1875,
-              "fits": true
-            },
-            {
-              "label": "ADHD",
-              "width": 65.734375,
-              "fits": true
-            },
-            {
-              "label": "全览",
-              "width": 54.1875,
-              "fits": true
-            }
-          ]
-        }
-      ]
-    },
-    {
       "file": "adhd-demo-en.gif",
-      "frames": 42,
-      "duration": 8.662,
-      "bytes": 492909,
-      "sha256": "98c1d9475c45bf32ad63e95175d262d582ad40840c923a6166256ab7bd14136a",
+      "frames": 43,
+      "duration": 8.626,
+      "bytes": 488793,
+      "sha256": "692d18d5b9e542a48b9ce865543ab2ada1e0b5e6cae557789bd473e372e634b1",
       "locale": "en",
       "viewport": {
         "width": 1600,
@@ -362,6 +302,7 @@
       "consoleErrors": 0,
       "fixtureCapabilityProbes": {
         "409 tasks": 23,
+        "503 speed": 4,
         "503 steer": 22
       },
       "actions": [
@@ -403,11 +344,72 @@
       ]
     },
     {
+      "file": "adhd-demo-zh.gif",
+      "frames": 43,
+      "duration": 8.708,
+      "bytes": 458819,
+      "sha256": "64d4ea211d5258f629d91465f1a039e01dbb058d49df8d56eed42d60486d1270",
+      "locale": "zh",
+      "viewport": {
+        "width": 1600,
+        "height": 900
+      },
+      "scale": 1.5,
+      "listMode": "conversations",
+      "startPanes": 2,
+      "endPanes": 4,
+      "columns": 4,
+      "fontSize": 13,
+      "consoleErrors": 0,
+      "fixtureCapabilityProbes": {
+        "409 tasks": 23,
+        "503 speed": 4,
+        "503 steer": 22
+      },
+      "actions": [
+        "Check pane 3 in the conversation list",
+        "Check pane 4 in the conversation list",
+        "放大此面板 (发布计划)",
+        "回到面板总览"
+      ],
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 263,
+          "buttons": [
+            {
+              "label": "按 Bot",
+              "width": 64.890625,
+              "fits": true
+            },
+            {
+              "label": "按对话",
+              "width": 66.1875,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 65.734375,
+              "fits": true
+            },
+            {
+              "label": "全览",
+              "width": 54.1875,
+              "fits": true
+            }
+          ]
+        }
+      ]
+    },
+    {
       "file": "adhd-demo-ja.gif",
-      "frames": 41,
-      "duration": 8.732,
-      "bytes": 547533,
-      "sha256": "61ce78887382f37ea8b2aea83ec50308151be61ecd136145ea561d92990287b1",
+      "frames": 43,
+      "duration": 8.693,
+      "bytes": 527652,
+      "sha256": "c8a68162efca2498f10c1c4212bc9144a4f0d1eefb36aaac91cf757810b0e8af",
       "locale": "ja",
       "viewport": {
         "width": 1600,
@@ -422,7 +424,8 @@
       "consoleErrors": 0,
       "fixtureCapabilityProbes": {
         "409 tasks": 23,
-        "503 steer": 22
+        "503 steer": 22,
+        "503 speed": 4
       },
       "actions": [
         "Check pane 3 in the conversation list",

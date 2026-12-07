@@ -1,0 +1,194 @@
+{
+  "clientVersion": "1.8.0",
+  "sourceRevision": "c574e72b1f5fff57a3dc3985911def599dcc83fc",
+  "sourceDirty": true,
+  "clientEntry": {
+    "file": "assets/index-BLj2BQIV.js",
+    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
+    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+  },
+  "captured": "2026-12-06T23:57:20.637Z",
+  "source": "Built shared desktop client on one disposable loopback Host. Weather, Calculator and Drawing Board are installed from the signed official plugin catalog through the Plugin Marketplace (Verify & install) and used in the conversation side panel; only the panel is recorded and the three recordings are composed side by side. Weather shows live Open-Meteo data for the city typed; no location access and no model execution.",
+  "animations": [
+    {
+      "file": "plugins-demo-en.gif",
+      "locale": "en",
+      "duration": 7.75,
+      "fps": 8,
+      "size": {
+        "width": 1280,
+        "height": 860
+      },
+      "panels": [
+        "Weather",
+        "Calculator",
+        "Drawing Board"
+      ],
+      "city": "London",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "scale": 2,
+      "consoleErrors": 0,
+      "fixtureCapabilityProbes": {
+        "409 tasks": 2,
+        "503 speed": 2,
+        "503 steer": 2
+      },
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 247,
+          "buttons": [
+            {
+              "label": "Bots",
+              "width": 47.484375,
+              "fits": true
+            },
+            {
+              "label": "Chats",
+              "width": 56.4375,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 56.4375,
+              "fits": true
+            },
+            {
+              "label": "Overview",
+              "width": 74.640625,
+              "fits": true
+            }
+          ]
+        }
+      ],
+      "bytes": 392714,
+      "sha256": "07d59517789c9a9e22651c9641af4ffe09df19a887ff8df3facee6b54b4397da"
+    },
+    {
+      "file": "plugins-demo-zh.gif",
+      "locale": "zh",
+      "duration": 7.125,
+      "fps": 8,
+      "size": {
+        "width": 1280,
+        "height": 860
+      },
+      "panels": [
+        "Weather",
+        "Calculator",
+        "Drawing Board"
+      ],
+      "city": "上海",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "scale": 2,
+      "consoleErrors": 0,
+      "fixtureCapabilityProbes": {
+        "409 tasks": 2,
+        "503 steer": 2,
+        "503 speed": 2
+      },
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 247,
+          "buttons": [
+            {
+              "label": "按 Bot",
+              "width": 61.171875,
+              "fits": true
+            },
+            {
+              "label": "按对话",
+              "width": 62.46875,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 60.890625,
+              "fits": true
+            },
+            {
+              "label": "全览",
+              "width": 50.46875,
+              "fits": true
+            }
+          ]
+        }
+      ],
+      "bytes": 405991,
+      "sha256": "21b96fd44d52c39f5cdd4f5a791f324655552296283b2913403314348c5877a6"
+    },
+    {
+      "file": "plugins-demo-ja.gif",
+      "locale": "ja",
+      "duration": 7.25,
+      "fps": 8,
+      "size": {
+        "width": 1280,
+        "height": 860
+      },
+      "panels": [
+        "Weather",
+        "Calculator",
+        "Drawing Board"
+      ],
+      "city": "東京",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "scale": 2,
+      "consoleErrors": 0,
+      "fixtureCapabilityProbes": {
+        "409 tasks": 2,
+        "503 steer": 2,
+        "503 speed": 2
+      },
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 247,
+          "buttons": [
+            {
+              "label": "Bot 別",
+              "width": 55.171875,
+              "fits": true
+            },
+            {
+              "label": "チャット別",
+              "width": 80.46875,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 54.890625,
+              "fits": true
+            },
+            {
+              "label": "全体",
+              "width": 44.46875,
+              "fits": true
+            }
+          ]
+        }
+      ],
+      "bytes": 380307,
+      "sha256": "8e0ad52de1c1a3468c0624eab91461a5952f0bc92f3896e3c619a829344110c3"
+    }
+  ]
+}

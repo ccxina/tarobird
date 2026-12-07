@@ -126,7 +126,8 @@ try {
       });
       // The question and all four replies are on screen together at the end.
       const modeBar = await page.getByRole('region', { name: label('群聊方式与讨论状态') }).boundingBox();
-      expect((await main.locator('.message.user').filter({ hasText: data.question }).boundingBox()).y).toBeGreaterThanOrEqual(modeBar.y + modeBar.height - 1);
+      // 1.8: the taller two-row header pushes the strip down; compare the question text itself, not its padded row.
+      expect((await main.locator('.message.user').getByText(data.question, { exact: true }).first().boundingBox()).y).toBeGreaterThanOrEqual(modeBar.y + modeBar.height - 1);
       // The forwarded replies carry Build PC as their source; Studio Mac's own replies do not.
       await expect(main.locator('.bot-message-source')).toHaveCount(2);
       for (const source of await main.locator('.bot-message-source').all()) await expect(source).toContainText(data.build);
