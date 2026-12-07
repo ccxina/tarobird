@@ -226,7 +226,7 @@ test("single-host By Bot Unread view does not render empty state below globally 
   }
 });
 
-test("Unread filter resets 0-unread host filter, preserves retained chat on re-click/Bot header, and clears retained chat when switching to an empty host", async ({ page }) => {
+test("Unread filter keeps the empty host scope, preserves retained chat on re-click/Bot header, and clears it when switching hosts", async ({ page }) => {
   test.setTimeout(120_000);
   const root = await mkdtemp(path.join(os.tmpdir(), "sidebar-unread-host-switch-"));
   const a = await HubServer.start({ stateDir: path.join(root, "a"), clientDir: path.resolve("dist") });
@@ -252,15 +252,20 @@ test("Unread filter resets 0-unread host filter, preserves retained chat on re-c
     await expect(page).toHaveTitle("(2) TaroBird", { timeout: 20_000 });
     await expect(unreadChip.locator(".sidebar-unread-total")).toHaveText("2");
 
-    // Scope host dropdown to the 0-unread host while the other host has 2 unread messages.
     await hostSelect.selectOption({ label: "studio-empty" });
+    const emptyHost = await hostSelect.inputValue();
     await expect(workspace(page).getByRole("heading", { name: "欢迎回来", exact: true })).toBeVisible();
-    await expect(unreadChip.locator(".sidebar-unread-total")).toHaveText("2");
+    await expect(unreadChip.locator(".sidebar-unread-total")).toHaveCount(0);
 
-    // Clicking Unread (2) resets the host filter so all unread chats appear in one click.
     await unreadChip.click();
     await expect(unreadChip).toHaveAttribute("aria-pressed", "true");
-    await expect(hostSelect).toHaveValue("");
+    await expect(hostSelect).toHaveValue(emptyHost);
+    await expect(sidebar(page).locator(`[data-conversation-id="${unreadA.id}"]`)).toHaveCount(0);
+    await expect(sidebar(page).locator(".empty-sidebar")).toHaveText("没有未读会话");
+    await expect(page).toHaveTitle("(2) TaroBird");
+
+    await hostSelect.selectOption("");
+    await expect(unreadChip.locator(".sidebar-unread-total")).toHaveText("2");
     await expect(sidebar(page).locator(`[data-conversation-id="${unreadA.id}"]`)).toBeVisible();
     await expect(sidebar(page).locator(".empty-sidebar")).toHaveCount(0);
 
@@ -323,20 +328,27 @@ test("several Hosts: the filters are 全部 / 未读 / 待处理 / 工作中, an
     await expect(sidebar(page).getByRole("button", { name: "本主机", exact: true })).toHaveCount(0);
     expect(await filterGroup.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
 
-    // The Host menu narrows the list to one Host; counts stay global.
     await hostSelect.selectOption({ label: "studio-b" });
+    const studioId = await hostSelect.inputValue();
     await expect(allChip).toHaveAttribute("aria-pressed", "true");
     await expect(row(readB.id)).toBeVisible(); await expect(row(unreadB.id)).toBeVisible();
     await expect(row(readA.id)).toHaveCount(0); await expect(row(unreadA.id)).toHaveCount(0);
-    await expect(unreadChip.locator(".sidebar-unread-total")).toHaveText("3");
 
-    // 未读 lists every Host's unread chats again; 全部主机 shows both Hosts.
     await unreadChip.click();
     await expect(unreadChip).toHaveAttribute("aria-pressed", "true");
-    await expect(hostSelect).toHaveValue("");
+    await expect(hostSelect).toHaveValue(studioId);
+    await expect(row(unreadB.id)).toBeVisible(); await expect(row(unreadA.id)).toHaveCount(0);
+    await expect(unreadChip.locator(".sidebar-unread-total")).toHaveText("2");
+    await expect(page).toHaveTitle("(3) TaroBird");
+
+    await allChip.click();
+    await expect(hostSelect).toHaveValue(studioId);
+    await expect(row(readB.id)).toBeVisible(); await expect(row(readA.id)).toHaveCount(0);
+    await unreadChip.click();
+    await hostSelect.selectOption("");
+    await expect(unreadChip.locator(".sidebar-unread-total")).toHaveText("3");
     await expect(row(unreadA.id)).toBeVisible(); await expect(row(unreadB.id)).toBeVisible();
     await allChip.click();
-    await hostSelect.selectOption("");
     await expect(row(readA.id)).toBeVisible(); await expect(row(readB.id)).toBeVisible();
   } finally {
     await page.close();
@@ -522,6 +534,17 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     await expect(workingChip.locator(".sidebar-working-total")).toHaveText("1");
     await expect(row(alphaActive.id)).toBeVisible();
 
+    await hostSelect.selectOption({ label: "studio-b" });
+    const studioId = await hostSelect.inputValue();
+    await workingChip.click();
+    await expect(hostSelect).toHaveValue(studioId);
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveCount(0);
+    await expect(row(alphaActive.id)).toHaveCount(0);
+    await expect(sidebar(page).locator(".empty-sidebar")).toHaveText("没有工作中的对话");
+    await hostSelect.selectOption({ label: "macmini" });
+    await hostSelect.selectOption("");
+    await expect(row(alphaActive.id)).toBeVisible();
+
     // 5. Add a paused approval on Beta (macmini) and an active turn on Gamma (studio-b) -> multi-host 工作中 shows all 3.
     const approvalMsg = await a.store.publishBotMessage("beta", {
       conversationId: betaApprove.id,
@@ -607,12 +630,28 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     await separator.focus();
     await page.keyboard.press("End");
 
-    // Host dropdown narrows Working; clicking Working again restores all hosts.
+    // Repeated Working and Pending choices use the explicitly selected Host.
     await hostSelect.selectOption({ label: "studio-b" });
     await expect(row(gammaRemote.id)).toBeVisible();
     await expect(row(alphaActive.id)).toHaveCount(0);
     await workingChip.click();
     await expect(workingChip).toHaveAttribute("aria-pressed", "true");
+    await expect(hostSelect).toHaveValue(studioId);
+    await expect(workingChip.locator(".sidebar-working-total")).toHaveText("1");
+    await expect(row(alphaActive.id)).toHaveCount(0);
+    await expect(row(gammaRemote.id)).toBeVisible();
+
+    await pendingChip.click();
+    await expect(hostSelect).toHaveValue(studioId);
+    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveCount(0);
+    await expect(row(betaApprove.id)).toHaveCount(0);
+    await expect(sidebar(page).locator(".empty-sidebar")).toHaveText("暂无待处理请求");
+    await hostSelect.selectOption({ label: "macmini" });
+    await expect(row(betaApprove.id)).toBeVisible();
+    await expect(pendingChip.locator(".sidebar-pending-total")).toHaveText("1");
+
+    await hostSelect.selectOption("");
+    await workingChip.click();
     await expect(hostSelect).toHaveValue("");
     await expect(row(alphaActive.id)).toBeVisible();
     await expect(row(gammaRemote.id)).toBeVisible();

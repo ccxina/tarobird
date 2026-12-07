@@ -100,11 +100,14 @@ test("desktop host scope survives ordinary navigation, background updates and re
       await expectScope(page, "Fixture Alpha", alpha.id);
     });
 
-    await test.step("explicit All hosts and global Unread choices still widen the list", async () => {
+    await test.step("Unread keeps an empty host scope until All hosts is selected explicitly", async () => {
       await hostSelect(page).selectOption("");
       await expectScope(page, "全部主机", alpha.id, bravo.id);
       await hostSelect(page).selectOption({ label: "Fixture Alpha" });
       await sidebar(page).getByRole("button", { name: /^未读/ }).click();
+      await expectScope(page, "Fixture Alpha");
+      await expect(page).toHaveTitle("(1) TaroBird");
+      await hostSelect(page).selectOption("");
       await expectScope(page, "全部主机", bravo.id);
     });
   } finally {

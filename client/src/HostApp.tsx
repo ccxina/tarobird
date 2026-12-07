@@ -396,7 +396,6 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     return entry && dir?.registration === entry.host.registrationId ? dir : undefined;
   };
   const changeInboxFilter = (next: InboxFilter | undefined) => {
-    if (next && filter) setFilter("");
     if (next === inboxFilter) return;
     setInboxFilter(next);
     if (!next) { setRetainedOpen(undefined); return; }
@@ -617,22 +616,22 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
     }
   }, [state.hosts, pairingVisible, pendingEntry]);
   useTicketConversationsVisible(); // Re-render badges and lists when the device shows ticket conversations.
-  const unreadCount = state.hosts.filter(entry => !networkHostBlocked(entry, localHostKey)).reduce((sum, entry) => {
-      const value = directories[entry.host.id];
-      return sum + (value?.registration === entry.host.registrationId ? conversationUnreadTotal(value.conversations, value.activity) : 0);
-    }, 0);
-  const pendingCount = state.hosts.filter(entry => !networkHostBlocked(entry, localHostKey)).reduce((sum, entry) => {
-      const value = directories[entry.host.id];
-      return sum + (value?.registration === entry.host.registrationId ? conversationPendingQuestionTotal(value.conversations, value.activity) : 0);
-    }, 0);
-  const workingCount = state.hosts.filter(entry => !networkHostBlocked(entry, localHostKey)).reduce((sum, entry) => {
-      const value = directories[entry.host.id];
-      if (!entry.connection || value?.registration !== entry.host.registrationId) return sum;
-      return sum + sidebarWorkingTotal(
-        { id: entry.host.id, name: entry.host.name, connection: entry.connection, ...value },
-        preferences.showDisconnectedBots,
-      );
-    }, 0);
+  let globalUnreadCount = 0;
+  let unreadCount = 0, pendingCount = 0, workingCount = 0;
+  for (const entry of state.hosts) {
+    if (networkHostBlocked(entry, localHostKey)) continue;
+    const value = directories[entry.host.id];
+    if (value?.registration !== entry.host.registrationId) continue;
+    const hostUnreadCount = conversationUnreadTotal(value.conversations, value.activity);
+    globalUnreadCount += hostUnreadCount;
+    if (filter && entry.host.id !== filter) continue;
+    unreadCount += hostUnreadCount;
+    pendingCount += conversationPendingQuestionTotal(value.conversations, value.activity);
+    if (entry.connection) workingCount += sidebarWorkingTotal(
+      { id: entry.host.id, name: entry.host.name, connection: entry.connection, ...value },
+      preferences.showDisconnectedBots,
+    );
+  }
   const activeConversationId = activeId ? selected[activeId] ?? "" : "";
   const pendingSelectId = activeId && commands[activeId]?.kind === "select" ? commands[activeId]?.conversationId : undefined;
   useEffect(() => {
@@ -650,16 +649,16 @@ function HostAppSession({ Workspace, Pairing }: HostAppProps) {
   }, [inboxFilter, activeId, activeConversationId, pendingSelectId, directories, state.hosts, preferences.sidebarLayout]);
   const badgeRequest = useRef<{ count: number; pending: boolean; applied: boolean } | undefined>(undefined);
   useEffect(() => {
-    document.title = unreadCount ? `(${unreadCount}) TaroBird` : "TaroBird";
-  }, [unreadCount]);
+    document.title = globalUnreadCount ? `(${globalUnreadCount}) TaroBird` : "TaroBird";
+  }, [globalUnreadCount]);
   useEffect(() => {
     const previous = badgeRequest.current;
-    if (previous?.count === unreadCount && (previous.applied || previous.pending)) return;
-    const request = { count: unreadCount, pending: true, applied: false }; badgeRequest.current = request;
+    if (previous?.count === globalUnreadCount && (previous.applied || previous.pending)) return;
+    const request = { count: globalUnreadCount, pending: true, applied: false }; badgeRequest.current = request;
     // Deduplicate successful/in-flight calls; a failed native bridge still gets
     // another attempt on the next directory or host update, as before.
-    void updateBadge(unreadCount).then(() => { request.applied = true; }).catch(() => undefined).finally(() => { request.pending = false; });
-  }, [unreadCount, directories, state.hosts]);
+    void updateBadge(globalUnreadCount).then(() => { request.applied = true; }).catch(() => undefined).finally(() => { request.pending = false; });
+  }, [globalUnreadCount, directories, state.hosts]);
   useEffect(() => {
     if (loading) return;
     const navigate = (event: Event) => {
