@@ -1175,6 +1175,9 @@ it.each([
   ["unchanged progress at cutoff", true, "failed"],
   ["final behind an in-flight pending response", false, "completed"],
   ["no progress behind an in-flight pending response", false, "failed"],
+  ["matching input still running", false, "completed"],
+  ["different input still running", true, "failed"],
+  ["temporarily unreachable queued input", false, "completed"],
 ] as const)("handles a signed Teamwork reply at the inactivity cutoff: %s", async (scenario, tail, expected) => {
   const remote = await target();
   const local = await a.store.createConversation("owner", ["source"], "Entry", "entry");
@@ -1203,7 +1206,12 @@ it.each([
   const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
   const realLocal = source.local.bind(source);
   let afterPoll: ((result: unknown) => void | Promise<void>) | undefined;
+  let interruptNextRead = false;
   const signed = vi.spyOn(source, "local").mockImplementation(async (...args) => {
+    if (interruptNextRead && (args[0] as BotLocalRequest).operation === "wait") {
+      interruptNextRead = false;
+      throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
+    }
     const result = await realLocal(...args);
     if ((args[0] as BotLocalRequest).operation === "wait" && afterPoll) {
       const action = afterPoll;
@@ -1240,6 +1248,9 @@ it.each([
 
     await expect.poll(() => findInput(b, remote.conversationId), { interval: 10 }).toBeDefined();
     const remoteInput = (await findInput(b, remote.conversationId))!;
+    // The fixture drives the remote engine manually. Unchanged cards belong
+    // to an inactive turn, not an undispatched item in the real Hub queue.
+    const inputStatus = vi.spyOn(b.botMessages, "readTeamworkInputStatus").mockResolvedValue("inactive");
     await observe();
     for (let index = 0; tail && index < 201; index++) {
       await b.store.publishBotMessage("target", {
@@ -1266,6 +1277,47 @@ it.each([
     expect(progress.teamworkProgress).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: "stream", digest: expect.stringMatching(/^[a-f0-9]{64}$/) }),
     ]));
+
+    if (scenario === "temporarily unreachable queued input") {
+      inputStatus.mockResolvedValueOnce("unknown").mockResolvedValue("queued");
+      interruptNextRead = true;
+      await advanceAfterPoll(15 * 60_000);
+      await expect.poll(() => inputStatus.mock.calls.length).toBe(1);
+      await advanceAfterPoll(16_000);
+      await expect.poll(() => inputStatus.mock.calls.length).toBe(2);
+      await publish("Final answer after reconnection", "complete");
+      await b.store.acknowledgeDelivery("target", remoteInput.id);
+      await expect.poll(async () => (await current())?.status).toBe("completed");
+      expect(signed.mock.calls.filter(([request]) => (request as BotLocalRequest).operation === "send")).toHaveLength(1);
+      return;
+    }
+
+    if (scenario === "matching input still running" || scenario === "different input still running") {
+      const activeMessageId = scenario === "matching input still running" ? remoteInput.id : "another_input";
+      const isRunning = inputStatus.mockImplementation(
+        async (botId, conversationId, messageId) => botId === "target" && conversationId === remote.conversationId && messageId === activeMessageId ? "running" : "inactive",
+      );
+      expect(isRunning).not.toHaveBeenCalled();
+      await advanceAfterPoll(15 * 60_000);
+      await expect.poll(() => isRunning.mock.calls.length).toBe(1);
+      expect(isRunning).toHaveBeenLastCalledWith("target", remote.conversationId, remoteInput.id);
+      if (scenario === "matching input still running") {
+        await observe();
+        for (let i = 2; i <= 10; i++) {
+          await advanceAfterPoll(15 * 60_000);
+          await expect.poll(() => isRunning.mock.calls.length).toBe(i);
+          await observe();
+        }
+        expect((await current())?.status).toBe("running");
+        await publish("Final answer after hours of silence", "complete");
+        await b.store.acknowledgeDelivery("target", remoteInput.id);
+      }
+      await expect.poll(async () => (await current())?.status).toBe(expected);
+      expect((await current())?.nodeStates.remote).toMatchObject(expected === "completed"
+        ? { fullOutput: expect.stringContaining("Final answer after hours of silence") }
+        : { error: "cross_host_reply_timeout" });
+      return;
+    }
 
     await advanceAfterPoll(14 * 60_000);
     await publish("Progress 4");

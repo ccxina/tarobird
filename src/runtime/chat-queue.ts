@@ -124,6 +124,10 @@ export class ChatQueue {
     return this.pendingTaskIds.get(chatId)?.has(taskId) === true;
   }
 
+  isCancelled(chatId: string | number, taskId: string): boolean {
+    return this.cancelledTaskIds.get(chatId)?.has(taskId) === true;
+  }
+
   /** Snapshot admission before an asynchronous authorization check. */
   pendingTaskSnapshot(chatId: string | number): string[] {
     return [...(this.pendingTaskIds.get(chatId) ?? [])];

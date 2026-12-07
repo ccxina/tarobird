@@ -2816,6 +2816,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
               (filePath, directive) => artifactDirectives.set(filePath, directive));
           }
           if (!parsed.parent_tool_use_id && review?.taskId && review.backgroundArtifactSignal && review.backgroundArtifactSlots
+            && (!artifactSignal || item.name === `mcp__${CLAUDE_APP_MCP_SERVER}__app_send_batch`)
             && !review.parentToolUseId && !review.isMonitorEvent && !review.discussionOwned && !worker.stopFence
             && REVIEWABLE_ARTIFACT_STATUS.test(review.status ?? "")) {
             const owner = worker.backgroundTasks.get(review.taskId);
@@ -3321,7 +3322,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     // Adoption seals the old review's authenticated calls before switching to the new input.
     const publishArtifacts = !parsed.is_error && !metadata.isMonitorEvent && !metadata.parentToolUseId && !worker.stopFence
       && registeredReview?.artifactSessionId === worker.currentSessionId && !registeredReview?.backgroundArtifactSignal?.aborted
-      && REVIEWABLE_ARTIFACT_STATUS.test(metadata.status ?? "");
+      && REVIEWABLE_ARTIFACT_STATUS.test(metadata.status ?? "")
+      && (!registeredReview?.teamworkBackgroundArtifactSignal || confirmedReview);
+    const reviewedBatch = publishArtifacts && Boolean(registeredReview?.teamworkBackgroundArtifactSignal) && queuedArtifacts.length > 0;
     registeredReview?.artifactBindingLifetime?.abort();
     if (registeredReview) delete registeredReview.artifactBindingLifetime;
     if (taskId && queuedArtifacts.length && !metadata.isMonitorEvent) this.retireBackgroundTask(worker, taskId);
@@ -3352,7 +3355,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     }
     const text = adopted && !resultText.trim() ? "" : renderBackgroundTaskTurnResult(metadata, resultText);
     if (text || queuedArtifacts.length) {
-      const notificationText = artifactDirectives.length && !hasReviewText ? "" : text;
+      const notificationText = (artifactDirectives.length || reviewedBatch) && !hasReviewText ? "" : text;
       const settlesCurrentTurn = !adopted && !metadata.isMonitorEvent && metadata.turnId !== undefined && worker.pendingTurn?.turnId === metadata.turnId && !worker.pendingTurn.assistantError;
       const deliver = () => this.emitEngineEvent(worker, {
         type: "task_notification",
@@ -3360,7 +3363,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         text: notificationText,
         ...(queuedArtifacts.length ? { backgroundArtifacts: queuedArtifacts } : {}),
         ...(queuedArtifacts.length && !publishArtifacts ? { note: "artifact_delivery_unconfirmed" as const } : {}),
-        ...(confirmedReview && (artifactDirectives.length || hasReviewText) ? { reviewedAnswer: true } : {}),
+        ...(confirmedReview && (artifactDirectives.length || reviewedBatch || hasReviewText) ? { reviewedAnswer: true } : {}),
         ...(artifactDirectives.length ? { teamworkArtifactDirectives: artifactDirectives } : {}),
         origin: metadata.turnId !== undefined && (pendingNotification?.onEngineEvent || resultTask?.onEngineEvent) ? "bound" : "unattributed",
         ...(!queuedArtifacts.length && !artifactDirectives.length && !resultText.trim() && !metadata.summary?.trim() ? { reason: "no_result" as const } : {}),

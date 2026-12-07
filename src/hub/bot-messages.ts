@@ -23,7 +23,7 @@ import { botMessageGrantsCommandSchema, crossHostMessageGrantsCommandSchema, mes
 import { botMessageCapabilitiesSchema, botMessageSendSchema, botMessageSteeringCommandSchema, botSteerRejectionReason, supportsBotMessageSteerEngine,
   type BotMessageDelivery, type BotMessageDeliveryReceipt, type BotMessageSteeringSnapshot, type BotSteerFallbackReason } from "../client-protocol/bot-message-delivery.js";
 import { botSteerCallSchema, botSteerStatusSchema, steerResultSchema, type SteerResult } from "../client-protocol/steering.js";
-import { teamworkReplyContent } from "../client-protocol/teamwork-progress.js";
+import { teamworkReplyContent, type TeamworkInputStatus } from "../client-protocol/teamwork-progress.js";
 import { teamworkReplyText } from "../client-protocol/teamwork-reply.js";
 import type { TeamworkPendingApproval } from "../client-protocol/teamwork.js";
 import { hasPendingCardAction } from "../client-protocol/message-clear.js";
@@ -145,6 +145,7 @@ type ReplyState = {
   teamworkText?: string;
   teamworkFailed?: boolean;
   teamworkProgress?: z.infer<typeof teamworkProgressSchema>;
+  teamworkInputStatus?: TeamworkInputStatus;
   replyReceived: boolean;
   turnOutcome: BotMessageTurnOutcome;
   limitMinutes?: number;
@@ -204,6 +205,7 @@ export class BotMessages {
     readonly foldersUpdated: (userId: string, folders: ConversationFoldersState) => void = () => undefined) {}
   /** Cross-host Superagent dispatch handler (issue #86); HubServer wires it. */
   public stopTeamwork?: (work: TeamworkWorkBinding, validate: Guard) => Promise<TeamworkCancellation>;
+  public readTeamworkInputStatus?: (botId: string, conversationId: string, messageId: string) => Promise<TeamworkInputStatus>;
   public remoteDispatch?: (passport: BotPassport, routePath: string, data: Record<string, unknown>, localAdmission?: Guard) => Promise<unknown>;
   /** Host resource sampler for Bot-to-Bot auto-host engine delegation (#88). */
   public readBalanceResources: () => Promise<HostBalanceResources> = () => readHostBalanceResources(this.store);
@@ -1032,6 +1034,7 @@ export class BotMessages {
         const waitMs = isWait ? z.number().int().min(0).max(8_000).optional().parse(data.waitMs) ?? 0 : 0;
         const teamwork = isWait && data.teamworkReply === true;
         const includeProgress = teamwork && data.teamworkProgress === true;
+        const checkExecution = teamwork && data.teamworkExecution === true;
         if (isWait) await this.reconcileSteer(p, bot.id, target, messageId);
         const readReply = (withProgress = false) => this.store.db.serial(async (): Promise<WaitResult> => {
           await scope();
@@ -1056,6 +1059,14 @@ export class BotMessages {
           }
           if (includeProgress && result.status === "pending" && !result.pendingApproval && result.teamworkProgress === undefined) {
             result = await readReply(true);
+          }
+          // The runner pauses at an actionable approval independently of its
+          // quiet-work probe. A merged follow-up does not own the running turn.
+          if (checkExecution && result.status === "pending" && !result.pendingApproval && !result.reply && this.readTeamworkInputStatus) {
+            const state = await this.readTeamworkInputStatus(bot.id, target.conversationId, messageId);
+            // The worker may have delivered its final result during the probe.
+            result = await readReply(includeProgress);
+            if (result.status === "pending") result.teamworkInputStatus = state;
           }
           await this.store.audit("bot-message.wait", p.source.botId, { messageId, sourceHost: p.source.hostId, status: result.status, turnOutcome: result.turnOutcome });
           await validate();

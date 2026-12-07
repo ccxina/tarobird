@@ -79,6 +79,10 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     } catch { return undefined; }
   }
   isConversationProcessing(conversationId: string): boolean { return [...this.processingConversations.values()].includes(conversationId); }
+  isInputProcessing(conversationId: string, messageId: string): boolean { return this.processingConversations.get(messageId) === conversationId; }
+  isInputQueued(conversationId: string, messageId: string): boolean {
+    return this.isInputProcessing(conversationId, messageId) && this.pendingTurnStartups.has(messageId);
+  }
   recordTurnOutcome(outcome: DeliveryTurnOutcome): void {
     const activeTurn = context.getStore();
     if (!activeTurn) return;
@@ -116,7 +120,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   shouldDeferNewInput?: () => boolean;
   /** A successful durable receipt can outlive its final run-card publication. */
   private readonly teamworkTurns = new Map<string, { conversationId: string; controller: AbortController; engineEntered: boolean }>();
-  private readonly teamworkSessions = new Map<string, string>();
+  private readonly teamworkSessions = new Map<string, { conversationId: string; conversationKey: string }>();
   onRecoveredDelivery?: () => Promise<void>;
   isBusy(): boolean { return this.processing.size > 0 || this.tasks.size > 0 || this.updates.size > 0 || this.runWriter.isBusy() || this.scopedRunWriter.isBusy() || this.transport.isBusy(); }
   constructor(readonly transport: GatewayTransport) {
@@ -433,7 +437,10 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     return turn?.conversationId === conversationId ? turn : undefined;
   }
 
-  teamworkEngineSession(messageId: string): string | undefined { return this.teamworkSessions.get(messageId); }
+  teamworkEngineSession(conversationId: string, messageId: string): string | undefined {
+    const session = this.teamworkSessions.get(messageId);
+    return session?.conversationId === conversationId ? session.conversationKey : undefined;
+  }
 
   recordTeamworkEngineEntry(conversationKey: string): void {
     const id = this.currentMessageId();
@@ -441,7 +448,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     if (!id || !turn) return;
     turn.controller.signal.throwIfAborted();
     turn.engineEntered = true;
-    this.teamworkSessions.set(id, conversationKey);
+    this.teamworkSessions.set(id, { conversationId: turn.conversationId, conversationKey });
     if (this.teamworkSessions.size > 1024) this.teamworkSessions.delete(this.teamworkSessions.keys().next().value!);
   }
 
@@ -878,7 +885,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const blocks: Block[] = input.caption ? [{ type: "text", text: input.caption }] : [];
     for (const artifact of uploaded) {
       if (artifact.kind === "image") {
-        const image = { type: "image" as const, attachmentId: artifact.attachmentId, text: artifact.caption || artifact.name };
+        const image = { type: "image" as const, attachmentId: artifact.attachmentId, name: artifact.name, text: artifact.caption || artifact.name };
         const previous = blocks.at(-1);
         if (previous?.type === "card") previous.elements.push(image);
         else blocks.push({ type: "card", elements: [image] });

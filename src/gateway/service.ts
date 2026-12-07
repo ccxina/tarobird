@@ -1,5 +1,5 @@
 import type { AppPlatformTools, EngineStreamEvent } from "../codex/adapter.js";
-import { gatewayTeamworkStop } from "./teamwork-stop.js";
+import { gatewayTeamworkInputStatus, gatewayTeamworkStop } from "./teamwork-stop.js";
 import { buildEngineEnvironment } from "../core/engine-factory.js";
 import { gatewayConversationHistory } from "./conversation-history.js";
 import { CONVERSATION_HISTORY_CAPABILITY, historyAnchorEvidenceSchema } from "../client-protocol/conversation-history.js";
@@ -67,6 +67,7 @@ import { workspaceSettings } from "../runtime/workspace-settings.js";
 import { appTurnInstructions, botMessageQuestionInstructions, dispatcherExecutionInstructions, dispatcherInstructions, workerExecutionInstructions, type AppInstructionOptions } from "./agent-instructions.js";
 import { mergeTurnInstructions } from "../core/agent-instructions.js";
 import { stripAlreadyDeliveredAppArtifacts, type AppDeliveryReceipt } from "./app-delivery.js";
+import { backgroundArtifactPaths } from "../core/app-artifact-args.js";
 import { boundedReportText, groupDiscussionInstructions, groupDiscussionReference, isGroupDiscussionPrompt, parseGroupStance } from "./group-discussion.js";
 import { createGroupDiscussionEventHandler } from "./group-discussion-output.js";
 import { GROUP_DISCUSSION_LATE_REPLY_CAPABILITY } from "../client-protocol/group-discussion.js";
@@ -78,14 +79,12 @@ import { antigravitySupportsSwarm, resolveAntigravityExecutable } from "../codex
 async function publishBackgroundArtifacts(event: Extract<EngineStreamEvent, { type: "task_notification" }>,
   tools: AppPlatformTools | undefined, signal: AbortSignal | undefined, delivered: AppDeliveryReceipt[]) {
   const { backgroundArtifacts = [], ...notification } = event;
-  const queuedPaths = new Set<string>();
+  const queuedPaths = new Set(backgroundArtifactPaths(backgroundArtifacts));
   const authorized = tools && signal && !signal.aborted && event.origin === "bound" && event.taskId && event.sessionId
     && !event.suppressUserDelivery && !event.note;
   let confirmed = Boolean(authorized);
   for (const call of backgroundArtifacts) {
-    if (call.name === "app_send_file") queuedPaths.add(call.arguments.path);
-    else if (call.name === "app_send_batch") for (const file of call.arguments.artifacts) queuedPaths.add(file.path);
-    else { confirmed = false; continue; }
+    if (call.name !== "app_send_file" && call.name !== "app_send_batch") { confirmed = false; continue; }
     if (authorized) {
       const result = await tools.call({ ...call, sessionId: event.sessionId!, abortSignal: signal }).catch(() => ({ isError: true }));
       if (result.isError) confirmed = false;
@@ -346,16 +345,25 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       const appPlatformTools = appOptions ? createAppPlatformTools(appOptions) : undefined;
       // Both publishers freeze the original recipient and share native receipts. Only the
       // foreground exposes arbitrary App tools. Its normal completion must not cancel a review.
-      const backgroundSignal = (config.engine === "claude" || config.engine === "codex") && typeof input.authoredText === "string" && !source
+      const teamworkBackgroundSignal = input.teamworkBackgroundArtifactSignal;
+      const backgroundSignal = teamworkBackgroundSignal ?? ((config.engine === "claude" || config.engine === "codex") && typeof input.authoredText === "string" && !source
         && !taskKey && !groupSession && !discussionTurn && !input.suppressAppDelivery
-        && instructionOptions.context === "chat" && !input.teamworkBackgroundArtifactSignal
-        ? input.abortSignal ?? new AbortController().signal : undefined;
+        && instructionOptions.context === "chat"
+        ? input.abortSignal ?? new AbortController().signal : undefined);
       const backgroundTools = appOptions && appPlatformTools && backgroundSignal
         ? createAppPlatformTools({ ...appOptions, signal: backgroundSignal }) : undefined;
       if (appPlatformTools && backgroundTools && backgroundSignal) {
         if (config.engine === "codex") appPlatformTools.codexBackgroundArtifacts = { signal: backgroundSignal, call: backgroundTools.call };
         else appPlatformTools.backgroundArtifactSignal = backgroundSignal;
       }
+      if (appPlatformTools && backgroundTools && teamworkBackgroundSignal) {
+        appPlatformTools.turnInstructions = mergeTurnInstructions(appPlatformTools.turnInstructions,
+          "In a post-foreground Teamwork review, app_send_batch queues the ordered group for the originating node. Keep the group and its captions in one call. A queued receipt does not confirm publication. Do not repeat queued files with another tool or text markers.");
+      }
+      const publishTeamworkBackgroundArtifacts = backgroundTools && teamworkBackgroundSignal
+        ? (event: Extract<EngineStreamEvent, { type: "task_notification" }>) =>
+          publishBackgroundArtifacts(event, backgroundTools, teamworkBackgroundSignal, delivered)
+        : undefined;
       const committedConfig = {
         ...(config.model?.trim() ? { model: config.model.trim() } : {}),
         ...(config.effort ? { effort: config.effort } : {}),
@@ -433,6 +441,12 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
               markTurnConfigReady();
               return withChannelProfile("gateway", async () => {
                 if (event.type !== "task_notification" || !event.backgroundArtifacts?.length) return onEngineEvent(event);
+                if (teamworkBackgroundSignal) {
+                  // The workflow decides whether every owned review has completed. Strip marker
+                  // echoes even when the event is late or the batch cannot be published.
+                  const paths = new Set(backgroundArtifactPaths(event.backgroundArtifacts));
+                  return onEngineEvent({ ...event, text: await stripAlreadyDeliveredAppArtifacts(event.text, delivered, paths) });
+                }
                 return onEngineEvent(await publishBackgroundArtifacts(event, backgroundTools, backgroundSignal, delivered));
               });
             } : undefined,
@@ -465,7 +479,8 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
         }
         // An empty final would make the shared handler recover raw streamed
         // text, potentially reintroducing a duplicate delivery marker.
-        return delivered.length ? { ...response, text: await stripAlreadyDeliveredAppArtifacts(response.text, delivered) || hostT(input.locale, "附件已发送。"), appDeliveries: delivered } : response;
+        if (delivered.length) response = { ...response, text: await stripAlreadyDeliveredAppArtifacts(response.text, delivered) || hostT(input.locale, "附件已发送。"), appDeliveries: delivered };
+        return publishTeamworkBackgroundArtifacts ? { ...response, publishTeamworkBackgroundArtifacts } : response;
       } finally { markTurnConfigReady(); lifetime.abort(); }
     };
     const value: unknown = Reflect.get(target, key, receiver);
@@ -543,6 +558,7 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
     if (method === "quota.get") { if (!quotas) throw new Error("quota_engine_unavailable"); return z.json().parse(await quotas(raw)); }
     if (method === "quota.accountProof") { if (!quotas) throw new Error("quota_engine_unavailable"); return z.json().parse(quotas.accountProof(raw)); }
     if (method === "teamwork.stopInput") return z.json().parse(await stopTeamwork(raw));
+    if (method === "teamwork.inputStatus") return gatewayTeamworkInputStatus(bridge, channel, runtime, raw);
     if (method === "tasks.list" || method === "tasks.stop" || method === "tasks.recover") return z.json().parse(await engineTasks(method, raw));
     if (method === "context.usage") return z.json().parse(await contextUsage(raw));
     if (method === "pi.session.get" || method === "pi.session.set") return z.json().parse(await piSession(method, raw));
