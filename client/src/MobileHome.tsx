@@ -32,7 +32,7 @@ import {
   type RefObject,
   useId,
 } from 'react';
-import { CalendarClock, Archive as ArchiveIcon, ArrowLeft, Cpu, LayoutGrid, Settings, Bell, ShieldCheck, Wifi, WifiOff, RefreshCw, MonitorCog, Puzzle } from 'lucide-react';
+import { CalendarClock, Archive as ArchiveIcon, ArrowLeft, ChevronDown, Cpu, Globe, LayoutGrid, Settings, Bell, ShieldCheck, Wifi, WifiOff, RefreshCw, MonitorCog, Puzzle } from 'lucide-react';
 import type { Conversation } from '../../src/client-protocol/index.js';
 import { Avatar, AvatarProvider, ConversationAvatar } from './Avatar.js';
 import { BotReferences, ReferencePreview } from './BotReferences.js';
@@ -76,6 +76,12 @@ export type MobileHomeProps = {
   hosts: MobileHost[];
   /** Total registered non-blocked hosts (keeps combined cross-host mode stable while another host transitions). */
   registeredHostCount?: number;
+  /** Session Host filter ID for the Messages tab ("" = all hosts). */
+  hostFilter?: string;
+  /** Non-blocked Host choices offered in the Messages header Host switcher. */
+  hostFilterOptions?: Array<{ id: string; name: string }>;
+  /** Changes the Messages tab Host filter ("" = all hosts). */
+  changeHostFilter?: (hostId: string) => void;
   activeHostId: string;
   activeConversation?: OverviewSelection;
   tab: MobileTab;
@@ -84,11 +90,11 @@ export type MobileHomeProps = {
   select: (hostId: string, conversationId: string, messageId?: string) => void;
   newChat: (hostId: string, botId: string) => void;
   settingsBot: (hostId: string, botId: string) => void;
-  create: (kind: MobileCreateKind) => void;
+  create: (kind: MobileCreateKind, options?: { ignoreFilter?: boolean }) => void;
   selectHost: (hostId: string) => void;
   open: (kind: MobileOpenTarget) => void;
   openPluginContribution?: (pluginId: string, contributionId: string, kind: "workbench-item" | "side-panel", title: string) => void;
-  searchHistory: (query: string) => void;
+  searchHistory: (query: string, hostId?: string) => void;
   inbox?: MobileInboxState;
   updateInbox?: (value: MobileInboxState) => void;
   scrollPositions?: RefObject<MobileScrollPositions>;
@@ -156,12 +162,24 @@ function titleOf(conversation: Conversation): string {
 // reconcile every conversation for each composer keystroke or stream update.
 // The visible transition always renders with the latest host data and callbacks.
 export const MobileHome = memo(function MobileHome(props: MobileHomeProps) {
-  return <ConversationBulkProvider hosts={props.hosts} visible={props.visible !== false && props.tab === 'messages' && !props.inbox?.overview} scopeKey={props.tab} archived={(host, ids) => props.archived?.(host.id, ids)}><MobileHomeContent {...props}/></ConversationBulkProvider>;
+  const hostFilterOptions = (props.hostFilterOptions?.length ?? 0) > 1 ? props.hostFilterOptions! : [];
+  const activeHostFilter = props.hostFilter && hostFilterOptions.some(option => option.id === props.hostFilter) ? props.hostFilter : '';
+  const bulkHosts = props.inbox?.botScope
+    ? props.hosts.filter(host => host.id === props.inbox!.botScope!.hostId)
+    : activeHostFilter
+      ? props.hosts.filter(host => host.id === activeHostFilter)
+      : props.hosts;
+  return <ConversationBulkProvider hosts={bulkHosts} visible={props.visible !== false && props.tab === 'messages' && !props.inbox?.overview} scopeKey={`${props.tab}:${activeHostFilter}:${props.inbox?.botScope?.hostId ?? ''}:${props.inbox?.botScope?.botId ?? ''}`} archived={(host, ids) => props.archived?.(host.id, ids)}><MobileHomeContent {...props}/></ConversationBulkProvider>;
 }, (previous, next) => previous.visible === false && next.visible === false);
 
 const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
   const { hosts, registeredHostCount, activeHostId, tab, setTab, create } = props;
   const totalHosts = Math.max(hosts.length, registeredHostCount ?? 0);
+  const hostFilterOptions = (props.hostFilterOptions?.length ?? 0) > 1 ? props.hostFilterOptions! : [];
+  const activeHostFilter = props.hostFilter && hostFilterOptions.some(option => option.id === props.hostFilter) ? props.hostFilter : '';
+  const selectedFilterOption = activeHostFilter ? hostFilterOptions.find(option => option.id === activeHostFilter) : undefined;
+  const selectedFilterHost = activeHostFilter ? hosts.find(host => host.id === activeHostFilter) : undefined;
+  const messageHosts = activeHostFilter ? (selectedFilterHost ? [selectedFilterHost] : []) : hosts;
   const locale = useLocale();
   const [localInbox, setLocalInbox] = useState<MobileInboxState>({ query: '', filter: 'all' });
   // The inbox lists every host, so its filters belong to the device shell,
@@ -201,8 +219,8 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
     actionTrigger.current = row;
     setActionTarget({ hostId, conversationId });
   };
-  useConversationHold(body, `${tab}\0${overview}\0${query}\0${filter}\0${botScope?.hostId}\0${botScope?.botId}\0${props.groupByHost}\0${props.showDisconnectedBots}`, visible && tab === 'messages' && !overview && !bulk?.active, openActions);
-  useEffect(() => { setActionTarget(undefined); }, [visible, tab, overview, query, filter, botScope?.hostId, botScope?.botId, props.groupByHost, props.showDisconnectedBots]);
+  useConversationHold(body, `${tab}\0${overview}\0${query}\0${filter}\0${botScope?.hostId}\0${botScope?.botId}\0${activeHostFilter}\0${props.groupByHost}\0${props.showDisconnectedBots}`, visible && tab === 'messages' && !overview && !bulk?.active, openActions);
+  useEffect(() => { setActionTarget(undefined); }, [visible, tab, overview, query, filter, botScope?.hostId, botScope?.botId, activeHostFilter, props.groupByHost, props.showDisconnectedBots]);
   useEffect(() => { if (actionTarget && !actionHost) setActionTarget(undefined); }, [actionTarget, actionHost]);
   const [searchTab, setSearchTab] = useState<MobileTab>();
   const searchTrigger = useRef<HTMLButtonElement>(null);
@@ -248,9 +266,14 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
     if (!visible || tab !== 'messages' || !botScope) return false;
     setScope(undefined);
   });
+  const handleHostFilterChange = (nextHostId: string) => {
+    positions.current.messages = 0;
+    if (body.current) body.current.scrollTop = 0;
+    props.changeHostFilter?.(nextHostId);
+  };
   useLayoutEffect(() => {
     if (visible && body.current) body.current.scrollTop = positions.current[scrollKey];
-  }, [visible, scrollKey, query, filter, botScope?.hostId, botScope?.botId, positions]);
+  }, [visible, scrollKey, query, filter, botScope?.hostId, botScope?.botId, activeHostFilter, positions]);
   const showTickets = useTicketConversationsVisible();
   const rows = useMemo(() => buildMobileRows(hosts), [hosts, showTickets, locale]);
   const workingRows = useMemo(() => buildMobileRows(hosts, isWorkingConversation), [hosts, showTickets, locale]);
@@ -265,53 +288,85 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
   const scopeHost = hosts.find(host => host.id === botScope?.hostId);
   const scopeBot = scopeHost?.bots.find(bot => bot.id === botScope?.botId);
   const visibleKeys = new Set(hosts.flatMap(host => navigationItems(host, props.showDisconnectedBots).conversations.map(chat => botScopeKey(host.id, chat.id))));
-  const inBotScope = (row: MobileConversationRow) => !botScope
-    || row.hostId === botScope.hostId && row.conversation.botIds.includes(botScope.botId);
+  const inMessageScope = (row: MobileConversationRow) => botScope
+    ? row.hostId === botScope.hostId && row.conversation.botIds.includes(botScope.botId)
+    : !activeHostFilter || row.hostId === activeHostFilter;
   const isVisible = (row: MobileConversationRow) => visibleKeys.has(botScopeKey(row.hostId, row.conversation.id));
-  const scopedAllRows = rows.filter(inBotScope);
+  const scopedAllRows = rows.filter(inMessageScope);
   const scopedRows = scopedAllRows.filter(isVisible);
-  const scopedWorkingRows = workingRows.filter(row => inBotScope(row) && isVisible(row));
+  const scopedWorkingRows = workingRows.filter(row => inMessageScope(row) && isVisible(row));
   const activeHost = hosts.find((host) => host.id === activeHostId);
+  const searchHost = !botScope && activeHostFilter ? selectedFilterHost : activeHost;
   const needle = query.trim().toLocaleLowerCase();
   const totalUnread = rows.reduce((sum, row) => sum + row.unread, 0);
   const scoped = tab === 'messages' && !overview && !!botScope;
-  const filterUnread = scoped ? scopedRows.reduce((sum, row) => sum + row.unread, 0) : totalUnread;
+  const filterUnread = scoped
+    ? scopedRows.reduce((sum, row) => sum + row.unread, 0)
+    : activeHostFilter
+      ? scopedAllRows.reduce((sum, row) => sum + row.unread, 0)
+      : totalUnread;
   const totalAttention = scopedRows.reduce((sum, row) => sum + row.attention.length, 0);
   const title = overview ? t('对话全览')
     : scoped ? scopeBot ? t('{0} 的对话', scopeBot.name) : t('Bot 已不可用')
     : tab === 'messages' ? t('消息') : tab === 'bots' ? t('Bot') : t('我的');
-  const noticeHost = scopeHost ?? activeHost;
+  const showHostSwitch = tab === 'messages' && !overview && !scoped && hostFilterOptions.length > 1 && !!props.changeHostFilter;
+  const filteredCreateHost = tab === 'messages' && selectedFilterHost?.connection.state.status === 'online' ? selectedFilterHost : undefined;
+  const singleCreateHost = totalHosts === 1 && activeHost?.connection.state.status === 'online' && activeHost.connection.state.user?.role === 'owner' ? activeHost.name : undefined;
+  const noticeHost = scopeHost ?? (tab === 'messages' && activeHostFilter ? selectedFilterHost : undefined) ?? activeHost;
   const episode = noticeHost && !noticeHost.viewingHistory ? offlineEpisode(noticeHost.connection) : undefined;
   const noticeHidden = useSyncExternalStore(subscribeNoticeDismissals,
     () => !!noticeHost && episode !== undefined && dismissedNotices.get(noticeHost.connection)?.episode === episode,
     () => false);
-  const pane: PaneProps = { ...props, rows: scopedRows, workingRows: scopedWorkingRows, hiddenConversations: scopedRows.length < scopedAllRows.length, activeHost, needle, query, filter, locale, botScope, browseBot, botCounts, openActions };
+  const pane: PaneProps = { ...props, rows: scopedRows, workingRows: scopedWorkingRows, hiddenConversations: scopedRows.length < scopedAllRows.length, activeHost, searchHost, needle, query, filter, locale, botScope, hostFilterName: selectedFilterOption?.name, clearHostFilter: activeHostFilter && props.changeHostFilter ? () => handleHostFilterChange('') : undefined, browseBot, botCounts, openActions };
 
   const header = (<>
       <header className="mh-header">
         <ConversationBulkToolbar mobile/>
-        <div className="mh-titlebar" data-scoped={scoped || overview || undefined}>
+        <div className="mh-titlebar" data-scoped={scoped || overview || undefined} data-host-filtered={showHostSwitch && !!selectedFilterOption || undefined}>
           {overview ? <button type="button" className="mh-icon-button" aria-label={t('返回消息列表')} onClick={() => setOverview(false)}><ArrowLeft size={22}/></button>
             : scoped && <button type="button" className="mh-icon-button" aria-label={t('显示全部 Bot 的对话')} onClick={() => setScope(undefined)}><ArrowLeft size={22}/></button>}
           <div className="mh-heading">
-            <h1 className="mh-title" title={title}>{title}</h1>
+            {showHostSwitch ? (
+              <HostFilterMenu
+                title={title}
+                options={hostFilterOptions}
+                value={activeHostFilter}
+                disabled={!!bulk?.active}
+                visible={visible}
+                onChange={handleHostFilterChange}
+              />
+            ) : (
+              <h1 className="mh-title" title={title}>{title}</h1>
+            )}
             {noticeHidden && tab !== 'me' && noticeHost && <button type="button" className="mh-offline-dot" aria-label={t('「{0}」未连接，显示连接提示', noticeHost.name)} title={t('「{0}」未连接，显示连接提示', noticeHost.name)} onClick={() => setNoticeDismissal(noticeHost.connection)}><i aria-hidden="true"/></button>}
             {scoped && hosts.length > 1 && scopeHost && <span className="mh-scope-host">{scopeHost.name}</span>}
+            {overview && selectedFilterOption && <span className="mh-scope-host">{selectedFilterOption.name}</span>}
           </div>
-          {tab === 'messages' && !scoped && <button type="button" className="mh-icon-button mh-overview-trigger" aria-label={t('对话全览')} title={t('对话全览')} aria-pressed={overview} onClick={() => setOverview(!overview)}><LayoutGrid size={20}/></button>}
-          {tab !== 'me' && !overview && <button ref={searchTrigger} type="button" className="mh-icon-button" aria-label={searching ? t('关闭搜索') : t('搜索会话或 Bot')} aria-expanded={searching} onClick={() => {
-            if (searching) closeSearch();
-            else { focusSearch.current = true; setSearchTab(tab); }
-          }}>{searching ? <CloseIcon size={22}/> : <SearchIcon size={22}/>}</button>}
-          {tab === 'messages' && !overview && scopeHost && scopeBot ? (
-            <button type="button" className="mh-icon-button" aria-label={t('与 {0} 新建对话', scopeBot.name)} onClick={() => props.newChat(scopeHost.id, scopeBot.id)}><PlusIcon size={22}/></button>
-          ) : tab !== 'me' && (
-            <CreateMenu hostName={hosts.length === 1 ? activeHost?.name : undefined} disabled={hosts.length === 0} onCreate={create} />
-          )}
+          <div className="mh-title-actions">
+            {tab === 'messages' && !scoped && <button type="button" className="mh-icon-button mh-overview-trigger" aria-label={t('对话全览')} title={t('对话全览')} aria-pressed={overview} onClick={() => setOverview(!overview)}><LayoutGrid size={20}/></button>}
+            {tab !== 'me' && !overview && <button ref={searchTrigger} type="button" className="mh-icon-button" aria-label={searching ? t('关闭搜索') : t('搜索会话或 Bot')} aria-expanded={searching} onClick={() => {
+              if (searching) closeSearch();
+              else { focusSearch.current = true; setSearchTab(tab); }
+            }}>{searching ? <CloseIcon size={22}/> : <SearchIcon size={22}/>}</button>}
+            {tab === 'messages' && !overview && scopeHost && scopeBot ? (
+              <button type="button" className="mh-icon-button" aria-label={t('与 {0} 新建对话', scopeBot.name)} onClick={() => props.newChat(scopeHost.id, scopeBot.id)}><PlusIcon size={22}/></button>
+            ) : tab !== 'me' && (
+              <CreateMenu
+                hostName={singleCreateHost}
+                targets={filteredCreateHost && {
+                  direct: filteredCreateHost.name,
+                  group: filteredCreateHost.name,
+                  schedule: filteredCreateHost.connection.state.user?.role === 'owner' ? filteredCreateHost.name : undefined,
+                }}
+                disabled={hosts.length === 0}
+                onCreate={(kind) => create(kind, tab === 'messages' ? undefined : { ignoreFilter: true })}
+              />
+            )}
+          </div>
         </div>
         {searching && <SearchField key={tab} inputRef={searchInput} value={query} onChange={setQuery} close={closeSearch} scoped={tab === 'messages' && !!botScope} />}
         {tab === 'messages' && !overview && <div className="mh-filter-toolbar"><FilterBar value={filter} onChange={setFilter} unread={filterUnread} attention={totalAttention} working={scopedWorkingRows.length}/><MobileListOptions
-          hosts={hosts} registeredHostCount={totalHosts} activeHostId={activeHostId} scopedHostId={botScope?.hostId} visible={visible} disabled={!!bulk?.active}
+          hosts={hosts} registeredHostCount={totalHosts} activeHostId={activeHostId} scopedHostId={botScope?.hostId ?? (activeHostFilter || undefined)} visible={visible} disabled={!!bulk?.active}
           groupByHost={props.groupByHost ?? false} changeGroupByHost={props.changeGroupByHost}
           showDisconnectedBots={props.showDisconnectedBots ?? false} changeShowDisconnectedBots={props.changeShowDisconnectedBots}
         /></div>}
@@ -324,17 +379,17 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
       {tab !== 'me' && header}
       <div className="mh-body" key={scrollKey} ref={body} onScroll={(event) => { if (visible) positions.current[scrollKey] = event.currentTarget.scrollTop; }}>
         {tab === 'messages' && (overview
-          ? <OverviewPhone hosts={hosts} showDisconnectedBots={props.showDisconnectedBots ?? false} current={props.activeConversation} open={(hostId, conversationId) => props.select(hostId, conversationId)} />
+          ? <OverviewPhone hosts={messageHosts} showDisconnectedBots={props.showDisconnectedBots ?? false} current={props.activeConversation} open={(hostId, conversationId) => props.select(hostId, conversationId)} />
           : <MobileFilterSwipeViewport
             filter={filter}
             visible={visible}
             disabled={!!actionTarget}
-            resetKey={`${searching}\0${query}\0${!!bulk?.active}\0${botScope?.hostId}\0${botScope?.botId}\0${props.groupByHost}\0${props.showDisconnectedBots}`}
+            resetKey={`${searching}\0${query}\0${!!bulk?.active}\0${botScope?.hostId}\0${botScope?.botId}\0${activeHostFilter}\0${props.groupByHost}\0${props.showDisconnectedBots}`}
             bodyRef={body}
             onSelectFilter={setFilter}
             renderPane={(paneFilter, active) => (
-              <UnfiledRenameProvider hosts={hosts} visible={visible && active} scope={`${paneFilter}:${scrollKey}:${props.groupByHost}`}>
-                <MessagesPane {...pane} filter={paneFilter} visible={visible && active} preview={!active} />
+              <UnfiledRenameProvider hosts={botScope ? hosts : messageHosts} visible={visible && active} scope={`${paneFilter}:${scrollKey}:${activeHostFilter}:${props.groupByHost}`}>
+                <MessagesPane {...pane} hosts={botScope ? hosts : messageHosts} registeredHostCount={!botScope && activeHostFilter ? 1 : totalHosts} filter={paneFilter} visible={visible && active} preview={!active} />
               </UnfiledRenameProvider>
             )}
           />
@@ -402,11 +457,14 @@ type PaneProps = MobileHomeProps & {
   workingRows: MobileConversationRow[];
   hiddenConversations: boolean;
   activeHost: MobileHost | undefined;
+  searchHost: MobileHost | undefined;
   needle: string;
   query: string;
   filter: MobileFilter;
   locale: Locale;
   botScope?: BotScope;
+  hostFilterName?: string;
+  clearHostFilter?: () => void;
   botCounts: Map<string, number>;
   browseBot: (hostId: string, botId: string) => void;
   openActions: (row: HTMLElement) => void;
@@ -414,11 +472,14 @@ type PaneProps = MobileHomeProps & {
 };
 
 function MessagesPane({
-  hosts, registeredHostCount, rows, workingRows, hiddenConversations, activeHost, needle, query, filter, locale, select, newChat, settingsBot, create, open, searchHistory, botScope, botCounts, browseBot, openActions, groupByHost = false, showDisconnectedBots = false, visible: paneVisible = true, preview = false,
+  hosts, registeredHostCount, rows, workingRows, hiddenConversations, searchHost, needle, query, filter, locale, select, newChat, settingsBot, create, open, searchHistory, botScope, hostFilterName, clearHostFilter, botCounts, browseBot, openActions, groupByHost = false, showDisconnectedBots = false, visible: paneVisible = true, preview = false,
 }: PaneProps) {
   useHostFolderUpdates(hosts);
   const crossHostOrder = useCrossHostFolderOrder();
   if (hosts.length === 0) {
+    if (hostFilterName && clearHostFilter) {
+      return <EmptyState text={t('正在连接「{0}」…', hostFilterName)} action={{ label: t('全部主机'), onClick: clearHostFilter }} preview={preview} />;
+    }
     return <EmptyState text={t('还没有可用的主机')} action={{ label: t('主机管理'), onClick: () => open('hosts') }} preview={preview} />;
   }
   const multiHost = Math.max(hosts.length, registeredHostCount ?? 0) > 1;
@@ -480,7 +541,7 @@ function MessagesPane({
           <span className="mh-history-text">
             <span className="mh-history-label">{t('搜索历史消息')}</span>
             <span className="mh-history-scope">
-              {activeHost ? t('仅当前主机：{0}', activeHost.name) : t('未选择主机')}
+              {searchHost ? t('仅当前主机：{0}', searchHost.name) : t('未选择主机')}
             </span>
           </span>
           <span className="mh-cell-chevron" aria-hidden="true"><ChevronIcon size={18} /></span>
@@ -490,14 +551,14 @@ function MessagesPane({
           type="button"
           className="mh-history"
           aria-label={t('搜索历史消息')}
-          disabled={!activeHost}
-          onClick={() => searchHistory(query.trim())}
+          disabled={!searchHost}
+          onClick={() => searchHistory(query.trim(), searchHost?.id)}
         >
           <span className="mh-history-icon" aria-hidden="true"><SearchIcon size={18} /></span>
           <span className="mh-history-text">
             <span className="mh-history-label">{t('搜索历史消息')}</span>
             <span className="mh-history-scope">
-              {activeHost ? t('仅当前主机：{0}', activeHost.name) : t('未选择主机')}
+              {searchHost ? t('仅当前主机：{0}', searchHost.name) : t('未选择主机')}
             </span>
           </span>
           <span className="mh-cell-chevron" aria-hidden="true"><ChevronIcon size={18} /></span>
@@ -1022,14 +1083,156 @@ function FilterBar({ value, onChange, unread, attention, working }: { value: Mob
 
 const CREATE_MENU_ID = 'mh-create-menu';
 
-function CreateMenu({ hostName, disabled, onCreate }: {
+function HostFilterMenu({ title, options, value, disabled, visible, onChange }: {
+  title: string;
+  options: Array<{ id: string; name: string }>;
+  value: string;
+  disabled?: boolean;
+  visible: boolean;
+  onChange: (hostId: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuId = useId();
+  const descriptionId = useId();
+  const selectedOption = value ? options.find(option => option.id === value) : undefined;
+  const headingLabel = selectedOption ? `${title} · ${selectedOption.name}` : title;
+  useBackAction(menuRef, () => { setOpen(false); triggerRef.current?.focus(); });
+
+  useEffect(() => {
+    if (!visible || disabled || options.length <= 1) setOpen(false);
+  }, [visible, disabled, options.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const activeItem = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]')
+      ?? menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitemradio"]');
+    activeItem?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open]);
+
+  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Tab') {
+      setOpen(false);
+      return;
+    }
+    const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const last = items.length - 1;
+    let next: number;
+    if (event.key === 'ArrowDown') next = current < 0 || current === last ? 0 : current + 1;
+    else if (event.key === 'ArrowUp') next = current <= 0 ? last : current - 1;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = last;
+    else return;
+    event.preventDefault();
+    items[next]?.focus();
+  };
+
+  const choose = (nextHostId: string) => {
+    setOpen(false);
+    if (nextHostId !== value) onChange(nextHostId);
+    requestAnimationFrame(() => {
+      const target = triggerRef.current?.isConnected && triggerRef.current.getClientRects().length
+        ? triggerRef.current
+        : document.querySelector<HTMLButtonElement>('.host-workspace:not([hidden]) .mh-host-trigger');
+      target?.focus({ preventScroll: true });
+    });
+  };
+
+  return (
+    <div className="mh-host-switch">
+      <h1 className="mh-title mh-title-has-host" aria-label={headingLabel} title={headingLabel}>
+        <button
+          ref={triggerRef}
+          type="button"
+          className="mh-host-trigger"
+          aria-label={headingLabel}
+          aria-describedby={descriptionId}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-controls={open ? menuId : undefined}
+          disabled={disabled}
+          onClick={() => setOpen((current) => !current)}
+        >
+          <span className="mh-host-trigger-title">{title}</span>
+          {selectedOption && (
+            <>
+              <span className="mh-host-trigger-sep" aria-hidden="true">·</span>
+              <span className="mh-host-trigger-name">{selectedOption.name}</span>
+            </>
+          )}
+          <ChevronDown size={16} className="mh-host-trigger-caret" aria-hidden="true" />
+        </button>
+      </h1>
+      <span id={descriptionId} className="mh-sr-only">{t('筛选运行主机')}{!selectedOption && ` · ${t('全部主机')}`}</span>
+      {open && (
+        <>
+          <div className="mh-create-scrim" aria-hidden="true" onClick={() => setOpen(false)} />
+          <div
+            ref={menuRef}
+            id={menuId}
+            className="mh-create-menu mh-host-menu"
+            role="menu"
+            aria-label={t('筛选运行主机')}
+            onKeyDown={onMenuKeyDown}
+          >
+            <div className="mh-create-scope" aria-hidden="true">{t('筛选运行主机')}</div>
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={!value}
+              className="mh-menu-item mh-host-option"
+              onClick={() => choose('')}
+            >
+              <Globe size={18} aria-hidden="true" />
+              <span className="mh-host-option-label">{t('全部主机')}</span>
+              <span className="mh-host-option-check" aria-hidden="true">{!value && <CheckIcon size={16} />}</span>
+            </button>
+            <div className="mh-host-menu-divider" role="separator" />
+            {options.map((option) => {
+              const selected = option.id === value;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  className="mh-menu-item mh-host-option"
+                  onClick={() => choose(option.id)}
+                >
+                  <MonitorIcon size={18} />
+                  <span className="mh-host-option-label">{option.name}</span>
+                  <span className="mh-host-option-check" aria-hidden="true">{selected && <CheckIcon size={16} />}</span>
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function CreateMenu({ hostName, targets, disabled, onCreate }: {
   hostName?: string;
+  targets?: Partial<Record<MobileCreateKind, string>>;
   disabled: boolean;
   onCreate: (kind: MobileCreateKind) => void;
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const itemId = useId();
   useBackAction(menuRef, () => { setOpen(false); triggerRef.current?.focus(); });
 
   useEffect(() => {
@@ -1104,18 +1307,20 @@ function CreateMenu({ hostName, disabled, onCreate }: {
             onKeyDown={onMenuKeyDown}
           >
             {scope && <div className="mh-create-scope" aria-hidden="true">{scope}</div>}
-            {items.map((item) => (
-              <button
-                key={item.kind}
-                type="button"
-                role="menuitem"
-                className="mh-menu-item"
-                onClick={() => choose(item.kind)}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-              </button>
-            ))}
+            {items.map((item) => {
+              const target = targets?.[item.kind];
+              const labelId = `${itemId}-${item.kind}`;
+              const targetId = target ? `${labelId}-target` : undefined;
+              return (
+                <button key={item.kind} type="button" role="menuitem" className="mh-menu-item" aria-labelledby={labelId} aria-describedby={targetId} onClick={() => choose(item.kind)}>
+                  {item.icon}
+                  <span className="mh-create-label">
+                    <span id={labelId}>{item.label}</span>
+                    {target && <small id={targetId}>{t('在 {0} 上新建', target)}</small>}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </>
       )}
