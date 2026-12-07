@@ -581,18 +581,19 @@ computer's configuration, ports and routes stay as they are.
    server certificate (the first computer's `tunnel-ca.pem`, already on the VPS).
    It is the `tls.ca` of the new computer's `relays` entry, with the same
    `servername` as the first computer uses.
-5. **New computer:** issue and renew its own public HTTPS certificate for the same
-   IP or domain (steps 3 and 6). Give its CSR, certificate and renewal job their
-   own file and unit names so that nothing of the first computer is overwritten.
-   Then merge step 5, with the shared tunnel port in `relays` and its own public
-   address in `origins`.
+5. **New computer:** give it a stable DNS name pointing to the same VPS, then
+   issue and renew a public HTTPS certificate for that hostname (steps 3 and 6).
+   Use its own CSR, certificate files and renewal unit. Then merge step 5, with
+   the shared tunnel port in `relays` and its own public HTTPS origin in `origins`.
 6. **VPS:** restart the relay when the other computers are idle. Their tunnels
    drop and reconnect on their own.
 
-Certificates for the same public IP or domain can share the CA's exact-set
-issuance limit across computers. Coordinate the renewal jobs, avoid repeatedly
-forcing issuance to test download or loading, and wait until the CA's indicated
-retry time if rate limited. [Let's Encrypt rate limits](https://letsencrypt.org/docs/rate-limits/)
+For deployments that use one IP address as the only certificate identifier,
+each computer's certificate draws from the same exact-set issuance quota.
+Different HTTPS ports and different private keys still count against that
+quota. Several short-lived certificates with independent timers can exhaust
+it during routine renewals. Check each live origin before expiry and honor the
+CA's retry time if rate limited. [Let's Encrypt rate limits](https://letsencrypt.org/docs/rate-limits/)
 
 Verify: `/health` on the relay's loopback health port lists every computer under
 `hosts` as connected; each public port answers `/health` with the public key of
