@@ -184,7 +184,7 @@ export class ClaudeAppMcp {
     const name = rpc.params?.name;
     const args = rpc.params?.arguments ?? {};
     if (typeof name !== "string" || !this.permits(toolUseId, `${prefix}${name}`, args)) {
-      return response({ isError: true, content: [{ type: "text", text: "No matching active App tool call; nothing was sent. Follow this turn's channel instructions. Subagents must return artifact paths to their parent. Follow the delivery instructions of the originating task. Do not claim native delivery." }] });
+      return response({ isError: true, content: [{ type: "text", text: "No matching active App tool call; nothing was sent. Follow this turn's channel instructions. Subagents must return artifact paths to their parent. If the originating task supports final-result file markers, use them only for files never queued or published. Do not claim native delivery." }] });
     }
     const binding = this.bindings.get(toolUseId!)!;
     if (!binding.execution) {

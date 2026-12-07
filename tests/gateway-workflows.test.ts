@@ -178,7 +178,7 @@ it.each([
   "foreground", "foreground sweep", "foreground stale stream", "reviewed", "failed reviewed", "stopped reviewed",
   "late start", "unconfirmed", "review engine error", "unconfirmed with late sibling", "stopped", "restarted", "ordinary chat",
   "App workflow", "App workflow without a confirmed review", "App workflow on older Host",
-  "ordinary native single", "ordinary native gallery", "ordinary native mixed", "ordinary native cancelled", "ordinary native stopped", "ordinary native missing",
+  "ordinary native single", "ordinary native gallery", "ordinary native mixed", "ordinary native cancelled", "ordinary native stopped", "ordinary native failed task", "ordinary native missing",
   "App workflow native file", "App workflow missing native file", "Host workflow native file", "Host workflow missing native file",
 ] as const)("routes the Claude background result to its owner (%s)", async scenario => {
   const author = await hub.store.createConversation("owner", ["alpha"], "Author", "author_fixture");
@@ -494,7 +494,7 @@ it.each([
             text: "Keep a different conversation active", attachments: [] });
           await otherEntered.promise;
         }
-        const status = scenario.endsWith("stopped") ? "stopped" : "completed";
+        const status = scenario.endsWith("stopped") ? "stopped" : scenario.endsWith("failed task") ? "failed" : "completed";
         finishTask(status);
         frame({ type: "user", origin: { kind: "task-notification" }, message: { content: [{
           type: "text", text: `<task-notification><task-id>author-task</task-id><status>${status}</status></task-notification>`,
@@ -514,19 +514,20 @@ it.each([
         const received = (id: string) => nativeResponses.find(item => item.response.request_id === id)?.response.response.mcp_response.result;
         await until(async () => !!received("replay"));
         for (const denied of ["child", "recipient", "foreign"]) expect(received(denied)?.isError).toBe(true);
-        expect(received("send")?.content[0]?.text).toContain("Queued");
+        if (status === "stopped") expect(received("send")?.isError).toBe(true);
+        else expect(received("send")?.content[0]?.text).toContain("Queued");
         expect(received("replay")).toEqual(received("send"));
         const sent = async () => (await replies()).filter(message => message.blocks.some(block =>
           block.type === "file" || block.type === "audio" || block.type === "card" && block.elements.some(e => e.type === "image")));
         expect(await sent()).toHaveLength(0);
         const terminal = { type: "result", subtype: "success", task_id: "author-task",
-          is_error: scenario.endsWith("cancelled"), result: `Review finished\n[send-file:${artifacts[0]!.path}]`, origin: { kind: "task-notification" } };
+          is_error: scenario.endsWith("cancelled"), result: status === "stopped" ? "Review finished" : `Review finished\n[send-file:${workspace}/./${path.basename(artifacts[0]!.path)}]`, origin: { kind: "task-notification" } };
         frame(terminal);
         frame(terminal);
         if (scenario.endsWith("missing") || scenario.endsWith("cancelled") || scenario.endsWith("stopped")) {
           await until(async () => (await replies()).some(message => JSON.stringify(message.blocks).includes("Review finished")));
           expect(await sent()).toHaveLength(0);
-          await until(async () => (await replies()).some(m => /not be confirmed|unconfirmed/i.test(JSON.stringify(m.blocks))));
+          if (status !== "stopped") await until(async () => (await replies()).some(m => /not be confirmed|unconfirmed/i.test(JSON.stringify(m.blocks))));
           expect(await sent()).toHaveLength(0);
         } else {
           await until(async () => (await sent()).length > 0);
