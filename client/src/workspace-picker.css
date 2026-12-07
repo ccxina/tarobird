@@ -422,6 +422,9 @@
   font-size: 12px;
   font-weight: 500;
 }
+.workspace-quick-chips .workspace-chip > svg {
+  flex: none;
+}
 .workspace-quick-chips .workspace-chip > span {
   flex: 0 1 auto;
   min-width: 0;

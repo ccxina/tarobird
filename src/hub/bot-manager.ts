@@ -234,7 +234,7 @@ export class BotManager {
     return { ...this.engineEntry(id, available, result, runtime), readAt: result.readAt, ...(result.stale ? { stale: true as const } : {}) };
   }
   /** Shared catalog for the App, CLI, and dispatch. New Bot may defer the DeepSeek model probe. */
-  async catalog(workspace?: string, freshEngine?: InstanceEngine, options: { forceRefresh?: boolean; includeCustomAgents?: boolean; deepseekConfigSource?: DeepSeekConfigSource; includeCatalogFailureReason?: boolean; deferDeepseek?: boolean; interactiveDeepSeek?: boolean; beforeDeepSeekRetry?: () => Promise<void> } = {}): Promise<BotCatalog> {
+  async catalog(workspace?: string, freshEngine?: InstanceEngine, options: { forceRefresh?: boolean; includeCustomAgents?: boolean; includeWorkspaceMetadata?: boolean; deepseekConfigSource?: DeepSeekConfigSource; includeCatalogFailureReason?: boolean; deferDeepseek?: boolean; interactiveDeepSeek?: boolean; beforeDeepSeekRetry?: () => Promise<void> } = {}): Promise<BotCatalog> {
     const forceRefresh = !!freshEngine || !!options.forceRefresh;
     await this.refreshEnvironment(forceRefresh);
     void this.env;
@@ -251,11 +251,22 @@ export class BotManager {
       const { readAt: _readAt, stale: _stale, catalogFailureReason, ...entry } = await this.engineCatalog(id, workspace, { refresh: freshEngine === id, deepseekConfigSource: options.deepseekConfigSource, interactiveDeepSeek: options.interactiveDeepSeek, beforeDeepSeekRetry: options.beforeDeepSeekRetry }, true);
       return options.includeCatalogFailureReason && catalogFailureReason ? { ...entry, catalogFailureReason } : entry;
     }));
-    if (options.includeCustomAgents) {
-      const customAgents = this.customAgents.list().agents;
-      return { engines, customAgents, deepseekConfigSource };
+    const catalog: BotCatalog = {
+      engines,
+      deepseekConfigSource,
+      ...(options.includeCustomAgents ? { customAgents: this.customAgents.list().agents } : {}),
+    };
+    if (options.includeWorkspaceMetadata) {
+      const managed = await this.store.db.serial(() => this.store.db.all<{ bot_id: string }>(
+        "SELECT m.bot_id FROM managed_bots m JOIN bots b ON b.id=m.bot_id WHERE b.deleted_at IS NULL",
+      ));
+      catalog.workspacePathRoot = path.resolve(path.sep);
+      catalog.managedPrivateWorkspaces = managed.map(({ bot_id }) => ({
+        botId: bot_id,
+        path: path.resolve(this.directory, "bots", bot_id, "workspace"),
+      }));
     }
-    return { engines, deepseekConfigSource };
+    return catalog;
   }
   async restore(): Promise<void> {
     await this.refreshEnvironment();

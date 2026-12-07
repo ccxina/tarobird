@@ -13,6 +13,7 @@ import {
   collectNewBotWorkspaceChoices,
   normalizeWorkspaceKey,
   otherBotsUsingWorkspace,
+  privateWorkspaceOwners,
 } from "../client/src/new-bot-workspace.js";
 import type { Bot } from "../client/src/connection.js";
 import type { SavedWorkspace } from "../src/client-protocol/saved-workspaces.js";
@@ -52,11 +53,33 @@ describe("new Bot workspace picker helpers", () => {
     expect(normalizeWorkspaceKey("   ")).toBe("");
   });
 
+  it.each([
+    { root: "/", seen: "/srv/project", alternate: "/srv/tmp/../project", key: "/srv/project" },
+    { root: "/", seen: "/srv/Project", alternate: "//srv/./Project/", key: "/srv/Project" },
+    { root: "C:\\", seen: "C:\\Work\\Project", alternate: "c:/Work/./Project/", key: "c:\\work\\project" },
+    { root: "C:\\", seen: "C:\\Work\\Project", alternate: "\\Work\\Temp\\..\\Project", key: "c:\\work\\project" },
+    { root: "C:\\", seen: "\\\\lab\\Shared\\project", alternate: "//LAB/Shared/temp/../PROJECT/", key: "\\\\lab\\shared\\project" },
+  ])("matches $alternate against $seen using host root $root", ({ root, seen, alternate, key }) => {
+    const existing = { ...bots[0]!, workspacePath: seen };
+    expect(normalizeWorkspaceKey(alternate, root)).toBe(key);
+    expect(otherBotsUsingWorkspace([existing], alternate, root)).toEqual([existing]);
+    const choices = collectNewBotWorkspaceChoices([existing], [{ ...saved[0]!, path: alternate }], root, new Map());
+    expect(choices.saved[0]?.bots).toEqual([existing]);
+    expect(choices.fromBots).toEqual([]);
+  });
+
+  it("keeps POSIX case and literal backslashes distinct, without probing the filesystem", () => {
+    expect(otherBotsUsingWorkspace(bots, "/srv/projects/APP", "/")).toEqual([]);
+    expect(normalizeWorkspaceKey("/srv/project\\notes", "/")).toBe("/srv/project\\notes");
+    expect(normalizeWorkspaceKey("//lab/Shared/Project", "/")).toBe("/lab/Shared/Project");
+    expect(normalizeWorkspaceKey("relative/project", "/")).toBe("");
+  });
+
   it("finds active non-worker Bots sharing a workspace path and deduplicates saved vs Bot choices", () => {
     expect(otherBotsUsingWorkspace(bots, "/srv/projects/app").map((b) => b.name)).toEqual(["Codex Bot", "DeepSeek Bot"]);
     expect(otherBotsUsingWorkspace(bots, "")).toEqual([]);
 
-    const choices = collectNewBotWorkspaceChoices(bots, saved);
+    const choices = collectNewBotWorkspaceChoices(bots, saved, "/", new Map());
     expect(choices.saved.map((item) => ({ name: item.name, bots: item.bots.map((b) => b.name) }))).toEqual([
       { name: "Main App", bots: ["Codex Bot", "DeepSeek Bot"] },
       { name: "Docs", bots: [] },
@@ -119,6 +142,22 @@ describe("multi-engine Bots sharing one project workspace", () => {
         effort: "high",
         workspace: "",
       });
+
+      const catalog = await manager.catalog(undefined, undefined, { includeWorkspaceMetadata: true, deferDeepseek: true });
+      const directoryBots = await hub.store.bots("owner");
+      const privatePath = path.join(root, "hub", "bots", privateBot.id, "workspace");
+      const privateEntry = directoryBots.find((bot) => bot.id === privateBot.id)!;
+      expect(catalog.managedPrivateWorkspaces).toContainEqual({ botId: privateBot.id, path: privatePath });
+      expect((await manager.catalog(undefined, undefined, { deferDeepseek: true })).managedPrivateWorkspaces).toBeUndefined();
+      const owners = new Map([[normalizeWorkspaceKey(privatePath, catalog.workspacePathRoot), privateEntry]]);
+      const unrelated = { ...privateEntry, id: "unrelated", workspacePath: path.join(root, "project", "workspace") };
+      const choices = collectNewBotWorkspaceChoices([...directoryBots, unrelated], [], catalog.workspacePathRoot, owners);
+      expect(choices.fromBots.map((item) => item.path)).toEqual([sharedProject, unrelated.workspacePath]);
+      expect(choices.fromBots[0]?.bots.map((bot) => bot.id)).toEqual(expect.arrayContaining([codexBot.id, deepseekBot.id]));
+      expect(privateWorkspaceOwners(privatePath, owners, catalog.workspacePathRoot)?.id).toBe(privateBot.id);
+      expect(privateWorkspaceOwners(path.join(privatePath, "child"), owners, catalog.workspacePathRoot)?.id).toBe(privateBot.id);
+      expect(privateWorkspaceOwners(unrelated.workspacePath, owners, catalog.workspacePathRoot)).toBeUndefined();
+      expect(collectNewBotWorkspaceChoices(directoryBots, [], undefined).fromBots).toEqual([]);
 
       const resolvedShared = path.resolve(sharedProject);
       expect(codexBot.workspacePath).toBe(resolvedShared);

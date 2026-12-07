@@ -13,6 +13,11 @@ import { HubHttpError } from "./http-error.js";
 import { formatList, t, useLocale } from "./i18n.js";
 import "./workspace-picker.css";
 
+export function savedWorkspaceAddError(error: unknown): string {
+  const code = error instanceof Error ? error.message : "";
+  return code === "workspace_unavailable" ? t("主机上不存在此文件夹，请输入有效的绝对路径。") : code === "saved_workspaces_limit" ? t("常用工作区数量已达上限，请先移除不再使用的目录。") : t("添加工作区失败，请稍后重试。");
+}
+
 export function useSavedWorkspaces(connection: HubConnection, enabled: boolean) {
   const [items, setItems] = useState<SavedWorkspace[]>([]);
   const [loading, setLoading] = useState(false);
@@ -74,6 +79,7 @@ export function HostFolderBrowser({
   actionLabel,
   useCurrentLabel,
   usedByPath,
+  warningForPath,
   onPick,
   onError,
 }: {
@@ -83,6 +89,7 @@ export function HostFolderBrowser({
   actionLabel?: string;
   useCurrentLabel?: string;
   usedByPath?: (folderPath: string) => string[];
+  warningForPath?: (folderPath: string) => string | undefined;
   onPick: (folderPath: string) => void | Promise<void>;
   onError?: (message: string) => void;
 }) {
@@ -127,6 +134,7 @@ export function HostFolderBrowser({
     };
   }, [loadBrowse, initialPath]);
 
+  const currentWarning = browseData && warningForPath?.(browseData.path);
   const currentUsers = browseData && usedByPath ? usedByPath(browseData.path) : [];
 
   return (
@@ -165,9 +173,9 @@ export function HostFolderBrowser({
           <span>{useCurrentLabel ?? t("选择此目录")}</span>
         </button>
       </div>
-      {currentUsers.length > 0 && (
+      {(currentWarning || currentUsers.length > 0) && (
         <div className="workspace-browser-used-bar">
-          <span>{t("当前目录已有 Bot 使用：{0}", formatList(currentUsers))}</span>
+          <span>{currentWarning ?? t("当前目录已有 Bot 使用：{0}", formatList(currentUsers))}</span>
         </div>
       )}
       <div className="workspace-browser-entries" role="list">
@@ -176,6 +184,7 @@ export function HostFolderBrowser({
           <p className="muted workspace-browser-empty">{t("此目录下没有子文件夹")}</p>
         )}
         {!browseLoading && browseData?.entries.map(entry => {
+          const warning = warningForPath?.(entry.path);
           const users = usedByPath ? usedByPath(entry.path) : [];
           return (
             <div className="workspace-browser-entry" role="listitem" key={entry.path}>
@@ -187,11 +196,12 @@ export function HostFolderBrowser({
               >
                 <Folder size={14} aria-hidden="true" />
                 <span>{entry.name}</span>
-                {users.length > 0 && <small className="workspace-browser-used-tag">{users.join(" · ")}</small>}
+                {(warning || users.length > 0) && <small className="workspace-browser-used-tag" title={warning}>{warning ?? formatList(users)}</small>}
               </button>
               <button
                 type="button"
                 className="workspace-browser-pick"
+                aria-label={warning ? `${actionLabel ?? t("添加")} · ${warning}` : undefined}
                 disabled={disabled}
                 onClick={() => void onPick(entry.path)}
               >
@@ -249,8 +259,7 @@ export function WorkspaceAddForm({
       setBrowsing(false);
       await onAdded(res.workspace);
     } catch (e) {
-      const code = e instanceof Error ? e.message : "";
-      setError(code === "workspace_unavailable" ? t("主机上不存在此文件夹，请输入有效的绝对路径。") : code === "saved_workspaces_limit" ? t("常用工作区数量已达上限，请先移除不再使用的目录。") : t("添加工作区失败，请稍后重试。"));
+      setError(savedWorkspaceAddError(e));
     } finally {
       setSaving(false);
     }
