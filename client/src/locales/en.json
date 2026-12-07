@@ -1,4 +1,7 @@
 {
+  "转发记录与此次请求不一致，请前往目标对话查看。": "This request conflicts with an existing forward. Check the destination conversation.",
+  "转发结果尚未确认，消息可能已送达。可以重试确认。": "Forwarding is unconfirmed. The message may have been delivered. Retry to confirm.",
+  "重试确认转发": "Retry confirmation",
   "浏览器线路不可用": "Browser route unavailable",
   "此浏览器无法使用主机线路。请检查当前网页来源是否获准、HTTPS 证书是否受信任，或使用 TaroBird App。": "This browser cannot use the host route. Check that the current web origin is allowed and the HTTPS certificate is trusted, or use the TaroBird app.",
   "停止此话题的所有成员": "Stop all members in this topic",

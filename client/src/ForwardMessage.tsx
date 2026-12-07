@@ -18,6 +18,7 @@ import { forwardedAuthorName, rememberForwardedMessage } from "./pending-message
 import { HubHttpError } from "./http-error.js";
 import {
   cleanupCrossHostUploads,
+  postCrossHostForward,
   crossHostForwardErrorMessage,
   crossHostTargetUnavailableReason,
   isPermanentSourceAttachmentError,
@@ -91,6 +92,8 @@ export function ForwardMessage({
   const [reply, setReply] = useState(false);
   const [bots, setBots] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [posting, setPosting] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [progressText, setProgressText] = useState("");
   const [error, setError] = useState("");
   const sending = useRef(false);
@@ -102,6 +105,8 @@ export function ForwardMessage({
     uploadedMap: Map<string, string>;
     conversationId: string;
     clientMsgId: string;
+    hostId: string;
+    body?: string;
   } | undefined>(undefined);
 
   const abandonPendingUploads = useCallback(() => {
@@ -186,12 +191,67 @@ export function ForwardMessage({
     setBots(recipients);
   }, [bots, current, targetBots]);
 
+  const submitRemote = async (
+    attempt: NonNullable<typeof transferCache.current>,
+    prepare?: (signal: AbortSignal, onPost: (body: string) => void) => Promise<unknown>,
+  ) => {
+    const controller = new AbortController();
+    transferAbort.current = controller;
+    try {
+      if (attempt.body) {
+        setPosting(true);
+        setProgressText(t("正在发送转发…"));
+        await postCrossHostForward(attempt.targetConnection, attempt.conversationId, attempt.body, controller.signal);
+      } else {
+        await prepare!(controller.signal, (body) => {
+          attempt.body = body;
+          setPosting(true);
+        });
+      }
+      transferCache.current = undefined;
+      sent(attempt.conversationId, attempt.hostId);
+    } catch (error) {
+      const code = error instanceof HubHttpError ? error.code : undefined;
+      if (attempt.body && (controller.signal.aborted || !(error instanceof HubHttpError) || error.status === 0 || error.status >= 500)) {
+        setUnconfirmed(true);
+        setError(t("转发结果尚未确认，消息可能已送达。可以重试确认。"));
+        return;
+      }
+      if (code === "idempotency_conflict") {
+        setUnconfirmed(true);
+        setError(crossHostForwardErrorMessage(error));
+        return;
+      }
+      const wasPosted = !!attempt.body;
+      attempt.body = undefined;
+      setUnconfirmed(false);
+      if (controller.signal.aborted || code === "forward_cancelled" || isPermanentSourceAttachmentError(error) && !(wasPosted && code === "attachment_not_found")) {
+        abandonPendingUploads();
+        requestId.current = `forward_${crypto.randomUUID()}`;
+      } else if (code === "attachment_not_found") {
+        attempt.uploadedMap.clear();
+      }
+      setError(controller.signal.aborted ? t("已取消跨主机转发") : crossHostForwardErrorMessage(error));
+    } finally {
+      setPosting(false);
+      if (transferAbort.current === controller) transferAbort.current = undefined;
+    }
+  };
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (sending.current || !forwardReady || !current || !targetHost || targetUnavailableReason || (reply && !recipients.length) || replyProblem) return;
+    const pendingPost = unconfirmed ? transferCache.current : undefined;
+    if (sending.current || (pendingPost
+      ? pendingPost.targetConnection.state.status !== "online"
+      : !forwardReady || !source || !current || !targetHost || targetUnavailableReason || (reply && !recipients.length) || replyProblem)) return;
     const clientMsgId = requestId.current;
     sending.current = true; setBusy(true); setError(""); setProgressText("");
     try {
+      if (pendingPost?.body) {
+        await submitRemote(pendingPost);
+        return;
+      }
+      if (!source || !current || !targetHost) return;
       // Recheck the selected destination before queueing or posting. The Hub still
       // guards a discussion starting after this read; no automatic recipient fallback.
       if (reply && checksMode) {
@@ -223,47 +283,25 @@ export function ForwardMessage({
           uploadedMap: new Map(),
           conversationId: current.id,
           clientMsgId,
+          hostId: targetHost.id,
         };
       }
-      const attempt = transferCache.current!;
-      const controller = new AbortController();
-      transferAbort.current = controller;
       const sourceHostEntry = hostTargets.find((h) => h.currentHost);
-      try {
-        await transferCrossHostForward({
-          sourceConnection: connection,
-          sourceHostName: sourceHostName || sourceHostEntry?.name || "",
-          sourceBots: sourceHostEntry?.bots ?? connection.state.bots,
-          sourceConversationTitle: sourceTitle,
-          sourceMessage: source,
-          targetConnection,
-          targetConversationId: current.id,
-          clientMsgId,
-          ...(reply ? { mentions: recipients } : {}),
-          uploadedMap: attempt.uploadedMap,
-          signal: controller.signal,
-          onProgress: setProgressText,
-        });
-        transferCache.current = undefined;
-        sent(current.id, targetHost.id);
-      } catch (transferError) {
-        if (controller.signal.aborted) {
-          abandonPendingUploads();
-          requestId.current = `forward_${crypto.randomUUID()}`;
-          setError(t("已取消跨主机转发"));
-          return;
-        }
-        if (transferError instanceof HubHttpError && transferError.code === "attachment_not_found") {
-          attempt.uploadedMap.clear();
-        } else if (isPermanentSourceAttachmentError(transferError)
-          || transferError instanceof HubHttpError && ["idempotency_conflict", "forward_cancelled"].includes(transferError.code)) {
-          abandonPendingUploads();
-          requestId.current = `forward_${crypto.randomUUID()}`;
-        }
-        setError(crossHostForwardErrorMessage(transferError));
-      } finally {
-        if (transferAbort.current === controller) transferAbort.current = undefined;
-      }
+      await submitRemote(transferCache.current!, (signal, onPost) => transferCrossHostForward({
+        sourceConnection: connection,
+        sourceHostName: sourceHostName || sourceHostEntry?.name || "",
+        sourceBots: sourceHostEntry?.bots ?? connection.state.bots,
+        sourceConversationTitle: sourceTitle,
+        sourceMessage: source,
+        targetConnection,
+        targetConversationId: current.id,
+        clientMsgId,
+        ...(reply ? { mentions: recipients } : {}),
+        uploadedMap: transferCache.current!.uploadedMap,
+        signal,
+        onProgress: setProgressText,
+        onPost,
+      }));
     } catch (e) {
       setError(crossHostForwardErrorMessage(e));
     } finally {
@@ -278,7 +316,9 @@ export function ForwardMessage({
     : "";
 
   const targetLabels = targetSection?.labels;
-  const canSubmit = !busy && forwardReady && !!current && !!targetHost && !targetUnavailableReason && (!reply || recipients.length > 0) && !replyProblem;
+  const canSubmit = !busy && (unconfirmed
+    ? transferCache.current?.targetConnection.state.status === "online"
+    : forwardReady && !!current && !!targetHost && !targetUnavailableReason && (!reply || recipients.length > 0) && !replyProblem);
 
   return <CreationDialog className="forward-dialog" showHost={false} title={t("转发消息")} close={close} busy={busy} closeLabel={t("关闭转发")} returnFocus={returnFocus}>
     <form className="forward-form" onSubmit={(event) => { void submit(event); }}>
@@ -314,7 +354,7 @@ export function ForwardMessage({
                       aria-pressed={isSelected}
                       aria-label={multiHost ? `${convLabel} · ${host.name}` : convLabel}
                       title={unavailableReason || undefined}
-                      disabled={busy || !!unavailableReason}
+                      disabled={busy || unconfirmed || !!unavailableReason}
                       onClick={() => {
                         if (!isSelected) {
                           abandonPendingUploads();
@@ -357,7 +397,7 @@ export function ForwardMessage({
                 <input
                   type="checkbox"
                   checked={reply}
-                  disabled={busy || !!targetUnavailableReason}
+                  disabled={busy || unconfirmed || !!targetUnavailableReason}
                   onChange={(event) => {
                     requestId.current = `forward_${crypto.randomUUID()}`;
                     setReply(event.target.checked);
@@ -387,7 +427,7 @@ export function ForwardMessage({
                       role={automatic ? "radio" : "checkbox"}
                       aria-label={targetLabels?.get(bot.id) ?? bot.name}
                       aria-checked={bots.includes(bot.id)}
-                      disabled={busy || !!targetUnavailableReason || (checksMode && (!mode || !!mode.activeRun))}
+                      disabled={busy || unconfirmed || !!targetUnavailableReason || (checksMode && (!mode || !!mode.activeRun))}
                       key={bot.id}
                       onClick={() => {
                         requestId.current = `forward_${crypto.randomUUID()}`;
@@ -405,16 +445,16 @@ export function ForwardMessage({
           </BotReferences>
         </AvatarProvider>
       )}
-      {busy && isCrossHost && (
+      {busy && (isCrossHost || unconfirmed) && (
         <div className="forward-progress" role="status">
           <span>{progressText || t("正在转发…")}</span>
-          <button type="button" className="text-button" onClick={() => transferAbort.current?.abort()}>{t("取消")}</button>
+          <button type="button" className="text-button" onClick={() => transferAbort.current?.abort()}>{posting ? t("停止等待") : t("取消")}</button>
         </div>
       )}
       {error && <p role="alert" className="error-text">{error}</p>}
       <button type="submit" className="primary full" disabled={!canSubmit}>
         <Forward size={16}/>
-        {busy ? (progressText || t("正在转发…")) : t("确认转发")}
+        {busy ? (progressText || t("正在转发…")) : unconfirmed ? t("重试确认转发") : t("确认转发")}
       </button>
     </form>
   </CreationDialog>;

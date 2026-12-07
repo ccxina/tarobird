@@ -1749,8 +1749,13 @@ export class HubStore {
     for (const id of messageAttachmentIds(input.blocks)) blockIdentity.set(id, id);
     const sanitized = forwardedBlocks(input.blocks, blockIdentity);
     if (!sanitized.length) throw new HubError("empty_forward", 400);
+    const requestedPreview = input.previewUrl === null ? undefined : input.linkPreview;
+    const proposedUrl = input.previewUrl ?? requestedPreview?.url;
+    const previewUrl = input.previewUrl === null ? null : proposedUrl ? normalizedLink(proposedUrl) : undefined;
+    const previewStyle = previewUrl ? input.previewStyle : undefined;
+    const linkPreview = requestedPreview && previewUrl ? { ...requestedPreview, url: previewUrl } : undefined;
     const attachmentIds = new Set(messageAttachmentIds(sanitized));
-    if (input.linkPreview?.imageAttachmentId) attachmentIds.add(input.linkPreview.imageAttachmentId);
+    if (linkPreview?.imageAttachmentId) attachmentIds.add(linkPreview.imageAttachmentId);
     if (attachmentIds.size > MESSAGE_ATTACHMENT_LIMIT) throw new HubError("too_many_attachments", 400);
     const mentions = [...new Set(input.mentions ?? [])];
     const normalizedFrom = {
@@ -1770,29 +1775,44 @@ export class HubStore {
           ? { type: "audio", attachmentId: block.attachmentId, name: block.name ?? null }
           : block,
     );
+    const origin = (from: Message["forwardedFrom"]) => [from?.messageId, from?.conversationId, from?.sourceHostId, from?.createdAt];
+    // Persist the submission shape with the message. The preview worker may
+    // later enrich the message, and source display names can change on retry.
+    const requestHash = createHash("sha256").update(JSON.stringify([
+      conversationId, origin(normalizedFrom), mentions, compareShape(sanitized), previewUrl, previewStyle, linkPreview,
+      requestedPreview && normalizedLink(requestedPreview.url),
+    ])).digest("hex");
     const result = await this.db.transaction(async () => {
       await validate?.();
       await this.requireMember(userId, conversationId);
       const old = await this.db.get<MessageRow>("SELECT * FROM messages WHERE author_id=? AND client_msg_id=?", [userId, input.clientMsgId]);
       if (old) {
         const existing = this.decodeMessage(old);
-        const sameOrigin = existing.forwardedFrom?.crossHost === true
-          && existing.forwardedFrom.messageId === normalizedFrom.messageId
-          && existing.forwardedFrom.conversationId === normalizedFrom.conversationId
-          && existing.forwardedFrom.conversationTitle === normalizedFrom.conversationTitle
-          && existing.forwardedFrom.authorName === normalizedFrom.authorName
-          && existing.forwardedFrom.createdAt === normalizedFrom.createdAt
-          && existing.forwardedFrom.sourceHostName === normalizedFrom.sourceHostName
-          && existing.forwardedFrom.sourceHostId === normalizedFrom.sourceHostId;
-        const sameMentions = JSON.stringify(existing.mentions ?? []) === JSON.stringify(mentions);
-        const sameBlocks = JSON.stringify(compareShape(existing.blocks)) === JSON.stringify(compareShape(sanitized));
-        const samePreviews = existing.previewUrl === input.previewUrl
-          && existing.previewStyle === input.previewStyle
-          && JSON.stringify(existing.linkPreview ?? null) === JSON.stringify(input.linkPreview ?? null);
-        if (existing.conversationId !== conversationId || !sameOrigin || !sameMentions || !sameBlocks || !samePreviews) {
-          throw new HubError("idempotency_conflict", 409);
-        }
+        const receipt = await this.db.get<{ request_sha256: string }>(
+          "SELECT request_sha256 FROM cross_host_forward_receipts WHERE message_id=?", [existing.id],
+        );
+        const sameRequest = receipt ? receipt.request_sha256 === requestHash
+          : existing.conversationId === conversationId
+            && JSON.stringify(origin(existing.forwardedFrom)) === JSON.stringify(origin(normalizedFrom))
+            && JSON.stringify(existing.mentions ?? []) === JSON.stringify(mentions)
+            && JSON.stringify(compareShape(existing.blocks)) === JSON.stringify(compareShape(sanitized))
+            && existing.previewUrl === previewUrl && existing.previewStyle === previewStyle
+            && (!linkPreview || JSON.stringify(existing.linkPreview) === JSON.stringify(linkPreview));
+        if (existing.forwardedFrom?.crossHost !== true || !sameRequest) throw new HubError("idempotency_conflict", 409);
         return { message: existing, duplicate: true };
+      }
+      if (previewUrl) {
+        const containsUrl = (text?: string) => !!text && extractLinks(text).includes(previewUrl);
+        const cardContainsUrl = (elements: readonly CardElement[]): boolean => elements.some((element) => (
+          normalizedLink(element.url ?? "") === previewUrl || containsUrl(element.text) || !!element.children && cardContainsUrl(element.children)
+        ));
+        if (!sanitized.some((block) => block.type === "text" ? containsUrl(block.text)
+          : block.type === "card" && (containsUrl(block.title) || containsUrl(block.summary) || cardContainsUrl(block.elements)))) {
+          throw new HubError("preview_url_not_in_message");
+        }
+        if (requestedPreview && normalizedLink(requestedPreview.url) !== previewUrl) {
+          throw new HubError("link_preview_url_mismatch");
+        }
       }
       await this.requireCrossHostForwardActive(userId, conversationId, input.clientMsgId);
       await this.requireHistoryUnfencedInTransaction(conversationId);
@@ -1845,10 +1865,11 @@ export class HubStore {
         createdAt: await this.nextMessageCreatedAtInTransaction(conv.id),
         forwardedFrom: normalizedFrom,
       };
-      if (input.previewUrl !== undefined) message.previewUrl = input.previewUrl;
-      if (input.previewStyle) message.previewStyle = input.previewStyle;
-      if (input.linkPreview) message.linkPreview = input.linkPreview;
+      if (previewUrl !== undefined) message.previewUrl = previewUrl;
+      if (previewStyle) message.previewStyle = previewStyle;
+      if (linkPreview) message.linkPreview = linkPreview;
       await this.saveMessage(message);
+      await this.db.run("INSERT INTO cross_host_forward_receipts VALUES(?,?)", [message.id, requestHash]);
       for (const bot of mentions) await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, bot, bot]);
       return { message, duplicate: false, event: await this.append(conv.id, "message.created", message) };
     });

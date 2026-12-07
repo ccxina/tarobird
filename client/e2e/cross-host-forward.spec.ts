@@ -222,6 +222,10 @@ test("cross-Host retry after dropped response does not duplicate and abort clean
 
     // Drop the first cross-Host forward HTTP response AFTER the server already committed it.
     let dropFirstPost = true;
+    let releasePost!: () => void;
+    const postHeld = new Promise<void>((resolve) => { releasePost = resolve; });
+    let firstPostCommitted!: () => void;
+    const postCommitted = new Promise<void>((resolve) => { firstPostCommitted = resolve; });
     const scopedUploads = `${hubB.url}/api/conversations/${targetB.id}/forward-cross-host/*/uploads`;
     const initIds: string[] = [];
     await page.route(scopedUploads, async (route) => {
@@ -240,7 +244,9 @@ test("cross-Host retry after dropped response does not duplicate and abort clean
         dropFirstPost = false;
         const response = await route.fetch();
         expect(response.status()).toBe(201);
-        await route.abort("failed");
+        firstPostCommitted();
+        await postHeld;
+        await route.abort("failed").catch(() => undefined);
         return;
       }
       await route.continue();
@@ -253,17 +259,21 @@ test("cross-Host retry after dropped response does not duplicate and abort clean
     await messageAction(page, workspace(page).locator(`[data-message-id="${msgRetry.id}"]`), "转发消息");
     const dialog = page.getByRole("dialog", { name: "转发消息", exact: true });
     await dialog.getByRole("button", { name: `${targetB.title} · Host Beta`, exact: true }).click();
-    await dialog.getByRole("checkbox", { name: "让 Bot 回复这条转发", exact: true }).uncheck();
     await dialog.getByRole("button", { name: "确认转发", exact: true }).click();
 
-    // First attempt reports an error even though the Hub committed the message.
-    await expect(dialog.getByRole("alert")).toBeVisible();
+    // Stop waiting after Hub commit and before the browser sees the response.
+    await postCommitted;
+    await dialog.getByRole("button", { name: "停止等待", exact: true }).click();
+    releasePost();
+    await expect(dialog.getByRole("alert")).toContainText("消息可能已送达");
+    await expect(dialog.getByRole("checkbox", { name: "让 Bot 回复这条转发", exact: true })).toBeDisabled();
     expect((await hubB.store.snapshot("owner", targetB.id)).messages).toHaveLength(1);
 
-    // Retry reuses the exact same clientMsgId and uploaded attachment, creating zero duplicates.
-    await dialog.getByRole("button", { name: "确认转发", exact: true }).click();
+    // Retry reuses the original request, including the attachment and Bot recipient.
+    await dialog.getByRole("button", { name: "重试确认转发", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     expect((await hubB.store.snapshot("owner", targetB.id)).messages).toHaveLength(1);
+    expect(await hubB.store.db.get("SELECT COUNT(*) AS count FROM deliveries WHERE bot_id='beta'")).toEqual({ count: 1 });
     expect(initIds).toHaveLength(2);
     expect(initIds[1]).toBe(initIds[0]);
 

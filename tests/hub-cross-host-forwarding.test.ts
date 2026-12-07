@@ -131,6 +131,51 @@ describe("cross-Host forwarding (Hub store, attachments, and HTTP API)", () => {
     await expect(files.forward("owner", { v: 1, type: "message.forward", conversationId: topic, sourceMessageId: localMsg.message.id, clientMsgId: "xfwd_1" })).rejects.toMatchObject({ code: "idempotency_conflict", status: 409 });
   });
 
+  it("replays after preview enrichment and source renames while rejecting changes to the request", async () => {
+    const url = "https://example.com/project";
+    const input = {
+      clientMsgId: "xfwd_preview",
+      blocks: [{ type: "text", text: `Read ${url}` }],
+      forwardedFrom: { messageId: "m1", conversationId: "c1", conversationTitle: "Original", sourceHostName: "Remote", authorName: "Alice", createdAt: 1_700_000_000_000 },
+      mentions: ["beta"],
+      previewUrl: url,
+    };
+    const original = await files.forwardCrossHost("owner", target, input);
+    await store.setLinkPreview(original.message.id, { url, status: "ready", title: "Project", siteName: "Example" });
+    await store.db.close();
+    store = await HubStore.open(root);
+    files = new HubAttachments(store, root);
+    const replay = { ...input, forwardedFrom: { ...input.forwardedFrom, conversationTitle: "Renamed", sourceHostName: "Other label", authorName: "New name" } };
+    expect(await files.forwardCrossHost("owner", target, replay)).toMatchObject({
+      duplicate: true, message: { id: original.message.id, linkPreview: { title: "Project" } },
+    });
+    for (const changed of [{ ...replay, mentions: [] }, { ...replay, blocks: [{ type: "text", text: `Changed ${url}` }] }, { ...replay, previewUrl: null }]) {
+      await expect(files.forwardCrossHost("owner", target, changed)).rejects.toMatchObject({ code: "idempotency_conflict" });
+    }
+    await expect(files.forwardCrossHost("owner", topic, replay)).rejects.toMatchObject({ code: "idempotency_conflict" });
+    expect((await store.snapshot("owner", target)).messages).toHaveLength(1);
+    expect(await store.pendingForBot("beta")).toHaveLength(1);
+  });
+
+  it("binds forwarded previews to visible text or card links and honors a disabled preview", async () => {
+    const url = "https://example.com/project";
+    const input = {
+      clientMsgId: "xfwd_preview_validation",
+      forwardedFrom: { messageId: "m1", conversationId: "c1", conversationTitle: "Original", authorName: "Alice", createdAt: 1_700_000_000_000 },
+      previewUrl: url,
+    };
+    const linkPreview = { url, status: "ready", title: "Project", siteName: "Example" };
+    await expect(files.forwardCrossHost("owner", target, { ...input, blocks: [{ type: "text", text: "No link" }] }))
+      .rejects.toMatchObject({ code: "preview_url_not_in_message" });
+    const card = [{ type: "card", elements: [{ type: "markdown", text: `[Read](${url})` }] }];
+    await expect(files.forwardCrossHost("owner", target, { ...input, blocks: card, linkPreview: { ...linkPreview, url: "https://example.com/other" } }))
+      .rejects.toMatchObject({ code: "link_preview_url_mismatch" });
+    expect((await files.forwardCrossHost("owner", target, { ...input, blocks: card, linkPreview })).message.linkPreview).toEqual(linkPreview);
+    const disabled = await files.forwardCrossHost("owner", target, { ...input, clientMsgId: "xfwd_preview_disabled", blocks: card, previewUrl: null, linkPreview });
+    expect(disabled.message.previewUrl).toBeNull();
+    expect(disabled.message.linkPreview).toBeUndefined();
+  });
+
   it("enforces attachment ownership, target conversation scope, blob integrity, archive state, and group discussion rules", async () => {
     const memberFile = await upload(target, "other.txt", "text/plain", "secret", "member");
     const otherConvFile = await upload(topic, "topic.txt", "text/plain", "topic bytes", "owner");

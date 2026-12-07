@@ -151,7 +151,7 @@ export function crossHostForwardErrorMessage(error: unknown): string {
       case "file_too_large":
         return t("附件超过目标主机上限，无法跨主机转发。");
       case "idempotency_conflict":
-        return t("转发请求已变化，请重试。");
+        return t("转发记录与此次请求不一致，请前往目标对话查看。");
       case "not_found":
         return t("目标主机版本较旧，请更新主机后使用跨主机转发");
       default:
@@ -190,6 +190,7 @@ export type CrossHostForwardTransferOptions = {
   uploadedMap: Map<string, string>;
   signal?: AbortSignal;
   onProgress?: (statusText: string) => void;
+  onPost: (body: string) => void;
 };
 
 function mergeSignals(primary?: AbortSignal, secondary?: AbortSignal): AbortSignal | undefined {
@@ -221,6 +222,7 @@ export async function transferCrossHostForward(
     uploadedMap,
     signal,
     onProgress,
+    onPost,
   } = options;
 
   if (signal?.aborted) throw new Error(t("已取消跨主机转发"));
@@ -232,7 +234,8 @@ export async function transferCrossHostForward(
   }
   await targetConnection.assertHistorySettled(targetConversationId);
 
-  const descriptors = collectForwardAttachmentDescriptors(sourceMessage.blocks, sourceMessage.linkPreview);
+  const sourcePreview = sourceMessage.previewUrl === null ? undefined : sourceMessage.linkPreview;
+  const descriptors = collectForwardAttachmentDescriptors(sourceMessage.blocks, sourcePreview);
   const total = descriptors.length;
 
   for (let index = 0; index < descriptors.length; index++) {
@@ -273,11 +276,11 @@ export async function transferCrossHostForward(
   onProgress?.(t("正在发送转发…"));
 
   const remappedBlocks = forwardedBlocks(sourceMessage.blocks, uploadedMap);
-  const remappedLinkPreview = sourceMessage.linkPreview
+  const remappedLinkPreview = sourcePreview
     ? {
-        ...sourceMessage.linkPreview,
-        ...(sourceMessage.linkPreview.imageAttachmentId
-          ? { imageAttachmentId: uploadedMap.get(sourceMessage.linkPreview.imageAttachmentId)! }
+        ...sourcePreview,
+        ...(sourcePreview.imageAttachmentId
+          ? { imageAttachmentId: uploadedMap.get(sourcePreview.imageAttachmentId)! }
           : {}),
       }
     : undefined;
@@ -304,11 +307,22 @@ export async function transferCrossHostForward(
     ...(remappedLinkPreview ? { linkPreview: remappedLinkPreview } : {}),
   };
 
+  const body = JSON.stringify(payload);
+  onPost(body);
+  return postCrossHostForward(targetConnection, targetConversationId, body, signal);
+}
+
+export async function postCrossHostForward(
+  targetConnection: HubConnection,
+  targetConversationId: string,
+  body: string,
+  signal?: AbortSignal,
+): Promise<{ message: Message; duplicate: boolean }> {
   const raw = await targetConnection.http<{ message: unknown; duplicate?: boolean }>(
     `/api/conversations/${encodeURIComponent(targetConversationId)}/forward-cross-host`,
     {
       method: "POST",
-      body: JSON.stringify(payload),
+      body,
       signal: mergeSignals(signal, timeoutSignal(30_000)),
     },
   );

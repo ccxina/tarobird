@@ -640,6 +640,7 @@ CREATE TABLE IF NOT EXISTS retired_attachments (attachment_id TEXT PRIMARY KEY R
 CREATE TABLE IF NOT EXISTS upload_chunks (attachment_id TEXT NOT NULL REFERENCES attachments(id), chunk_index INTEGER NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(attachment_id,chunk_index));
 CREATE TABLE IF NOT EXISTS message_deletions (user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, deleted_at INTEGER NOT NULL, PRIMARY KEY(user_id,message_id));
 CREATE INDEX IF NOT EXISTS message_deletions_message ON message_deletions(message_id,user_id);
+CREATE TABLE IF NOT EXISTS cross_host_forward_receipts (message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, request_sha256 TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS message_attachments (message_id TEXT NOT NULL REFERENCES messages(id), attachment_id TEXT NOT NULL REFERENCES attachments(id), PRIMARY KEY(message_id,attachment_id));
 CREATE INDEX IF NOT EXISTS message_attachments_attachment ON message_attachments(attachment_id);
 -- Keep authority in its original meta representation. This optional index
