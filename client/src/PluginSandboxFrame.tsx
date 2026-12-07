@@ -137,9 +137,12 @@ export function PluginSandboxFrame({
   const sensitiveActions = useMemo(() => createPluginSensitiveActionGate(), [frameKey]);
   useLayoutEffect(() => () => sensitiveActions.cancel(), [sensitiveActions]);
   const sandboxSrc = resolvePluginSandboxSrc();
+  const allowWasm = plugin.grantedCapabilities.includes("runtime.wasm");
   const wrappedDoc = useMemo(
-    () => (admitted && bundleReady ? wrapSandboxedDocument(plugin.bundleHtml, isOfficialCanvas ? [] : plugin.grantedDomains) : ""),
-    [admitted, bundleReady, plugin, isOfficialCanvas],
+    () => (admitted && bundleReady
+      ? wrapSandboxedDocument(plugin.bundleHtml, isOfficialCanvas ? [] : plugin.grantedDomains, { allowWasm })
+      : ""),
+    [admitted, bundleReady, plugin, isOfficialCanvas, allowWasm],
   );
 
   const initializedKeyRef = useRef<string>("");

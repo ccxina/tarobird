@@ -172,6 +172,8 @@ test('plugin sandbox stays off the App origin and is permitted on the sandbox sc
   });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('Content-Security-Policy'), PLUGIN_CSP);
+  assert.ok(PLUGIN_CSP.includes("script-src 'unsafe-inline' 'wasm-unsafe-eval'"));
+  assert.ok(!PLUGIN_CSP.includes("'unsafe-eval'"));
   assert.ok(PLUGIN_CSP.includes("worker-src 'none'"));
   assert.ok(PLUGIN_CSP.includes('child-src about:'));
   assert.equal(response.headers.get('X-DNS-Prefetch-Control'), 'off');

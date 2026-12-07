@@ -16,6 +16,7 @@ export const pluginCapabilitySchema = z.enum([
   "workbench.canvas",
   "chat.draft",
   "canvas.agent",
+  "runtime.wasm",
 ]);
 export type PluginCapability = z.infer<typeof pluginCapabilitySchema>;
 

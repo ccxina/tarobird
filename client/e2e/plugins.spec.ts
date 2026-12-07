@@ -388,7 +388,11 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
     const data = JSON.parse((await result.textContent())!);
     expect(data).toMatchObject({ childFrames: 0, hints: 0, dns: "off",
       rtc: ["undefined", "undefined", "undefined"], workerStarted: false,
+      wasmResult: null, evalBlocked: true,
     });
+    expect(data.wasmError).toMatch(/CompileError|disallowed/i);
+    expect(data.csp).not.toContain("'wasm-unsafe-eval'");
+    expect(data.csp).not.toContain("'unsafe-eval'");
     for (const name of ["child-src", "frame-src", "worker-src"]) expect(data.csp).toContain(`${name} 'none'`);
     expect(data.violations).toContain("worker-src");
     expect(data.violations).toContain("frame-src");
@@ -399,6 +403,57 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
     expect(policyMessages.some(message => /unrecognized content-security-policy directive.*webrtc/i.test(message))).toBe(true);
     console.log("Plugin policy fixture", JSON.stringify({ chromium: page.context().browser()?.version(), policyMessages, frames, ...data }));
 
+  });
+
+  test("runtime.wasm permits WebAssembly inside the sandbox while keeping eval, workers and nested frames blocked", async ({ page }) => {
+    const shell = await readFile(path.resolve("public/plugin-sandbox.html"), "utf8");
+    const fixture = await build({ entryPoints: ["e2e/fixtures/plugin-policy.ts"], bundle: true, write: false, platform: "browser", logLevel: "error", define: { "process.env.NODE_ENV": '"test"' } });
+    const outerCsp = "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'none'; child-src about:; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src https: wss:; frame-src about:; base-uri 'none'; form-action 'none'";
+    await page.route("https://app.test/**", route => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname === "/fixture.js") return route.fulfill({ contentType: "text/javascript", body: fixture.outputFiles[0]!.text });
+      if (pathname === "/plugin-sandbox.html") return route.fulfill({
+        contentType: "text/html",
+        body: shell,
+        headers: { "Content-Security-Policy": outerCsp, "X-DNS-Prefetch-Control": "off" },
+      });
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<output id="result"></output><iframe id="shell" sandbox="allow-scripts allow-forms" data-source="/plugin-sandbox.html"></iframe><script src="/fixture.js"></script>',
+      });
+    });
+
+    await page.goto("https://app.test/?wasm=1");
+    const result = page.locator("#result");
+    await expect(result).not.toBeEmpty();
+    const granted = JSON.parse((await result.textContent())!);
+    expect(granted).toMatchObject({
+      childFrames: 0,
+      hints: 0,
+      dns: "off",
+      rtc: ["undefined", "undefined", "undefined"],
+      workerStarted: false,
+      wasmResult: 5,
+      wasmError: null,
+      evalBlocked: true,
+    });
+    expect(granted.csp).toContain("script-src 'unsafe-inline' 'wasm-unsafe-eval'");
+    expect(granted.csp).not.toContain("'unsafe-eval'");
+    for (const name of ["child-src", "frame-src", "worker-src"]) expect(granted.csp).toContain(`${name} 'none'`);
+    expect(granted.violations).toContain("worker-src");
+    expect(granted.violations).toContain("frame-src");
+
+    await page.goto("https://app.test/");
+    await expect(result).not.toBeEmpty();
+    const denied = JSON.parse((await result.textContent())!);
+    expect(denied).toMatchObject({
+      wasmResult: null,
+      evalBlocked: true,
+      workerStarted: false,
+      childFrames: 0,
+    });
+    expect(denied.wasmError).toMatch(/CompileError|disallowed/i);
+    expect(denied.csp).not.toContain("'wasm-unsafe-eval'");
   });
 
   test("trusted App actions are required separately for plugin copy and export", async ({ page }) => {
