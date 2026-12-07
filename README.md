@@ -216,21 +216,24 @@ Team work workflows span every connected host in your private network with exact
 
 <a id="plugins"></a>
 <h3 align="center">Plugins · Add what you need</h3>
-<p align="center">Open the Plugin Marketplace from the sidebar, the conversation header, the Workbench + menu or Settings, and on the phone from Me.<br>Install official plugins in one step; each one runs in its own sandbox.</p>
+<p align="center">Open the Plugin Marketplace from the sidebar, the conversation header, the Workbench + menu or Settings, and on the phone from Me.<br>Install official plugins in one step; each one runs in its own sandbox. Refresh the catalog to get new plugins and updates without updating the App.</p>
 
 <p align="center">
-  <a href="assets/product/plugins-en.png"><img src="assets/product/plugins-en.png" width="85%" alt="The Plugin Marketplace: Discover, Installed and Developer tabs, category filters, the official Infinite Canvas and Quick Scratchpad plugins, and a note that third-party plugins are off by default"></a>
+  <a href="assets/product/plugins-en.png"><img src="assets/product/plugins-en.png" width="85%" alt="The Plugin Marketplace after a catalog refresh: Discover, Installed (3) and Developer tabs, Refresh catalog and Install from file buttons, and the official plugins section with each plugin's own icon; the installed Calculator card shows Open and Uninstall, and Infinite Canvas, Quick Scratchpad and Currency Converter show their version, size and capabilities"></a>
 </p>
-<p align="center"><sub>Actual UI with demonstration data · Nothing installed in this capture</sub></p>
+<p align="center"><sub>Actual UI with demonstration data · Signed official catalog refreshed; Weather, Calculator and Drawing Board installed for this capture</sub></p>
 
 <p align="center">
   <img src="assets/product/plugins-demo-en.gif" width="100%" alt="Three official plugins in the conversation side panel: Weather looks up a city and shows its forecast, Calculator works out an expression, and Drawing Board paints water, hills and a sun">
 </p>
 <p align="center"><sub>Desktop · Actual UI · Installed from the official catalog · Live weather data from Open-Meteo</sub></p>
 
-- **Official plugins.** Infinite Canvas, a full canvas workbench by basketikun that works with the conversation's Bot (desktop), and Quick Scratchpad, a side-panel notepad (desktop and phone).
-- **Checked and sandboxed.** Every install is checked against its SHA-256, official plugins are signed, and each plugin runs isolated with only the capabilities and network domains it declares; you confirm them before installing.
-- **Third-party off by default.** Community plugins stay off until you allow them, and developers can load a plugin from a local folder on desktop.
+- **Official plugins.** Built in: Infinite Canvas, a full canvas workbench by basketikun that works with the conversation's Bot (desktop), and Quick Scratchpad, a side-panel notepad (desktop and phone). From the official catalog (desktop): Calculator, Currency Converter, Weather, Dictionary, Stock Quotes, Drawing Board and Image Compressor.
+- **New plugins and updates without an App update.** From 1.8, Refresh catalog fetches the signed official catalog, so new plugins and new versions appear without upgrading the App. Nothing installs or updates by itself; each install or update shows its permissions first.
+- **Clearer cards.** Official and third-party plugins have separate sections, each card shows the version, size and capabilities, and an installed plugin can be uninstalled right on its card. Each official plugin has its own icon in the marketplace, the conversation header, its side panel, Workbench entries and the phone plugin sheet.
+- **Install from file.** On desktop, install a plugin you received as a file: an official release that matches the catalog's SHA-256, or a preview package signed by its publisher. [How it works](docs/client/official-plugin-catalog-publishing.md#install-a-plugin-received-as-a-file)
+- **Checked and sandboxed.** Every install is checked against its SHA-256, official plugins are signed, and each plugin runs isolated with only the capabilities and network domains it declares; you confirm them before installing. In the desktop App a plugin can submit its own forms and reach the domains you approved; cookies and credentials are never sent.
+- **Third-party off by default.** Third-party plugins stay off, and this version does not run unreviewed third-party plugins. Developers can turn on Developer mode and load a plugin from a local folder on desktop.
 
 <a id="remote-screen"></a>
 <h3 align="center">Screen control · Operate another Mac, or view it from your phone</h3>

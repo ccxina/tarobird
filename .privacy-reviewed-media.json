@@ -3825,24 +3825,24 @@
     },
     {
       "path": "assets/product/plugins-zh.png",
-      "sha256": "9607b64613b3adfffdba0c8de9c15f72d2775595c519a7c36ff82918af05703a",
+      "sha256": "aca7640ea5ce98fbdf762e42e8c4f51f92c6a581d00597d965ffc5aee12c40c4",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed the 1.8.0 Plugin Marketplace capture (zh/en/ja): visual review of the exact still, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. One disposable loopback Hub with fictional names; official catalog entries only; nothing installed; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed the 1.8.0 Plugin Marketplace capture after a signed official catalog refresh (zh/en/ja): visual review of the exact still, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. One disposable loopback Hub with fictional names; Weather, Calculator and Drawing Board installed from the official catalog; shows only published plugin names, versions, sizes and the public author basketikun; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/plugins-en.png",
-      "sha256": "d643c65902e14d8231072bfc324aef6337bf887763c28ea6c69101bf5762fb97",
+      "sha256": "76e9c857a86376925d135e7da189ec8db87505159d85bc5f95239cd2b6aa4544",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed the 1.8.0 Plugin Marketplace capture (zh/en/ja): visual review of the exact still, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. One disposable loopback Hub with fictional names; official catalog entries only; nothing installed; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed the 1.8.0 Plugin Marketplace capture after a signed official catalog refresh (zh/en/ja): visual review of the exact still, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. One disposable loopback Hub with fictional names; Weather, Calculator and Drawing Board installed from the official catalog; shows only published plugin names, versions, sizes and the public author basketikun; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/plugins-ja.png",
-      "sha256": "e4c054a6db625e4802b7b9c92584386cbcba2247e420048f9fb8e231cf3f5a31",
+      "sha256": "d8aa4180953095d86aff7cf6cc3c823db1e0aa334ec6076803a4568d1e8262ed",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed the 1.8.0 Plugin Marketplace capture (zh/en/ja): visual review of the exact still, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. One disposable loopback Hub with fictional names; official catalog entries only; nothing installed; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed the 1.8.0 Plugin Marketplace capture after a signed official catalog refresh (zh/en/ja): visual review of the exact still, Vision OCR with searches for user names, home paths, machine names, network addresses, emails and tokens, and PNG metadata. One disposable loopback Hub with fictional names; Weather, Calculator and Drawing Board installed from the official catalog; shows only published plugin names, versions, sizes and the public author basketikun; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/video-ja-thumb.jpg",
