@@ -767,11 +767,20 @@ summary[data-disclosure-icon]::-webkit-details-marker{display:none}
     container:chat-composer / inline-size;
   }
   @container chat-composer (max-width:520px){
-    .composer-toolbar:has(>.composer-model-controls){flex-wrap:wrap;row-gap:4px}
-    /* Give the settings group room to wrap with its own hit targets. The
-       composer can be narrow even while the desktop window is wide. */
-    .composer-toolbar>.composer-model-controls{flex:1 0 min(240px,100%);max-width:none;flex-wrap:wrap}
-    .composer-toolbar:has(>.composer-model-controls)>.send-button{margin-inline-start:auto}
+    /* Two rows, never more (owner pick A, 2026-12-07): Model · Effort · Speed
+       on top, then the tools, the usage symbols and Send. The composer can be
+       narrow even while the desktop window is wide. */
+    .composer-toolbar:has(>.composer-model-controls){flex-wrap:wrap;row-gap:2px}
+    .composer-toolbar>.composer-model-controls{order:-1;flex:1 0 100%;max-width:none;flex-wrap:nowrap}
+    .composer-toolbar:has(>.composer-model-controls)>.usage-indicators{margin-inline-start:auto}
+    .composer-toolbar:has(>.composer-model-controls)>.send-button{margin-inline-start:4px}
+  }
+  @container chat-composer (max-width:340px){
+    /* The narrowest chat column: trim chrome so each row still fits. */
+    .composer-toolbar:has(>.composer-model-controls)>.composer-hint.is-tip{display:none}
+    .composer-toolbar:has(>.composer-model-controls)>.icon-button:not(.send-button),.composer-toolbar:has(>.composer-model-controls)>.composer-attachment-menu .icon-button{width:28px;height:28px;padding:5px}
+    .composer-toolbar>.composer-model-controls>button{padding-inline:5px}
+    .composer-toolbar>.composer-model-controls>.composer-model-trigger>svg:first-child{display:none}
   }
 }
 .composer-toolbar .icon-button{width:32px;height:32px;padding:7px;border-radius:50%;color:var(--muted)}
