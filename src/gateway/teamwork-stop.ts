@@ -31,7 +31,9 @@ export async function gatewayTeamworkInputStatus(bridge: CoreBridgeLike, channel
   if (cancelled()) return "inactive";
   const tasks = snapshot?.supported ? snapshot.tasks.filter(task => task.mode === "background" && engineTaskInput(task) === messageId) : [];
   if (tasks.some(task => task.status === "running")) return "running";
-  return tasks.some(task => task.status === "unknown") ? "unknown" : "inactive";
+  // A push may already be marked dispatched while a draining worker defers its admission.
+  if (channel.shouldDeferNewInput?.() || tasks.some(task => task.status === "unknown")) return "unknown";
+  return "inactive";
 }
 
 export function gatewayTeamworkStop(bridge: CoreBridgeLike, channel: GatewayChannel, runtime: CoreServiceRuntime, stateDir: string, engine = "") {

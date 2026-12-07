@@ -136,12 +136,13 @@ async function tap(message: Message, button: CardElement, receiptId: string, val
 
 it("distinguishes the exact App Teamwork input's execution, queue, cancellation and missing evidence", async () => {
   const runtime = createCoreServiceRuntime();
+  let draining = false;
   const release = Promise.withResolvers<void>();
   const engine = vi.fn<CoreBridgeLike["handleAuthorizedMessage"]>(async () => {
     await release.promise;
     return { text: "Video rendered" };
   });
-  gateway = await attachGateway({ ...options(), runtime, bridge: { handleAuthorizedMessage: engine } });
+  gateway = await attachGateway({ ...options(), runtime, isQueueAdmissionPaused: () => draining, bridge: { handleAuthorizedMessage: engine } });
   try {
     const chat = await hub.store.createConversation("owner", ["alpha"], "Rendering", "teamwork_running");
     const otherChat = await hub.store.createConversation("owner", ["alpha"], "Other conversation", "teamwork_other");
@@ -205,6 +206,14 @@ it("distinguishes the exact App Teamwork input's execution, queue, cancellation 
     // In that case a queue-card cancellation must also stop affirming its liveness.
     runtime.chatQueue.cancel(buildCoreConversationKey(chat.id), queuedId);
     expect(await (await read("render_queued")).json()).toEqual({ state: "inactive" });
+
+    draining = true;
+    expect((await dispatch("render_during_drain")).status).toBe(200);
+    // Model a push already in flight when admission paused. The Hub wrote
+    // dispatched=1 but the Gateway never admitted this input.
+    await hub.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=(SELECT id FROM messages WHERE client_msg_id='render_during_drain')");
+    expect(await (await read("render_during_drain")).json()).toEqual({ state: "unknown" });
+    expect(await (await read("render_first")).json()).toEqual({ state: "inactive" });
   } finally {
     release.resolve();
   }
