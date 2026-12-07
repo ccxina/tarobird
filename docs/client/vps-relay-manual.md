@@ -544,6 +544,17 @@ Verify all of these, keeping the scope of each result explicit:
   alongside the per-template download checks. A successful timer exit alone
   is insufficient. If no new leaf was issued, record rotation as unverified.
 
+  For a routine freshness check, use `--live` without waiting for issuance or
+  supplying local certificate files. This example exits nonzero if the live
+  certificate has less than 48 hours remaining, the download serves a different
+  leaf, or the original Hub identity cannot be verified. For SSH distribution,
+  omit the download URL.
+
+  ```sh
+  npx --no-install tsx scripts/check-relay-certificate-renewal.ts \
+    --live "$PUBLIC_ORIGIN" "$ORIGINAL_HUB_PUBLIC_KEY" 48 "$HTTPS_CHAIN_URL"
+  ```
+
 Only process health is confirmed by `connected: false`; even `connected: true`
 does not prove a physical phone completed authentication. The VPS must remain
 online, and the original computer must stay awake with its Hub and Bots running.

@@ -497,6 +497,15 @@ VPS 成功续期不会自动让电脑加载新证书；两个环节和到期时�
   一并记录到期时间和逐模板下载结果。定时任务退出成功不能代表换证成功。
   如果尚未签发新的叶证书，将实际换证记为未验证。
 
+  日常检查可使用同一工具的 `--live` 模式，无需等待签发或准备证书文件。
+  下面的例子在公网证书剩余不足 48 小时、下载链与公网证书不同，或原 Hub
+  身份核验失败时，以非零状态退出。经 SSH 分发时可省略下载 URL。
+
+  ```sh
+  npx --no-install tsx scripts/check-relay-certificate-renewal.ts \
+    --live "$PUBLIC_ORIGIN" "$ORIGINAL_HUB_PUBLIC_KEY" 48 "$HTTPS_CHAIN_URL"
+  ```
+
 `connected: false` 只确认中转进程启动；`connected: true` 也不能证明手机已通过认证。
 VPS 和原电脑都要保持在线，电脑不应休眠。部署文件与密钥留在私有目录，不进入 Git。
 知道入口地址不代表获得使用权限，但陌生设备的配对请求不要批准。
