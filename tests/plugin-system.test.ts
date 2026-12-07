@@ -792,12 +792,68 @@ describe("Plugin CSP wrapping, WebRTC hardening, domain filtering and theme reso
     expect(sanitizePluginDomain("api.example.com")).toBe("api.example.com");
     expect(sanitizePluginDomain("cdn.example.org:8443")).toBe("cdn.example.org:8443");
     const csp = buildPluginCsp(["127.0.0.1", "localhost", "192.168.1.10", "api.example.com"]);
+    expect(csp).toContain("script-src 'unsafe-inline';");
+    expect(csp).not.toContain("'wasm-unsafe-eval'");
+    expect(csp).not.toContain("'unsafe-eval'");
     expect(csp).toContain("worker-src 'none'");
     expect(csp).toContain("frame-src 'none'");
     expect(csp).toContain("connect-src https://api.example.com wss://api.example.com;");
     expect(csp).not.toContain("127.0.0.1");
     expect(csp).not.toContain("localhost");
     expect(csp).not.toContain("192.168.1.10");
+
+    const wasmCsp = buildPluginCsp([], { allowWasm: true });
+    expect(wasmCsp).toContain("script-src 'unsafe-inline' 'wasm-unsafe-eval';");
+    expect(wasmCsp).not.toContain("'unsafe-eval'");
+    expect(wasmCsp).toContain("worker-src 'none'");
+    expect(wasmCsp).toContain("connect-src 'none'");
+  });
+
+  it("gates runtime.wasm capability through manifest validation, grants and wrapped CSP", async () => {
+    const html = "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'unsafe-inline' 'wasm-unsafe-eval'\"></head><body>wasm</body></html>";
+    const deniedWrapped = wrapSandboxedDocument(html, []);
+    expect(deniedWrapped).toContain("script-src 'unsafe-inline';");
+    expect(deniedWrapped).not.toContain("'wasm-unsafe-eval'");
+    expect(deniedWrapped).not.toContain("'unsafe-eval'");
+
+    const grantedWrapped = wrapSandboxedDocument(html, [], { allowWasm: true });
+    expect(grantedWrapped).toContain("script-src 'unsafe-inline' 'wasm-unsafe-eval';");
+    expect(grantedWrapped).not.toContain("'unsafe-eval'");
+    expect(grantedWrapped).toContain("worker-src 'none'");
+
+    const manifest = pluginManifestSchema.parse({
+      schemaVersion: 1,
+      id: "community.wasm-fixture",
+      name: "Wasm Fixture",
+      version: "1.0.0",
+      description: "Synthetic WebAssembly runtime capability fixture.",
+      source: { repository: "example/tarobird-plugins", commit: "1234567890abcdef1234567890abcdef12345678" },
+      artifact: { sha256: await sha256Hex(html), sizeBytes: new TextEncoder().encode(html).byteLength },
+      entry: "wasm-fixture-1.0.0.html",
+      platforms: ["desktop"],
+      contributions: [{ kind: "workbench-item", id: "wasm-fixture", title: "Wasm Fixture" }],
+      domains: [],
+      capabilities: ["storage.device", "runtime.wasm"],
+      requiresHost: false,
+      official: false,
+    });
+    expect(manifest.capabilities).toContain("runtime.wasm");
+
+    const storage = memoryStorage();
+    const entry = { manifest, bundleHtml: html };
+    const registry = new PluginRegistry({ storage, scopeId: "wasm-cap-test", catalog: [entry] });
+    registry.setAllowThirdParty(true);
+    const installedWithoutGrant = await registry.install(
+      entry,
+      { grantedCapabilities: ["storage.device"] },
+    );
+    expect(installedWithoutGrant.grantedCapabilities).toEqual(["storage.device"]);
+
+    const installedWithGrant = await registry.install(
+      entry,
+      { grantedCapabilities: ["storage.device", "runtime.wasm"] },
+    );
+    expect(installedWithGrant.grantedCapabilities).toEqual(["storage.device", "runtime.wasm"]);
   });
 
   it("injects host CSP and WebRTC-disabling bootstrap into real <head> before any plugin script", () => {
@@ -828,6 +884,8 @@ describe("Plugin CSP wrapping, WebRTC hardening, domain filtering and theme reso
 
   it("keeps outer plugin-sandbox.html meta CSP and WebRTC bootstrap lockdown aligned", async () => {
     const shell = await readFile("client/public/plugin-sandbox.html", "utf8");
+    expect(shell).toContain("script-src 'unsafe-inline' 'wasm-unsafe-eval'");
+    expect(shell).not.toContain("'unsafe-eval'");
     expect(shell).toContain("connect-src https: wss:");
     expect(shell).toContain("worker-src 'none'");
     expect(shell).toContain('sandbox="allow-scripts allow-forms"');

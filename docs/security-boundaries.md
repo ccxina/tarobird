@@ -1106,6 +1106,9 @@ A trusted relay hosts the opaque plugin document. Both frames use
 handler: both frames keep `form-action 'none'`, and Electron refuses any
 further navigation below the relay. The relay's
 `child-src about:` and `frame-src about:` permit the inner document.
+The relay's script policy permits WebAssembly compilation. The guest adds
+`'wasm-unsafe-eval'` only when its reviewed grants include `runtime.wasm`.
+JavaScript string evaluation stays disabled in both cases.
 The guest uses `frame-src 'none'`, `child-src 'none'`, `worker-src 'none'`,
 `object-src 'none'`, `base-uri 'none'`, and `form-action 'none'`. The
 wrapper removes nested frame markup and speculative resource hints, disables

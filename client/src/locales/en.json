@@ -7440,6 +7440,7 @@
   "工作台画布扩展": "Workbench canvas extension",
   "向输入框插入草稿": "Insert draft into composer",
   "画布 Agent 与当前对话 Bot 桥接": "Canvas Agent bridge with current conversation Bot",
+  "运行 WebAssembly 本地模块": "Run local WebAssembly modules",
   "下载插件失败，请检查网络连接或构建产物后重试。": "Failed to download plugin. Check your network or plugin artifact and try again.",
   "已卸载插件「{0}」，本地扩展数据已保留。": "Uninstalled plugin “{0}”. Local extension data has been retained.",
   "已卸载插件「{0}」，并清除其本地扩展数据。": "Uninstalled plugin “{0}” and deleted its local extension data.",

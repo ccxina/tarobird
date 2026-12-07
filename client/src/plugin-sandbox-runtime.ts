@@ -505,7 +505,14 @@ export function sanitizePluginDomain(raw: string): string | null {
   }
 }
 
-export function buildPluginCsp(grantedDomains: readonly string[]): string {
+export interface PluginCspOptions {
+  allowWasm?: boolean;
+}
+
+export function buildPluginCsp(
+  grantedDomains: readonly string[],
+  options?: PluginCspOptions,
+): string {
   const hosts = new Set<string>();
   for (const raw of grantedDomains) {
     const host = sanitizePluginDomain(raw);
@@ -514,9 +521,12 @@ export function buildPluginCsp(grantedDomains: readonly string[]): string {
   const connectSources = [...hosts]
     .flatMap((host) => [`https://${host}`, `wss://${host}`])
     .join(" ");
+  const scriptSrc = options?.allowWasm
+    ? "script-src 'unsafe-inline' 'wasm-unsafe-eval'"
+    : "script-src 'unsafe-inline'";
   return [
     "default-src 'none'",
-    "script-src 'unsafe-inline'",
+    scriptSrc,
     "worker-src 'none'",
     "child-src 'none'",
     "style-src 'unsafe-inline'",
@@ -680,8 +690,12 @@ function findRealHeadOpenTag(html: string): { start: number; end: number } | nul
 /** Safely wraps untrusted plugin HTML with host-owned referrer/CSP `<meta>` tags
  * and the WebRTC-disabling bootstrap `<script>` as the first elements in `<head>`,
  * stripping any plugin-supplied CSP/referrer `<meta>` or `<base>`. */
-export function wrapSandboxedDocument(bundleHtml: string, grantedDomains: readonly string[]): string {
-  const csp = buildPluginCsp(grantedDomains);
+export function wrapSandboxedDocument(
+  bundleHtml: string,
+  grantedDomains: readonly string[],
+  options?: PluginCspOptions,
+): string {
+  const csp = buildPluginCsp(grantedDomains, options);
   const headPrefix = `<meta charset="utf-8"><meta http-equiv="x-dns-prefetch-control" content="off"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="${csp}"><script>${PLUGIN_SANDBOX_BOOTSTRAP_SCRIPT}</script>`;
   if (typeof DOMParser !== "undefined") {
     const doc = new DOMParser().parseFromString(bundleHtml, "text/html");

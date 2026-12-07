@@ -142,6 +142,7 @@ const CARD_CAPABILITY_PRIORITY: readonly PluginCapability[] = [
   "clipboard.write",
   "files.export",
   "network.domains",
+  "runtime.wasm",
   "storage.device",
   "credentials.device",
   "chat.draft",
@@ -162,6 +163,7 @@ function capabilityLabel(cap: PluginCapability): string {
     case "credentials.device": return t("在系统钥匙串中读写画布 API Key");
     case "files.export": return t("导出文件到设备");
     case "network.domains": return t("访问清单中已确认的域名");
+    case "runtime.wasm": return t("运行 WebAssembly 本地模块");
     case "storage.device": return t("本机插件隔离存储");
     case "clipboard.write": return t("写入剪贴板");
     case "workbench.canvas": return t("工作台画布扩展");

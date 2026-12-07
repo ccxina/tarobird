@@ -10,7 +10,7 @@ pub fn response(path: &str) -> tauri::http::Response<Vec<u8>> {
         ),
         "/plugin-sandbox.html" => (
             200,
-            "default-src 'none'; script-src 'unsafe-inline'; worker-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src https: wss:; frame-src about:; base-uri 'none'; form-action 'none'; sandbox allow-scripts",
+            "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src https: wss:; frame-src about:; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-forms",
             include_bytes!("../../public/plugin-sandbox.html").to_vec(),
         ),
         _ => (
@@ -48,6 +48,7 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .unwrap()
             .to_string();
+        assert!(plugin_csp.contains("script-src 'unsafe-inline' 'wasm-unsafe-eval'"));
         assert!(plugin_csp.contains("connect-src https: wss:"));
         assert!(plugin_csp.contains("worker-src 'none'"));
         assert!(!plugin_csp.contains("'unsafe-eval'"));

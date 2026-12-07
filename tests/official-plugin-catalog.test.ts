@@ -9,11 +9,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   evaluateOfficialPluginCompatibility,
   OFFICIAL_PLUGIN_CATALOG_CAPABILITY,
+  officialPluginCatalogResponseSchema,
   officialPluginCatalogSchema,
   type OfficialPluginCatalog,
   type OfficialPluginCatalogEntry,
   type OfficialPluginCatalogResponse,
 } from "../src/client-protocol/plugin-catalog.js";
+import { LOCAL_PLUGIN_TRUSTED_PURPOSE } from "../src/client-protocol/local-plugin-package.js";
+import { verifyLocalPluginProof } from "../src/hub/local-plugin-proof.js";
 import { parseMinisignPublicKey, verifyMinisignSignature } from "../src/hub/minisign.js";
 import { OfficialPluginCatalogService } from "../src/hub/official-plugin-catalog.js";
 import { HubServer } from "../src/hub/server.js";
@@ -1022,6 +1025,38 @@ describe("PluginRegistry verified remote discovery, opt-in updates, and fail-clo
 });
 
 describe("scripts/official-plugin-catalog.mjs CLI", () => {
+  it("keeps local WebAssembly plugins out of the shared v1 catalog before signing", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "catalog-v1-capability-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const sample = makeTestPluginEntry({
+      id: "test.regular", name: "Regular", version: "1.0.0", html: "<p>OK</p>",
+      downloadUrl: "https://github.com/cloveric/tarobird-plugins/releases/download/sample-v1/sample.html",
+    });
+    const wasm = {
+      ...sample,
+      manifest: { ...sample.manifest, id: "test.wasm", capabilities: ["runtime.wasm"] },
+      compatibility: { minClientVersion: "2.0.0", minHostVersion: "2.0.0" },
+    };
+    const catalog = {
+      schemaVersion: 1, repository: "cloveric/tarobird-plugins", catalogVersion: 2,
+      publishedAt: "2026-01-01T00:00:00Z", entries: [sample, wasm],
+    };
+    const input = path.join(dir, "catalog.json");
+    const output = path.join(dir, "output.json");
+    const script = path.resolve("scripts/official-plugin-catalog.mjs");
+    await writeFile(input, JSON.stringify(catalog));
+    for (const args of [["build", "--spec", input, "--out", output], ["trusted-comment", "--catalog", input]]) {
+      await expect(execFileAsync(process.execPath, [script, ...args])).rejects.toThrow(/runtime\.wasm.*official-catalog-v1/);
+    }
+    await expect(readFile(output)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const response = {
+      schemaVersion: 1, source: "remote", catalogVersion: 2, hostVersion: "2.0.0",
+      hostCapabilities: [], entries: [sample], verifiedManifests: [wasm.manifest],
+    };
+    expect(officialPluginCatalogResponseSchema.safeParse(response).success).toBe(false);
+  });
+
   it("builds and cryptographically verifies an official catalog with a disposable test keypair", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "official-catalog-cli-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -1123,6 +1158,20 @@ describe("local file installation", () => {
   const file = (data: unknown) => new File([JSON.stringify(data)], "sample.tarobird-plugin");
   const bundle = { schemaVersion: 1, manifestJson: JSON.stringify(manifest), bundleHtml: html, signature: "fixture-proof" };
   const verified = async () => {};
+
+  it("installs a separately signed local plugin with the reviewed WebAssembly grant", async () => {
+    const signer = createTestMinisignKeypair();
+    const manifestJson = JSON.stringify({ ...manifest, capabilities: ["runtime.wasm"] });
+    const signature = signMinisign({
+      data: Buffer.from(manifestJson), keypair: signer, trustedComment: `purpose:${LOCAL_PLUGIN_TRUSTED_PURPOSE}`,
+    });
+    const verify = async (json: string, sig: string) => { verifyLocalPluginProof(json, sig, signer.encodedPublicKey); };
+    const registry = new PluginRegistry({ storage: createMemoryStorage(), bundleStore: createMemoryBundleStore() });
+    const reviewed = await registry.prepareFilePackage(file({ ...bundle, manifestJson, signature }), verify, options);
+    const installed = await registry.installFilePackage(reviewed, { ...options, grantedCapabilities: ["runtime.wasm"] }, verify);
+    expect(installed.grantedCapabilities).toEqual(["runtime.wasm"]);
+    expect(registry.isVerifiedOfficialRecord(installed)).toBe(true);
+  });
 
   it("requires an authenticated proof for an unlisted file and leaves the previous install intact on failure", async () => {
     const registry = new PluginRegistry({ storage: createMemoryStorage(), bundleStore: createMemoryBundleStore() });
