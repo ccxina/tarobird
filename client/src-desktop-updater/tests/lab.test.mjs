@@ -75,7 +75,7 @@ function scenario(name, { github = true, publicRepo = false, hostMode = 'ok', va
   return { dir, applications, app, hostDir, vaultFile, updater, hostLog, leftovers, scratch, offerEvents, main, env };
 }
 
-async function publish({ archive = archives.next, signer = key, signed = archive, declaredSize, version = '1.2.4' } = {}) {
+async function publish({ archive = archives.next, signer = key, signed = archive, declaredSize, version = '1.2.4', notes = 'Lab notes' } = {}) {
   const dir = path.join(root, 'published', `${Date.now()}-${Math.random().toString(16).slice(2)}`);
   mkdirSync(dir, { recursive: true });
   const installer = path.join(dir, 'TaroBot.app.tar.gz');
@@ -84,7 +84,7 @@ async function publish({ archive = archives.next, signer = key, signed = archive
   // The production release tool builds and verifies the manifest. It refuses
   // foreign signatures, so that case swaps the signature in afterwards.
   const bundle = await createDesktopUpdateBundle({ installer, publicKey: key.pubkey, repository: REPO, assetUrl: `${API}/releases/assets/12`,
-    version, platform: 'macos', outputDir: path.join(dir, 'out'), notes: 'Lab notes' });
+    version, platform: 'macos', outputDir: path.join(dir, 'out'), notes });
   const manifest = JSON.parse(readFileSync(bundle.manifestFile, 'utf8'));
   if (signer !== key || signed !== archive) manifest.platforms['darwin-aarch64'].signature = signBytes(signer, signed.bytes, { version });
   const manifestBytes = Buffer.from(JSON.stringify(manifest));
@@ -440,6 +440,35 @@ test('background download stages without pausing Host, survives expired private 
   await s.updater.end();
 });
 
+test('maximum-size notes with JSON escapes survive a restart and install offline', async () => {
+  const s = scenario('bg-long-notes-offline', { vault: stored });
+  const escaped = 'Lab update\n"\\\u0000文'.repeat(1024);
+  const notes = escaped + 'x'.repeat(65536 - Buffer.byteLength(escaped));
+  assert.equal(Buffer.byteLength(notes), 65536);
+  await publish({ notes });
+  assert.equal((await s.updater.call('info')).authenticated, true, 'fixture starts with a stored GitHub login');
+  const offer = await s.updater.call('check');
+  assert.equal(offer.body, notes);
+  assert.equal((await s.updater.call('download', { offerId: offer.offerId })).staged, true);
+  assert.deepEqual(s.hostLog(), []);
+  assert.deepEqual(await s.updater.end(), { code: 0, signal: null });
+
+  rmSync(s.vaultFile, { force: true });
+  const offline = startUpdater(BIN, ['--config', s.main.configFile, '--app-version', '1.2.3', '--app-bundle', s.app,
+    '--resources-dir', s.main.resourcesDir, '--host-state-dir', s.main.hostStateDir, '--work-dir', s.main.workDir],
+    { ...s.env, TAROBOT_UPDATER_LAB_PROXY: 'http://127.0.0.1:0' });
+  const info = await offline.call('info');
+  assert.equal(info.authenticated, false);
+  assert.equal(info.staged?.staged, true, 'staged update must survive disk inspection');
+  assert.equal(info.staged.body, notes);
+  assert.equal(await offline.call('install', { offerId: info.staged.offerId }), null);
+  assert.equal(plistValue(s.app, 'CFBundleShortVersionString'), '1.2.4');
+  execFileSync('codesign', ['--verify', '--deep', '--strict', s.app]);
+  assert.deepEqual(s.hostLog(), ['start desktop-update ok', 'ready', 'finish']);
+  assert.deepEqual(s.scratch(), []);
+  await offline.end();
+});
+
 test('staged update is re-verified across updater restart, and tampered or missing staged files fail cleanly', async () => {
   const s = scenario('bg-restart-reverify', { vault: stored });
   await publish();
@@ -511,6 +540,60 @@ test('staged update cleanup: cancelled download, failed download, and superseded
   assert.equal(nextOffer.staged, undefined);
   assert.deepEqual(sSuper.scratch(), [], 'superseded staged update must be cleaned up');
   await sSuper.updater.end();
+});
+
+for (const outcome of ['no-update', 'newer-release']) {
+  test(`a stale ${outcome} check cannot remove an update reserved by an install`, async () => {
+    const s = scenario(`bg-stale-check-${outcome}`, { vault: stored, hostMode: 'wait' });
+    await publish();
+    const offer = await s.updater.call('check');
+    await s.updater.call('download', { offerId: offer.offerId });
+    await publish({ archive: archives.newer, version: '1.2.5' });
+    const respond = net.routes.get(`GET api.github.com/repos/${REPO}/releases`);
+    let releaseCheck;
+    net.route('GET', `${API}/releases`, (req, res) => {
+      releaseCheck = () => outcome === 'newer-release' ? respond(req, res) : res.end('[]');
+    });
+    const checking = s.updater.call('check').then(() => 'resolved', error => error.code);
+    await until(() => releaseCheck);
+    const installing = s.updater.call('install', { offerId: offer.offerId }).then(() => 'resolved', error => error.code);
+    await until(() => s.hostLog().includes('start desktop-update wait'));
+    if (outcome === 'no-update') {
+      releaseCheck();
+      assert.equal(await checking, 'github_update_cancelled');
+    }
+    await s.updater.call('close', { offerId: offer.offerId });
+    assert.equal(await installing, 'github_update_cancelled');
+    await until(() => s.hostLog().includes('resumed'));
+    if (outcome === 'newer-release') {
+      releaseCheck();
+      assert.equal(await checking, 'github_update_cancelled');
+    }
+    assert.deepEqual(s.scratch(), ['staged.noindex']);
+    writeFileSync(path.join(s.hostDir, 'lab-mode.json'), JSON.stringify({ mode: 'ok' }));
+    const requests = net.requests.length;
+    assert.equal(await s.updater.call('install', { offerId: offer.offerId }), null);
+    assert.equal(net.requests.length, requests);
+    assert.equal(plistValue(s.app, 'CFBundleShortVersionString'), '1.2.4');
+    await s.updater.end();
+  });
+}
+
+test('a check started before reusing a staged download cannot clear it afterward', async () => {
+  const s = scenario('bg-stale-check-download', { vault: stored });
+  await publish();
+  const offer = await s.updater.call('check');
+  await s.updater.call('download', { offerId: offer.offerId });
+  let releaseCheck;
+  net.route('GET', `${API}/releases`, (_req, res) => { releaseCheck = () => res.end('[]'); });
+  const checking = s.updater.call('check').then(() => 'resolved', error => error.code);
+  await until(() => releaseCheck);
+  assert.equal((await s.updater.call('download', { offerId: offer.offerId })).staged, true);
+  releaseCheck();
+  assert.equal(await checking, 'github_update_cancelled');
+  assert.equal((await s.updater.call('info')).staged?.offerId, offer.offerId);
+  assert.deepEqual(s.scratch(), ['staged.noindex']);
+  await s.updater.end();
 });
 
 test('cancelling WaitingForHost on a staged install resumes Host and keeps the staged update ready to retry', async () => {

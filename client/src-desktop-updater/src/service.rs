@@ -9,7 +9,7 @@ use crate::{
     credential::{epoch_seconds, valid_device_code, valid_login, valid_user_code, Credential},
     manifest, net,
     policy::{self, FlowCadence, Generation, GithubConfig, MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES},
-    signature::Verifier,
+    signature::{Verifier, MAX_SIGNATURE_BYTES},
     transport,
     vault::{self, Vault},
 };
@@ -155,6 +155,15 @@ struct StagedMetadata {
     filename: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body: Option<String>,
+}
+impl StagedMetadata {
+    fn valid(&self) -> bool {
+        policy::stable_version(&self.version)
+            && self.filename == staged_filename(&self.version)
+            && !self.signature.is_empty()
+            && self.signature.len() <= MAX_SIGNATURE_BYTES
+            && self.body.as_ref().is_none_or(|body| body.len() <= manifest::MAX_NOTES_BYTES)
+    }
 }
 #[derive(Clone)]
 struct Staged {
@@ -314,7 +323,12 @@ impl Drop for InstallLock {
 pub const INSTALL_SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 const PROGRESS_BYTES: u64 = 256 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_STAGED_METADATA_BYTES: u64 = 64 * 1024;
+// JSON may encode each ASCII control byte of decoded notes as six bytes.
+// The verified signature is base64. A stable version is three u64s and can
+// occur in both the version field and (on Windows) the installer filename.
+const MAX_STABLE_VERSION_BYTES: usize = 3 * 20 + 2;
+const MAX_STAGED_METADATA_BYTES: u64 =
+    (6 * manifest::MAX_NOTES_BYTES + MAX_SIGNATURE_BYTES + 2 * MAX_STABLE_VERSION_BYTES + 128) as u64;
 
 fn staged_dir(work_dir: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -352,12 +366,17 @@ fn read_staged_metadata(work_dir: &Path) -> Option<StagedMetadata> {
     if !info.is_file() || info.len() == 0 || info.len() > MAX_STAGED_METADATA_BYTES {
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
-    let meta: StagedMetadata = serde_json::from_slice(&bytes).ok()?;
-    if !policy::stable_version(&meta.version) || meta.filename != staged_filename(&meta.version) {
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_STAGED_METADATA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_STAGED_METADATA_BYTES {
         return None;
     }
-    Some(meta)
+    let meta: StagedMetadata = serde_json::from_slice(&bytes).ok()?;
+    meta.valid().then_some(meta)
 }
 
 fn verify_staged_file(pubkey: &str, path: &Path, version: &str, signature: &str) -> Result<std::fs::File, String> {
@@ -549,12 +568,12 @@ impl Service {
             }
         }
         if result.configured && INSTALL_SUPPORTED {
-            let busy = self.inner.lock().await.busy();
-            if !busy {
-                let staged = self.inspect_staged_on_disk().await;
-                let mut inner = self.inner.lock().await;
-                if !inner.busy() {
-                    result.staged = match staged {
+            let mut inner = self.inner.lock().await;
+            if !inner.busy() {
+                if std::fs::symlink_metadata(staged_dir(&self.args.work_dir)).is_err() {
+                    inner.staged = None;
+                } else if let Ok(_disk) = InstallLock::acquire(&self.args.work_dir) {
+                    result.staged = match self.inspect_staged_on_disk().await {
                         Some(meta) => Some(inner.set_staged(meta)),
                         None => {
                             inner.staged = None;
@@ -739,9 +758,10 @@ impl Service {
 
     async fn finish_check_none(&self, generation: u64, check: u64) -> Result<Option<UpdateOffer>, String> {
         let mut inner = self.inner.lock().await;
-        if !inner.generation.matches(generation) || !inner.checks.matches(check) {
+        if !inner.generation.matches(generation) || !inner.checks.matches(check) || inner.busy() {
             return Err("github_update_cancelled".into());
         }
+        let _disk = InstallLock::acquire(&self.args.work_dir)?;
         inner.staged = None;
         clear_staged(&self.args.work_dir);
         Ok(None)
@@ -754,12 +774,12 @@ impl Service {
         update: manifest::Release,
         source: Source,
     ) -> Result<Option<UpdateOffer>, String> {
-        let existing_staged = self.inspect_staged_on_disk().await;
         let mut inner = self.inner.lock().await;
-        if !inner.generation.matches(generation) || !inner.checks.matches(check) {
+        if !inner.generation.matches(generation) || !inner.checks.matches(check) || inner.busy() {
             return Err("github_update_cancelled".into());
         }
-        if let Some(mut meta) = existing_staged {
+        let _disk = InstallLock::acquire(&self.args.work_dir)?;
+        if let Some(mut meta) = self.inspect_staged_on_disk().await {
             if meta.version == update.version && meta.signature == update.signature {
                 meta.body = update.notes;
                 inner.offer = None;
@@ -929,6 +949,7 @@ impl Service {
                 return Err("github_update_busy".into());
             }
             if let Some(staged) = inner.staged.as_ref().filter(|staged| staged.id == offer_id).cloned() {
+                inner.checks.advance();
                 inner.download = Some(ActiveTask { id: offer_id.to_owned(), cancel: cancel.clone() });
                 (inner.generation.current(), Target::AlreadyStaged(staged))
             } else {
@@ -936,6 +957,7 @@ impl Service {
                     return Err("github_update_invalid_offer".into());
                 }
                 let offer = inner.offer.take().ok_or("github_update_invalid_offer")?;
+                inner.checks.advance();
                 inner.download = Some(ActiveTask { id: offer_id.to_owned(), cancel: cancel.clone() });
                 (inner.generation.current(), Target::Fresh(offer))
             }
@@ -1041,6 +1063,9 @@ impl Service {
             body: offer.body.clone(),
         };
         let meta_bytes = serde_json::to_vec(&meta).map_err(|_| "github_update_install")?;
+        if !meta.valid() || meta_bytes.len() as u64 > MAX_STAGED_METADATA_BYTES {
+            return Err("github_update_bounds".into());
+        }
         let mut meta_options = std::fs::OpenOptions::new();
         meta_options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1088,10 +1113,12 @@ impl Service {
                 return Err("github_update_busy".into());
             }
             if let Some(staged) = inner.staged.as_ref().filter(|staged| staged.id == offer_id).cloned() {
+                inner.checks.advance();
                 inner.install = Some(ActiveTask { id: offer_id.to_owned(), cancel: cancel.clone() });
                 (inner.generation.current(), Target::Staged(staged))
             } else if inner.offer.as_ref().is_some_and(|offer| offer.id == offer_id) {
                 let offer = inner.offer.take().ok_or("github_update_invalid_offer")?;
+                inner.checks.advance();
                 inner.install = Some(ActiveTask { id: offer_id.to_owned(), cancel: cancel.clone() });
                 (inner.generation.current(), Target::Fresh(offer))
             } else {
@@ -1564,6 +1591,40 @@ mod tests {
         );
         clear_staged(&root);
         assert!(!dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_metadata_bounds_cover_escaped_notes_and_reject_excess() {
+        let root = std::env::temp_dir().join(format!("tarobot-updater-metadata-{}.noindex", uuid::Uuid::new_v4()));
+        let dir = staged_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("staged.json");
+        let version = u64::MAX;
+        let version = format!("{version}.{version}.{version}");
+        let mut meta = StagedMetadata {
+            filename: staged_filename(&version),
+            version,
+            signature: "A".repeat(MAX_SIGNATURE_BYTES),
+            body: Some("\0".repeat(manifest::MAX_NOTES_BYTES)),
+        };
+        let encoded = serde_json::to_vec(&meta).unwrap();
+        assert!(encoded.len() > manifest::MAX_NOTES_BYTES);
+        assert!(encoded.len() as u64 <= MAX_STAGED_METADATA_BYTES);
+        std::fs::write(&path, encoded).unwrap();
+        assert_eq!(read_staged_metadata(&root), Some(meta.clone()));
+
+        meta.body = Some("x".repeat(manifest::MAX_NOTES_BYTES + 1));
+        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert!(read_staged_metadata(&root).is_none());
+
+        meta.body = None;
+        meta.signature.push('A');
+        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert!(read_staged_metadata(&root).is_none());
+
+        std::fs::write(&path, vec![b' '; MAX_STAGED_METADATA_BYTES as usize + 1]).unwrap();
+        assert!(read_staged_metadata(&root).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

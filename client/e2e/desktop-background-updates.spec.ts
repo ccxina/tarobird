@@ -1,4 +1,12 @@
 import { test, expect } from "@playwright/test";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { HubServer } from "../../src/hub/server.js";
+import { selectConversation, waitForClientOnline } from "./fixtures/mobile.js";
+import { pairFixtureHost } from "./fixtures/pair-registered-host.js";
+import type { multipleHosts } from "./fixtures/multiple-hosts.js";
+import { closeSettings, openSettings } from "./fixtures/settings.js";
 import type { ViteDevServer } from "vite";
 import { createServer } from "./fixtures/vite.js";
 
@@ -64,14 +72,32 @@ test.beforeAll(async () => {
       f.stop = startDesktopUpdateChecks();
     </script>
   </body></html>`;
+  const hostHtml = `<!doctype html><html><head><meta charset="utf-8"/></head><body>
+    <div id="root"></div>
+    <script type="module">
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import '/e2e/fixtures/multiple-hosts.ts';
+      import '/src/styles.css';
+      import '/src/brand-theme.css';
+      import '/src/hosts.css';
+
+      window.mountUpdateHostApp = async () => {
+        window.enableDesktopFixture();
+        const { default: App } = await import('/src/Bootstrap.tsx');
+        createRoot(document.getElementById('root')).render(React.createElement(App));
+      };
+    </script>
+  </body></html>`;
   server = await createServer({
     plugins: [{
       name: "bg-update-fixture",
       configureServer(vite) {
         vite.middlewares.use(async (req, res, next) => {
-          if (req.url?.split("?")[0] !== "/__bg-updates") return next();
+          const route = req.url?.split("?")[0];
+          if (route !== "/__bg-updates" && route !== "/__hostapp-bg-updates") return next();
           res.setHeader("Content-Type", "text/html; charset=utf-8");
-          res.end(await vite.transformIndexHtml("/__bg-updates", html));
+          res.end(await vite.transformIndexHtml(route, route === "/__bg-updates" ? html : hostHtml));
         });
       },
     }],
@@ -88,8 +114,8 @@ test.beforeEach(async ({ page }) => {
     const listeners = new Map<string, Set<(payload: unknown) => void>>();
     const f = browser.bgUpdateFixture = {
       calls: [] as { command: string; args: unknown }[],
-      authenticated: true,
-      staged: false,
+      authenticated: !location.search.includes("staged-offline"),
+      staged: location.search.includes("staged-offline"),
       restarts: 0,
       emit(offerId: string, event: unknown) {
         for (const listener of listeners.get("github-update-progress") ?? []) listener({ offerId, event });
@@ -101,7 +127,7 @@ test.beforeEach(async ({ page }) => {
       failInstall: undefined as undefined | ((err: string) => void),
       failInstallImmediately: "",
     };
-    browser.tarobotDesktop = {
+    const desktop = {
       version: 1,
       engine: "electron",
       platform: "darwin",
@@ -146,7 +172,7 @@ test.beforeEach(async ({ page }) => {
           if (f.failInstallImmediately) {
             const err = f.failInstallImmediately;
             f.failInstallImmediately = "";
-            if (err === "github_update_redownload_required") f.staged = false;
+            if (["github_update_redownload_required", "github_update_bounds"].includes(err)) f.staged = false;
             throw new Error(err);
           }
           return new Promise((resolve, reject) => {
@@ -165,9 +191,14 @@ test.beforeEach(async ({ page }) => {
         }
         if (command === "restart_client") { f.restarts++; return null; }
         if (command === "net_document") return null;
+        if (command === "desktop_host") return { available: false, running: false };
         throw new Error(`Unexpected command: ${command}`);
       },
     };
+    // Pair with real isolated Hubs over the browser transport, then expose the
+    // desktop update bridge before importing the real HostApp and Workspace.
+    browser.enableDesktopFixture = () => { browser.tarobotDesktop = desktop; };
+    if (location.pathname !== "/__hostapp-bg-updates") browser.enableDesktopFixture();
   });
   await page.goto(server.resolvedUrls!.local[0] + "__bg-updates");
   await expect(page.getByRole("heading", { name: "应用更新" })).toBeVisible();
@@ -338,4 +369,87 @@ test("WorkspaceFooter ready dot, collapsed-sidebar View button, fast outside-Set
     f.setSettingsOpen(false);
   });
   await expect(page.locator(".desktop-update-toast.is-error")).toContainText("无法连接 GitHub");
+});
+
+test("HostApp shows one download entry point when the real narrow desktop sidebar is covered", async ({ page }) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 945, height: 850 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "update-hostapp-"));
+  const base = server.resolvedUrls!.local[0]!;
+  const origins = [new URL(base).origin];
+  const first = await HubServer.start({ stateDir: path.join(root, "first"), origins });
+  const second = await HubServer.start({ stateDir: path.join(root, "second"), origins });
+  try {
+    await second.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('beta','Update Bot','fixture',1)");
+    const target = await second.store.createConversation("owner", ["beta"], "Update Chat", "update_chat");
+    await page.goto(`${base}__hostapp-bg-updates`);
+    await page.waitForFunction(() => typeof (window as any).mountUpdateHostApp === "function");
+    const alpha = await pairFixtureHost(page, first, "Example Alpha");
+    const beta = await pairFixtureHost(page, second, "Example Beta");
+    await first.auth.approve(alpha.code, "local-owner");
+    await second.auth.approve(beta.code, "local-owner");
+    await page.evaluate(async (registrations) => {
+      const fixture = window as unknown as { multipleHosts: typeof multipleHosts; mountUpdateHostApp: () => Promise<void> };
+      await fixture.multipleHosts.registry.selectHost(registrations.alpha);
+      await fixture.mountUpdateHostApp();
+    }, { alpha: alpha.host.id });
+    await waitForClientOnline(page);
+    // Visit the second Host through the real shell, including its Workspace.
+    await selectConversation(page, target.title);
+    await expect(page.locator(".host-workspace")).toHaveCount(2);
+    await openSettings(page);
+    await page.getByRole("button", { name: "下载更新", exact: true }).click();
+    await page.evaluate(() => {
+      const f = (window as any).bgUpdateFixture;
+      f.emit("offer-1", { event: "Started", data: { contentLength: 100 } });
+      f.emit("offer-1", { event: "Progress", data: { chunkLength: 40 } });
+    });
+    await closeSettings(page);
+    const sidebarProgress = page.locator(".desktop-update-sidebar-status:visible");
+    const fallback = page.locator(".desktop-update-toast").filter({ has: page.getByRole("button", { name: "取消下载", exact: true }) });
+    await expect(sidebarProgress).toHaveCount(1);
+    await expect(sidebarProgress).toContainText("40%");
+    await expect(fallback).toHaveCount(0);
+
+    const details = page.getByRole("button", { name: "查看对话详情", exact: true });
+    await details.click();
+    await expect(sidebarProgress).toHaveCount(0);
+    await expect(fallback).toBeVisible();
+    await expect(fallback).toContainText("40%");
+    await expect(fallback.getByRole("button", { name: "取消下载" })).toBeVisible();
+    await details.click();
+    await expect(sidebarProgress).toHaveCount(1);
+    await expect(fallback).toHaveCount(0);
+
+    const workspacePanel = page.getByRole("button", { name: "会话工作区", exact: true });
+    await workspacePanel.click();
+    await expect(sidebarProgress).toHaveCount(0);
+    await expect(fallback).toContainText("40%");
+    await workspacePanel.click();
+    await expect(sidebarProgress).toHaveCount(1);
+    await expect(fallback).toHaveCount(0);
+
+    await details.click();
+    await fallback.getByRole("button", { name: "查看", exact: true }).click();
+    await expect(page.locator(".desktop-updates")).toBeVisible();
+    await closeSettings(page);
+    await fallback.getByRole("button", { name: "取消下载", exact: true }).click();
+    await expect(fallback).toHaveCount(0);
+  } finally {
+    await page.close();
+    await first.close();
+    await second.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an offline staged offer describes login as a check for newer releases and clears ready on bounds refusal", async ({ page }) => {
+  await page.goto(`${server.resolvedUrls!.local[0]}__bg-updates?staged-offline`);
+  const settings = page.locator(".desktop-updates");
+  await expect(settings.getByText("登录 GitHub 后可检查新版本。")).toBeVisible();
+  await expect(settings.getByText("登录 GitHub 后可检查和安装私有更新。")).toHaveCount(0);
+  await page.evaluate(() => { (window as any).bgUpdateFixture.failInstallImmediately = "github_update_bounds"; });
+  await settings.getByRole("button", { name: "立即重启更新", exact: true }).click();
+  await expect(settings.getByRole("alert")).toContainText("GitHub 更新信息无效");
+  await expect(settings.getByRole("button", { name: "立即重启更新", exact: true })).toHaveCount(0);
 });

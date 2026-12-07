@@ -187,7 +187,7 @@ export class UpdateController {
         this.set({ ...this.state, phase: "recovery-required", installStage: undefined, readyPromptVisible: false, error: "github_update_recovery", actionErrorId: undefined });
       } else if (code === "github_update_installed_host_failed") {
         this.set({ ...this.state, phase: "restart-required", installStage: undefined, readyPromptVisible: false, error: "github_update_installed_host_failed", actionErrorId: undefined });
-      } else if (wasStaged && !["github_update_redownload_required", "github_update_signature", "github_update_invalid_offer"].includes(code)) {
+      } else if (wasStaged && !["github_update_redownload_required", "github_update_signature", "github_update_invalid_offer", "github_update_bounds"].includes(code)) {
         // Staged file on disk remains verified; let the user retry without re-downloading.
         keepStagedOffer = true;
         const message = this.formatError(error);

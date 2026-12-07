@@ -590,6 +590,7 @@
   "应用文件已更新，但本机主机恢复尚未确认。请重新启动 TaroBird，原有数据和恢复备份已保留。": "App files have been updated, but local Host recovery is not yet confirmed. Restart TaroBird. Your data and recovery backup have been kept.",
   "更新已安装，重新启动后生效。": "Update installed. Restart to use the new version.",
   "重新启动 TaroBird": "Restart TaroBird",
+  "登录 GitHub 后可检查新版本。": "Sign in to GitHub to check for newer versions.",
   "登录 GitHub 后可检查和安装私有更新。": "Sign in to GitHub to check for and install private updates.",
   "登录 GitHub": "Sign in to GitHub",
   "已登录 GitHub：{0}": "Signed in to GitHub: {0}",

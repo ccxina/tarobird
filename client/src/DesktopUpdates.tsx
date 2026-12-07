@@ -186,7 +186,7 @@ export function DesktopUpdates({ visible = true }: { visible?: boolean } = {}) {
     {state.phase === "disabled" ? <p className="muted">{t("此开发版本尚未配置签名更新源。")}</p> : <>
       {state.provider === "github" && !state.public && <>
         {state.authenticated ? <><p>{t("已登录 GitHub：{0}", state.login ?? "GitHub")}</p><button disabled={busy || updateBlocked} onClick={() => { void logout(); }}>{t("退出 GitHub 登录")}</button></> : <>
-          <p className="muted">{t("登录 GitHub 后可检查和安装私有更新。")}</p>
+          <p className="muted">{state.phase === "ready" ? t("登录 GitHub 后可检查新版本。") : t("登录 GitHub 后可检查和安装私有更新。")}</p>
           {!signingIn && <button disabled={busy || updateBlocked} onClick={() => { setAccountError(undefined); void login.start(); }}>{t("登录 GitHub")}</button>}
           {loginState.phase === "starting" && <p role="status">{t("正在准备 GitHub 登录…")}</p>}
           {loginState.phase === "waiting" && <div className="github-update-login">
