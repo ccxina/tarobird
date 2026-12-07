@@ -135,6 +135,7 @@ export class HubMaintenance {
   async collectOrphans(olderThan = Date.now() - 7 * 24 * 60 * 60_000): Promise<number> {
     return withFileMutex(path.join(this.directory, "maintenance"), async () => {
     const ids = await this.store.db.transaction(async () => {
+      await this.store.db.run("DELETE FROM cancelled_cross_host_forwards WHERE cancelled_at<?", [olderThan]);
       const rows = await this.store.db.all<{ id: string }>("SELECT id FROM attachments a WHERE created_at<? AND NOT EXISTS(SELECT 1 FROM message_attachments m WHERE m.attachment_id=a.id)", [olderThan]);
       // Persist retirement before touching files. New messages/uploads cannot
       // acquire these IDs; a failed unlink retains the row for the next pass.

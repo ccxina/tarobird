@@ -630,7 +630,12 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     }
     const content = blocksText(message.blocks);
     // Forwarded slash-prefixed content is reference material, not a fresh command.
-    const prefix = message.forwardedFrom ? `[Forwarded message from ${message.forwardedFrom.authorName} · ${message.forwardedFrom.conversationTitle}]\n` : "";
+    // Cross-Host forwards carry client-supplied origin labels the target Hub cannot verify.
+    const prefix = message.forwardedFrom
+      ? message.forwardedFrom.crossHost
+        ? `[Forwarded by user (unverified origin: ${message.forwardedFrom.authorName}${message.forwardedFrom.sourceHostName ? ` · ${message.forwardedFrom.sourceHostName}` : ""} · ${message.forwardedFrom.conversationTitle})]\n`
+        : `[Forwarded message from ${message.forwardedFrom.authorName} · ${message.forwardedFrom.conversationTitle}]\n`
+      : "";
     // Routing consent comes from this human's text, not a forwarded caption,
     // Bot delegation, card label, filename or any other presentation envelope.
     const asrRoutingText = message.authorType === "user" && !message.forwardedFrom && !message.botSource

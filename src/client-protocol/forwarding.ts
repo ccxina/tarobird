@@ -1,5 +1,8 @@
 import type { Block, CardElement } from "./index.js";
 
+/** Target Hub accepts cross-Host forwards via POST /api/conversations/:id/forward-cross-host. */
+export const CROSS_HOST_FORWARD_CAPABILITY = "messages.forward.cross-host.v1";
+
 export function messageAttachmentIds(blocks: Block[]): Set<string> {
   const ids = new Set<string>();
   const walk = (elements: CardElement[]) => { for (const e of elements) { if (e.attachmentId) ids.add(e.attachmentId); walk(e.children ?? []); } };

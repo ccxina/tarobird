@@ -1,4 +1,7 @@
 {
+  "转发记录与此次请求不一致，请前往目标对话查看。": "This request conflicts with an existing forward. Check the destination conversation.",
+  "转发结果尚未确认，消息可能已送达。可以重试确认。": "Forwarding is unconfirmed. The message may have been delivered. Retry to confirm.",
+  "重试确认转发": "Retry confirmation",
   "浏览器线路不可用": "Browser route unavailable",
   "此浏览器无法使用主机线路。请检查当前网页来源是否获准、HTTPS 证书是否受信任，或使用 TaroBird App。": "This browser cannot use the host route. Check that the current web origin is allowed and the HTTPS certificate is trusted, or use the TaroBird app.",
   "停止此话题的所有成员": "Stop all members in this topic",
@@ -8183,5 +8186,20 @@
   "没有匹配的 Bot 或会话": "No matching Bot or chat",
   "可按会话标题、Bot 名或主机名搜索，多个关键词用空格分开。": "Search by chat title, Bot name or host name. Separate words with spaces to narrow it down.",
   "已显示 {0} / {1} 项": "Showing {0} of {1}",
-  "↑↓ 选择 · Enter 确认 · Esc 关闭": "↑↓ to move · Enter to choose · Esc to close"
+  "↑↓ 选择 · Enter 确认 · Esc 关闭": "↑↓ to move · Enter to choose · Esc to close",
+  "原消息位于其他主机": "Original message is on another Host",
+  "已取消跨主机转发": "Cross-Host forward cancelled",
+  "发送到：{0} · {1}": "Send to: {0} · {1}",
+  "搜索主机、Bot、对话、群组或话题": "Search Hosts, Bots, chats, groups or topics",
+  "附件会一并传到目标主机并交给所选 Bot 读取。": "Attachments will be copied to the target Host and read by the selected Bot.",
+  "主机未连接，连接后可跨主机转发": "Host is offline; connect to forward across Hosts",
+  "目标主机版本较旧，请更新主机后使用跨主机转发": "Target Host needs an update to receive cross-Host forwards",
+  "目标对话已归档，恢复后可转发。": "The target conversation is archived. Restore it before forwarding.",
+  "原消息中有附件已删除，无法跨主机转发。": "An attachment in the source message was deleted and cannot be forwarded across Hosts.",
+  "原附件已丢失或损坏，无法完成跨主机转发。": "A source attachment is missing or damaged and cannot be forwarded across Hosts.",
+  "附件超过目标主机上限，无法跨主机转发。": "An attachment exceeds the target Host's size limit.",
+  "转发请求已变化，请重试。": "The forward request changed. Please try again.",
+  "正在传输附件（{0}/{1}）…": "Transferring attachment ({0}/{1})…",
+  "正在传输附件（{0}/{1}）{2}%…": "Transferring attachment ({0}/{1}) {2}%…",
+  "正在发送转发…": "Sending forwarded message…"
 }

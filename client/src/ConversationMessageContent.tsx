@@ -14,7 +14,7 @@ import { useLocale } from "./i18n.js";
  * memo on every unrelated stream event and every virtual-scroll render. */
 export const ConversationMessageContent = memo(function ConversationMessageContent({ message, original, referenceAuthor, referenceAvailable, scheduledName, connection, locate, focusRequest }: {
   message: Message; original?: Message; referenceAuthor?: string; referenceAvailable: boolean; scheduledName: string;
-  connection: HubConnection; locate: (conversationId: string, messageId: string) => void;
+  connection: HubConnection; locate: (conversationId: string, messageId: string, sourceHostId?: string) => void;
   focusRequest?: { messageId?: string };
 }) {
   useLocale();
@@ -24,7 +24,11 @@ export const ConversationMessageContent = memo(function ConversationMessageConte
   const openReply = () => locate(message.conversationId, message.replyTo!);
   const reference = !scheduled && (message.forwardedFrom || message.authorType === "user" && message.replyTo)
     ? <MessageReference connection={connection} message={message} original={original} author={referenceAuthor} available={referenceAvailable}
-      open={() => locate(message.forwardedFrom?.conversationId ?? message.conversationId, message.forwardedFrom?.messageId ?? message.replyTo!)}/>
+      open={() => locate(
+        message.forwardedFrom?.conversationId ?? message.conversationId,
+        message.forwardedFrom?.messageId ?? message.replyTo!,
+        message.forwardedFrom?.crossHost ? message.forwardedFrom.sourceHostId : undefined,
+      )}/>
     : undefined;
   const content = <>
     {!inline && reference}

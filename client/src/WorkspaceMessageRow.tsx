@@ -85,7 +85,7 @@ export type WorkspaceMessageRowProps = {
   widgetOwner: string;
   widgetActive: boolean;
   widgetScope: string;
-  onLocate: (conversationId: string, messageId: string) => void;
+  onLocate: (conversationId: string, messageId: string, sourceHostId?: string) => void;
   onWidgetCompose: (message: Message, text: string) => boolean;
   onPreparePlainText: (message: Message) => void;
   onCopy: (message: Message) => void;

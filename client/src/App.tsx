@@ -114,6 +114,7 @@ import { ComposerAttachmentButton, useAttachmentPicker } from "./AttachmentPicke
 import { useAttachmentDrop } from "./attachment-drop.js";
 import { AttachmentDraft } from "./AttachmentDraft.js";
 import { ForwardMessage } from "./ForwardMessage.js";
+import { botMessageHostId } from "./bot-message-hosts.js";
 import { useMessageHold } from "./useMessageHold.js";
 import { useMessageDeletion } from "./MessageDeletion.js";
 import { MessageContextMenu } from "./MessageContextMenu.js";
@@ -2174,7 +2175,23 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   // Phone: nothing beside the composer. The battery alone, without a number, sits in the header whenever the
   // quota can be read: under the computer's name when several are paired, by itself otherwise.
   const phoneQuota = phone ? usage.quota : undefined;
-  const locateMessage = useCallback((conversationId: string, messageId: string) => {
+  const forwardHosts = shell?.forwardHosts
+    ? shell.forwardHosts({ conversations, activity, pins, globalPins, bots: navigationBots })
+    : pane?.forwardHosts;
+  const openCrossHostTarget = shell?.openForwardedConversation ?? pane?.openForwardedConversation;
+  const forwardHostsRef = useRef(forwardHosts); forwardHostsRef.current = forwardHosts;
+  const openCrossHostTargetRef = useRef(openCrossHostTarget); openCrossHostTargetRef.current = openCrossHostTarget;
+  const locateMessage = useCallback((conversationId: string, messageId: string, sourceHostId?: string) => {
+    if (sourceHostId) {
+      const target = forwardHostsRef.current?.find((entry) => entry.connection.identity.hubPublicKey && botMessageHostId(entry.connection.identity.hubPublicKey) === sourceHostId);
+      const openTarget = openCrossHostTargetRef.current;
+      if (!target || !openTarget) { setError(t("原消息位于其他主机")); return; }
+      void target.connection.cache.messageStatus(conversationId, messageId).then((status) => {
+        if (!status || status === "deleted") { setError(t("原消息已删除或当前不可访问")); return; }
+        openTarget(target.id, conversationId, messageId);
+      }).catch((error) => setError(error instanceof Error ? error.message : String(error)));
+      return;
+    }
     void cache.messageStatus(conversationId, messageId).then(status => {
       if (!status || status === "deleted") { setError(t("原消息已删除或当前不可访问")); return; }
       followLatest.current = false; setShowLatest(true); setFocusTarget({ conversationId, messageId });
@@ -2850,7 +2867,13 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     scheduledName={scheduledName}
     original={original}
     referenceAuthor={original ? messageAuthor(original, botDirectory) : undefined}
-    referenceAvailable={!message.forwardedFrom || conversationIdSet.has(message.forwardedFrom.conversationId)}
+    referenceAvailable={!message.forwardedFrom
+      || (message.forwardedFrom.crossHost
+        ? !!message.forwardedFrom.sourceHostId && !!openCrossHostTarget && !!forwardHosts?.some((entry) =>
+          entry.connection.identity.hubPublicKey
+          && botMessageHostId(entry.connection.identity.hubPublicKey) === message.forwardedFrom!.sourceHostId
+          && entry.conversations.some((item) => item.id === message.forwardedFrom!.conversationId))
+        : conversationIdSet.has(message.forwardedFrom.conversationId))}
     backgroundGroup={backgroundGroup}
     runSteers={runSteers.byCard.get(message.id)}
     userReplies={message.authorType === "user" ? replyStatuses.get(message.id) : undefined}
@@ -2967,7 +2990,16 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     if (scroll.current) virtualizer.scrollToOffset(scroll.current.scrollTop);
     if (copiesReadableMessages()) prepareMessagePlainText(message.blocks);
   }} copyMessage={(message) => { if (copiesReadableMessages()) copyReadableMessage(message); else report(writeMessageSelection(blocksText(message.blocks))); }} root={scroll} scope={selected} enabled={visible && !phone && !!selected && searchResults === undefined && !deletion.active} deletionAvailable={!!state.messageDeletionAvailable} select={startMessageSelection} remove={(message, trigger) => deletion.ask([message.id], trigger)} messages={messages} quoteBlocked={groupSending || !!current?.archived || !!group?.archived} quote={(message) => { setReply(message); composer.current?.focus(); }} forward={(message, trigger) => { forwardTrigger.current = trigger; setForwarding(message); }} copy={(text, html) => report(writeMessageSelection(text, html))}/>
-  {forwarding && <ForwardMessage message={forwarding} conversations={listedChats} connection={connection} returnFocus={forwardReturn} close={() => setForwarding(undefined)} sent={(id) => { setForwarding(undefined); setSelected(id); setFocusTarget(undefined); closeSearch(); setSidebar(false); followLatest.current = true; }}/>}
+  {forwarding && <ForwardMessage message={forwarding} conversations={listedChats} connection={connection} hosts={forwardHosts} sourceHostId={shell?.host.id ?? pane?.host.id} sourceHostName={hostName} returnFocus={forwardReturn} close={() => setForwarding(undefined)} sent={(id, hostId) => {
+    setForwarding(undefined);
+    const currentHostId = shell?.host.id ?? pane?.host.id;
+    if (hostId && currentHostId && hostId !== currentHostId && openCrossHostTarget) {
+      closeSearch(); setSidebar(false);
+      openCrossHostTarget(hostId, id);
+      return;
+    }
+    setSelected(id); setFocusTarget(undefined); closeSearch(); setSidebar(false); followLatest.current = true;
+  }}/>}
     {settings && settingsSection === "connection" && <ConnectionPanel connection={connection} openScreen={pane&&isMobileScreenApp()?undefined:openScreen} close={() => setSettings(false)} returnFocus={settingsFromMenu ? chatMoreTrigger : undefined}/>}
     {settings && settingsSection === "screen" && <ScreenControlPanel connection={connection} openScreen={pane&&isMobileScreenApp()?undefined:openScreen} close={() => setSettings(false)} returnFocus={settingsFromMenu ? chatMoreTrigger : undefined}/>}
     {settings && settingsSection !== "connection" && settingsSection !== "screen" && <PreferencesPanel returnFocus={settingsFromMenu ? chatMoreTrigger : undefined} openWorkbenchFile={openLocalLibraryFile} onOpenPluginContribution={openPluginContribution} initialSection={settingsSection === "pairing" ? "devices" : settingsSection} initialPairingStep={settingsSection === "pairing" ? 0 : undefined} connection={connection} manageNetwork={shell ? (beforeLeave, hostKey, options) => shell.manageHosts(beforeLeave, hostKey ?? connection.identity.hubPublicKey, options) : undefined} manageConnections={shell?.manageConnections} forget={async () => { if (shell) setSettings(false); await forget(); }} preferences={preferences} update={setPreferences} close={() => setSettings(false)}/>}
