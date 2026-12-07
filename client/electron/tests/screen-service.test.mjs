@@ -21,7 +21,7 @@ function sockets() {
   }
   return { FakeSocket, all, find: suffix => all.filter(s => s.url.endsWith(suffix)) };
 }
-async function lab(t, { startCapture, updating = () => false, attachTimeoutMs, cursor } = {}) {
+async function lab(t, { startCapture, updating = () => false, attachTimeoutMs, cursor, rtc } = {}) {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'screen-service-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
   let hooks;
@@ -34,6 +34,7 @@ async function lab(t, { startCapture, updating = () => false, attachTimeoutMs, c
   const service = new ScreenService({ electron, addon, stateDir, platform: 'darwin', WebSocketClass: ws.FakeSocket, isUpdating: () => updating(), ...(attachTimeoutMs ? { attachTimeoutMs } : {}),
     hostControl: { ticket: async () => ({ ticket: 'T'.repeat(43), instancePort: 1234, ...(cursor ? { capabilities: ['screen-quality-v1', 'screen-cursor-v1'] } : {}) }) },
     captureHost: callbacks => (hooks = callbacks, { start: async s => { capture.starts.push(s.sessionId); return startCapture?.(s); }, stop: id => capture.stops.push(id),
+      ...(rtc ? { rtc } : {}),
       ...(cursor ? { cursorCapture: (...args) => { cursor.requests.push(args); return true; } } : {}), reset() {}, pause() {}, credit() {}, keyframe() {}, close() {} }) });
   t.after(() => service.dispose());
   await service.start(); await tick();
@@ -515,4 +516,29 @@ test('a desktop lease switches to a separate cursor only on capture acknowledgem
   assert.deepEqual(cursor.requests.at(-1), [f.session.id, leaseId, false]);
   f.hooks().onMessage({ type: 'cursor-capture', sessionId: f.session.id, leaseId, separate: true });
   assert.deepEqual(seen(), ['embedded', 'text']);
+});
+
+test('a target-side RTC failure closes only its own capture sender before TCP reset', async t => {
+  const commands = [];
+  const { control, media, session, hooks } = await lab(t, { rtc: cmd => { commands.push(cmd); return true; } });
+  media.open();
+  media.receive({ type: 'attached', sessionId: session.id });
+  await tick();
+  const sdp = [
+    'v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0', 'm=video 9 UDP/TLS/RTP/SAVPF 96',
+    'a=recvonly', 'a=fingerprint:sha-256 ' + Array(32).fill('00').join(':'),
+    'a=candidate:1 1 udp 1 127.0.0.1 9999 typ host',
+  ].join('\n');
+  const active = 'r'.repeat(43), probe = 'p'.repeat(43);
+  const fail = nonce => hooks().onMessage({ type: 'rtc-failed', sessionId: session.id, nonce });
+  const offer = nonce => control.receive({ type: 'rtc-offer', sessionId: session.id, nonce, mode: 'lan', sdp });
+  offer(active);
+  control.receive({ type: 'rtc-activate', sessionId: session.id, nonce: active });
+  offer(probe);
+  fail(probe);
+  fail(probe);
+  assert.deepEqual(commands.filter(c => c.type === 'rtc-close').map(c => c.nonce), [probe]);
+  fail(active);
+  control.receive({ type: 'rtc-close', sessionId: session.id, nonce: active });
+  assert.deepEqual(commands.filter(c => c.type === 'rtc-close').map(c => c.nonce), [probe, active]);
 });

@@ -450,6 +450,8 @@ export class ScreenService {
       case 'rtc-failed':
         if (!record.paused && record.rtcNonces?.has(message.nonce)) {
           if (message.type === 'rtc-failed') {
+            // Clear the failed sender in capture before a Hub reset can restart TCP.
+            this.capture.rtc?.({ type: 'rtc-close', sessionId: message.sessionId, nonce: message.nonce });
             record.rtcNonces.delete(message.nonce);
             if (record.activeRtcNonce === message.nonce) record.activeRtcNonce = undefined;
           }

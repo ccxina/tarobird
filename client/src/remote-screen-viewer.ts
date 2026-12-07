@@ -219,7 +219,7 @@ export class RemoteScreenViewer {
       this.join,
       this.rtcSignaling,
       picture => this.drawRtc(picture),
-      stamp => this.ackRtc(stamp),
+      (stamp, probe) => this.ackRtc(stamp, probe),
       stats => this.updateRtcStats(stats),
       () => this.fallbackRtc(),
       failure => { if (!this.disposed && this.visible) this.update({ rtcProgress: failure }); if (this.rtc === rtc) this.rtcAttemptEnded(); },
@@ -227,6 +227,7 @@ export class RemoteScreenViewer {
         videoElement: this.videoElement,
         onVideoRetire: (video, width, height) => this.snapshotRtcToCanvas(video, width, height),
         canBackgroundUpgrade: () => !this.controlRequested && !this.state.controlling && !this.state.pending && this.visible && !this.disposed,
+        commitProbe: (nonce, frameSequence) => this.send({ type: "rtc-promote", nonce, frameSequence }),
         onTrying: () => { if (!this.disposed && this.visible && !this.rtcActive) this.update({ rtcProgress: "trying" }); },
         onInputChannel: open => {
           if (!open || !this.lease || this.leaseInputTransport === "udp_datachannel") {
@@ -295,8 +296,12 @@ export class RemoteScreenViewer {
     this.metricsTracker.recordFrameRendered({ nowMs: performance.now() });
     if (stamp) this.ackRtc(stamp);
   }
-  private ackRtc(stamp: ScreenRtcFrame) {
+  private ackRtc(stamp: ScreenRtcFrame, probe = false) {
     if (!this.rtcActive || !this.visible || stamp.streamGeneration !== this.minimumGeneration) return;
+    if (probe) {
+      this.send({ type: "ack", frameSequence: stamp.frameSequence });
+      return;
+    }
     if (stamp.encoder || stamp.powerEfficient !== undefined) {
       this.metricsTracker.setEncoderImplementation(stamp.encoder, stamp.powerEfficient);
     }
@@ -459,11 +464,27 @@ export class RemoteScreenViewer {
       if (this.join.localCursor && this.state.controlling && event.sessionId === this.join.session.id && event.leaseId === this.lease?.id) this.update({ pointer: event.shape });
     } else if (event.type === "rtc-frame") {
       if (event.sessionId === this.join.session.id && event.generation === this.join.session.generation && event.streamGeneration === this.minimumGeneration) this.rtc?.receive(event);
+    } else if (event.type === "rtc-promotion") {
+      if (!this.visible || event.sessionId !== this.join.session.id || event.generation !== this.join.session.generation) return;
+      const selected = event.expiresAt !== undefined && event.streamGeneration === this.minimumGeneration;
+      if (!this.rtc?.resolveCommit(event.nonce, event.frameSequence, selected)) return;
+      if (selected && event.expiresAt !== undefined) {
+        // The superseded relay may have a larger sequence. Only the direct
+        // frame that the Host committed can authorize the next control request.
+        const now = performance.now();
+        const remaining = Math.max(0, Math.min(SCREEN_FRAME_FRESH_MS, event.expiresAt - this.estServerNow(now)));
+        this.picture = { sequence: event.frameSequence, expiresAt: event.expiresAt, at: now, localExpiresAt: now + remaining };
+        this.update({ fresh: remaining > 0 });
+      }
+      this.settleControlWait();
     } else if (event.type === "frame-ready") {
       const rtc = event.frameSequence >= SCREEN_RTC_SEQUENCE_START;
-      if (!this.visible || rtc !== this.rtcActive || event.streamGeneration !== (rtc ? this.minimumGeneration : this.stream?.streamGeneration) || this.picture && event.frameSequence < this.picture.sequence) return;
+      if (!this.visible || rtc !== this.rtcActive || event.streamGeneration !== (rtc ? this.minimumGeneration : this.stream?.streamGeneration)) return;
       const now = performance.now();
       const remaining = Math.max(0, Math.min(SCREEN_FRAME_FRESH_MS, event.expiresAt - this.estServerNow(now)));
+      if (event.sessionId !== this.join.session.id || event.generation !== this.join.session.generation) return;
+      if (rtc && this.rtc?.confirmProbeFrame(event.frameSequence, remaining > 0)) return;
+      if (this.picture && event.frameSequence < this.picture.sequence) return;
       this.picture = { sequence: event.frameSequence, expiresAt: event.expiresAt, at: now, localExpiresAt: now + remaining };
       this.update({ fresh: remaining > 0 });
       if (remaining > 0) this.maybeRenew(now);
@@ -504,8 +525,8 @@ export class RemoteScreenViewer {
     // sent once, on UDP if that picture arrives and is confirmed in time, on
     // TCP otherwise, and never again after a lease existed.
     const wait = this.rtc && !this.rtcActive && this.rtcAttemptOpen ? this.rtcAttemptAt + SCREEN_CONTROL_UPGRADE_WAIT_MS - performance.now() : 0;
-    if (wait > 0) {
-      this.armControlWait(wait);
+    if (this.rtc?.committingProbe || wait > 0) {
+      this.armControlWait(this.rtc?.committingProbe ? SCREEN_CONTROL_UPGRADE_WAIT_MS : wait);
       this.update({ controlling: false, pending: true, reason: undefined });
       return;
     }
@@ -539,7 +560,7 @@ export class RemoteScreenViewer {
    * fresh picture, input focus), otherwise dropped. It is never kept for a
    * later picture the person did not click on. */
   private settleControlWait() {
-    if (!this.controlWait) return;
+    if (!this.controlWait || this.rtc?.committingProbe) return;
     if (!this.disposed && this.state.controlAllowed && this.visible && this.picture && this.state.fresh && this.pictureFresh(performance.now()) && this.focused()) this.requestControl();
     else this.cancelControlWait();
   }

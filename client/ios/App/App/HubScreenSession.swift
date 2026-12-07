@@ -197,6 +197,12 @@ final class HubScreenSession: @unchecked Sendable {
                     guard let name = encoder as? String, Self.matches(name, "\\A[A-Za-z0-9 ._:/-]{1,64}\\z") else { throw HubNetworkError("screen_protocol_invalid") }
                 }
                 if value["powerEfficient"] != nil, Self.boolean(value["powerEfficient"]) == nil { throw HubNetworkError("screen_protocol_invalid") }
+            case "rtc-promotion":
+                try Self.keys(value, "type sessionId generation nonce frameSequence streamGeneration", "expiresAt")
+                guard value["sessionId"] as? String == sessionID, value["generation"] as? String == generation,
+                      let nonce = value["nonce"] as? String, Self.ticket(nonce),
+                      Self.revision(value["frameSequence"]), Self.revision(value["streamGeneration"]),
+                      value["expiresAt"] == nil || Self.integer(value["expiresAt"]) != nil else { throw HubNetworkError("screen_scope_invalid") }
             case "frame-ready":
                 guard value["sessionId"] as? String == sessionID, value["generation"] as? String == generation,
                       Self.revision(value["frameSequence"]), Self.revision(value["streamGeneration"]), Self.integer(value["expiresAt"]) != nil else { throw HubNetworkError("screen_scope_invalid") }
@@ -317,6 +323,10 @@ final class HubScreenSession: @unchecked Sendable {
         case "input":
             try validateInput(command)
             guard canControl, inputFocused, visible else { throw HubNetworkError(Self.controlEnded) }
+        case "rtc-promote":
+            try Self.keys(command, "type sessionId generation nonce frameSequence")
+            guard visible, let nonce = command["nonce"] as? String, Self.ticket(nonce),
+                  Self.revision(command["frameSequence"]) else { throw HubNetworkError("screen_command_invalid") }
         case "ack":
             // `heldMs`: how long the page held the frame, from a viewer that named its capacity.
             try Self.keys(command, "type sessionId generation frameSequence", "heldMs")

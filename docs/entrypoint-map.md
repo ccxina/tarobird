@@ -267,6 +267,9 @@ flow, tolerates missing route stats while frames keep painting, retries UDP with
 exponential backoff after genuine TCP fallback, and probes direct paths
 make-before-break when `screen.rtc-probe-v1` is negotiated with both Hub and
 target (preserving legacy peers, TCP-only sessions, and active control leases).
+The target confirms a decoded probe frame while the relay keeps playing. Only
+the viewer's `rtc-promote` on the ordered control socket retires that relay,
+so a cancelled probe or a simultaneous Start control can keep the current path.
 `RemoteScreenViewer` dispatches the first wheel event immediately, coalesces
 continuous scrolling without losing overflow displacement, and flushes the final
 drag coordinate strictly ahead of button release. Regressions:

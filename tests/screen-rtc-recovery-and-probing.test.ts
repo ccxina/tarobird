@@ -220,7 +220,7 @@ function receiverLab(opts: {
     currentJoin,
     { request, signOffer: async () => signature, verifyAnswer: () => true },
     draw, receipt, stats, fallback, failure,
-    opts.canBackgroundUpgrade ? { canBackgroundUpgrade: opts.canBackgroundUpgrade } : {},
+    { canBackgroundUpgrade: opts.canBackgroundUpgrade, commitProbe: () => true },
   );
 
   // Patch FakePeer constructor's video assignment order: in ScreenRtcReceiver, video is created AFTER pc.
@@ -386,10 +386,25 @@ it("probes for a direct path while keeping a healthy relay-first stream alive, p
     relayPeer.tick(500);
     expect(lab.draw.mock.calls.length).toBe(drawsBeforePromo + 1);
 
-    // Deliver verified direct frame + matching stamp -> atomic make-before-break promotion to udp_lan_direct, zero fallback!
+    // A decoded frame on the probe is only a receipt. Keep painting relay
+    // until the capture service confirms a frame from this exact attempt.
     await vi.advanceTimersByTimeAsync(250);
-    lab.receiver.receive(makeStamp(600, directPeer!.nonce, SCREEN_RTC_SEQUENCE_START + 600));
+    const directStamp = makeStamp(600, directPeer!.nonce);
+    lab.receiver.receive(directStamp);
     directPeer!.tick(600);
+    expect(lab.receipt).toHaveBeenCalledWith(directStamp, true);
+    lab.receiver.confirmProbeFrame(directStamp.frameSequence - 1, true);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(relayPeer.closed).toBe(false);
+    relayPeer.tick(501);
+    expect(lab.draw.mock.calls.at(-1)?.[0]).toMatchObject({ route: "udp_vps_relay" });
+    lab.receiver.confirmProbeFrame(directStamp.frameSequence, true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lab.receiver.committingProbe).toBe(true);
+    lab.receiver.cancelProbe();
+    expect(lab.receiver.resolveCommit(directPeer!.nonce, directStamp.frameSequence - 1, true)).toBe(false);
+    expect(relayPeer.closed).toBe(false);
+    expect(lab.receiver.resolveCommit(directPeer!.nonce, directStamp.frameSequence, true)).toBe(true);
     await vi.advanceTimersByTimeAsync(0);
     expect(lab.fallback).not.toHaveBeenCalled();
     expect(relayPeer.closed).toBe(true);
@@ -514,7 +529,16 @@ it("HubRemoteScreen allows concurrent direct probe on active relay only when tar
   // 1. Concurrent direct probe succeeds prepare, and closing a failed probe MUST NOT close relay or reset stream!
   const failedProbe = await screen.rtcRequest(remote.session, { type: "prepare", sessionId: join.session.id, generation: join.session.generation, mode: "lan" }) as { nonce: string };
   expect(failedProbe.nonce).not.toBe(relayPrep.nonce);
+  const abandonedSeq = SCREEN_RTC_SEQUENCE_START + 1;
+  await screen.rtcRequest(remote.session, { type: "offer", sessionId: join.session.id, generation: join.session.generation, nonce: failedProbe.nonce, sdp: lanSdp("recvonly"), signature: signOffer(join, failedProbe.nonce, "lan", lanSdp("recvonly")) });
+  screen.rtcFrame(epoch, { type: "rtc-frame", sessionId: join.session.id, nonce: failedProbe.nonce, streamGeneration: 1, frameSequence: abandonedSeq, rtpTimestamp: 150, captureMs: now });
+  screen.viewerCommand(join.session.id, { type: "ack", sessionId: join.session.id, generation: join.session.generation, frameSequence: abandonedSeq });
+  screen.serviceFrameConfirmed(epoch, join.session.id, abandonedSeq, now, 1);
+  // The viewer times out before the confirmation arrives. Neither its close nor
+  // a late decision for the cancelled nonce may tear down the healthy relay.
   await screen.rtcRequest(remote.session, { type: "close", sessionId: join.session.id, generation: join.session.generation, nonce: failedProbe.nonce });
+  screen.viewerCommand(join.session.id, { type: "rtc-promote", sessionId: join.session.id, generation: join.session.generation, nonce: failedProbe.nonce, frameSequence: abandonedSeq });
+  expect(serviceCommands.some(c => c.type === "rtc-activate" && c.nonce === failedProbe.nonce)).toBe(false);
   expect(relayCloses).toHaveLength(0);
   expect(serviceCommands.filter(c => c.type === "reset")).toHaveLength(0);
 
@@ -525,11 +549,15 @@ it("HubRemoteScreen allows concurrent direct probe on active relay only when tar
   await screen.rtcRequest(remote.session, { type: "offer", sessionId: join.session.id, generation: join.session.generation, nonce: okProbe.nonce, sdp: lanSdp("recvonly"), signature: signOffer(join, okProbe.nonce, "lan", lanSdp("recvonly")) });
   expect(relayCloses).toHaveLength(0); // Relay STILL alive until direct frame confirms!
 
-  const directSeq = SCREEN_RTC_SEQUENCE_START + 1;
+  const directSeq = abandonedSeq + 1;
   screen.rtcFrame(epoch, { type: "rtc-frame", sessionId: join.session.id, nonce: okProbe.nonce, streamGeneration: 1, frameSequence: directSeq, rtpTimestamp: 200, captureMs: now });
   screen.viewerCommand(join.session.id, { type: "ack", sessionId: join.session.id, generation: join.session.generation, frameSequence: directSeq });
   screen.serviceFrameConfirmed(epoch, join.session.id, directSeq, now, 1);
-
+  expect(relayCloses).toHaveLength(0);
+  expect(serviceCommands.some(c => c.type === "rtc-activate" && c.nonce === okProbe.nonce)).toBe(false);
+  screen.viewerCommand(join.session.id, { type: "rtc-promote", sessionId: join.session.id, generation: join.session.generation, nonce: failedProbe.nonce, frameSequence: directSeq });
+  expect(relayCloses).toHaveLength(0);
+  screen.viewerCommand(join.session.id, { type: "rtc-promote", sessionId: join.session.id, generation: join.session.generation, nonce: okProbe.nonce, frameSequence: directSeq });
   expect(relayCloses).toHaveLength(1);
   expect(serviceCommands.filter(c => c.type === "reset")).toHaveLength(0);
   expect(serviceCommands.some(c => c.type === "rtc-activate" && c.nonce === okProbe.nonce)).toBe(true);

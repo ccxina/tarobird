@@ -32,9 +32,10 @@ export type ScreenRtcReceiverOptions = {
   canBackgroundUpgrade?: () => boolean;
   /** Called when an automatic UDP recovery retry starts. */
   onTrying?: () => void;
+  commitProbe?: (nonce: string, frameSequence: number) => boolean;
 };
 
-type ReadyProbeFrame = { picture: CanvasImageSource; width: number; height: number; route: RtcRoute; stamp: ScreenRtcFrame };
+type ReadyProbeFrame = { picture: CanvasImageSource; width: number; height: number };
 type Attempt = {
   mode: ScreenRtcMode; nonce: string; pc: RTCPeerConnection; video: HTMLVideoElement; ownedVideo: boolean; scratch?: HTMLCanvasElement;
   track?: MediaStreamTrack;
@@ -47,6 +48,8 @@ type Attempt = {
   isProbe?: boolean;
   abort?: AbortController;
   readyFrame?: ReadyProbeFrame;
+  confirmed?: number;
+  finishCommit?: (accepted: boolean) => void;
   onReady?: () => void;
 };
 export const canReceiveScreenRtc = () => typeof RTCPeerConnection === "function"
@@ -117,6 +120,8 @@ export class ScreenRtcReceiver {
   private directProbeTimer?: ReturnType<typeof setTimeout>;
   private running = false;
   private probing = false;
+  // Late confirmations for cancelled probes must never become input proofs for the active picture.
+  private readonly probeReceipts = new Map<number, string>();
   private retriesDisabled = false;
   private retryAttempts = 0;
   private directProbeAttempts = 0;
@@ -126,7 +131,7 @@ export class ScreenRtcReceiver {
   private requiredSize?: { width: number; height: number };
 
   constructor(private readonly join: ScreenJoin, private readonly signaler: ScreenRtcSignaling,
-    private readonly onDraw: (value: RtcDraw) => void, private readonly onReceipt: (stamp: ScreenRtcFrame) => void,
+    private readonly onDraw: (value: RtcDraw) => void, private readonly onReceipt: (stamp: ScreenRtcFrame, probe?: boolean) => void,
     private readonly onStats: (value: RtcStats) => void, private readonly onFallback: () => void,
     private readonly onFailure: (stage: RtcFailure) => void = () => {},
     private readonly options: ScreenRtcReceiverOptions = {}) {}
@@ -213,6 +218,7 @@ export class ScreenRtcReceiver {
 
   /** Cancel any in-flight background direct probe without disturbing an active relay stream. */
   cancelProbe(): void {
+    if (this.committingProbe) return;
     this.clearDirectProbeTimer();
     if (this.probe) {
       this.probe.abort?.abort();
@@ -431,8 +437,8 @@ export class ScreenRtcReceiver {
             await this.retireProbe(p);
             return;
           }
-          this.promoteProbe(p);
-          promoted = true;
+          promoted = await this.commitProbe(p, probeSignal);
+          if (!promoted) await this.retireProbe(p);
           return;
         } catch (error) {
           const msg = error instanceof Error ? error.message : "";
@@ -479,8 +485,46 @@ export class ScreenRtcReceiver {
     });
   }
 
+  get committingProbe(): boolean { return !!this.probe?.finishCommit; }
+
+  resolveCommit(nonce: string, sequence: number, accepted: boolean): boolean {
+    const p = this.probe;
+    if (!p?.finishCommit || p.nonce !== nonce || p.confirmed !== sequence) return false;
+    const finish = p.finishCommit;
+    if (accepted) this.promoteProbe(p);
+    finish(accepted);
+    return true;
+  }
+
+  private commitProbe(p: Attempt, signal: AbortSignal): Promise<boolean> {
+    return new Promise(resolve => {
+      const finish = (accepted: boolean) => {
+        signal.removeEventListener("abort", abort);
+        p.finishCommit = undefined;
+        resolve(accepted);
+      };
+      const abort = () => finish(false);
+      p.finishCommit = finish;
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted || p.confirmed === undefined || !this.options.commitProbe?.(p.nonce, p.confirmed)) finish(false);
+    });
+  }
+
+  /** The Host returns frame-ready only after the capture target confirms this decoded frame. */
+  confirmProbeFrame(sequence: number, fresh: boolean): boolean {
+    const nonce = this.probeReceipts.get(sequence);
+    if (!nonce) return false;
+    this.probeReceipts.delete(sequence);
+    const p = this.probe;
+    if (p?.nonce === nonce && p.confirmed === undefined && p.readyFrame && p.route && fresh) {
+      p.confirmed = sequence;
+      p.onReady?.();
+    }
+    return true;
+  }
+
   private waitForProbeReady(p: Attempt, ms: number, signal: AbortSignal): Promise<void> {
-    if (p.readyFrame && this.probe === p) return Promise.resolve();
+    if (p.confirmed && this.probe === p) return Promise.resolve();
     return new Promise((resolve, reject) => {
       let settled = false;
       const done = (ok: boolean) => {
@@ -495,7 +539,7 @@ export class ScreenRtcReceiver {
       p.onReady = () => done(true);
       const until = performance.now() + ms;
       const timer = setInterval(() => {
-        if (p.readyFrame && this.probe === p) done(true);
+        if (p.confirmed && this.probe === p) done(true);
         else if (signal.aborted || this.probe !== p || performance.now() >= until || p.pc.connectionState === "failed") done(false);
       }, 25);
       signal.addEventListener("abort", abort, { once: true });
@@ -660,7 +704,7 @@ export class ScreenRtcReceiver {
       pollStats();
     };
     const next: VideoFrameRequestCallback = (_now, meta) => {
-      if (this.probe !== p || p.readyFrame) return;
+      if (this.probe !== p || p.confirmed) return;
       p.callback = video.requestVideoFrameCallback(next);
       if (!p.route) { pollStats(); return; }
       if (!Number.isInteger(meta.rtpTimestamp)) return;
@@ -682,9 +726,13 @@ export class ScreenRtcReceiver {
   }
 
   private markProbeReady(p: Attempt, picture: CanvasImageSource, width: number, height: number, stamp: ScreenRtcFrame) {
-    if (this.probe !== p || !p.route || p.readyFrame) return;
-    p.readyFrame = { picture, width, height, route: p.route, stamp };
-    p.onReady?.();
+    if (this.probe !== p || !p.route || p.confirmed) return;
+    const pending = this.probeReceipts;
+    if (pending.has(stamp.frameSequence)) return;
+    p.readyFrame = { picture, width, height };
+    pending.set(stamp.frameSequence, p.nonce);
+    if (pending.size > 120) pending.delete(pending.keys().next().value!);
+    this.onReceipt(stamp, true);
   }
 
   /** Atomically swap a verified direct probe in front of an active relay stream
@@ -708,6 +756,13 @@ export class ScreenRtcReceiver {
     }
     this.retireInputChannel(old, false);
 
+    // Paint the confirmed probe picture onto the canvas before rebinding the
+    // visible video. Its first compositor callback restores the live overlay.
+    this.attempt = p;
+    p.activatedAt = performance.now();
+    this.routeSwitchCooldownUntil = p.activatedAt + ROUTE_SWITCH_COOLDOWN_MS;
+    this.draw(p, ready.picture, ready.width, ready.height);
+
     const tempVideo = p.video;
     if (this.options.videoElement && p.track) {
       p.video = this.options.videoElement;
@@ -727,13 +782,7 @@ export class ScreenRtcReceiver {
     old.pc.ontrack = null;
     old.pc.close();
 
-    this.attempt = p;
-    p.activatedAt = performance.now();
-    this.routeSwitchCooldownUntil = p.activatedAt + ROUTE_SWITCH_COOLDOWN_MS;
     this.attachActiveWatch(p);
-
-    const picture = !p.ownedVideo ? p.video : ready.picture;
-    this.draw(p, picture, ready.width, ready.height, ready.stamp);
     if (p.inputChannel?.readyState !== "open") this.options.onInputChannel?.(false);
   }
 
