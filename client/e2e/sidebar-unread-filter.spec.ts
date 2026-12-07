@@ -320,6 +320,9 @@ test("several Hosts: the filters are 全部 / 未读 / 待处理 / 工作中, an
 
     await pair(page, a, "macmini");
     await pair(page, b, "studio-b", true);
+    // Keep the last open conversation on each Host separate from the unread fixtures.
+    await row(readB.id).click();
+    await expect(workspace(page).getByRole("heading", { name: "Gamma Read", exact: true })).toBeVisible();
     await row(readA.id).click();
     await expect(workspace(page).getByRole("heading", { name: "Alpha Read", exact: true })).toBeVisible();
     await a.store.publishBotMessage("alpha", { conversationId: unreadA.id, blocks: [{ type: "text", text: "Unread A" }] });
@@ -589,7 +592,7 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
     const separator = workspace(page).getByRole("separator", { name: "调整侧栏宽度" });
     await separator.focus();
     await page.keyboard.press("Home");
-    const layoutCheck = await filterGroup.evaluate((group) => {
+    const measureFilterRow = () => filterGroup.evaluate((group) => {
       const container = group.getBoundingClientRect();
       const rects = [...group.querySelectorAll<HTMLButtonElement>(".sidebar-filter-chip")].map((btn) => ({
         rect: btn.getBoundingClientRect(),
@@ -610,11 +613,13 @@ test("desktop 工作中 filter tracks per-conversation working turns live across
         overlaps,
       };
     });
-    expect({ ...layoutCheck, hasMore: undefined }).toEqual({ oneLine: true, hasMore: undefined, noHorizontalOverflow: true, allWithinContainer: true, overlaps: false });
+    // ResizeObserver folds the chips after the sidebar width changes.
+    await expect.poll(measureFilterRow).toMatchObject({ oneLine: true, noHorizontalOverflow: true, allWithinContainer: true, overlaps: false });
+    const { hasMore } = await measureFilterRow();
     const labels = (nodes: Element[]) => nodes.map(node => node.querySelector("span")?.textContent ?? "");
     const shownFilters = await filterGroup.locator(".sidebar-filter-chip:not(.sidebar-filter-more)").evaluateAll(labels);
     let foldedFilters: string[] = [];
-    if (layoutCheck.hasMore) {
+    if (hasMore) {
       const more = filterGroup.locator(".sidebar-filter-more");
       await expect(more).not.toHaveAttribute("aria-haspopup");
       await more.click();
