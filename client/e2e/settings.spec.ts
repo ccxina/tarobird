@@ -57,6 +57,44 @@ test("desktop settings return focus without a pointer ring and retain keyboard n
   } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test("switching to the plugin marketplace keeps the desktop settings dialog and navigation in place", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "settings-marketplace-"));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+  try {
+    await page.setViewportSize({ width: 1360, height: 900 });
+    await page.goto(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await openSettings(page, "general");
+    const navigation = page.getByRole("navigation", { name: "设置分类" });
+    const dialog = page.locator("dialog.preferences-dialog[open]");
+    await dialog.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
+    for (const viewport of [{ width: 1360, height: 900 }, { width: 1024, height: 700 }]) {
+      await page.setViewportSize(viewport);
+      const dialogBounds = await dialog.boundingBox();
+      const navigationBounds = await navigation.boundingBox();
+      for (const section of ["plugins", "general"]) {
+        const button = navigation.locator(`[data-section="${section}"]`);
+        await button.click();
+        await expect(button).toHaveAttribute("aria-current", "page");
+        await expect.poll(() => dialog.boundingBox()).toEqual(dialogBounds);
+        await expect.poll(() => navigation.boundingBox()).toEqual(navigationBounds);
+        if (section === "plugins") {
+          const content = dialog.locator(".settings-content");
+          await expect(content.locator(".plugins-view")).toBeVisible();
+          expect(await content.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+        }
+      }
+    }
+  } finally {
+    await page.close();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function dragSettings(page: Page, dialog: Locator, phone: boolean, dx = 100, dy = 24) {
   await dialog.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished.catch(() => undefined))));
   const before = (await dialog.boundingBox())!, header = (await dialog.locator(":scope>header").boundingBox())!;
