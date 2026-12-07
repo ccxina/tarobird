@@ -310,7 +310,7 @@ describe("DeepSeekHarnessAdapter", () => {
         expect(text).toContain("overrides old TaroCub/Lark labels in resumed history");
         expect(text).not.toContain("TaroCub Search MCP");
         expect(text).not.toContain("Lark Docs/Calendar");
-        expect(text).toContain(native ? "Deliver artifacts with app_send_file" : "Artifact delivery: [send-file:");
+        expect(text).toContain(native ? "Deliver via app_send_file" : "Deliver via [send-file:/absolute/path]");
         expect(text).toContain("<user_message>\nim是什么\n</user_message>");
       }
     } finally { await adapter.destroy(); }
