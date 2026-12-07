@@ -572,3 +572,22 @@ UDP 入站**。查看器沿用原 HTTPS 入口和配对。各画质共用默认�
 分别报告配置结果、测试网络的 UDP 可达性和屏幕媒体连通情况。未测的项目标为未验证。
 拒绝授权和回退的步骤见
 [UDP 传屏验证指南](screen-udp-transport.md)。
+
+## 可选的 VPS TCP 拥塞控制优化（BBR）
+
+跨运营商、移动网络或存在轻微丢包的链路上，Linux 内核的 TCP BBR 通常比默认的 `cubic`
+更能维持高吞吐上传与下载。可先在 VPS 上只读查看当前配置：
+
+```sh
+sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
+```
+
+若 `net.ipv4.tcp_available_congestion_control` 包含 `bbr`，可按需持久化开启：
+
+```sh
+printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' \
+  | sudo tee /etc/sysctl.d/99-tarobird-bbr.conf >/dev/null
+sudo sysctl --system
+```
+
+该项为 VPS 操作系统级可选优化，会影响同一台主机上的所有 TCP 服务；共享 VPS 请先与运维协调。

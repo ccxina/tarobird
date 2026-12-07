@@ -1,3 +1,4 @@
+import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { z } from "zod";
 import { sourceAddress } from "./sources.js";
@@ -5,12 +6,93 @@ import { sourceAddress } from "./sources.js";
 export const CONTROL_ALPN = "tarocub-relay-control-v1";
 export const SOURCE_CONTROL_ALPN = "tarocub-relay-control-v2";
 export const SCREEN_UDP_CONTROL_ALPN = "tarocub-relay-control-v3";
-export const hasRelaySource = (protocol: string | false | null) => protocol === SCREEN_UDP_CONTROL_ALPN || protocol === SOURCE_CONTROL_ALPN;
+export const POOL_CONTROL_ALPN = "tarocub-relay-control-v4";
+export const hasRelaySource = (protocol: string | false | null) =>
+  protocol === POOL_CONTROL_ALPN || protocol === SCREEN_UDP_CONTROL_ALPN || protocol === SOURCE_CONTROL_ALPN;
+export const hasScreenUdp = (protocol: string | false | null) =>
+  protocol === POOL_CONTROL_ALPN || protocol === SCREEN_UDP_CONTROL_ALPN;
+export const hasStandbyPool = (protocol: string | false | null) => protocol === POOL_CONTROL_ALPN;
 export const DATA_ALPN = "tarocub-relay-data-v1";
+export const POOL_DATA_ALPN = "tarocub-relay-pool-v1";
+export const RELAY_STANDBY_POOL_MAX = 16;
+export const RELAY_STANDBY_IDLE_MS = 300_000;
+export const RELAY_OPEN_TIMEOUT_MS = 10_000;
+export const RELAY_TCP_KEEPALIVE_MS = 15_000;
+
+export function defaultStandbyPoolSize(capacity: number, override?: number): number {
+  const cap = Math.min(RELAY_STANDBY_POOL_MAX, Math.max(0, Math.floor(capacity / 2)));
+  if (override !== undefined) return Math.min(cap, Math.max(0, Math.floor(override)));
+  return capacity >= 16 ? Math.min(4, Math.floor(capacity / 8)) : 0;
+}
+
+/** Disable Nagle delays and enable OS TCP keep-alive so NAT routers do not
+ * silently expire long-lived control, standby or chat connections. */
+export function tuneRelaySocket(socket: Socket, keepAliveMs = RELAY_TCP_KEEPALIVE_MS): void {
+  if (socket.destroyed) return;
+  try { socket.setNoDelay?.(true); } catch { /* mock or closed */ }
+  try { socket.setKeepAlive?.(true, keepAliveMs); } catch { /* mock or closed */ }
+}
+
+/** Bounded token bucket for authenticated control-channel replacement.
+ * A competing connection may replace only an incumbent that fails a fresh ping. */
+export class ControlTakeoverLimiter {
+  private probe?: { incumbent: TLSSocket; healthy: () => void };
+  private tokens: number;
+  private updatedAt: number;
+  constructor(
+    private readonly capacity = 4,
+    private readonly refillMs = 2_000,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.tokens = capacity;
+    this.updatedAt = now();
+  }
+  confirmPong(socket: TLSSocket): void {
+    if (this.probe?.incumbent === socket) this.probe.healthy();
+  }
+
+  /** One pending replacement per Host. All supported control versions understand ping. */
+  async mayReplace(incumbent: TLSSocket, candidate: TLSSocket, onLimited: () => void): Promise<boolean> {
+    if (this.probe || !this.allow()) {
+      onLimited();
+      return false;
+    }
+    return new Promise(resolve => {
+      const finish = (replace: boolean) => {
+        clearTimeout(timer);
+        incumbent.off("close", gone);
+        candidate.off("close", cancel);
+        this.probe = undefined;
+        resolve(replace);
+      };
+      const gone = () => finish(true);
+      const cancel = () => finish(false);
+      const timer = setTimeout(gone, 2_000);
+      timer.unref();
+      this.probe = { incumbent, healthy: cancel };
+      incumbent.once("close", gone);
+      candidate.once("close", cancel);
+      sendFrame(incumbent, { type: "ping" });
+    });
+  }
+
+  allow(): boolean {
+    const current = this.now();
+    const elapsed = Math.max(0, current - this.updatedAt);
+    this.tokens = Math.min(this.capacity, this.tokens + elapsed / this.refillMs);
+    this.updatedAt = current;
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+}
+
+const optionalSource = z.string().max(45).refine((value) => { try { sourceAddress(value); return true; } catch { return false; } }).optional();
 export const udpPeerSchema = z.object({ username: z.string().regex(/^[A-Za-z0-9_-]{24}$/), credential: z.string().regex(/^[A-Za-z0-9_-]{32}$/) }).strict();
 const udpId = z.string().uuid();
 export const relayFrameSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ready") }).strict(),
+  z.object({ type: z.literal("pool-ready"), maxIdle: z.number().int().min(0).max(RELAY_STANDBY_POOL_MAX) }).strict(),
   z.object({ type: z.literal("screen-udp-ready"), address: z.ipv4(), port: z.number().int().min(1).max(65535) }).strict(),
   z.object({ type: z.literal("screen-udp-allocate"), id: udpId, sender: udpPeerSchema, viewer: udpPeerSchema }).strict(),
   z.object({ type: z.literal("screen-udp-reply"), id: udpId, accepted: z.boolean() }).strict(),
@@ -18,9 +100,10 @@ export const relayFrameSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("screen-udp-release"), id: udpId }).strict(),
   z.object({ type: z.literal("ping") }).strict(),
   z.object({ type: z.literal("pong") }).strict(),
-  z.object({ type: z.literal("open"), id: z.string().uuid(), token: z.string().regex(/^[A-Za-z0-9_-]{43}$/), source: z.string().max(45).refine((value) => { try { sourceAddress(value); return true; } catch { return false; } }).optional() }).strict(),
+  z.object({ type: z.literal("open"), id: z.string().uuid(), token: z.string().regex(/^[A-Za-z0-9_-]{43}$/), source: optionalSource }).strict(),
 ]);
 export const dataHelloSchema = z.object({ id: z.string().uuid(), token: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }).strict();
+export const poolClaimSchema = z.object({ type: z.literal("claim"), source: optionalSource }).strict();
 export type RelayFrame = z.infer<typeof relayFrameSchema>;
 export function sendFrame(socket: TLSSocket, frame: RelayFrame): void { if (!socket.destroyed) socket.write(JSON.stringify(frame) + "\n"); }
 export function readFrames(socket: TLSSocket, receive: (frame: RelayFrame) => void): void {

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
@@ -7,7 +7,7 @@ import { HubError, HubStore, newId, type AttachmentRow } from "./store.js";
 import { withFileMutex } from "../state/file-mutex.js";
 
 /** Attachment ID of a blob, upload chunk or temporary file in the store. */
-export function attachmentFileId(file: string): string | undefined { return /^(att_[A-Za-z0-9_-]+)\.(?:blob|[0-9]+\.chunk)(?:\.tmp)?$/.exec(file)?.[1]; }
+export function attachmentFileId(file: string): string | undefined { return /^(att_[A-Za-z0-9_-]+)\.(?:blob|[0-9]+\.chunk(?:\.[A-Za-z0-9_-]+)?)(?:\.tmp)?$/.exec(file)?.[1]; }
 
 async function storedChunkSize(file: string): Promise<number | undefined> {
   const info = await lstat(file).catch((error: NodeJS.ErrnoException) => {
@@ -78,32 +78,44 @@ export class HubAttachments {
     return { complete: !!row.complete, chunks, size: row.size, sha256: row.sha256 };
   }
   async putChunk(userId: string, id: string, index: number, data: Buffer, validate?: () => Promise<void>): Promise<void> {
-    await this.serial(id, async () => {
-      await validate?.();
-      const row = await this.owned(userId, id);
-      if (!row.complete) this.checkSize(row.size);
-      if (!Number.isSafeInteger(index) || index < 0 || index >= Math.ceil(row.size / CHUNK_BYTES)) throw new HubError("invalid_chunk");
-      const expected = Math.min(CHUNK_BYTES, row.size - index * CHUNK_BYTES);
-      if (data.length !== expected) throw new HubError("chunk_size_mismatch");
-      const hash = createHash("sha256").update(data).digest("hex");
-      const previous = await this.store.db.serial(() => this.store.db.get<{ sha256: string }>("SELECT sha256 FROM upload_chunks WHERE attachment_id=? AND chunk_index=?", [id, index]));
-      const file = path.join(this.directory, `${id}.${index}.chunk`);
-      if (previous) {
-        if (previous.sha256 !== hash) throw new HubError("chunk_conflict", 409);
-        if (row.complete || await storedChunkMatches(file, expected, hash)) return;
+    await validate?.();
+    const initial = await this.owned(userId, id);
+    if (!initial.complete) this.checkSize(initial.size);
+    if (!Number.isSafeInteger(index) || index < 0 || index >= Math.ceil(initial.size / CHUNK_BYTES)) throw new HubError("invalid_chunk");
+    const expected = Math.min(CHUNK_BYTES, initial.size - index * CHUNK_BYTES);
+    if (data.length !== expected) throw new HubError("chunk_size_mismatch");
+    // Hash and stage each chunk into a unique temp file outside the per-attachment
+    // serial barrier so concurrent chunk uploads can write & fsync in parallel.
+    const hash = createHash("sha256").update(data).digest("hex");
+    const file = path.join(this.directory, `${id}.${index}.chunk`);
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    let staged = false;
+    try {
+      if (!initial.complete) {
+        const handle = await open(temporary, "w", 0o600);
+        try { await handle.writeFile(data); await handle.sync(); staged = true; } finally { await handle.close(); }
       }
-      if (row.complete) throw new HubError("upload_complete", 409);
-      const temporary = `${file}.tmp`;
-      const handle = await open(temporary, "w", 0o600);
-      try { await handle.writeFile(data); await handle.sync(); } finally { await handle.close(); }
-      try {
+      await this.serial(id, async () => {
+        await validate?.();
+        const row = await this.owned(userId, id);
+        if (!row.complete) this.checkSize(row.size);
+        const previous = await this.store.db.serial(() => this.store.db.get<{ sha256: string }>("SELECT sha256 FROM upload_chunks WHERE attachment_id=? AND chunk_index=?", [id, index]));
+        if (previous) {
+          if (previous.sha256 !== hash) throw new HubError("chunk_conflict", 409);
+          if (row.complete || await storedChunkMatches(file, expected, hash)) return;
+        }
+        if (row.complete) throw new HubError("upload_complete", 409);
+        if (!staged) {
+          const handle = await open(temporary, "w", 0o600);
+          try { await handle.writeFile(data); await handle.sync(); staged = true; } finally { await handle.close(); }
+        }
         await this.store.db.transaction(async () => {
           if (!await this.store.db.get("SELECT 1 FROM attachments a WHERE id=? AND complete=0 AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)", [id])) throw new HubError("upload_not_found", 404);
           await rename(temporary, file);
           if (!previous) await this.store.db.run("INSERT INTO upload_chunks VALUES(?,?,?,?)", [id, index, hash, data.length]);
         });
-      } finally { await rm(temporary, { force: true }); }
-    });
+      });
+    } finally { await rm(temporary, { force: true }); }
   }
   async complete(userId: string, id: string, validate?: () => Promise<void>): Promise<AttachmentRow> {
     return this.serial(id, async () => {

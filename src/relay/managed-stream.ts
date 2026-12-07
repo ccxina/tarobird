@@ -52,7 +52,7 @@ export class HostBandwidth {
 /** Keep one chunk per direction in flight; pause the source until the destination
  * accepts it. Delayed FIN follows the last metered write, including the ClientHello. */
 export function forwardManaged(source: Socket, destination: Socket, initial: Buffer, bucket: HostBandwidth,
-  permitted: () => boolean, onBytes: (n: number) => void) {
+  permitted: () => boolean, onBytes: (n: number) => void, onInitialForwarded?: () => void) {
   let pending = false;
   let ended = false;
   let cancel: (() => void) | undefined;
@@ -74,6 +74,8 @@ export function forwardManaged(source: Socket, destination: Socket, initial: Buf
       if (!permitted() || destination.destroyed) { abort(); return; }
       if (offset === chunk.length) {
         pending = false;
+        onInitialForwarded?.();
+        onInitialForwarded = undefined;
         if (ended) destination.end();
         else source.resume();
         return;

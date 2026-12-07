@@ -647,3 +647,25 @@ UDP reachability from the test network, and screen media connectivity separately
 Mark untested items as unverified. See the
 [screen UDP verification guide](screen-udp-transport.md) for the negative and
 fallback checks.
+
+## Optional VPS TCP congestion control (BBR)
+
+For cross-network uploads and downloads over high-jitter or lossy links, Linux
+TCP BBR often sustains noticeably higher throughput than the default `cubic`
+congestion control. Check the current setting on the VPS:
+
+```sh
+sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
+```
+
+If `bbr` is available in `net.ipv4.tcp_available_congestion_control`, you can
+opt in persistently with:
+
+```sh
+printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' \
+  | sudo tee /etc/sysctl.d/99-tarobird-bbr.conf >/dev/null
+sudo sysctl --system
+```
+
+This is an optional OS-level optimization on the VPS; changing it affects all
+TCP services on that host, so coordinate with the host operator on shared VPSes.

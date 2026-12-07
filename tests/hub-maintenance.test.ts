@@ -137,15 +137,20 @@ it("removes crash-leftover chunks only for completed attachments", async () => {
   await store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('fixture','Fixture','synthetic')");
   const conversation = await store.createConversation("owner", ["fixture"], "fixture");
   const attachments = new HubAttachments(store, root); await attachments.initialize();
-  const { createHash } = await import("node:crypto"); const bytes = Buffer.from("fixture"), sha256 = createHash("sha256").update(bytes).digest("hex");
+  const bytes = Buffer.from("fixture"), sha256 = createHash("sha256").update(bytes).digest("hex");
   const make = (name: string) => attachments.create("owner", { conversationId: conversation.id, name, size: bytes.length, sha256, mime: "text/plain" });
   const done = await make("complete.txt"), pending = await make("pending.txt");
   await store.db.run("UPDATE attachments SET complete=1 WHERE id=?", [done.id]);
-  const completeChunk = path.join(attachments.directory, `${done.id}.0.chunk`), pendingChunk = path.join(attachments.directory, `${pending.id}.0.chunk`), blob = path.join(attachments.directory, `${done.id}.blob`);
-  await writeFile(completeChunk, bytes); await writeFile(pendingChunk, bytes); await writeFile(blob, bytes);
-  await new HubMaintenance(store, root).collectOrphans(0);
-  await expect(stat(completeChunk)).rejects.toMatchObject({ code: "ENOENT" });
-  expect(await readFile(pendingChunk)).toEqual(bytes); expect(await readFile(blob)).toEqual(bytes);
+  const stale = [`${done.id}.0.chunk`, `${done.id}.0.chunk.tmp`, `${done.id}.0.chunk.123e4567-e89b-12d3-a456-426614174000.tmp`];
+  const recentTemp = `${done.id}.0.chunk.123e4567-e89b-12d3-a456-426614174001.tmp`;
+  const untouched = [`${done.id}.blob`, recentTemp, `${pending.id}.0.chunk`, `${pending.id}.0.chunk.123e4567-e89b-12d3-a456-426614174000.tmp`];
+  for (const name of [...stale, ...untouched]) await writeFile(path.join(attachments.directory, name), bytes);
+  for (const name of [...stale, ...untouched.filter(name => name !== recentTemp)]) {
+    await utimes(path.join(attachments.directory, name), new Date(0), new Date(0));
+  }
+  expect(await new HubMaintenance(store, root).collectOrphans()).toBe(0);
+  expect((await readdir(attachments.directory)).sort()).toEqual(untouched.sort());
+  for (const name of untouched) expect(await readFile(path.join(attachments.directory, name))).toEqual(bytes);
 });
 
 it("reclaims old blob and chunk files left after a prior GC database commit", async () => {
@@ -226,11 +231,12 @@ it.each(["chunk", "complete"] as const)("does not publish a %s after GC retires 
   if (phase === "complete") await files.putChunk("owner", id, 0, bytes);
   await store.db.run("UPDATE attachments SET created_at=0 WHERE id=?", [id]);
   const original = (await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")).open;
-  const target = path.join(files.directory, phase === "chunk" ? `${id}.0.chunk.tmp` : `${id}.blob.tmp`);
+  const target = path.join(files.directory, phase === "chunk" ? `${id}.0.chunk.` : `${id}.blob.tmp`);
   let retired = false;
   vi.spyOn(fsPromises, "open").mockImplementation(async (...args) => {
     const handle = await original(...args);
-    if (String(args[0]) === target) {
+    const opened = String(args[0]);
+    if (phase === "chunk" ? opened.startsWith(target) && opened.endsWith(".tmp") : opened === target) {
       const sync = handle.sync.bind(handle);
       vi.spyOn(handle, "sync").mockImplementation(async () => { await sync(); await new HubMaintenance(store, root).collectOrphans(); retired = true; });
     }

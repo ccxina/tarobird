@@ -1,3 +1,5 @@
+import type { Socket } from "node:net";
+import { RELAY_OPEN_TIMEOUT_MS } from "./protocol.js";
 import type { Duplex } from "node:stream";
 
 /** pipe() ends the destination after EOF and drains its queued writes. Only an
@@ -18,4 +20,31 @@ export function coupleSockets(first: Duplex, second: Duplex): void {
   };
   first.once("close", (hadError?: boolean) => closed(first, second, hadError));
   second.once("close", (hadError?: boolean) => closed(second, first, hadError));
+}
+
+/** Bound a claimed standby until its first upstream byte. Start after the hello
+ * is forwarded so time spent waiting for managed bandwidth credits is excluded. */
+export function standbyResponseDeadline(upstream: Socket, client: Socket, onTimeout: () => void): () => void {
+  let timer: NodeJS.Timeout | undefined;
+  let settled = false;
+  const clear = () => {
+    settled = true;
+    clearTimeout(timer);
+    client.off("close", clear);
+    upstream.off("close", clear);
+    upstream.off("data", clear);
+  };
+  client.once("close", clear);
+  upstream.once("close", clear);
+  upstream.once("data", clear);
+  return () => {
+    if (settled) return;
+    timer = setTimeout(() => {
+      clear();
+      upstream.destroy();
+      client.destroy();
+      onTimeout();
+    }, RELAY_OPEN_TIMEOUT_MS);
+    timer.unref();
+  };
 }

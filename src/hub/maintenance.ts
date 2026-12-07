@@ -182,10 +182,16 @@ export class HubMaintenance {
           // bytes may remain after an interrupted purge.
           for (const file of group) await rm(path.join(directory, file), { force: true }).catch(() => undefined);
         } else if (complete) {
-          // A crash after complete=1 can leave redundant chunks, never the
-          // final blob or ordinary resumable chunks.
+          // Chunks are redundant after completion. A duplicate PUT may still
+          // be staging, so apply the orphan age cutoff to chunk temp files.
           for (const file of group) {
-            if (/\.[0-9]+\.chunk$/.test(file)) await rm(path.join(directory, file), { force: true }).catch(() => undefined);
+            const target = path.join(directory, file);
+            if (/\.[0-9]+\.chunk$/.test(file)) {
+              await rm(target, { force: true }).catch(() => undefined);
+            } else if (/\.[0-9]+\.chunk(?:\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?\.tmp$/.test(file)) {
+              const metadata = await lstat(target).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+              if (metadata?.isFile() && metadata.mtimeMs < olderThan) await rm(target, { force: true }).catch(() => undefined);
+            }
           }
         } else if (!present) {
           await this.store.db.serial(async () => {
