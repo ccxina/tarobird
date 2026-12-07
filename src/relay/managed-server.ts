@@ -1,3 +1,4 @@
+import { standbyResponseDeadline } from "./socket-lifecycle.js";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import { createServer as createTlsServer, type TLSSocket, type TlsOptions } from "node:tls";
@@ -6,7 +7,7 @@ import { z } from "zod";
 import { managedTenantSchema } from "./managed-manifest.js";
 import { handshakeSource } from "./handshake-source.js";
 import { forwardManaged, HostBandwidth } from "./managed-stream.js";
-import { type RelayFrame, ClientHelloReader, CONTROL_ALPN, SOURCE_CONTROL_ALPN, POOL_CONTROL_ALPN, DATA_ALPN, POOL_DATA_ALPN, ControlTakeoverLimiter, RELAY_STANDBY_IDLE_MS, dataHelloSchema, defaultStandbyPoolSize, hasRelaySource, hasStandbyPool, readFrames, sendFrame, tuneRelaySocket } from "./protocol.js";
+import { type RelayFrame, ClientHelloReader, CONTROL_ALPN, SOURCE_CONTROL_ALPN, POOL_CONTROL_ALPN, DATA_ALPN, POOL_DATA_ALPN, ControlTakeoverLimiter, RELAY_OPEN_TIMEOUT_MS, RELAY_STANDBY_IDLE_MS, dataHelloSchema, defaultStandbyPoolSize, hasRelaySource, hasStandbyPool, readFrames, sendFrame, tuneRelaySocket } from "./protocol.js";
 import { sourceAddress } from "./sources.js";
 
 export type ManagedTenant = z.infer<typeof managedTenantSchema>;
@@ -84,7 +85,7 @@ export class ManagedRelayServer {
     this.ingress = createServer(socket => this.acceptClient(socket));
     this.tunnel = createTlsServer({ ...options.tls, requestCert: true, rejectUnauthorized: true, minVersion: "TLSv1.3",
       handshakeTimeout: 10_000, ALPNProtocols: [POOL_CONTROL_ALPN, SOURCE_CONTROL_ALPN, CONTROL_ALPN, DATA_ALPN, POOL_DATA_ALPN] },
-      socket => this.acceptTunnel(socket));
+      socket => { void this.acceptTunnel(socket).catch(() => socket.destroy()); });
     this.tunnel.on("connection", (raw: Socket) => {
       // Count unauthenticated TLS sockets as well as authenticated control/data streams.
       const source = handshakeSource(raw.remoteAddress);
@@ -246,14 +247,15 @@ export class ManagedRelayServer {
           standby.setTimeout(600_000);
           socket.setTimeout(600_000);
           const claim = Buffer.from(JSON.stringify({ type: "claim", ...(clientSource !== undefined ? { source: clientSource } : {}) }) + "\n");
+          const startDeadline = standbyResponseDeadline(standby, socket, () => this.clearStandby(host, control));
           standby.write(claim);
           const id = host.policy.hostId;
-          forwardManaged(socket, standby, reader.bytes(), host.bandwidth, () => live(host), up => this.options.onBytes?.(id, up, 0));
+          forwardManaged(socket, standby, reader.bytes(), host.bandwidth, () => live(host), up => this.options.onBytes?.(id, up, 0), startDeadline);
           forwardManaged(standby, socket, Buffer.alloc(0), host.bandwidth, () => live(host), down => this.options.onBytes?.(id, 0, down));
           return;
         }
         const id = randomUUID(), token = randomBytes(32).toString("base64url");
-        const timeout = setTimeout(() => socket.destroy(), 10_000);
+        const timeout = setTimeout(() => socket.destroy(), RELAY_OPEN_TIMEOUT_MS);
         timeout.unref();
         this.pending.set(id, { host, control, client: socket, hello: reader.bytes(), token, timeout });
         socket.once("close", () => { clearTimeout(timeout); this.pending.delete(id); });
@@ -264,7 +266,7 @@ export class ManagedRelayServer {
     socket.on("data", receive);
   }
 
-  private acceptTunnel(socket: TLSSocket) {
+  private async acceptTunnel(socket: TLSSocket) {
     this.tlsHandshakes.get(tunnelPeer(socket))?.();
     socket.on("error", () => undefined);
     const leaf = socket.getPeerCertificate()?.fingerprint256;
@@ -275,26 +277,28 @@ export class ManagedRelayServer {
     socket.setTimeout(0);
     const isControl = socket.alpnProtocol === CONTROL_ALPN || hasRelaySource(socket.alpnProtocol);
     if (isControl) {
-      const previous = host.control && !host.control.destroyed ? host.control : undefined;
-      if (previous) {
-        if (!host.takeover.allow()) {
-          this.options.onWarning?.("control_takeover_rate_limited");
+      const previous = host.control;
+      if (previous && !previous.destroyed) {
+        const replace = await host.takeover.mayReplace(previous, socket,
+          () => this.options.onWarning?.("control_takeover_rate_limited"));
+        if (!replace || socket.destroyed || (host.control && host.control !== previous)
+          || this.closed || !live(host) || this.states.get(host.policy.hostId) !== host) {
           socket.destroy();
           return;
         }
-        track(socket, host.tunnels);
-        host.control = socket; host.lastPong = Date.now();
+      }
+      if (!previous && host.tunnels.size >= this.perHost + 1 && !this.evictStandby(host)) { socket.destroy(); return; }
+      track(socket, host.tunnels);
+      host.control = socket;
+      host.lastPong = Date.now();
+      if (previous) {
         this.clearPending(host, previous);
         this.clearStandby(host, previous);
         previous.destroy();
-      } else {
-        if (host.tunnels.size >= this.perHost + 1 && !this.evictStandby(host)) { socket.destroy(); return; }
-        track(socket, host.tunnels);
-        host.control = socket; host.lastPong = Date.now();
       }
       readFrames(socket, frame => {
         if (!live(host) || host.control !== socket) { socket.destroy(); return; }
-        if (frame.type === "pong") host.lastPong = Date.now();
+        if (frame.type === "pong") { host.lastPong = Date.now(); host.takeover.confirmPong(socket); }
         else if (frame.type === "ping") sendControl(socket, { type: "pong" });
         else socket.destroy();
       });

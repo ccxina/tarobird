@@ -76,6 +76,26 @@ function closed(socket: Socket | TLSSocket): Promise<void> {
   });
 }
 
+// Keep the test Host and its paired data sockets running, but discard the
+// incumbent control's incoming heartbeats to model a half-open control path.
+function stallControlReplies(tunnel: RelayTunnel): void {
+  const control = (tunnel as unknown as { control: TLSSocket }).control;
+  control.removeAllListeners("data");
+  control.resume();
+}
+
+async function expectHealthyOwnerRetained(port: number): Promise<void> {
+  const contender = tlsConnect({ host: "127.0.0.1", port, servername: "relay.test",
+    ...clientPair, ca, minVersion: "TLSv1.3", ALPNProtocols: [POOL_CONTROL_ALPN] });
+  let admitted = false;
+  contender.on("error", () => undefined);
+  readFrames(contender, frame => { if (frame.type === "ready") admitted = true; });
+  try {
+    await expect.poll(() => contender.closed, { timeout: 3500 }).toBe(true);
+    expect(admitted).toBe(false);
+  } finally { contender.destroy(); }
+}
+
 function managedTenant(serverName: string, cert: Buffer): ManagedTenant {
   return {
     hostId: randomUUID(),
@@ -155,10 +175,11 @@ describe("RelayServer control takeover and standby pool", () => {
       const held = httpsGet(relay.status.publicPort, "/hold");
       await expect.poll(() => typeof releaseStream).toBe("function");
 
-      // Connect a second authenticated tunnel before stopping the first; takeover
-      // must replace the old control immediately while keeping the held stream alive.
+      await expectHealthyOwnerRetained(relay.status.tunnelPort);
+      expect(firstTunnel.online).toBe(true);
+      stallControlReplies(firstTunnel);
       secondTunnel.start();
-      await expect.poll(() => secondTunnel.online && !firstTunnel.online).toBe(true);
+      await expect.poll(() => secondTunnel.online && !firstTunnel.online, { timeout: 4500 }).toBe(true);
 
       // Release the original stream that began before takeover BEFORE stopping firstTunnel.
       releaseStream!();
@@ -183,21 +204,19 @@ describe("RelayServer control takeover and standby pool", () => {
         extraControls.push(socket);
         let settled = false;
         const done = (ready: boolean) => { if (!settled) { settled = true; resolve({ socket, ready }); } };
-        readFrames(socket, frame => { if (frame.type === "ready") done(true); });
+        readFrames(socket, frame => {
+          if (frame.type === "ready") done(true);
+          else if (frame.type === "ping") sendFrame(socket, { type: "pong" });
+        });
         socket.on("error", () => done(false));
         socket.once("close", () => done(false));
       });
 
       const initial = await openRawControl();
       expect(initial.ready).toBe(true);
-      // 3 remaining tokens in the burst window (1 was used by secondTunnel above),
-      // so additional rapid takeovers must trigger control_takeover_rate_limited.
-      let rejected = false;
-      for (let i = 0; i < 6; i++) {
-        const next = await openRawControl();
-        if (!next.ready) { rejected = true; break; }
-      }
-      expect(rejected).toBe(true);
+      // Rapid contenders must leave the healthy owner intact and eventually be rate limited.
+      for (let i = 0; i < 6; i++) expect((await openRawControl()).ready).toBe(false);
+      expect(initial.socket.destroyed).toBe(false);
       expect(warnings).toContain("control_takeover_rate_limited");
     } finally {
       releaseStream?.();
@@ -393,9 +412,12 @@ describe("ManagedRelayServer control takeover and standby pool", () => {
       const held = httpsGet(relay.status.publicPort, "/hold");
       await expect.poll(() => typeof releaseStream).toBe("function");
 
-      // Replacement authenticated control must take over immediately even at capacity.
+      await expectHealthyOwnerRetained(relay.status.tunnelPort);
+      expect(t1.online).toBe(true);
+      stallControlReplies(t1);
+      // A stalled incumbent must still be replaceable at full data capacity.
       t2.start();
-      await expect.poll(() => t2.online && !t1.online).toBe(true);
+      await expect.poll(() => t2.online && !t1.online, { timeout: 4500 }).toBe(true);
 
       // Release held stream from before takeover BEFORE stopping t1; it must still complete cleanly.
       releaseStream!();
@@ -608,9 +630,12 @@ describe("RelayTunnel non-destructive control reconnect and warning separation",
       expect(lease1).toBeDefined();
       expect(relay.status.screenUdp?.hosts[0]?.pairs).toBe(1);
 
-      // Take over with t2; previous host's UDP allocation must be cleared before t2 allocates.
+      await expectHealthyOwnerRetained(relay.status.tunnelPort);
+      expect(relay.status.screenUdp?.hosts[0]?.pairs).toBe(1);
+      stallControlReplies(t1);
+      // A stale owner's allocation must be cleared before t2 allocates.
       t2.start();
-      await expect.poll(() => t2.online && !t1.online && !!t2.screenUdpEndpoint).toBe(true);
+      await expect.poll(() => t2.online && !t1.online && !!t2.screenUdpEndpoint, { timeout: 4500 }).toBe(true);
       t1.stop();
       expect(relay.status.screenUdp?.hosts[0]?.pairs).toBe(0);
 
@@ -626,3 +651,35 @@ describe("RelayTunnel non-destructive control reconnect and warning separation",
     }
   });
 });
+
+test.concurrent.each(["self-hosted", "managed"] as const)(
+  "%s closes a claimed standby that never sends its first upstream byte", async mode => {
+    const opts = { publicHost: "127.0.0.1", publicPort: 0, tunnelHost: "127.0.0.1", tunnelPort: 0,
+      tls: { ...relayPair, ca }, standbyPoolSize: 1 };
+    const relay = mode === "managed" ? await startManaged(opts) : await RelayServer.start({
+      ...opts, serverName: "hub.test", clientFingerprint256: new X509Certificate(clientPair.cert).fingerprint256 });
+    if (relay instanceof ManagedRelayServer) relay.applyManagedTenants([managedTenant("hub.test", clientPair.cert)]);
+    const peer = (protocol: string) => tlsConnect({ host: "127.0.0.1", port: relay.status.tunnelPort,
+      servername: "relay.test", ca, ...clientPair, ALPNProtocols: [protocol] });
+    const control = peer(POOL_CONTROL_ALPN);
+    control.on("error", () => undefined);
+    let ready = false;
+    readFrames(control, frame => {
+      if (frame.type === "ready") ready = true;
+      if (frame.type === "ping") sendFrame(control, { type: "pong" });
+    });
+    let standby: TLSSocket | undefined, client: TLSSocket | undefined;
+    try {
+      await expect.poll(() => ready).toBe(true);
+      standby = peer(POOL_DATA_ALPN);
+      standby.on("error", () => undefined);
+      const claimed = new Promise<void>(resolve => standby!.once("data", () => resolve()));
+      await expect.poll(() => relay.standbyCount).toBe(1);
+      client = tlsConnect({ host: "127.0.0.1", port: relay.status.publicPort, servername: "hub.test", ca });
+      client.on("error", () => undefined);
+      await claimed;
+      await expect.poll(() => client!.closed && standby!.closed, { timeout: 12_000 }).toBe(true);
+      expect(control.destroyed).toBe(false);
+    } finally { client?.destroy(); standby?.destroy(); control.destroy(); await relay.close(); }
+  }, 18_000,
+);

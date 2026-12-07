@@ -16,6 +16,7 @@ export const DATA_ALPN = "tarocub-relay-data-v1";
 export const POOL_DATA_ALPN = "tarocub-relay-pool-v1";
 export const RELAY_STANDBY_POOL_MAX = 16;
 export const RELAY_STANDBY_IDLE_MS = 300_000;
+export const RELAY_OPEN_TIMEOUT_MS = 10_000;
 export const RELAY_TCP_KEEPALIVE_MS = 15_000;
 
 export function defaultStandbyPoolSize(capacity: number, override?: number): number {
@@ -33,8 +34,9 @@ export function tuneRelaySocket(socket: Socket, keepAliveMs = RELAY_TCP_KEEPALIV
 }
 
 /** Bounded token bucket for authenticated control-channel replacement.
- * Allows immediate reconnect takeover while stopping duplicate-owner thrashing. */
+ * A competing connection may replace only an incumbent that fails a fresh ping. */
 export class ControlTakeoverLimiter {
+  private probe?: { incumbent: TLSSocket; healthy: () => void };
   private tokens: number;
   private updatedAt: number;
   constructor(
@@ -45,6 +47,35 @@ export class ControlTakeoverLimiter {
     this.tokens = capacity;
     this.updatedAt = now();
   }
+  confirmPong(socket: TLSSocket): void {
+    if (this.probe?.incumbent === socket) this.probe.healthy();
+  }
+
+  /** One pending replacement per Host. All supported control versions understand ping. */
+  async mayReplace(incumbent: TLSSocket, candidate: TLSSocket, onLimited: () => void): Promise<boolean> {
+    if (this.probe || !this.allow()) {
+      onLimited();
+      return false;
+    }
+    return new Promise(resolve => {
+      const finish = (replace: boolean) => {
+        clearTimeout(timer);
+        incumbent.off("close", gone);
+        candidate.off("close", cancel);
+        this.probe = undefined;
+        resolve(replace);
+      };
+      const gone = () => finish(true);
+      const cancel = () => finish(false);
+      const timer = setTimeout(gone, 2_000);
+      timer.unref();
+      this.probe = { incumbent, healthy: cancel };
+      incumbent.once("close", gone);
+      candidate.once("close", cancel);
+      sendFrame(incumbent, { type: "ping" });
+    });
+  }
+
   allow(): boolean {
     const current = this.now();
     const elapsed = Math.max(0, current - this.updatedAt);

@@ -3,15 +3,15 @@
 VPS relay stability and throughput (#731): `src/relay/protocol.ts`,
 `src/relay/server.ts`, `src/relay/managed-server.ts` and `src/relay/tunnel.ts`
 add authenticated rate-limited control takeover (`ControlTakeoverLimiter`,
-preserving already-paired streams and resetting stale UDP leases), non-destructive
+probing the incumbent for two seconds, preserving already-paired streams and resetting stale UDP leases), non-destructive
 Host control reconnect, `TCP_NODELAY` + 15 s TCP keep-alive (`tuneRelaySocket`),
 and an ALPN-negotiated standby data tunnel pool (`tarocub-relay-control-v4` /
-`tarocub-relay-pool-v1`, backward compatible with v1–v3 peers). `src/hub/server.ts`
+`tarocub-relay-pool-v1`, backward compatible with v1–v3 peers). A claimed standby has ten seconds to deliver its first upstream byte once the ClientHello is forwarded. `src/hub/server.ts`
 aligns listener HTTP `keepAliveTimeout` (65 s) / `headersTimeout` (70 s) with
 `TCP_NODELAY` + TCP keep-alive; `src/hub/attachments.ts` stages chunk temp files
 outside the per-attachment serial lock; `client/src/files.ts` uploads up to 3
 chunks concurrently (`UPLOAD_CONCURRENCY`) with WebCrypto SHA-256 fast path and
-coordinated retry reconciliation. CLI and headless Hosts share the exact same
+receipt reconciliation and serial fallback after a transient failure in a parallel batch. CLI and headless Hosts share the exact same
 `RelayTunnel`, `RelayServer` and `HubAttachments` paths with no new CLI flags.
 Regressions: `tests/relay-resilience-and-pool.test.ts`, `tests/upload-concurrency.test.ts`.
 

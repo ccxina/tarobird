@@ -72,7 +72,7 @@ function chunkLength(fileSize: number, chunkBytes: number, index: number): numbe
 export async function uploadFile(connection: UploadConnection, conversationId: string, file: File | UploadSource, progress: (fraction: number) => void, options: UploadOptions = {}): Promise<string> {
   if (!Number.isSafeInteger(file.size) || file.size <= 0) throw new Error(t("文件不能为空，且大小必须有效。"));
   const rawConcurrency = options.concurrency ?? UPLOAD_CONCURRENCY;
-  const concurrency = Math.max(1, Math.min(4, Math.floor(Number.isFinite(rawConcurrency) ? rawConcurrency : UPLOAD_CONCURRENCY)));
+  let concurrency = Math.max(1, Math.min(4, Math.floor(Number.isFinite(rawConcurrency) ? rawConcurrency : UPLOAD_CONCURRENCY)));
   const release = connection.beginFileTransfer();
   try {
     // Wait for the authenticated Hub policy before hashing potentially large
@@ -147,13 +147,19 @@ export async function uploadFile(connection: UploadConnection, conversationId: s
               }
             }
           };
+          const count = Math.min(concurrency, missing.length);
           try {
-            const count = Math.min(concurrency, missing.length);
             await Promise.all(Array.from({ length: count }, worker));
           } finally {
             options.signal?.removeEventListener("abort", forwardAbort);
           }
-          if (firstError !== undefined) throw firstError;
+          if (firstError !== undefined) {
+            // Requests on a shared slow link can exhaust their individual
+            // deadlines together. Reconcile receipts and give each remaining
+            // chunk the full uplink on the next attempt.
+            if (count > 1 && transientUploadError(firstError)) concurrency = 1;
+            throw firstError;
+          }
           checkUpload(connection, options.signal);
         }
         await connection.http(`/api/uploads/${id}/complete`, { method: "POST", signal: options.signal }); rememberUploadedAttachment(connection, id, file); return id;

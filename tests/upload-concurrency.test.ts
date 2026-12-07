@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { CHUNK_BYTES } from "../src/client-protocol/index.js";
 import { HubAttachments, attachmentFileId } from "../src/hub/attachments.js";
 import { HubServer } from "../src/hub/server.js";
@@ -129,6 +129,7 @@ describe("concurrent client uploads and parallel Hub chunk staging", () => {
           if (failOnce && index === 1) {
             failOnce = false;
             await new Promise(resolve => setTimeout(resolve, 25));
+            accepted.add(index);
             throw new HubHttpError(503, "temporarily_unavailable");
           }
           if (index === 0) {
@@ -159,9 +160,84 @@ describe("concurrent client uploads and parallel Hub chunk staging", () => {
     const id = await uploadFile(connection as never, "conv_1", makeUploadSource(payload), () => undefined, { concurrency: 3 });
     expect(id).toBe("att_retry");
     expect(abortedSiblings).toBeGreaterThanOrEqual(1);
-    // Chunk 0 succeeded before the failure and must NOT be re-uploaded on retry.
+    // Both the acknowledged chunk and the chunk whose response failed have receipts.
     expect(putAttempts.filter(i => i === 0)).toHaveLength(1);
+    expect(putAttempts.filter(i => i === 1)).toHaveLength(1);
     expect(accepted.size).toBe(5);
+  });
+
+  test.each([64 * 1024, 0])("uploadFile falls back to one chunk on a shared %i B/s link and bounds outages", async bytesPerSecond => {
+    vi.useFakeTimers();
+    const accepted = new Set<number>();
+    const inFlight = new Map<number, { sent: number; accept: () => void }>();
+    const attempts: number[] = [];
+    const progress: number[] = [];
+    let serialRetries = 0;
+    const sample = new Blob([new Uint8Array(CHUNK_BYTES)]);
+    const file: UploadSource = {
+      name: "slow.bin", type: sample.type, size: CHUNK_BYTES * 3,
+      stagedSha256: "0".repeat(64), readChunk: async () => sample,
+    };
+    const connection = {
+      state: { status: "online" },
+      isClosed: false,
+      subscribe: () => () => undefined,
+      resume: () => undefined,
+      beginFileTransfer: () => () => undefined,
+      async http(url: string, init?: RequestInit) {
+        if (url === "/api/uploads") return { id: "att_slow", chunkBytes: CHUNK_BYTES };
+        if (!init?.method) return { complete: false, chunks: [...accepted] };
+        if (url.endsWith("/complete")) {
+          expect(accepted.size).toBe(3);
+          return {};
+        }
+        const index = Number(url.split("/").at(-1));
+        attempts.push(index);
+        if (attempts.length > UPLOAD_CONCURRENCY && !inFlight.size) serialRetries++;
+        return new Promise((resolve, reject) => {
+          const remove = () => {
+            inFlight.delete(index);
+            clearTimeout(timer);
+            init.signal?.removeEventListener("abort", abort);
+          };
+          const abort = () => { remove(); reject(new DOMException("Aborted", "AbortError")); };
+          const timer = setTimeout(() => {
+            remove();
+            reject(new DOMException("Request timed out", "AbortError"));
+          }, 300_000);
+          init.signal?.addEventListener("abort", abort, { once: true });
+          inFlight.set(index, { sent: 0, accept: () => { remove(); accepted.add(index); resolve({}); } });
+        });
+      },
+    };
+    const tick = setInterval(() => {
+      if (!inFlight.size) return;
+      const share = bytesPerSecond / inFlight.size;
+      for (const transfer of inFlight.values()) {
+        transfer.sent += share;
+        if (transfer.sent >= CHUNK_BYTES) transfer.accept();
+      }
+    }, 1000);
+    try {
+      let result: { id: string } | { error: string } | undefined;
+      void uploadFile(connection as never, "conv_1", file, value => progress.push(value))
+        .then(id => { result = { id }; }, (error: Error) => { result = { error: error.message }; });
+      await vi.advanceTimersByTimeAsync(700_000);
+      if (bytesPerSecond > 0) {
+        expect(result).toEqual({ id: "att_slow" });
+        expect(attempts).toEqual([0, 1, 2, 0, 1, 2]);
+        expect(serialRetries).toBe(3);
+        expect(progress).toEqual([1 / 3, 2 / 3, 1]);
+      } else {
+        expect(result).toEqual({ error: "连接恢复超时，请重试上传。" });
+        expect(attempts).toEqual([0, 1, 2, 0]);
+        expect(progress).toEqual([]);
+      }
+      expect(inFlight.size).toBe(0);
+    } finally {
+      clearInterval(tick);
+      vi.useRealTimers();
+    }
   });
 
   test("uploadFile respects explicit AbortSignal across concurrent workers and never calls complete", async () => {

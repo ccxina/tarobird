@@ -3,8 +3,8 @@ import { connect as tcpConnect, createServer as createTcpServer, isIP, type Serv
 import { createServer as createTlsServer, type Server as TlsServer, type TlsOptions, type TLSSocket } from "node:tls";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { localTlsRouteSchema, relayHosts, RELAY_MAX_HOSTS, relayScreenUdpSchema } from "./config.js";
-import { coupleSockets } from "./socket-lifecycle.js";
-import { ClientHelloReader, CONTROL_ALPN, SOURCE_CONTROL_ALPN, SCREEN_UDP_CONTROL_ALPN, POOL_CONTROL_ALPN, DATA_ALPN, POOL_DATA_ALPN, ControlTakeoverLimiter, RELAY_STANDBY_IDLE_MS, dataHelloSchema, defaultStandbyPoolSize, hasRelaySource, hasScreenUdp, hasStandbyPool, readFrames, sendFrame, tuneRelaySocket } from "./protocol.js";
+import { coupleSockets, standbyResponseDeadline } from "./socket-lifecycle.js";
+import { ClientHelloReader, CONTROL_ALPN, SOURCE_CONTROL_ALPN, SCREEN_UDP_CONTROL_ALPN, POOL_CONTROL_ALPN, DATA_ALPN, POOL_DATA_ALPN, ControlTakeoverLimiter, RELAY_OPEN_TIMEOUT_MS, RELAY_STANDBY_IDLE_MS, dataHelloSchema, defaultStandbyPoolSize, hasRelaySource, hasScreenUdp, hasStandbyPool, readFrames, sendFrame, tuneRelaySocket } from "./protocol.js";
 import { sourceAddress } from "./sources.js";
 import { ScreenUdpRelay } from "./screen-udp.js";
 import type { z } from "zod";
@@ -80,7 +80,7 @@ export class RelayServer {
       rejectUnauthorized: true,
       minVersion: "TLSv1.3",
       ALPNProtocols: [POOL_CONTROL_ALPN, SCREEN_UDP_CONTROL_ALPN, SOURCE_CONTROL_ALPN, CONTROL_ALPN, DATA_ALPN, POOL_DATA_ALPN],
-    }, (socket) => this.acceptTunnel(socket));
+    }, (socket) => { void this.acceptTunnel(socket).catch(() => socket.destroy()); });
     this.tunnelServer.on("connection", (socket) => {
       if (this.tunnels.size >= ((options.maxConnections ?? 256) * 2 + 2) * this.hosts.length) { socket.destroy(); return; }
       this.track(socket, this.tunnels);
@@ -195,12 +195,14 @@ export class RelayServer {
           socket.setTimeout(600_000);
           coupleSockets(standby, socket);
           const claim = Buffer.from(JSON.stringify({ type: "claim", ...(clientSource !== undefined ? { source: clientSource } : {}) }) + "\n");
+          const startDeadline = standbyResponseDeadline(standby, socket, () => this.clearStandby(host, control));
+          startDeadline();
           standby.write(Buffer.concat([claim, hello]));
           socket.pipe(standby); standby.pipe(socket); socket.resume();
           return;
         }
         const id = randomUUID(); const token = randomBytes(32).toString("base64url");
-        const timer = setTimeout(() => { this.pending.delete(id); socket.destroy(); }, 10_000); timer.unref();
+        const timer = setTimeout(() => { this.pending.delete(id); socket.destroy(); }, RELAY_OPEN_TIMEOUT_MS); timer.unref();
         this.pending.set(id, { host, control, socket, token, timer, hello });
         socket.once("close", () => { clearTimeout(timer); this.pending.delete(id); });
         sendFrame(control, { type: "open", id, token, ...(clientSource !== undefined ? { source: clientSource } : {}) });
@@ -221,7 +223,7 @@ export class RelayServer {
       upstream.write(hello); socket.pipe(upstream); upstream.pipe(socket); socket.resume();
     });
   }
-  private acceptTunnel(socket: TLSSocket): void {
+  private async acceptTunnel(socket: TLSSocket) {
     socket.on("error", () => undefined);
     // The certificate says which computer this is. Everything it may do from here on is that computer's alone.
     const fingerprint = socket.getPeerCertificate().fingerprint256?.toUpperCase();
@@ -231,27 +233,30 @@ export class RelayServer {
     socket.on("timeout", () => socket.destroy());
     socket.setTimeout(0);
     if (socket.alpnProtocol === CONTROL_ALPN || hasRelaySource(socket.alpnProtocol)) {
-      const previous = host.control && !host.control.destroyed ? host.control : undefined;
-      if (previous) {
-        if (!host.takeover.allow()) {
-          this.options.onWarning?.("control_takeover_rate_limited");
+      const previous = host.control;
+      if (previous && !previous.destroyed) {
+        const replace = await host.takeover.mayReplace(previous, socket,
+          () => this.options.onWarning?.("control_takeover_rate_limited"));
+        if (!replace || socket.destroyed || (host.control && host.control !== previous)
+          || !this.tunnelServer.listening) {
           socket.destroy();
           return;
         }
-        host.control = socket; host.lastPong = Date.now();
+      }
+      host.control = socket;
+      host.lastPong = Date.now();
+      if (previous) {
         this.clearPending(host, previous);
         this.clearStandby(host, previous);
         this.screenUdp?.disconnect(host.fingerprint);
         previous.destroy();
-      } else {
-        host.control = socket; host.lastPong = Date.now();
       }
       const allowed = this.options.screenUdp?.hosts;
       const udp = hasScreenUdp(socket.alpnProtocol)
         && (!allowed || allowed.some(id => id.toUpperCase() === host.fingerprint)) ? this.screenUdp : undefined;
       readFrames(socket, frame => {
         if (host.control !== socket) { socket.destroy(); return; }
-        if (frame.type === "pong") host.lastPong = Date.now();
+        if (frame.type === "pong") { host.lastPong = Date.now(); host.takeover.confirmPong(socket); }
         else if (frame.type === "ping") sendFrame(socket, { type: "pong" });
         else if (udp && frame.type === "screen-udp-allocate") {
           let accepted = false;
