@@ -61,7 +61,7 @@ required-features = ["native-transport-audit"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 [dependencies]
 tauri = { version = "2.12.5", features = ["tray-icon", "image-png"] }
@@ -71,7 +71,7 @@ tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-global-shortcut = "2.4.1"
 tauri-plugin-autostart = "2.7.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 base64 = "0.23.1"
 keyring = "4.2.0"
 ed25519-dalek = "3.0.0"
