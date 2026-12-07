@@ -220,7 +220,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
       engine,
       ...(engine === "custom-acp" ? { customAgentId } : {}),
       ...selection,
-      workspace, ...(engine === "deepseek" && deepseekSource === "desktop" ? { deepseekConfigSource: deepseekSource } : {}),
+      workspace: workspace.trim(), ...(engine === "deepseek" && deepseekSource === "desktop" ? { deepseekConfigSource: deepseekSource } : {}),
       ...(options?.permissions ? { permission } : {}),
       ...(dispatcher && dispatcherAvailable ? { role: "dispatcher" as const, dispatcher: normalizedDispatcherSettings(dispatch, targets) } : {}),
     };

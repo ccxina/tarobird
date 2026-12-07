@@ -423,12 +423,16 @@
   font-weight: 500;
 }
 .workspace-quick-chips .workspace-chip > span {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 18em;
 }
 .workspace-quick-chips .workspace-chip-bots {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

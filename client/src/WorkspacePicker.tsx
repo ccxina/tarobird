@@ -10,7 +10,7 @@ import {
 } from "../../src/client-protocol/saved-workspaces.js";
 import type { HubConnection } from "./connection.js";
 import { HubHttpError } from "./http-error.js";
-import { t, useLocale } from "./i18n.js";
+import { formatList, t, useLocale } from "./i18n.js";
 import "./workspace-picker.css";
 
 export function useSavedWorkspaces(connection: HubConnection, enabled: boolean) {
@@ -92,10 +92,12 @@ export function HostFolderBrowser({
   const [localError, setLocalError] = useState("");
   const browseSeq = useRef(0);
   const browseAbort = useRef<AbortController | undefined>(undefined);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
   const reportError = useCallback((message: string) => {
     setLocalError(message);
-    onError?.(message);
-  }, [onError]);
+    onErrorRef.current?.(message);
+  }, []);
 
   const loadBrowse = useCallback(async (targetPath?: string) => {
     browseAbort.current?.abort();
@@ -165,7 +167,7 @@ export function HostFolderBrowser({
       </div>
       {currentUsers.length > 0 && (
         <div className="workspace-browser-used-bar">
-          <span>{t("当前目录已有 Bot 使用：{0}", currentUsers.join(" · "))}</span>
+          <span>{t("当前目录已有 Bot 使用：{0}", formatList(currentUsers))}</span>
         </div>
       )}
       <div className="workspace-browser-entries" role="list">
