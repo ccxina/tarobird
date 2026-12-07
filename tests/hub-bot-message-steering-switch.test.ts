@@ -12,7 +12,7 @@ let root: string, hub: HubServer;
 const guard = async () => undefined;
 beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), "bot-steering-switch-")); hub = await HubServer.start({ stateDir: root });
-  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('codex','Codex',?,'codex'),('pi','Pi',?,'pi')", [hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8))]);
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('codex','Codex',?,'codex'),('agy','Antigravity',?,'antigravity'),('pi','Pi',?,'pi'),('deepseek','DeepSeek',?,'deepseek'),('kimi','Kimi',?,'kimi')", [hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8))]);
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,role,engine) VALUES('w','Worker','fixture','worker','codex')");
 });
 afterEach(async () => { await hub.close(); await rm(root, { recursive: true, force: true }); });
@@ -22,7 +22,10 @@ it("defaults on, persists an owner change with a one-use matching device proof, 
   const client = await LocalHostClient.connect(root, { enroll: true });
   try {
     expect(await client.request("/api/bot-messages/steering?botId=codex")).toEqual({ botId: "codex", allowed: true, supported: true });
+    expect(await client.request("/api/bot-messages/steering?botId=agy")).toEqual({ botId: "agy", allowed: true, supported: true });
     expect(await client.request("/api/bot-messages/steering?botId=pi")).toEqual({ botId: "pi", allowed: true, supported: false });
+    expect(await client.request("/api/bot-messages/steering?botId=deepseek")).toEqual({ botId: "deepseek", allowed: true, supported: false });
+    expect(await client.request("/api/bot-messages/steering?botId=kimi")).toEqual({ botId: "kimi", allowed: true, supported: false });
     await expect(client.request("/api/bot-messages/steering?botId=w")).rejects.toThrow("bot_not_found");
     const off = { botId: "codex", allowed: false };
     await expect(client.request("/api/bot-messages/steering", "POST", { command: off })).rejects.toThrow();
@@ -41,12 +44,19 @@ it("defaults on, persists an owner change with a one-use matching device proof, 
     const anonymous = await fetch(hub.url + "/api/bot-messages/steering?botId=codex"), anonymousGrants = await fetch(hub.url + "/api/bot-messages/grants");
     expect(anonymous.ok).toBe(false); expect([anonymous.status, await anonymous.text()]).toEqual([anonymousGrants.status, await anonymousGrants.text()]);
     expect(await hub.botMessages.readSteering("owner", "codex", guard)).toMatchObject({ allowed: false });
+    const agyOff = { botId: "agy", allowed: false };
+    const agyGood = await client.deviceAction({ operation: "bot-message-grant", target: hashSecret(botMessageSteeringProofPayload(agyOff)) });
+    expect(await client.request("/api/bot-messages/steering", "POST", { command: agyOff, proof: agyGood })).toEqual({ botId: "agy", allowed: false, supported: true });
     const audit = await hub.store.db.all<{ detail_json: string }>("SELECT detail_json FROM audit_log WHERE kind='bot-message.steering-updated'");
-    expect(audit.map(row => JSON.parse(row.detail_json))).toEqual([{ botId: "codex", allowed: false, previous: true }]);
+    expect(audit.map(row => JSON.parse(row.detail_json))).toEqual([
+      { botId: "codex", allowed: false, previous: true },
+      { botId: "agy", allowed: false, previous: true },
+    ]);
   } finally { client.close(); await closeControl(); }
   // Persisted with the Host.
   await hub.close(); hub = await HubServer.start({ stateDir: root });
   expect(await hub.botMessages.readSteering("owner", "codex", guard)).toEqual({ botId: "codex", allowed: false, supported: true });
+  expect(await hub.botMessages.readSteering("owner", "agy", guard)).toEqual({ botId: "agy", allowed: false, supported: true });
   await hub.store.db.run("INSERT INTO users VALUES('member','Member','member')");
   await expect(hub.botMessages.readSteering("member", "codex", guard)).rejects.toThrow();
   await expect(hub.botMessages.setSteering("member", { botId: "codex", allowed: true }, guard, guard, "member")).rejects.toThrow();

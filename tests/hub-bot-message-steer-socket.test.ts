@@ -1,13 +1,15 @@
+import { once } from "node:events";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { WebSocket } from "ws";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { WebSocket, WebSocketServer } from "ws";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashSecret } from "../src/hub/auth.js";
 import { HubServer } from "../src/hub/server.js";
 import { messageHostId } from "../src/hub/bot-messages.js";
 import { BOT_MESSAGE_STEER_CAPABILITY } from "../src/client-protocol/bot-message-delivery.js";
+import { GatewayTransport } from "../src/gateway/transport.js";
 
 type Frame = Record<string, any>;
 class Peer {
@@ -123,5 +125,46 @@ describe("Hub ↔ Gateway Bot steer wiring (#62)", () => {
     await expect.poll(async () => (await local("wait", { messageId: receipt.messageId }, chat.conversationId)).status, { timeout: 5000 }).toBe("uncertain");
     expect(older.frames.some(f => f.type === "instance.call" && String(f.method).startsWith("botMessage."))).toBe(false);
     expect(await hub.store.db.all("SELECT * FROM deliveries WHERE message_id=?", [receipt.messageId])).toEqual([]);
+  });
+
+  it("advertises bot-messages.steer.v1 from GatewayTransport for Codex, Claude, OMP, and Antigravity only (#740)", async () => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(server, "listening");
+    const hellos: Array<{ engine: string; capabilities: string[] }> = [];
+    server.on("connection", ws => ws.on("message", raw => {
+      const frame = JSON.parse(raw.toString()) as { type?: string; engine?: string; capabilities?: string[] };
+      if (frame.type === "instance.hello") {
+        hellos.push({ engine: frame.engine ?? "", capabilities: frame.capabilities ?? [] });
+        ws.send(JSON.stringify({ v: 1, type: "instance.ready", capabilities: [] }));
+      }
+    }));
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/instance`;
+    try {
+      for (const [engine, expected] of [
+        ["codex", true],
+        ["claude", true],
+        ["omp", true],
+        ["antigravity", true],
+        ["pi", false],
+        ["deepseek", false],
+        ["kimi", false],
+      ] as const) {
+        const stateDir = await mkdtemp(path.join(dir, `gw-${engine}-`));
+        const transport = new GatewayTransport({ stateDir, botId: `bot_${engine}`, secret, engine, url });
+        try {
+          const before = hellos.length;
+          await transport.connect();
+          await vi.waitFor(() => expect(hellos.length).toBeGreaterThan(before), { timeout: 4000 });
+          const hello = hellos.at(-1)!;
+          expect(hello.engine).toBe(engine);
+          expect(hello.capabilities.includes(BOT_MESSAGE_STEER_CAPABILITY)).toBe(expected);
+        } finally {
+          await transport.disconnect();
+        }
+      }
+    } finally {
+      for (const ws of server.clients) ws.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 });

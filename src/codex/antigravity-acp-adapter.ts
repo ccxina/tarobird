@@ -359,7 +359,10 @@ export const ANTIGRAVITY_ACP_INACTIVITY_TIMEOUT_MS = 30 * 60_000;
 const ANTIGRAVITY_ACP_SILENT_WAIT_TIMEOUT_MS = ANTIGRAVITY_ACP_TURN_TIMEOUT_MS;
 export const ANTIGRAVITY_ACP_SWARM_MAX_DURATION_MS = 6 * 60 * 60_000;
 const STOPPED_BY_USER = "Task was stopped by user";
-const DEFAULT_STEER_ADMISSION_TIMEOUT_MS = 10_000;
+/** Finish before the Hub's 10 s steer RPC deadline (STEER_CALL_TIMEOUT_MS /
+ * BOT_RPC_TIMEOUT_MS), leaving transport and receipt-fsync headroom so an
+ * unanswered admission returns terminal unknown/uncertain in the original call. */
+export const ANTIGRAVITY_ACP_STEER_ADMISSION_TIMEOUT_MS = 8_000;
 const DEFAULT_COMMANDS_ADVERTISE_TIMEOUT_MS = 750;
 const MAX_NATIVE_COMMANDS = 500;
 const MAX_FINISHED_TOOLS_PER_WORKER = 512;
@@ -955,7 +958,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     this.closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
     this.cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
     this.wakeQuietMs = options.wakeQuietMs ?? DEFAULT_WAKE_QUIET_MS;
-    this.steerAdmissionTimeoutMs = options.steerAdmissionTimeoutMs ?? DEFAULT_STEER_ADMISSION_TIMEOUT_MS;
+    this.steerAdmissionTimeoutMs = options.steerAdmissionTimeoutMs ?? ANTIGRAVITY_ACP_STEER_ADMISSION_TIMEOUT_MS;
     this.commandsAdvertiseTimeoutMs = options.commandsAdvertiseTimeoutMs ?? DEFAULT_COMMANDS_ADVERTISE_TIMEOUT_MS;
     this.idleWorkerTtlMs = options.idleWorkerTtlMs ?? DEFAULT_IDLE_WORKER_TTL_MS;
     // Ordinary Antigravity turns have no elapsed wall-time ceiling by default;
@@ -1259,7 +1262,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       timer.unref?.();
     });
     if (admission?.admitted) return true;
-    if (admission && !admission.admitted && admission.error !== undefined && (admission.error as { code?: unknown }).code === -32603) return refuse("not_ready");
+    if (admission && !admission.admitted && (admission.error as { code?: unknown } | null)?.code === -32603) return refuse("not_ready");
     // No answer, or an unexpected one: whether agy took the input is unknown.
     if (input.throwOnError) throw new Error("Antigravity did not confirm the steering input");
     return false;

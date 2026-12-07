@@ -18,10 +18,10 @@ describe("bot-message delivery protocol (#62)", () => {
     expect(botMessageDeliverySchema.options).toEqual(["queue", "steer"]);
   });
 
-  it("opens steering only to Codex, Claude Code, and omp", () => {
-    expect(BOT_MESSAGE_STEER_ENGINES).toEqual(["codex", "claude", "omp"]);
-    for (const engine of ["codex", "claude", "omp"]) expect(supportsBotMessageSteerEngine(engine)).toBe(true);
-    for (const engine of ["pi", "kimi", "deepseek", "antigravity", ""]) expect(supportsBotMessageSteerEngine(engine)).toBe(false);
+  it("opens steering only to Codex, Claude Code, omp, and Antigravity", () => {
+    expect(BOT_MESSAGE_STEER_ENGINES).toEqual(["codex", "claude", "omp", "antigravity"]);
+    for (const engine of ["codex", "claude", "omp", "antigravity"]) expect(supportsBotMessageSteerEngine(engine)).toBe(true);
+    for (const engine of ["pi", "kimi", "deepseek", ""]) expect(supportsBotMessageSteerEngine(engine)).toBe(false);
     expect(BOT_MESSAGE_STEER_CAPABILITY).toBe("bot-messages.steer.v1");
   });
 

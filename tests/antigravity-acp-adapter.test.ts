@@ -1,19 +1,33 @@
+import { randomBytes } from "node:crypto";
 import { failedTurnUsage } from "../src/codex/adapter.js";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { EngineApprovalDecision, EngineApprovalRequest, EngineStreamEvent } from "../src/codex/adapter.js";
+import { blocksText } from "../src/client-protocol/index.js";
+import type { CodexAdapter, EngineApprovalDecision, EngineApprovalRequest, EngineStreamEvent } from "../src/codex/adapter.js";
 import {
+  ANTIGRAVITY_ACP_STEER_ADMISSION_TIMEOUT_MS,
   AntigravityAcpAdapter,
   type AgyAcpChildProcess,
   type SpawnAgyAcp,
 } from "../src/codex/antigravity-acp-adapter.js";
 import { createRunRecord, recordRunEvent, summarizeRun } from "../src/core/run-record.js";
 import * as recordedDiff from "../src/core/recorded-diff.js";
+import { createCoreServiceRuntime } from "../src/core/runtime.js";
+import { attachGateway } from "../src/gateway/service.js";
+import type { GatewayChannel } from "../src/gateway/channel.js";
+import { hashSecret } from "../src/hub/auth.js";
+import { STEER_CALL_TIMEOUT_MS } from "../src/hub/bot-message-steering.js";
+import { messageHostId } from "../src/hub/bot-messages.js";
+import { HubServer } from "../src/hub/server.js";
+import { HubError } from "../src/hub/store.js";
+import { Bridge, type AccessStoreLike } from "../src/runtime/bridge.js";
+import { SessionManager } from "../src/runtime/session-manager.js";
+import { SessionStore } from "../src/state/session-store.js";
 
 type JsonRpcMessage = {
   jsonrpc: "2.0";
@@ -2098,5 +2112,277 @@ describe("AntigravityAcpAdapter ACP diff receipts", () => {
 
     const summary = recordedDiff.summarizeRecordedChanges(record.entries);
     expect(summary).toMatchObject({ files: 2, edits: 2, additions: null, deletions: null, unavailable: 2, partial: true });
+  });
+});
+
+describe("AntigravityAcpAdapter Bot steering (#740)", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => undefined);
+  });
+
+  async function setupLiveAgyBot(extraAdapter: Record<string, unknown> = {}, configOverrides: Record<string, unknown> = {}) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-bot-steer-"));
+    const hubDir = path.join(root, "hub");
+    const stateDir = path.join(root, "worker");
+    const workspace = path.join(root, "workspace");
+    await Promise.all([hubDir, stateDir, workspace].map(dir => mkdir(dir, { recursive: true })));
+    const configPath = path.join(stateDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ engine: "antigravity", locale: "zh", approvalMode: "bypass", workspacePath: workspace, ...configOverrides }));
+
+    const harness = createHarness();
+    const adapter = new AntigravityAcpAdapter("agy", {
+      childEnv: { PATH: process.env.PATH },
+      configPath,
+      workspacePath: workspace,
+      spawnFn: harness.spawnFn,
+      killProcessTreeFn: harness.killProcessTreeFn,
+      idleSweepIntervalMs: 0,
+      closeTimeoutMs: 50,
+      cancelGraceMs: 50,
+      wakeQuietMs: 20,
+      turnTimeoutMs: null,
+      inactivityTimeoutMs: null,
+      ...extraAdapter,
+    });
+
+    const hub = await HubServer.start({ stateDir: hubDir });
+    let channel: GatewayChannel | undefined;
+    cleanups.push(async () => {
+      await channel?.disconnect();
+      await hub.close();
+      await adapter.destroy();
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    });
+
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run(
+      "INSERT INTO bots(id,name,secret_hash,engine) VALUES('coordinator','Coordinator',?,'codex'),('agybot','AGY Bot',?,'antigravity')",
+      [hashSecret(randomBytes(16).toString("hex")), hashSecret(secret)],
+    );
+    const guard = async () => undefined;
+    const host = messageHostId(hub.auth.publicKey);
+    await hub.botMessages.grant({ sourceHost: host, sourceBot: "coordinator", targetBot: "agybot" }, guard);
+
+    const access: AccessStoreLike = {
+      load: vi.fn().mockResolvedValue({ policy: "allowlist", allowlist: [], pairedUsers: [], pendingPairs: [] }),
+      issuePairingCode: vi.fn(),
+    };
+    const bridge = new Bridge(
+      access,
+      new SessionManager(new SessionStore(path.join(stateDir, "session.json")), adapter as unknown as CodexAdapter),
+      adapter as unknown as CodexAdapter,
+    );
+    channel = await attachGateway({
+      stateDir,
+      url: hub.instanceUrl.replace("http", "ws") + "/instance",
+      botId: "agybot",
+      secret,
+      engine: "antigravity",
+      bridge,
+      runtime: createCoreServiceRuntime(),
+      recoverDeliveries: false,
+    });
+    await waitFor(() => hub.botMessages.steering.capable("agybot") === true, 5_000);
+
+    const local = (operation: string, data: Record<string, unknown>, conversation?: string, requestId = `r_${randomBytes(6).toString("hex")}`) =>
+      hub.botMessages.local({ operation, host, bot: "agybot", requestId, data, ...(conversation ? { conversation } : {}) }, "coordinator", guard, true) as Promise<any>;
+    const deliveries = (messageId: string) => hub.store.db.all<{ status: string; dispatched: number }>("SELECT status,dispatched FROM deliveries WHERE message_id=?", [messageId]);
+
+    const chat = await local("resolve", {});
+    const task = await local("send", { text: "Draft the deployment plan", attachments: [] }, chat.conversationId);
+    await waitFor(() => (harness.children[0]?.server.prompts.length ?? 0) === 1, 5_000);
+    const server = harness.children[0]!.server;
+    return { hub, harness, adapter, server, chat, task, local, deliveries };
+  }
+
+  it("keeps the default admission timeout strictly inside Hub's steer RPC deadline", () => {
+    expect(ANTIGRAVITY_ACP_STEER_ADMISSION_TIMEOUT_MS).toBeLessThan(STEER_CALL_TIMEOUT_MS);
+  });
+
+  it("merges a Bot follow-up into a running AGY ACP turn, splits the reply card without duplicating pre-steer text, and returns merged_turn", async () => {
+    const { hub, server, chat, task, local, deliveries } = await setupLiveAgyBot();
+
+    // Stream pre-steer text so the run card has visible content before the Bot follow-up lands.
+    server.text("Part one. ");
+    await vi.waitFor(async () => {
+      const msgs = (await hub.store.snapshot("owner", chat.conversationId)).messages;
+      expect(msgs.some(m => m.authorType === "bot" && blocksText(m.blocks).includes("Part one."))).toBe(true);
+    }, { timeout: 5_000 });
+
+    const sending = local("send", { text: "Use the staging database", attachments: [], delivery: "steer", followUpTo: task.messageId }, chat.conversationId);
+    await waitFor(() => server.prompts.length === 2, 5_000);
+    const steeredText = String((promptBlocks(server, 1)[0] as { text?: string }).text ?? "");
+    expect(steeredText).toContain("[Host: cross-Bot message merged into THIS turn");
+    expect(steeredText).toContain("Authenticated source identifiers");
+    expect(steeredText).toMatch(/BOT-TEXT-[0-9a-f]{24}\nUse the staging database\nBOT-TEXT-[0-9a-f]{24}/);
+
+    // AGY hands the turn over: the earlier prompt settles with end_turn and the follow-up carries the rest.
+    server.respondPrompt({ stopReason: "end_turn" }, "oldest");
+    const receipt = await settleWithin(sending, 5_000);
+    expect(receipt).toMatchObject({
+      status: "steered",
+      delivery: { requested: "steer", actual: "steered", turn: { messageId: task.messageId } },
+    });
+    expect(await deliveries(receipt.messageId)).toEqual([]);
+
+    server.text("Plan updated for staging.");
+    server.respondPrompt({ stopReason: "end_turn" });
+
+    let waited: any;
+    await vi.waitFor(async () => {
+      waited = await local("wait", { messageId: receipt.messageId }, chat.conversationId);
+      expect(waited.status).toBe("completed");
+    }, { timeout: 5_000 });
+    expect(waited).toMatchObject({
+      status: "completed",
+      delivery: { requested: "steer", actual: "steered", turn: { messageId: task.messageId } },
+      reply: { kind: "merged_turn", turnMessageId: task.messageId },
+    });
+    expect(waited.text).toContain("Part one.");
+    expect(waited.text).toContain("Plan updated for staging.");
+    expect(waited.text.match(/Part one\./g)).toHaveLength(1);
+    const taskResult = await local("wait", { messageId: task.messageId }, chat.conversationId);
+    expect(waited.text).toBe(taskResult.text);
+    const botCards = (await hub.store.snapshot("owner", chat.conversationId)).messages.filter(m => m.authorType === "bot" && m.status !== "deleted");
+    expect(botCards).toHaveLength(2);
+    expect(blocksText(botCards[0]!.blocks)).toContain("Part one.");
+    expect(blocksText(botCards[1]!.blocks)).toContain("Plan updated for staging.");
+    expect(blocksText(botCards[1]!.blocks)).not.toContain("Part one.");
+  });
+
+  it("falls back with engine_not_ready (not unsupported_engine) when AGY refuses with -32603 or has a pending permission", async () => {
+    const { hub, server, chat, task, local, deliveries } = await setupLiveAgyBot();
+
+    const sending = local("send", { text: "Wait until staging is clean", attachments: [], delivery: "steer", followUpTo: task.messageId }, chat.conversationId);
+    await waitFor(() => server.prompts.length === 2, 5_000);
+    server.failPrompt({ code: -32603, message: "Can't add this prompt to session: the running prompt is waiting for a permission or question answer" });
+
+    const receipt = await settleWithin(sending, 5_000);
+    expect(receipt).toMatchObject({
+      status: "queued",
+      delivery: { requested: "steer", actual: "fell_back_to_queue", reason: "engine_not_ready" },
+    });
+    expect(await deliveries(receipt.messageId)).toHaveLength(1);
+    const saved = await hub.store.messageForUser("owner", receipt.messageId);
+    const card = saved.blocks.find(block => block.type === "card");
+    expect(card && card.type === "card" ? JSON.stringify(card.elements) : "").toContain("对方引擎暂不接受任务补充");
+    expect(card && card.type === "card" ? JSON.stringify(card.elements) : "").not.toContain("目标引擎不支持任务补充");
+
+    // The earlier prompt still owns and finishes the running turn; the queued follow-up runs next.
+    server.text("Original turn complete.");
+    server.respondPrompt({ stopReason: "end_turn" });
+    await waitFor(() => server.prompts.length === 3, 5_000);
+    server.text("Queued follow-up complete.");
+    server.respondPrompt({ stopReason: "end_turn" });
+    await vi.waitFor(async () => {
+      expect((await local("wait", { messageId: receipt.messageId }, chat.conversationId)).status).toBe("completed");
+    }, { timeout: 5_000 });
+
+    // Also verify the normal-mode approval path: once an approval card is pending in Hub,
+    // the follow-up falls back with pending_card (not unsupported_engine) without sending a second prompt.
+    const normal = await setupLiveAgyBot({}, { approvalMode: "normal" });
+    normal.server.requestPermission("call_perm_1", { CommandLine: "echo hi" });
+    await vi.waitFor(async () => {
+      const msgs = (await normal.hub.store.snapshot("owner", normal.chat.conversationId)).messages;
+      expect(msgs.some(m => m.authorType === "bot" && JSON.stringify(m.blocks).includes("actionId"))).toBe(true);
+    }, { timeout: 5_000 });
+    const duringPerm = await normal.local("send", { text: "Hold on", attachments: [], delivery: "steer", followUpTo: normal.task.messageId }, normal.chat.conversationId);
+    expect(duringPerm).toMatchObject({
+      status: "queued",
+      delivery: { requested: "steer", actual: "fell_back_to_queue", reason: "pending_card" },
+    });
+    expect(normal.server.prompts).toHaveLength(1);
+  });
+
+  it("keeps an AGY admission timeout uncertain without queueing a duplicate copy, even if AGY takes it afterwards", async () => {
+    const { server, chat, task, local, deliveries } = await setupLiveAgyBot({ steerAdmissionTimeoutMs: 30 });
+
+    const requestId = `req_timeout_${randomBytes(4).toString("hex")}`;
+    const sending = local("send", { text: "Slow admission note", attachments: [], delivery: "steer", followUpTo: task.messageId }, chat.conversationId, requestId);
+    await waitFor(() => server.prompts.length === 2, 5_000);
+    // AGY stays silent past steerAdmissionTimeoutMs; steerActiveTurn throws a plain error -> unknown/uncertain.
+    const receipt = await settleWithin(sending, 5_000);
+    expect(receipt).toMatchObject({
+      status: "uncertain",
+      delivery: { requested: "steer", actual: "steer_uncertain", turn: { messageId: task.messageId } },
+    });
+    expect(await deliveries(receipt.messageId)).toEqual([]);
+
+    // Even if AGY later hands over and completes the steered prompt, no queued duplicate is ever created.
+    server.respondPrompt({ stopReason: "end_turn" }, "oldest");
+    server.text("Finished after late admission.");
+    server.respondPrompt({ stopReason: "end_turn" });
+    await vi.waitFor(async () => {
+      expect((await local("wait", { messageId: task.messageId }, chat.conversationId)).status).toBe("completed");
+    }, { timeout: 5_000 });
+
+    expect(await local("wait", { messageId: receipt.messageId }, chat.conversationId)).toMatchObject({
+      status: "uncertain",
+      delivery: { requested: "steer", actual: "steer_uncertain", turn: { messageId: task.messageId } },
+    });
+    expect(await local("send", { text: "Slow admission note", attachments: [], delivery: "steer", followUpTo: task.messageId }, chat.conversationId, requestId)).toMatchObject({
+      duplicate: true,
+      status: "uncertain",
+      delivery: { actual: "steer_uncertain" },
+    });
+    expect(await deliveries(receipt.messageId)).toEqual([]);
+  });
+
+  it("reconciles cleanly after a Hub steer RPC timeout without queueing a duplicate copy", async () => {
+    const { hub, server, chat, task, local, deliveries } = await setupLiveAgyBot({ steerAdmissionTimeoutMs: 80 });
+    const realSteer = hub.botMessages.steering.steer.bind(hub.botMessages.steering);
+    let inFlightGatewaySteer: Promise<unknown> | undefined;
+
+    // Case 1: Hub times out before AGY's admission timeout finishes; Gateway journals unknown/uncertain.
+    hub.botMessages.steering.steer = (botId, call) => {
+      inFlightGatewaySteer = realSteer(botId, call);
+      return Promise.reject(new HubError("bot_timeout", 504));
+    };
+    const first = await local("send", { text: "Reconcile uncertain", attachments: [], delivery: "steer", followUpTo: task.messageId }, chat.conversationId);
+    expect(first).toMatchObject({
+      status: "pending",
+      delivery: { requested: "steer", actual: "pending", reason: "steer_unconfirmed", turn: { messageId: task.messageId } },
+    });
+    expect(await deliveries(first.messageId)).toEqual([]);
+    await waitFor(() => server.prompts.length === 2, 5_000);
+    await expect(settleWithin(inFlightGatewaySteer!, 5_000)).resolves.toMatchObject({ outcome: "unknown", reason: "uncertain", sourceMessageId: task.messageId });
+    // Hub reconciles against the Gateway receipt: settles as terminal steer_uncertain, never queued.
+    expect(await local("wait", { messageId: first.messageId }, chat.conversationId)).toMatchObject({
+      status: "uncertain",
+      delivery: { requested: "steer", actual: "steer_uncertain", turn: { messageId: task.messageId } },
+    });
+    expect(await deliveries(first.messageId)).toEqual([]);
+    // Drop the timed-out prompt so the original turn continues cleanly for Case 2.
+    server.failPrompt({ code: -32603, message: "late refusal after timeout" });
+
+    // Case 2: Hub times out while AGY actually admits the steer; Hub reconciles as steered, never queued.
+    hub.botMessages.steering.steer = (botId, call) => {
+      inFlightGatewaySteer = realSteer(botId, call);
+      return Promise.reject(new HubError("bot_timeout", 504));
+    };
+    const second = await local("send", { text: "Reconcile accepted", attachments: [], delivery: "steer", followUpTo: task.messageId }, chat.conversationId);
+    expect(second).toMatchObject({
+      status: "pending",
+      delivery: { requested: "steer", actual: "pending", reason: "steer_unconfirmed", turn: { messageId: task.messageId } },
+    });
+    await waitFor(() => server.prompts.length === 3, 5_000);
+    server.respondPrompt({ stopReason: "end_turn" }, "oldest");
+    await expect(settleWithin(inFlightGatewaySteer!, 5_000)).resolves.toMatchObject({ outcome: "accepted", sourceMessageId: task.messageId });
+
+    server.text("Reconciled turn reply.");
+    server.respondPrompt({ stopReason: "end_turn" });
+    let reconciled: any;
+    await vi.waitFor(async () => {
+      reconciled = await local("wait", { messageId: second.messageId }, chat.conversationId);
+      expect(reconciled.status).toBe("completed");
+    }, { timeout: 5_000 });
+    expect(reconciled).toMatchObject({
+      status: "completed",
+      delivery: { requested: "steer", actual: "steered", turn: { messageId: task.messageId } },
+      reply: { kind: "merged_turn", turnMessageId: task.messageId },
+    });
+    expect(reconciled.text).toContain("Reconciled turn reply.");
+    expect(await deliveries(second.messageId)).toEqual([]);
   });
 });
