@@ -520,7 +520,7 @@ export class BotManager {
     }
     const key = path.join(stateDir, "gateway.key");
     try { await publishExclusive(key, randomBytes(32).toString("base64url")); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-    const workspace = spec.workspace || path.join(stateDir, "workspace"); await mkdir(workspace, { recursive: true, mode: 0o700 });
+    const workspace = spec.workspace ? path.resolve(spec.workspace) : path.join(stateDir, "workspace"); await mkdir(workspace, { recursive: true, mode: 0o700 });
     // Only initialize a new config. /model and /effort changes survive Hub restarts.
     const fresh = !await stat(path.join(stateDir, "config.json")).then(() => true, () => false);
     // A new ordinary Antigravity Bot runs through `agy acp` when the installed CLI is new enough: steering,

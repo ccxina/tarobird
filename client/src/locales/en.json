@@ -8183,5 +8183,12 @@
   "没有匹配的 Bot 或会话": "No matching Bot or chat",
   "可按会话标题、Bot 名或主机名搜索，多个关键词用空格分开。": "Search by chat title, Bot name or host name. Separate words with spaces to narrow it down.",
   "已显示 {0} / {1} 项": "Showing {0} of {1}",
-  "↑↓ 选择 · Enter 确认 · Esc 关闭": "↑↓ to move · Enter to choose · Esc to close"
+  "↑↓ 选择 · Enter 确认 · Esc 关闭": "↑↓ to move · Enter to choose · Esc to close",
+  "选择工作区": "Choose workspace",
+  "浏览文件夹…": "Browse folders…",
+  "选择": "Select",
+  "保存为常用工作区": "Save to saved workspaces",
+  "留空时自动为这个 Bot 创建独立工作区，也可以选择主机上的项目目录或与其他 Bot 共享同一目录。": "Leave on the default to create a private workspace for this Bot, or pick a project folder on the Host (including one shared with another Bot).",
+  "{0} 也在使用这个工作区；同时改同一批文件可能互相覆盖。": "{0} also uses this workspace; editing the same files at the same time may overwrite each other's changes.",
+  "当前目录已有 Bot 使用：{0}": "Also used by: {0}"
 }
