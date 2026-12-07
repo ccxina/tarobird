@@ -1085,7 +1085,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     else if (action.kind === "search-history") { const text = action.query ?? ""; setSearchConversation(undefined); setQuery(text); setSearchBot(""); setSearchFrom(""); setSearchTo(""); setSearchFiles(false); setSidebar(false); setFocusTarget(undefined); historySearch.start(new URLSearchParams({ q: text }).toString(), ""); }
     else if (action.kind === "schedule") setScheduledTasks("create");
     else if (action.kind === "bot") setNewBot(true);
-    else if (action.kind === "direct" || action.kind === "group") setNewChat({ kind: action.kind, ...(action.botId ? { botId: action.botId } : {}) });
+    else if (action.kind === "direct" || action.kind === "group") {
+      if (phone) setSidebar(true);
+      setNewChat({ kind: action.kind, ...(action.botId ? { botId: action.botId } : {}) });
+    }
     shell?.consumed(action.serial);
     if (action.kind === "select" && !phone && !action.showGroupItems) pendingComposerFocus.current = action.conversationId;
   }, [shell?.command?.serial]);
@@ -2090,6 +2093,13 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   useEffect(() => { setDetailBot(undefined); }, [selected]);
   const openGroupRemoteSession = useCallback((hostId: string, conversationId: string) => shell?.mobileSelect(hostId, { kind: "select", conversationId }), [shell?.mobileSelect]);
   const selectChat = (id: string) => { setGroupItemsRequest(undefined); setFocusTarget(undefined); setSelected(id); closeSearch(); setSidebar(false); };
+  const selectCreatedConversation = (conversation: Conversation) => {
+    if (pane) pane.navigate(conversation.id, undefined, conversation.title);
+    else {
+      setSelected(conversation.id);
+      shell?.conversationOpened();
+    }
+  };
   const groupSessionNavigation = {
     openRemote: shell ? openGroupRemoteSession : undefined,
     openItems: (target: HubConnection, groupId: string) => {
@@ -3010,8 +3020,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   {deletion.dialog}
   {sheetTarget && <MessageActionSheet connection={connection} message={sheetMessage} meta={sheetMessage ? `${authorName(sheetMessage)} · ${formatMessageTime(sheetMessage.createdAt, locale)}` : ""} quoteBlocked={groupSending || !!current?.archived || !!group?.archived} canRetry={!!sheetMessage && canRetry(sheetMessage)} retryBlocked={retryBlocked} returnFocus={sheetReturn} close={closeSheet} actions={sheetActions}/>}
   {archives && <ArchivedConversations connection={connection} conversations={listedChats} close={() => setArchives(false)} open={id => { setSelected(id); setSidebar(false); setArchives(false); }}/>}
-  {newBot && <NewBot hostName={shell?.host.name} localHost={(shell?.localHost ?? pane?.localHost)} setup={(bot, features) => { setNewBot(false); setCapabilityHelp({ bot, request: { botId: bot.id, kind: "integrations", features } }); }} connection={connection} close={() => setNewBot(false)} chat={(bot) => { setNewBot(false); report(connection.createConversation({ v: 1, type: "conversation.create", conversationType: "direct", botIds: [bot.id], title: t("与 {0} 的新对话", bot.name).slice(0, 256), titleFromFirstPrompt: true, clientActionId: `first_${bot.id}` }).then((conversation) => { if (pane) pane.navigate(conversation.id, undefined, conversation.title); else setSelected(conversation.id); setSidebar(false); closeSearch(); if (!phone) pendingComposerFocus.current = conversation.id; })); }}/>}
-  {scheduledTasks && visible && <ScheduledTasks connection={connection} bots={state.bots} conversations={listedChats} initialBot={activeBot?.id} startCreating={scheduledTasks === "create"} close={() => setScheduledTasks(undefined)} newBot={() => { setScheduledTasks(undefined); if (shell) shell.create("bot"); else setNewBot(true); }} openConversation={id => { setScheduledTasks(undefined); selectChat(id); }}/> }
-  {newChat && <NewConversation hostName={shell?.host.name} connection={connection} bots={state.bots} request={newChat} close={() => setNewChat(undefined)} newBot={() => { setNewChat(undefined); if (shell) shell.create("bot"); else setNewBot(true); }} created={(conversation) => { setConversations((old) => [...old.filter((c) => c.id !== conversation.id), conversation]); if (pane) pane.navigate(conversation.id, undefined, conversation.title); else setSelected(conversation.id); setNewChat(undefined); setSidebar(false); closeSearch(); setFocusTarget(undefined); if (!phone) pendingComposerFocus.current = conversation.id; }}/>}
+  {newBot && <NewBot hostName={shell?.host.name} localHost={(shell?.localHost ?? pane?.localHost)} setup={(bot, features) => { setNewBot(false); setCapabilityHelp({ bot, request: { botId: bot.id, kind: "integrations", features } }); }} connection={connection} close={() => setNewBot(false)} chat={(bot) => { setNewBot(false); report(connection.createConversation({ v: 1, type: "conversation.create", conversationType: "direct", botIds: [bot.id], title: t("与 {0} 的新对话", bot.name).slice(0, 256), titleFromFirstPrompt: true, clientActionId: `first_${bot.id}` }).then((conversation) => { selectCreatedConversation(conversation); setSidebar(false); closeSearch(); if (!phone) pendingComposerFocus.current = conversation.id; })); }}/>}
+  {scheduledTasks && visible && <ScheduledTasks connection={connection} bots={state.bots} conversations={listedChats} initialBot={activeBot?.id} startCreating={scheduledTasks === "create"} close={() => setScheduledTasks(undefined)} newBot={() => { setScheduledTasks(undefined); if (shell) shell.create("bot"); else setNewBot(true); }} openConversation={id => { setScheduledTasks(undefined); shell?.conversationOpened(); selectChat(id); }}/> }
+  {newChat && <NewConversation hostName={shell?.host.name} connection={connection} bots={state.bots} request={newChat} close={() => setNewChat(undefined)} newBot={() => { setNewChat(undefined); if (shell) shell.create("bot"); else setNewBot(true); }} created={(conversation) => { setConversations((old) => [...old.filter((c) => c.id !== conversation.id), conversation]); selectCreatedConversation(conversation); setNewChat(undefined); setSidebar(false); closeSearch(); setFocusTarget(undefined); if (!phone) pendingComposerFocus.current = conversation.id; }}/>}
   </div></BotReferences></AvatarProvider></RuntimeHostContext.Provider></RuntimeHostActiveContext.Provider></DesktopMenuPortalContext.Provider></NativeInputContext.Provider></WorkbenchEntryContext.Provider></RunChangesEntryContext.Provider></GroupMentionLabelsContext.Provider></GroupSessionNavigationContext.Provider>;
 }

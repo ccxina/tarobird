@@ -317,6 +317,76 @@ test('phone header Host filter scopes Messages list, filters, swipe, search, ove
   }
 });
 
+const creationTest = test.extend<{ chats: { alpha: string; bravo: string } }>({
+  chats: async ({ page }, use) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'mobile-host-filter-create-'));
+    const a = await HubServer.start({ stateDir: path.join(root, 'a'), clientDir: path.resolve('dist') });
+    const b = await HubServer.start({ stateDir: path.join(root, 'b'), origins: [a.url] });
+    try {
+      await a.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Alpha Bot','fixture',1)");
+      await b.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('bravo','Bravo Bot','fixture',1)");
+      const alpha = await a.store.createConversation('owner', ['alpha'], 'Alpha Chat', 'alpha-chat');
+      const bravo = await b.store.createConversation('owner', ['bravo'], 'Bravo Chat', 'bravo-chat');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await pairHost(page, a, 'Fixture Alpha');
+      await pairHost(page, b, 'Fixture Bravo', true);
+      await selectHostFilter(page, 'Fixture Bravo');
+      await use({ alpha: alpha.id, bravo: bravo.id });
+    } finally {
+      await page.close();
+      await a.close();
+      await b.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+});
+
+for (const entry of ['Bot row', 'manual direct picker', 'group picker'] as const) {
+  creationTest(`phone keeps the Messages Host filter after cancelling creation from the ${entry}`, async ({ page, chats }) => {
+    const nav = () => home(page).getByRole('navigation', { name: '主导航' });
+    await nav().getByRole('button', { name: 'Bot', exact: true }).click();
+    const title = entry === 'group picker' ? '新建群组' : '新建对话';
+    if (entry === 'Bot row') {
+      await home(page).getByRole('button', { name: '与 Alpha Bot 新建对话', exact: true }).click();
+    } else {
+      await home(page).getByRole('button', { name: '新建', exact: true }).click();
+      await home(page).getByRole('menuitem', { name: title, exact: true }).click();
+      const picker = page.getByRole('dialog', { name: entry === 'group picker' ? '选择运行主机' : title, exact: true });
+      if (entry === 'manual direct picker') await picker.getByRole('tab', { name: '手动选择主机', exact: true }).click();
+      await picker.getByRole('button', { name: /^Fixture Alpha/ }).click();
+    }
+    const form = page.getByRole('dialog', { name: title, exact: true });
+    await expect(form).toContainText('Fixture Alpha');
+    await form.getByRole('button', { name: '关闭新建对话', exact: true }).click();
+    await expect(form).toHaveCount(0);
+    await nav().getByRole('button', { name: /^消息/ }).click();
+    await expect(home(page).getByRole('heading', { name: '消息 · Fixture Bravo', exact: true })).toBeVisible();
+    await expect(home(page).locator(`[data-conversation-id="${chats.alpha}"]`)).toHaveCount(0);
+    await expect(home(page).locator(`[data-conversation-id="${chats.bravo}"]`)).toBeVisible();
+  });
+}
+
+creationTest('phone widens the Messages Host filter when creation opens a conversation on another Host', async ({ page, chats }) => {
+  const workspace = page.locator('.host-workspace:not([hidden])');
+  for (const host of ['Bravo', 'Alpha'] as const) {
+    const title = `New ${host} Chat`;
+    await home(page).getByRole('navigation', { name: '主导航' }).getByRole('button', { name: 'Bot', exact: true }).click();
+    await home(page).getByRole('button', { name: `与 ${host} Bot 新建对话`, exact: true }).click();
+    const form = page.getByRole('dialog', { name: '新建对话', exact: true });
+    await expect(form).toContainText(`Fixture ${host}`);
+    await form.getByRole('textbox', { name: '对话名称（可选）' }).fill(title);
+    await form.getByRole('button', { name: '创建对话', exact: true }).click();
+    await expect(workspace.locator('.conversation-header').getByRole('heading', { name: title, exact: true })).toBeVisible();
+    await workspace.getByRole('button', { name: '打开会话列表', exact: true }).click();
+    await home(page).getByRole('navigation', { name: '主导航' }).getByRole('button', { name: /^消息/ }).click();
+    await expect(home(page).getByRole('heading', { name: host === 'Bravo' ? '消息 · Fixture Bravo' : '消息', exact: true })).toBeVisible();
+    await expect(home(page).locator(`[data-conversation-id="${chats.bravo}"]`)).toBeVisible();
+    const alpha = home(page).locator(`[data-conversation-id="${chats.alpha}"]`);
+    if (host === 'Bravo') await expect(alpha).toHaveCount(0);
+    else await expect(alpha).toBeVisible();
+  }
+});
+
 test('phone header Host filter fits 320px width in zh, en and ja across light and dark themes without overflow', async ({ page }, info) => {
   test.setTimeout(120_000);
   const root = await mkdtemp(path.join(os.tmpdir(), 'mobile-host-filter-320-'));
