@@ -620,7 +620,7 @@ tarobot messages send --to HOST_ID/BOT_ID/CONVERSATION_ID \
   --text-file /absolute/follow-up.txt --json
 ```
 
-Codex、Claude Code 和 OMP 可把文字并入同一项任务正在进行的回复。目标须为直连单 Bot 对话，当前回复须由同一发送 Bot 的原始派单发起，且无待处理审批或提问。每次回复最多补充 3 次，每条发送方到接收方的方向 10 分钟最多补充 6 次。开关关闭、原轮已结束或接收方正在处理另一项任务时，补充消息按原目标排队一次。`--delivery steer` 保留兼容旧调用。`--delivery queue` 与默认发送使用原有传输格式，兼容旧主机。
+Codex、Claude Code、OMP 和 Antigravity 可把文字并入同一项任务正在进行的回复。目标须为直连单 Bot 对话，当前回复须由同一发送 Bot 的原始派单发起，且无待处理审批或提问。每次回复最多补充 3 次，每条发送方到接收方的方向 10 分钟最多补充 6 次。开关关闭、原轮已结束或接收方正在处理另一项任务时，补充消息按原目标排队一次。`--delivery steer` 保留兼容旧调用。`--delivery queue` 与默认发送使用原有传输格式，兼容旧主机。
 
 按 `delivery.actual` 判断投递结果。
 

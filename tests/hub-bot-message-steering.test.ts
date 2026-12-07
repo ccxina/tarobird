@@ -215,15 +215,40 @@ describe("fallback to the queue", () => {
     expect((await send(chat.conversationId, "Fix again", { delivery: "steer" })).status).toBe("steered");
   });
 
-  it("queues for engines other than Codex and Claude", async () => {
-    const chat = await resolve(); await liveTurn(chat.conversationId);
-    for (const engine of ["pi", "kimi", "deepseek", "antigravity"]) {
+  it("queues for engines outside the Bot-steer allowlist and allows Codex, Claude, OMP, and Antigravity (#740)", async () => {
+    const chat = await resolve();
+    let run = await liveTurn(chat.conversationId);
+    for (const engine of ["pi", "kimi", "deepseek"]) {
       await b.store.db.run("UPDATE bots SET engine=? WHERE id='target'", [engine]);
       await expectQueuedOnce(await send(chat.conversationId, `Fix ${engine}`, { delivery: "steer" }), "unsupported_engine");
     }
-    await b.store.db.run("UPDATE bots SET engine='claude' WHERE id='target'");
-    expect((await send(chat.conversationId, "Fix claude", { delivery: "steer" })).status).toBe("steered");
-    expect(fake.status).toHaveBeenCalledTimes(1);
+    expect(fake.status).not.toHaveBeenCalled();
+    for (const engine of ["codex", "claude", "omp", "antigravity"]) {
+      await resetRate();
+      run = await liveTurn(chat.conversationId, `Task for ${engine}`);
+      await b.store.db.run("UPDATE bots SET engine=? WHERE id='target'", [engine]);
+      const steered = await send(chat.conversationId, `Fix ${engine}`, { delivery: "steer", followUpTo: run.sourceMessageId });
+      expect(steered).toMatchObject({ status: "steered", delivery: { requested: "steer", actual: "steered", turn: { messageId: run.sourceMessageId } } });
+      expect(await deliveries(steered.messageId)).toEqual([]);
+    }
+    expect(fake.status).toHaveBeenCalledTimes(4);
+  });
+
+  it("queues an Antigravity steer with engine_not_ready on approval refusal and honors the owner switch (#740)", async () => {
+    await b.store.db.run("UPDATE bots SET engine='antigravity' WHERE id='target'");
+    const chat = await resolve(), run = await liveTurn(chat.conversationId);
+    fake.steer.mockResolvedValueOnce({ outcome: "rejected", reason: "not_ready" });
+    const refused = await send(chat.conversationId, "Also check logs", { delivery: "steer", followUpTo: run.sourceMessageId });
+    await expectQueuedOnce(refused, "engine_not_ready");
+    const notice = (await blocks(refused.messageId)).find(block => block.type === "card");
+    expect(notice && notice.type === "card" ? JSON.stringify(notice.elements) : "").toContain("对方引擎暂不接受任务补充");
+    expect(notice && notice.type === "card" ? JSON.stringify(notice.elements) : "").not.toContain("目标引擎不支持任务补充");
+
+    await b.botMessages.setSteering("owner", { botId: "target", allowed: false }, guard, guard, "owner");
+    const disabled = await send(chat.conversationId, "While disabled", { delivery: "steer", followUpTo: run.sourceMessageId });
+    await expectQueuedOnce(disabled, "steering_disabled");
+    await b.botMessages.setSteering("owner", { botId: "target", allowed: true }, guard, guard, "owner");
+    expect((await send(chat.conversationId, "Re-enabled", { delivery: "steer", followUpTo: run.sourceMessageId })).status).toBe("steered");
   });
 
   it("queues when the worker is offline or predates the steer capability", async () => {

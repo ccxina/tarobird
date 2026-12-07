@@ -12,7 +12,7 @@ let root: string, hub: HubServer;
 const guard = async () => undefined;
 beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), "bot-steering-switch-")); hub = await HubServer.start({ stateDir: root });
-  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('codex','Codex',?,'codex'),('pi','Pi',?,'pi')", [hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8))]);
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('codex','Codex',?,'codex'),('agy','Antigravity',?,'antigravity'),('pi','Pi',?,'pi'),('deepseek','DeepSeek',?,'deepseek'),('kimi','Kimi',?,'kimi')", [hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8)), hashSecret("secret-".repeat(8))]);
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,role,engine) VALUES('w','Worker','fixture','worker','codex')");
 });
 afterEach(async () => { await hub.close(); await rm(root, { recursive: true, force: true }); });
@@ -22,7 +22,10 @@ it("defaults on, persists an owner change with a one-use matching device proof, 
   const client = await LocalHostClient.connect(root, { enroll: true });
   try {
     expect(await client.request("/api/bot-messages/steering?botId=codex")).toEqual({ botId: "codex", allowed: true, supported: true });
+    expect(await client.request("/api/bot-messages/steering?botId=agy")).toEqual({ botId: "agy", allowed: true, supported: true });
     expect(await client.request("/api/bot-messages/steering?botId=pi")).toEqual({ botId: "pi", allowed: true, supported: false });
+    expect(await client.request("/api/bot-messages/steering?botId=deepseek")).toEqual({ botId: "deepseek", allowed: true, supported: false });
+    expect(await client.request("/api/bot-messages/steering?botId=kimi")).toEqual({ botId: "kimi", allowed: true, supported: false });
     await expect(client.request("/api/bot-messages/steering?botId=w")).rejects.toThrow("bot_not_found");
     const off = { botId: "codex", allowed: false };
     await expect(client.request("/api/bot-messages/steering", "POST", { command: off })).rejects.toThrow();

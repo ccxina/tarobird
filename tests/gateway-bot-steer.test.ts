@@ -38,14 +38,41 @@ describe("Gateway Bot-message steering (#62)", () => {
     await expect(f.run("botMessage.steer.status", { conversationId: "gw_chat", backgroundReview: true })).rejects.toThrow();
   });
 
-  it("is unavailable for engines other than Codex and Claude, even with an adapter steering path", async () => {
-    for (const engine of ["pi", "deepseek", "kimi", "antigravity"]) {
+  it("is unavailable for engines outside the Bot-steer allowlist, even with an adapter steering path", async () => {
+    for (const engine of ["pi", "deepseek", "kimi"]) {
       const f = fixture(engine);
       expect(await f.status()).toEqual({ supported: false, reason: "unsupported_engine" });
       expect(await f.run("botMessage.steer", { ...await fixture("codex").call(), requestId: `bm_${engine}` })).toEqual({ outcome: "rejected", reason: "unsupported" });
       expect(f.bridge.steerActiveTurn).not.toHaveBeenCalled();
     }
-    expect((await fixture("claude").status()).supported).toBe(true);
+    for (const engine of ["codex", "claude", "omp", "antigravity"]) {
+      const f = fixture(engine);
+      expect((await f.status()).supported).toBe(true);
+      const request = await f.call({ requestId: `bm_ok_${engine}` });
+      expect(await f.run("botMessage.steer", request)).toEqual({ outcome: "accepted", sourceMessageId: "msg_turn" });
+      expect(f.bridge.steerActiveTurn).toHaveBeenCalledTimes(1);
+    }
+    // Legacy non-ACP Antigravity adapters have no steerActiveTurn and stay refused at the Gateway gate.
+    const legacyAgy = fixture("antigravity");
+    legacyAgy.bridge.supportsSteering.mockReturnValue(false);
+    expect(await legacyAgy.status()).toEqual({ supported: false, reason: "unsupported_engine" });
+    expect(await legacyAgy.run("botMessage.steer", { ...await fixture("antigravity").call(), requestId: "bm_legacy_agy" })).toEqual({ outcome: "rejected", reason: "unsupported" });
+    expect(legacyAgy.bridge.steerActiveTurn).not.toHaveBeenCalled();
+  });
+
+  it("maps Antigravity not_ready refusals and admission-timeout uncertainty cleanly (#740)", async () => {
+    const f = fixture("antigravity");
+    const epoch = (await f.status()).receiptEpoch!;
+    const busy = await f.call({ requestId: "bm_agy_not_ready" });
+    f.bridge.steerActiveTurn.mockRejectedValueOnce(new EngineSteeringRejectedError("not_ready"));
+    expect(await f.run("botMessage.steer", busy)).toEqual({ outcome: "rejected", reason: "not_ready" });
+    expect(await f.run("botMessage.steer.reconcile", { conversationId: busy.conversationId, requestId: busy.requestId, targetId: busy.targetId, sourceMessageId: busy.sourceMessageId, receiptEpoch: epoch })).toEqual({ outcome: "rejected", reason: "not_ready" });
+
+    const timedOut = await f.call({ requestId: "bm_agy_timeout" });
+    f.bridge.steerActiveTurn.mockRejectedValueOnce(new Error("Antigravity did not confirm the steering input"));
+    expect(await f.run("botMessage.steer", timedOut)).toEqual({ outcome: "unknown", reason: "uncertain", sourceMessageId: "msg_turn" });
+    expect(await f.run("botMessage.steer.reconcile", { conversationId: timedOut.conversationId, requestId: timedOut.requestId, targetId: timedOut.targetId, sourceMessageId: timedOut.sourceMessageId, receiptEpoch: epoch })).toEqual({ outcome: "unknown", reason: "uncertain", sourceMessageId: "msg_turn" });
+    expect(f.bridge.steerActiveTurn).toHaveBeenCalledTimes(2);
   });
 
   it("never offers an autonomous goal or a background-review turn", async () => {

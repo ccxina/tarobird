@@ -150,7 +150,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
     自动选择已授权的 Bot：用 --to auto/engine:<engine>[@<model>]，或用 --host auto --engine <engine> [--model <model>]。
     两种写法任选其一。--follow-up-to 仍需原回执的完整 --to。
     新任务或无法确定原任务时，普通发送默认排队。同一任务的补充应沿用原回执的完整 --to，传 --follow-up-to 原始派单的 messageId。
-    接收 Bot 使用 Codex、Claude Code 或 OMP 且允许补充时，只有原任务仍在进行才会并入。旧用法 --delivery steer 仍可用于当前由自己发起的任务；
+    接收 Bot 使用 Codex、Claude Code、OMP 或 Antigravity 且允许补充时，只有原任务仍在进行才会并入。旧用法 --delivery steer 仍可用于当前由自己发起的任务；
     否则自动排队一次，回执 delivery.actual 写明 steered / fell_back_to_queue（含原因）/ pending（steer_in_flight、steer_unconfirmed：继续 wait，不要重发）/
     steer_uncertain（终态：无法确认是否并入，绝不会再排队；先看 delivery.turn 那条消息的回复再决定是否重发）/
     not_delivered（终态：既未并入也未排队，例如授权已撤销；见 delivery.reason）。
@@ -160,7 +160,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
     首次立即查询，后续间隔 1.5、3、6 秒，最长 6 秒；完成状态可能有最多一个轮询间隔的延迟。
   messages allow|revoke --from SOURCE_HOST/SOURCE_BOT_ID --bot TARGET_BOT
   messages steering --bot BOT [--enabled on|off]
-    主人专用：查看或修改「允许已授权的 Bot 补充当前任务」（默认开启，支持 Codex、Claude Code 和 OMP）；关闭后已授权的 Bot 仍可发消息，消息排到下一轮
+    主人专用：查看或修改「允许已授权的 Bot 补充当前任务」（默认开启，支持 Codex、Claude Code、OMP 和 Antigravity）；关闭后已授权的 Bot 仍可发消息，消息排到下一轮
   attachments list [--conversation ID [--sort size|time] [--offset N]]
     主人专用：不带 --conversation 时按对话汇总附件占用；带上则列出该对话的附件，每页 100 项
   attachments delete (--ids ID,ID | --conversation ID) --yes

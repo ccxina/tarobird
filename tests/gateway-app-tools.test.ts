@@ -38,7 +38,7 @@ describe("App platform contract", () => {
     expect(guide).toContain("use the original dispatch receipt's messageId or delivery.turn.messageId from a merged follow-up receipt");
     expect(guide).toContain("Never use the follow-up message's own ID as the original dispatch ID");
     expect(guide).toContain("Use plain messages send for a new task or if the original dispatch is uncertain");
-    expect(guide).toContain("Codex, Claude Code and OMP can merge");
+    expect(guide).toContain("Codex, Claude Code, OMP and Antigravity can merge");
     expect(guide).toContain("the original turn has ended or switched, the follow-up queues once");
     expect(guide).toContain("The legacy --delivery steer remains compatible");
     expect(guide).toContain("never resend an uncertain follow-up");
