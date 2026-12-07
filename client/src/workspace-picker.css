@@ -335,6 +335,31 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.workspace-browser-used-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+.workspace-browser-used-bar {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--orange-soft, var(--surface)) 70%, var(--bg));
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.workspace-browser-error {
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+}
 .workspace-browser-pick {
   flex: 0 0 auto;
   padding: 4px 8px;
@@ -397,11 +422,34 @@
   font-size: 12px;
   font-weight: 500;
 }
+.workspace-quick-chips .workspace-chip > svg {
+  flex: none;
+}
 .workspace-quick-chips .workspace-chip > span {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 18em;
+}
+.workspace-quick-chips .workspace-chip-bots {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 12em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+.workspace-quick-chips .workspace-chip.is-selected .workspace-chip-bots {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: inherit;
 }
 .workspace-quick-chips .workspace-chip.is-selected {
   border-color: var(--accent);

@@ -37,9 +37,13 @@ export const renameBotSchema = z.object({ name: z.string().trim().min(1).max(100
 export type RenameBotInput = z.infer<typeof renameBotSchema>;
 // GET and POST opt in so earlier clients retain their catalog and error contracts.
 export const BOT_CATALOG_FAILURE_REASON_QUERY = "includeCatalogFailureReason";
+export const BOT_CATALOG_WORKSPACE_METADATA_QUERY = "includeWorkspaceMetadata";
 export const BOT_CATALOG_DEFER_DEEPSEEK_QUERY = "deferDeepseek";
 export type BotCatalogFailureReason = "timeout" | "provider_failure";
 export type BotCatalog = {
+  /** Absolute root on the Host, including the default drive for rooted Windows paths. */
+  workspacePathRoot?: string;
+  managedPrivateWorkspaces?: { botId: string; path: string }[];
   deepseekConfigSource?: z.infer<typeof deepseekConfigSourceSchema>;
   engines: {
     id: CreateBotInput["engine"];

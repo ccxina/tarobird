@@ -144,7 +144,7 @@ import { HubHostResources, type OsProcessSample } from "./host-resources.js";
 import { BotManager, createBotSchema, type BotManagerOptions } from "./bot-manager.js";
 import { deepseekConfigSourceSchema } from "../state/deepseek-config-source.js";
 import { DEEPSEEK_CATALOG_INTERACTIVE_QUERY } from "../client-protocol/deepseek-catalog-timing.js";
-import { BOT_CATALOG_DEFER_DEEPSEEK_QUERY, BOT_CATALOG_FAILURE_REASON_QUERY, deepseekSourcePatchSchema, deepseekSourceResultSchema, deleteBotSchema, renameBotSchema } from "../client-protocol/bots.js";
+import { BOT_CATALOG_DEFER_DEEPSEEK_QUERY, BOT_CATALOG_WORKSPACE_METADATA_QUERY, BOT_CATALOG_FAILURE_REASON_QUERY, deepseekSourcePatchSchema, deepseekSourceResultSchema, deleteBotSchema, renameBotSchema } from "../client-protocol/bots.js";
 import { type RouteAlert } from "./route-monitor.js";
 import { createHash, randomBytes, timingSafeEqual, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -3823,7 +3823,7 @@ export class HubServer {
           const deepseekConfigSource = deepseekConfigSourceSchema.optional().parse(url.searchParams.get("deepseekConfigSource") ?? undefined);
           const includeCustomAgents = url.searchParams.get("includeCustomAgents") === "1";
           const deferDeepseek = url.searchParams.get(BOT_CATALOG_DEFER_DEEPSEEK_QUERY) === "1";
-          const catalog = await this.botManager.catalog(z.string().max(4096).optional().parse(url.searchParams.get("workspace") ?? undefined), refresh, { forceRefresh: redetect, deepseekConfigSource, includeCustomAgents, includeCatalogFailureReason, deferDeepseek, interactiveDeepSeek,
+          const catalog = await this.botManager.catalog(z.string().max(4096).optional().parse(url.searchParams.get("workspace") ?? undefined), refresh, { forceRefresh: redetect, deepseekConfigSource, includeCustomAgents, includeCatalogFailureReason, deferDeepseek, interactiveDeepSeek, includeWorkspaceMetadata: url.searchParams.get(BOT_CATALOG_WORKSPACE_METADATA_QUERY) === "1",
             beforeDeepSeekRetry: async () => {
               if (this.stopping) throw new HubError("hub_stopping", 503);
               await validate();

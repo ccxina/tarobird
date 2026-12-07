@@ -8201,5 +8201,15 @@
   "转发请求已变化，请重试。": "The forward request changed. Please try again.",
   "正在传输附件（{0}/{1}）…": "Transferring attachment ({0}/{1})…",
   "正在传输附件（{0}/{1}）{2}%…": "Transferring attachment ({0}/{1}) {2}%…",
-  "正在发送转发…": "Sending forwarded message…"
+  "正在发送转发…": "Sending forwarded message…",
+  "Bot 已创建，目录尚未收藏。{0}": "Bot created. The folder hasn’t been saved. {0}",
+  "这是 {0} 的私有工作区，含该 Bot 的指令文件。": "This is {0}’s private workspace. It contains that Bot’s instructions.",
+  "重试收藏工作区": "Retry saving workspace",
+  "选择工作区": "Choose workspace",
+  "浏览文件夹…": "Browse folders…",
+  "选择": "Select",
+  "保存为常用工作区": "Save to saved workspaces",
+  "留空时自动为这个 Bot 创建独立工作区，也可以选择主机上的项目目录或与其他 Bot 共享同一目录。": "Leave on the default to create a private workspace for this Bot, or pick a project folder on the Host (including one shared with another Bot).",
+  "{0} 也在使用这个工作区；同时改同一批文件可能互相覆盖。": "{0} also uses this workspace; editing the same files at the same time may overwrite each other's changes.",
+  "当前目录已有 Bot 使用：{0}": "Also used by: {0}"
 }

@@ -10,8 +10,13 @@ import {
 } from "../../src/client-protocol/saved-workspaces.js";
 import type { HubConnection } from "./connection.js";
 import { HubHttpError } from "./http-error.js";
-import { t, useLocale } from "./i18n.js";
+import { formatList, t, useLocale } from "./i18n.js";
 import "./workspace-picker.css";
+
+export function savedWorkspaceAddError(error: unknown): string {
+  const code = error instanceof Error ? error.message : "";
+  return code === "workspace_unavailable" ? t("主机上不存在此文件夹，请输入有效的绝对路径。") : code === "saved_workspaces_limit" ? t("常用工作区数量已达上限，请先移除不再使用的目录。") : t("添加工作区失败，请稍后重试。");
+}
 
 export function useSavedWorkspaces(connection: HubConnection, enabled: boolean) {
   const [items, setItems] = useState<SavedWorkspace[]>([]);
@@ -65,6 +70,152 @@ export function useSavedWorkspaces(connection: HubConnection, enabled: boolean) 
   return { items, loading, error, reload, add, remove };
 }
 
+/** Shared Host-side folder browser powered by `/api/workspaces/browse`.
+ * Guards against out-of-order responses and preserves Home navigation after invalid paths. */
+export function HostFolderBrowser({
+  connection,
+  initialPath,
+  disabled = false,
+  actionLabel,
+  useCurrentLabel,
+  usedByPath,
+  warningForPath,
+  onPick,
+  onError,
+}: {
+  connection: HubConnection;
+  initialPath?: string;
+  disabled?: boolean;
+  actionLabel?: string;
+  useCurrentLabel?: string;
+  usedByPath?: (folderPath: string) => string[];
+  warningForPath?: (folderPath: string) => string | undefined;
+  onPick: (folderPath: string) => void | Promise<void>;
+  onError?: (message: string) => void;
+}) {
+  useLocale();
+  const [browseData, setBrowseData] = useState<WorkspaceBrowseResult>();
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [localError, setLocalError] = useState("");
+  const browseSeq = useRef(0);
+  const browseAbort = useRef<AbortController | undefined>(undefined);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const reportError = useCallback((message: string) => {
+    setLocalError(message);
+    onErrorRef.current?.(message);
+  }, []);
+
+  const loadBrowse = useCallback(async (targetPath?: string) => {
+    browseAbort.current?.abort();
+    const controller = new AbortController();
+    browseAbort.current = controller;
+    const seq = ++browseSeq.current;
+    setBrowseLoading(true);
+    reportError("");
+    try {
+      const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
+      const data = workspaceBrowseSchema.parse(await connection.http(`/api/workspaces/browse${qs}`, { signal: controller.signal }));
+      if (browseSeq.current !== seq) return;
+      setBrowseData(data);
+    } catch {
+      if (controller.signal.aborted || browseSeq.current !== seq) return;
+      reportError(t("无法浏览主机上的该目录，请检查路径或权限。"));
+    } finally {
+      if (browseSeq.current === seq) setBrowseLoading(false);
+    }
+  }, [connection, reportError]);
+
+  useEffect(() => {
+    void loadBrowse(initialPath?.trim() || undefined);
+    return () => {
+      browseAbort.current?.abort();
+      browseSeq.current++;
+    };
+  }, [loadBrowse, initialPath]);
+
+  const currentWarning = browseData && warningForPath?.(browseData.path);
+  const currentUsers = browseData && usedByPath ? usedByPath(browseData.path) : [];
+
+  return (
+    <div className="workspace-browser" aria-busy={browseLoading || undefined}>
+      <div className="workspace-browser-bar">
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={t("回到主目录")}
+          title={t("回到主目录")}
+          disabled={browseLoading}
+          onClick={() => void loadBrowse(browseData?.home)}
+        >
+          <Home size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={t("返回上一级目录")}
+          title={t("返回上一级目录")}
+          disabled={browseLoading || !browseData?.parent}
+          onClick={() => browseData?.parent && void loadBrowse(browseData.parent)}
+        >
+          <ArrowUp size={14} aria-hidden="true" />
+        </button>
+        <span className="workspace-browser-path" title={browseData?.path ?? ""}>
+          {browseLoading && !browseData ? t("正在读取目录…") : browseData?.path ?? ""}
+        </span>
+        <button
+          type="button"
+          className="workspace-browser-use"
+          disabled={disabled || !browseData}
+          onClick={() => browseData && void onPick(browseData.path)}
+        >
+          <Check size={13} aria-hidden="true" />
+          <span>{useCurrentLabel ?? t("选择此目录")}</span>
+        </button>
+      </div>
+      {(currentWarning || currentUsers.length > 0) && (
+        <div className="workspace-browser-used-bar">
+          <span>{currentWarning ?? t("当前目录已有 Bot 使用：{0}", formatList(currentUsers))}</span>
+        </div>
+      )}
+      <div className="workspace-browser-entries" role="list">
+        {browseLoading && <p className="muted workspace-browser-empty">{t("正在读取目录…")}</p>}
+        {!browseLoading && browseData && !browseData.entries.length && (
+          <p className="muted workspace-browser-empty">{t("此目录下没有子文件夹")}</p>
+        )}
+        {!browseLoading && browseData?.entries.map(entry => {
+          const warning = warningForPath?.(entry.path);
+          const users = usedByPath ? usedByPath(entry.path) : [];
+          return (
+            <div className="workspace-browser-entry" role="listitem" key={entry.path}>
+              <button
+                type="button"
+                className="workspace-browser-open"
+                onClick={() => void loadBrowse(entry.path)}
+                title={entry.path}
+              >
+                <Folder size={14} aria-hidden="true" />
+                <span>{entry.name}</span>
+                {(warning || users.length > 0) && <small className="workspace-browser-used-tag" title={warning}>{warning ?? formatList(users)}</small>}
+              </button>
+              <button
+                type="button"
+                className="workspace-browser-pick"
+                aria-label={warning ? `${actionLabel ?? t("添加")} · ${warning}` : undefined}
+                disabled={disabled}
+                onClick={() => void onPick(entry.path)}
+              >
+                {actionLabel ?? t("添加")}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      {!onError && localError && <p role="alert" className="error-text workspace-error workspace-browser-error">{localError}</p>}
+    </div>
+  );
+}
+
 export function WorkspaceAddForm({
   connection,
   disabled = false,
@@ -82,42 +233,15 @@ export function WorkspaceAddForm({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [browsing, setBrowsing] = useState(false);
-  const [browseData, setBrowseData] = useState<WorkspaceBrowseResult>();
-  const [browseLoading, setBrowseLoading] = useState(false);
-  const browseSeq = useRef(0);
-  const browseAbort = useRef<AbortController | undefined>(undefined);
-  useEffect(() => () => { browseAbort.current?.abort(); }, []);
-
-  const loadBrowse = useCallback(async (targetPath?: string) => {
-    browseAbort.current?.abort();
-    const controller = new AbortController();
-    browseAbort.current = controller;
-    const seq = ++browseSeq.current;
-    setBrowseLoading(true);
-    setError("");
-    try {
-      const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
-      const data = workspaceBrowseSchema.parse(await connection.http(`/api/workspaces/browse${qs}`, { signal: controller.signal }));
-      if (browseSeq.current !== seq) return;
-      setBrowseData(data);
-    } catch {
-      if (controller.signal.aborted || browseSeq.current !== seq) return;
-      setError(t("无法浏览主机上的该目录，请检查路径或权限。"));
-    } finally {
-      if (browseSeq.current === seq) setBrowseLoading(false);
-    }
-  }, [connection]);
+  const [browseSeed, setBrowseSeed] = useState<{ key: number; path?: string }>({ key: 0 });
 
   const toggleBrowse = () => {
     if (browsing) {
-      browseAbort.current?.abort();
-      browseSeq.current++;
-      setBrowseLoading(false);
       setBrowsing(false);
       return;
     }
+    setBrowseSeed(old => ({ key: old.key + 1, path: folderPath.trim() || undefined }));
     setBrowsing(true);
-    void loadBrowse(folderPath.trim() || undefined);
   };
 
   const savePath = async (targetPath: string, targetName?: string) => {
@@ -135,8 +259,7 @@ export function WorkspaceAddForm({
       setBrowsing(false);
       await onAdded(res.workspace);
     } catch (e) {
-      const code = e instanceof Error ? e.message : "";
-      setError(code === "workspace_unavailable" ? t("主机上不存在此文件夹，请输入有效的绝对路径。") : code === "saved_workspaces_limit" ? t("常用工作区数量已达上限，请先移除不再使用的目录。") : t("添加工作区失败，请稍后重试。"));
+      setError(savedWorkspaceAddError(e));
     } finally {
       setSaving(false);
     }
@@ -186,69 +309,15 @@ export function WorkspaceAddForm({
         </div>
       </div>
       {browsing && (
-        <div className="workspace-browser" aria-busy={browseLoading || undefined}>
-          <div className="workspace-browser-bar">
-            <button
-              type="button"
-              className="icon-button"
-              aria-label={t("回到主目录")}
-              title={t("回到主目录")}
-              disabled={browseLoading}
-              onClick={() => void loadBrowse(browseData?.home)}
-            >
-              <Home size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="icon-button"
-              aria-label={t("返回上一级目录")}
-              title={t("返回上一级目录")}
-              disabled={browseLoading || !browseData?.parent}
-              onClick={() => browseData?.parent && void loadBrowse(browseData.parent)}
-            >
-              <ArrowUp size={14} aria-hidden="true" />
-            </button>
-            <span className="workspace-browser-path" title={browseData?.path ?? ""}>
-              {browseLoading && !browseData ? t("正在读取目录…") : browseData?.path ?? ""}
-            </span>
-            <button
-              type="button"
-              className="workspace-browser-use"
-              disabled={disabled || saving || !browseData}
-              onClick={() => browseData && void savePath(browseData.path, alias)}
-            >
-              <Check size={13} aria-hidden="true" />
-              <span>{t("选择此目录")}</span>
-            </button>
-          </div>
-          <div className="workspace-browser-entries" role="list">
-            {browseLoading && <p className="muted workspace-browser-empty">{t("正在读取目录…")}</p>}
-            {!browseLoading && browseData && !browseData.entries.length && (
-              <p className="muted workspace-browser-empty">{t("此目录下没有子文件夹")}</p>
-            )}
-            {!browseLoading && browseData?.entries.map(entry => (
-              <div className="workspace-browser-entry" role="listitem" key={entry.path}>
-                <button
-                  type="button"
-                  className="workspace-browser-open"
-                  onClick={() => void loadBrowse(entry.path)}
-                  title={entry.path}
-                >
-                  <Folder size={14} aria-hidden="true" />
-                  <span>{entry.name}</span>
-                </button>
-                <button
-                  type="button"
-                  className="workspace-browser-pick"
-                  disabled={disabled || saving}
-                  onClick={() => void savePath(entry.path)}
-                >
-                  {t("添加")}
-                </button>
-              </div>
-            ))}
-          </div>
-        </div>
+        <HostFolderBrowser
+          key={browseSeed.key}
+          connection={connection}
+          initialPath={browseSeed.path}
+          disabled={disabled || saving}
+          actionLabel={t("添加")}
+          onPick={(picked) => savePath(picked, alias)}
+          onError={setError}
+        />
       )}
       {error && <p role="alert" className="error-text workspace-error">{error}</p>}
     </div>

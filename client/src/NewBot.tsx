@@ -8,16 +8,16 @@ import { EngineSettings } from "./EngineSettings.js";
 import { CustomAgentCapabilityBadges, CustomAgentRegistrationDialog } from "./CustomAgentsSettings.js";
 import { PermissionSelect } from "./PermissionSelect.js";
 import { permissionOptions, type PermissionChoice } from "../../src/state/permission-options.js";
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
-import { Bot as BotIcon, Folder, LoaderCircle, Plus, SquareTerminal } from "lucide-react";
-import { BOT_CATALOG_DEFER_DEEPSEEK_QUERY, BOT_CATALOG_FAILURE_REASON_QUERY, type BotCatalog, type CreateBotInput } from "../../src/client-protocol/bots.js";
-import { workspaceDisplayName } from "../../src/client-protocol/saved-workspaces.js";
-import { useSavedWorkspaces } from "./WorkspacePicker.js";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { AlertTriangle, Bot as BotIcon, Folder, FolderOpen, LoaderCircle, Plus, SquareTerminal } from "lucide-react";
+import { BOT_CATALOG_DEFER_DEEPSEEK_QUERY, BOT_CATALOG_FAILURE_REASON_QUERY, BOT_CATALOG_WORKSPACE_METADATA_QUERY, type BotCatalog, type CreateBotInput } from "../../src/client-protocol/bots.js";
+import { HostFolderBrowser, savedWorkspaceAddError, useSavedWorkspaces } from "./WorkspacePicker.js";
+import { collectNewBotWorkspaceChoices, normalizeWorkspaceKey, otherBotsUsingWorkspace, privateWorkspaceOwners } from "./new-bot-workspace.js";
 import type { Bot, HubConnection } from "./connection.js";
 import { Avatar } from "./Avatar.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { HubHttpError } from "./http-error.js";
-import { t, useLocale } from "./i18n.js";
+import { formatList, t, useLocale } from "./i18n.js";
 import { IntegrationRecommendations, type IntegrationFeature } from "./IntegrationRecommendations.js";
 import { modelOptionLabel, modelOptions, selectedModelOption, selectedModelEffort, selectModel, selectModelEffort } from "./model-selection.js";
 import { effortValueSchema } from "../../src/client-protocol/effort.js";
@@ -35,6 +35,9 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   const cliHelp = useId();
   const [catalog, setCatalog] = useState<BotCatalog>(), [catalogLoading, setCatalogLoading] = useState(true); const [name, setName] = useState("");
   const [engine, setEngine] = useState<CreateBotInput["engine"]>("codex"), [customAgentId, setCustomAgentId] = useState<string>(""), [model, setModel] = useState(""), [effort, setEffort] = useState<CreateBotInput["effort"]>(""); const [workspace, setWorkspace] = useState("");
+  const [browsingWorkspace, setBrowsingWorkspace] = useState(false);
+  const [browseSeed, setBrowseSeed] = useState<{ key: number; path?: string }>({ key: 0 });
+  const [saveAsWorkspace, setSaveAsWorkspace] = useState(false);
   const [deepseekSource, setDeepseekSource] = useState<DeepSeekConfigSource>("web");
   const [permission, setPermission] = useState<PermissionChoice>("bypass");
   const [slowStart, setSlowStart] = useState(false);
@@ -45,6 +48,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   const dispatcherAvailable = !!state.dispatchAvailable && engine !== "pi" && engine !== "omp" && engine !== "custom-acp";
   const [busy, setBusy] = useState(false), [error, setError] = useState(""); const [created, setCreated] = useState<Bot>();
   const pending = useRef<CreateBotInput>(undefined);
+  const [workspaceSaveFailure, setWorkspaceSaveFailure] = useState<{ path: string; message: string }>();
   const selectionOnRefresh = useRef<{ connection: HubConnection; engine: CreateBotInput["engine"]; customAgentId?: string }>(undefined);
   // Set only by "Refresh models": the Hub then reads that engine again instead of serving its last unanswered read.
   const refreshEngine = useRef<CreateBotInput["engine"]>(undefined);
@@ -121,7 +125,40 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   useEffect(() => {
     if (registrationHost && (registrationHost !== connection || !canRegister)) setRegistrationHost(undefined);
   }, [canRegister, connection, registrationHost]);
-  const savedWorkspaces = useSavedWorkspaces(connection, online && !!state.savedWorkspacesAvailable && state.user?.role === "owner");
+  const canBrowseWorkspaces = online && !!state.savedWorkspacesAvailable && state.user?.role === "owner";
+  const savedWorkspaces = useSavedWorkspaces(connection, canBrowseWorkspaces);
+  const hostWorkspaceRoot = catalog?.workspacePathRoot;
+  const ownersByPath = useMemo(() => {
+    if (!catalog?.managedPrivateWorkspaces) return undefined;
+    const botsById = new Map(state.bots.map((bot) => [bot.id, bot]));
+    const owners = new Map<string, Bot>();
+    for (const entry of catalog.managedPrivateWorkspaces) {
+      const owner = botsById.get(entry.botId);
+      const key = normalizeWorkspaceKey(entry.path, hostWorkspaceRoot);
+      if (owner && key) owners.set(key, owner);
+    }
+    return owners;
+  }, [catalog?.managedPrivateWorkspaces, hostWorkspaceRoot, state.bots]);
+  const privateOwner = ownersByPath && privateWorkspaceOwners(workspace, ownersByPath, hostWorkspaceRoot);
+  const workspaceChoices = useMemo(
+    () => collectNewBotWorkspaceChoices(state.bots, savedWorkspaces.items, hostWorkspaceRoot, ownersByPath),
+    [state.bots, savedWorkspaces.items, hostWorkspaceRoot, ownersByPath],
+  );
+  const selectedWorkspaceKey = normalizeWorkspaceKey(workspace, hostWorkspaceRoot);
+  const sharingBots = useMemo(
+    () => otherBotsUsingWorkspace(state.bots, workspace, hostWorkspaceRoot).filter((bot) => bot.id !== privateOwner?.id),
+    [state.bots, workspace, hostWorkspaceRoot, privateOwner?.id],
+  );
+  const alreadySavedWorkspace = !!selectedWorkspaceKey
+    && savedWorkspaces.items.some((item) => item.exists !== false && normalizeWorkspaceKey(item.path, hostWorkspaceRoot) === selectedWorkspaceKey);
+  const privateWorkspaceWarning = useCallback((folderPath: string) => {
+    const owner = ownersByPath && privateWorkspaceOwners(folderPath, ownersByPath, hostWorkspaceRoot);
+    return owner ? t("这是 {0} 的私有工作区，含该 Bot 的指令文件。", owner.name) : undefined;
+  }, [ownersByPath, hostWorkspaceRoot]);
+  const workspaceUsersForPath = useCallback(
+    (folderPath: string) => otherBotsUsingWorkspace(state.bots, folderPath, hostWorkspaceRoot).map((item) => item.name),
+    [state.bots, hostWorkspaceRoot],
+  );
   useEffect(() => {
     if (!deepseekCatalogPending && catalog && loadedCatalog.current?.connection === connection && loadedCatalog.current.attempt === catalogAttempt && loadedCatalog.current.source === deepseekSource) {
       // Switching away from a deferred DeepSeek read can reuse the catalog on screen.
@@ -132,7 +169,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     let alive = true; setCatalogError(undefined); setCatalogLoading(true);
     const refresh = refreshEngine.current; refreshEngine.current = undefined;
     const redetect = redetectEngines.current; redetectEngines.current = false;
-    const query = new URLSearchParams({ includePi: "1", includeOmp: "1", includeCustomAgents: "1", [BOT_CATALOG_FAILURE_REASON_QUERY]: "1" });
+    const query = new URLSearchParams({ includePi: "1", includeOmp: "1", includeCustomAgents: "1", [BOT_CATALOG_FAILURE_REASON_QUERY]: "1", [BOT_CATALOG_WORKSPACE_METADATA_QUERY]: "1" });
     if (engine !== "deepseek" && refresh !== "deepseek") query.set(BOT_CATALOG_DEFER_DEEPSEEK_QUERY, "1");
     if (deepseekSource === "desktop") query.set("deepseekConfigSource", "desktop");
     if (workspace.trim()) query.set("workspace", workspace.trim());
@@ -190,6 +227,20 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     const { catalog: current, catalogError: failure } = shown.current;
     if (current ? current.engines.some(item => item.available !== available.includes(item.id)) : failure === "failed" || failure === "settingsUnavailable") reloadCatalog();
   };
+  const saveWorkspace = async (folderPath: string) => {
+    try {
+      await savedWorkspaces.add(folderPath);
+      setWorkspaceSaveFailure(undefined);
+    } catch (error) {
+      setWorkspaceSaveFailure({ path: folderPath, message: savedWorkspaceAddError(error) });
+    }
+  };
+  const retryWorkspaceSave = async () => {
+    if (!workspaceSaveFailure || busy || !canBrowseWorkspaces) return;
+    setBusy(true);
+    try { await saveWorkspace(workspaceSaveFailure.path); }
+    finally { setBusy(false); }
+  };
   const submit = async () => {
     if (creationBlocked) return; setBusy(true); setError("");
     const selection = engine === "custom-acp"
@@ -201,11 +252,18 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
       engine,
       ...(engine === "custom-acp" ? { customAgentId } : {}),
       ...selection,
-      workspace, ...(engine === "deepseek" && deepseekSource === "desktop" ? { deepseekConfigSource: deepseekSource } : {}),
+      workspace: workspace.trim(), ...(engine === "deepseek" && deepseekSource === "desktop" ? { deepseekConfigSource: deepseekSource } : {}),
       ...(options?.permissions ? { permission } : {}),
       ...(dispatcher && dispatcherAvailable ? { role: "dispatcher" as const, dispatcher: normalizedDispatcherSettings(dispatch, targets) } : {}),
     };
-    try { setCreated(await connection.createBot(pending.current)); }
+    try {
+      const request = pending.current;
+      const nextBot = await connection.createBot(request);
+      if (saveAsWorkspace && request.workspace && !alreadySavedWorkspace) {
+        await saveWorkspace(nextBot.workspacePath || request.workspace);
+      }
+      setCreated(nextBot);
+    }
     catch (e) {
       if (e instanceof HubHttpError && e.status >= 400 && e.status < 500) pending.current = undefined;
       const code = e instanceof Error ? e.message : "";
@@ -214,7 +272,12 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   };
   const bot = state.bots.find((b) => b.id === created?.id) ?? created;
   useEffect(() => { if (!bot || bot.online) { setSlowStart(false); return; } const timer = setTimeout(() => setSlowStart(true), 15_000); return () => clearTimeout(timer); }, [bot?.id, bot?.online]);
-  return <CreationDialog className={`bot-setup${bot ? "" : " conversation-creation"}`} title={t("新建 Bot")} close={close} busy={busy || pathsBusy}>{bot ? <div className="bot-created"><Avatar kind="bot" id={bot.id} name={bot.name} size={64}/><h3>{t("{0} 已创建", bot.name)}</h3><p>{bot.engine} · {bot.model || t("引擎默认")} · {bot.effort || t("引擎默认")}</p><p role="status">{bot.online ? t("Bot 已上线，可以开始对话。") : slowStart ? t("Bot 已创建但尚未上线，可在运行状态中查看详情并重试启动。") : t("Bot 正在启动，进入对话后可以先写消息。")}</p>{recommend && <IntegrationRecommendations connection={connection} disabled={state.status !== "online"} prepare={features => setup!(bot, features)}/>}<button className={recommend ? "full" : "primary full"} onClick={() => chat(bot)}>{recommend ? t("跳过，开始对话") : t("开始对话")}</button></div> : <form className="new-bot-form" aria-busy={busy || undefined} onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+  return <CreationDialog className={`bot-setup${bot ? "" : " conversation-creation"}`} title={t("新建 Bot")} close={close} busy={busy || pathsBusy}>{bot ? <div className="bot-created"><Avatar kind="bot" id={bot.id} name={bot.name} size={64}/><h3>{t("{0} 已创建", bot.name)}</h3><p>{bot.engine} · {bot.model || t("引擎默认")} · {bot.effort || t("引擎默认")}</p><p role="status">{bot.online ? t("Bot 已上线，可以开始对话。") : slowStart ? t("Bot 已创建但尚未上线，可在运行状态中查看详情并重试启动。") : t("Bot 正在启动，进入对话后可以先写消息。")}</p>
+    {workspaceSaveFailure && <div className="new-bot-alert is-warning">
+      <p role="alert">{t("Bot 已创建，目录尚未收藏。{0}", workspaceSaveFailure.message)}</p>
+      <button type="button" disabled={busy || !canBrowseWorkspaces} onClick={() => { void retryWorkspaceSave(); }}>{t("重试收藏工作区")}</button>
+    </div>}
+    {recommend && <IntegrationRecommendations connection={connection} disabled={state.status !== "online"} prepare={features => setup!(bot, features)}/>}<button className={recommend ? "full" : "primary full"} onClick={() => chat(bot)}>{recommend ? t("跳过，开始对话") : t("开始对话")}</button></div> : <form className="new-bot-form" aria-busy={busy || undefined} onSubmit={(e) => { e.preventDefault(); void submit(); }}>
     <p className="new-bot-lead">{t("设置一次，开对话、开群和开话题都能直接选用。")}</p>
     {/* Engine catalog problems lead the form, outside the disabled fieldset, so their cause and retry are seen first. */}
     {catalogError && <div role="alert" className="error-text new-bot-alert new-bot-catalog"><p>{catalogMessage}</p>{catalogError !== "forbidden" && catalogError !== "unsupported" && <button type="button" disabled={!online} onClick={() => setCatalogAttempt(value => value + 1)}>{t("重新读取")}</button>}</div>}
@@ -261,7 +324,130 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
       </div>}
       {permissions && <PermissionSelect value={permission} choices={permissions.choices} defaultChoice={permissions.defaultChoice} change={setPermission}/>}
     </div>}
-    <details><summary>{t("高级设置")}</summary><label>{t("工作区（可选）")}<input value={workspace} placeholder={t("留空，自动创建独立工作区")} onChange={(e) => setWorkspace(e.target.value)} onBlur={() => { if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog(); }}/></label>{savedWorkspaces.items.some(item => item.exists !== false) && <div className="workspace-quick-chips">{savedWorkspaces.items.filter(item => item.exists !== false).map(item => <button key={item.id} type="button" className={`workspace-chip${workspace.trim() === item.path ? " is-selected" : ""}`} title={item.path} onClick={() => { setWorkspace(item.path); if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog(); }}><Folder size={13} aria-hidden="true"/><span>{item.name || workspaceDisplayName(item.path)}</span></button>)}</div>}<p className="new-bot-hint">{t("填写运行 Bot 的主机上的文件夹路径；主机在 VPS 时，请填写 VPS 路径。")}</p></details></fieldset>
+    <div className="new-bot-block" role="group" aria-labelledby={`${cliHelp}-workspace`}>
+      <h3 id={`${cliHelp}-workspace`} className="new-bot-heading">{t("工作区")}</h3>
+      <div className="workspace-quick-chips" role="group" aria-label={t("选择工作区")}>
+        <button
+          type="button"
+          className={`workspace-chip${!selectedWorkspaceKey ? " is-selected" : ""}`}
+          aria-pressed={!selectedWorkspaceKey}
+          onClick={() => {
+            setWorkspace("");
+            setSaveAsWorkspace(false);
+            setBrowsingWorkspace(false);
+            if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog();
+          }}
+        >
+          <Folder size={13} aria-hidden="true"/>
+          <span>{t("Bot 自带工作区")}</span>
+        </button>
+        {workspaceChoices.saved.map((item) => {
+          const active = selectedWorkspaceKey === item.key;
+          const botLabel = item.bots.length ? formatList(item.bots.map((itemBot) => itemBot.name)) : "";
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={`workspace-chip${active ? " is-selected" : ""}`}
+              aria-pressed={active}
+              title={item.path}
+              onClick={() => {
+                setWorkspace(item.path);
+                setSaveAsWorkspace(false);
+                setBrowsingWorkspace(false);
+                if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog();
+              }}
+            >
+              <Folder size={13} aria-hidden="true"/>
+              <span>{item.name}</span>
+              {botLabel && <small className="workspace-chip-bots">{botLabel}</small>}
+            </button>
+          );
+        })}
+        {workspaceChoices.fromBots.map((item) => {
+          const active = selectedWorkspaceKey === item.key;
+          const botLabel = formatList(item.bots.map((itemBot) => itemBot.name));
+          return (
+            <button
+              key={item.key}
+              type="button"
+              className={`workspace-chip${active ? " is-selected" : ""}`}
+              aria-pressed={active}
+              title={item.path}
+              onClick={() => {
+                setWorkspace(item.path);
+                setBrowsingWorkspace(false);
+                if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog();
+              }}
+            >
+              <Folder size={13} aria-hidden="true"/>
+              <span>{item.name}</span>
+              <small className="workspace-chip-bots">{botLabel}</small>
+            </button>
+          );
+        })}
+        {canBrowseWorkspaces && (
+          <button
+            type="button"
+            className={`workspace-chip workspace-chip-browse${browsingWorkspace ? " is-selected" : ""}`}
+            aria-expanded={browsingWorkspace}
+            onClick={() => {
+              if (browsingWorkspace) {
+                setBrowsingWorkspace(false);
+                return;
+              }
+              setBrowseSeed((old) => ({ key: old.key + 1, path: workspace.trim() || undefined }));
+              setBrowsingWorkspace(true);
+            }}
+          >
+            <FolderOpen size={13} aria-hidden="true"/>
+            <span>{browsingWorkspace ? t("收起目录") : t("浏览文件夹…")}</span>
+          </button>
+        )}
+      </div>
+      {browsingWorkspace && canBrowseWorkspaces && (
+        <HostFolderBrowser
+          key={browseSeed.key}
+          connection={connection}
+          initialPath={browseSeed.path}
+          disabled={busy || pathsBusy || !!pending.current}
+          actionLabel={t("选择")}
+          useCurrentLabel={t("选择此目录")}
+          usedByPath={workspaceUsersForPath}
+          warningForPath={privateWorkspaceWarning}
+          onPick={(picked) => {
+            setWorkspace(picked);
+            setBrowsingWorkspace(false);
+            if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog();
+          }}
+        />
+      )}
+      {privateOwner && <div role="status" className="new-bot-shared-workspace"><AlertTriangle size={15} aria-hidden="true"/><span>{privateWorkspaceWarning(workspace)}</span></div>}
+      {workspace.trim() ? (
+        <div className="new-bot-workspace-selected">
+          <p className="workspace-chip-hint" title={workspace.trim()}>{workspace.trim()}</p>
+          {canBrowseWorkspaces && !alreadySavedWorkspace && (
+            <label className="new-bot-save-workspace">
+              <input
+                type="checkbox"
+                checked={saveAsWorkspace}
+                onChange={(e) => setSaveAsWorkspace(e.target.checked)}
+              />
+              <span>{t("保存为常用工作区")}</span>
+            </label>
+          )}
+        </div>
+      ) : (
+        <p className="new-bot-hint">{t("留空时自动为这个 Bot 创建独立工作区，也可以选择主机上的项目目录或与其他 Bot 共享同一目录。")}</p>
+      )}
+      {sharingBots.length > 0 && (
+        <p role="status" className="new-bot-shared-workspace">
+          <AlertTriangle size={14} aria-hidden="true"/>
+          <span>{t("{0} 也在使用这个工作区；同时改同一批文件可能互相覆盖。", formatList(sharingBots.map((itemBot) => itemBot.name)))}</span>
+        </p>
+      )}
+    </div>
+    <details><summary>{t("高级设置")}</summary><label>{t("工作区（可选）")}<input value={workspace} placeholder={t("留空，自动创建独立工作区")} onChange={(e) => { setWorkspace(e.target.value); if (!e.target.value.trim()) setSaveAsWorkspace(false); }} onBlur={() => { if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog(); }}/></label><p className="new-bot-hint">{t("填写运行 Bot 的主机上的文件夹路径；主机在 VPS 时，请填写 VPS 路径。")}</p></details></fieldset>
     <div className="new-bot-footer">
       {catalogLoading && <p role="status" className="new-bot-status"><LoaderCircle className="spin" size={14} aria-hidden="true"/>{t("正在读取可用引擎…")}</p>}
       {error && <p role="alert" className="error-text new-bot-alert">{error}</p>}

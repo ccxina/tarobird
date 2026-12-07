@@ -60,6 +60,11 @@
 .bot-setup .bot-fields>details>summary{margin-top:0;min-height:36px;width:fit-content;font-size:13px}
 .bot-setup .bot-fields>details>label{margin-top:8px}
 .bot-setup .bot-fields>details>.new-bot-hint{margin-top:6px}
+.bot-setup .new-bot-workspace-selected{display:flex;flex-direction:column;gap:8px;min-width:0}
+.bot-setup .new-bot-save-workspace{display:inline-flex;align-items:center;gap:6px;width:fit-content;max-width:100%;font-size:12px;color:var(--text);cursor:pointer}
+.bot-setup .new-bot-save-workspace input{width:auto;margin:0;flex:none}
+.bot-setup .new-bot-shared-workspace{display:flex;align-items:flex-start;gap:7px;margin:0;padding:8px 10px;border-radius:var(--radius-md,8px);border:1px solid color-mix(in srgb,var(--orange,#d97706) 35%,var(--border));background:var(--orange-soft,var(--surface));font-size:12px;line-height:1.5;color:var(--text);overflow-wrap:anywhere}
+.bot-setup .new-bot-shared-workspace>svg{flex:none;margin-top:2px;color:var(--orange,#d97706)}
 
 /* Action area: loading and submit errors sit right above the button;
    catalog failures lead the form instead. */
