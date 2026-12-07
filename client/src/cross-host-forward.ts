@@ -125,8 +125,11 @@ export function collectForwardAttachmentDescriptors(
 
 export function isPermanentSourceAttachmentError(error: unknown): boolean {
   return error instanceof HubHttpError
-    && (error.status === 404 || error.status === 410)
-    && ["attachment_not_found", "attachment_deleted", "attachment_unavailable"].includes(error.code);
+    && (
+      ((error.status === 404 || error.status === 410) && ["attachment_not_found", "attachment_deleted", "attachment_unavailable"].includes(error.code))
+      || (error.status === 413 && error.code === "file_too_large")
+      || (error.status === 409 && error.code === "conversation_archived")
+    );
 }
 
 export function crossHostForwardErrorMessage(error: unknown): string {

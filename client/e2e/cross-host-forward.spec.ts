@@ -365,3 +365,97 @@ test("legacy and offline target Hosts are shown as unavailable with clear reason
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("cross-Host group reply uses target Host Bots, widens desktop Host filter, and fits 320px phone without duplicate unavailable reasons", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const root = await mkdtemp(path.join(os.tmpdir(), "cross-forward-selfcheck-"));
+  const hubA = await HubServer.start({ stateDir: path.join(root, "a"), clientDir: path.resolve("dist") });
+  const hubB = await HubServer.start({ stateDir: path.join(root, "b"), origins: [hubA.url] });
+  const desktopContext = await browser.newContext({ viewport: { width: 1360, height: 844 } });
+  const phoneContext = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  const page = await desktopContext.newPage();
+  const phonePage = await phoneContext.newPage();
+  let offlineB = false;
+  const socketsB = new Set<WebSocketRoute>();
+  try {
+    await hubA.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('alpha','Alpha Bot','fixture',1)");
+    const sourceA = await hubA.store.createConversation("owner", ["alpha"], "Alpha Group Source", "src_grp_a");
+    const msg = await hubA.store.publishBotMessage("alpha", {
+      conversationId: sourceA.id,
+      blocks: [{ type: "text", text: "Please triage this cross-Host group item" }],
+    });
+
+    await hubB.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('beta_one','Beta Planner','fixture',1),('beta_two','Beta Coder','fixture',1)");
+    const groupB = await hubB.store.createConversation("owner", ["beta_one", "beta_two"], "Beta War Room", "grp_b", "group");
+
+    await pairHost(page, hubA, "Host Alpha", false, false);
+    await pairHost(page, hubB, "Host Beta", true, false);
+
+    // Narrow the desktop Host filter to Host Alpha first.
+    const hostFilter = workspace(page).getByLabel("筛选运行主机");
+    await expect(hostFilter).toBeVisible();
+    const alphaOption = await hostFilter.locator("option", { hasText: "Host Alpha" }).getAttribute("value");
+    expect(alphaOption).toBeTruthy();
+    await hostFilter.selectOption(alphaOption!);
+
+    await openChat(page, sourceA.title, false);
+    await messageAction(page, workspace(page).locator(`[data-message-id="${msg.id}"]`), "转发消息");
+    const dialog = page.getByRole("dialog", { name: "转发消息", exact: true });
+
+    // Select Host Beta group, enable reply, verify only Host Beta group Bots are offered.
+    await dialog.getByRole("button", { name: `${groupB.title} · Host Beta`, exact: true }).click();
+    await dialog.getByLabel("让 Bot 回复这条转发").check();
+    const botGroup = dialog.getByLabel("转发后回复的 Bot");
+    await expect(botGroup.getByRole("checkbox", { name: "Beta Planner", exact: true })).toBeVisible();
+    await expect(botGroup.getByRole("checkbox", { name: "Beta Coder", exact: true })).toBeVisible();
+    await expect(botGroup.getByRole("checkbox", { name: "Alpha Bot", exact: true })).toHaveCount(0);
+
+    // Switch back to Host Alpha then back to Host Beta to verify recipient state resets cleanly.
+    await dialog.getByRole("button", { name: `${sourceA.title} · Host Alpha`, exact: true }).click();
+    await expect(botGroup.getByRole("checkbox", { name: "Alpha Bot", exact: true })).toBeVisible();
+    await dialog.getByRole("button", { name: `${groupB.title} · Host Beta`, exact: true }).click();
+    await dialog.getByLabel("让 Bot 回复这条转发").check();
+    await botGroup.getByRole("checkbox", { name: "Beta Planner", exact: true }).click(); // uncheck default first
+    await botGroup.getByRole("checkbox", { name: "Beta Coder", exact: true }).click();
+    await dialog.getByRole("button", { name: "确认转发", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // Desktop Host filter widens back to All Hosts and opens Host Beta's group chat.
+    await expect(hostFilter).toHaveValue("");
+    await expect(workspace(page)).toContainText("Please triage this cross-Host group item");
+    const delivered = await hubB.store.db.all<{ bot_id: string }>("SELECT bot_id FROM deliveries");
+    expect(delivered.map((d) => d.bot_id)).toEqual(["beta_two"]);
+
+    // 320px narrow phone check with long Host name and an empty offline Host (no duplicate reason, no horizontal overflow).
+    const hubEmpty = await HubServer.start({ stateDir: path.join(root, "empty"), origins: [hubA.url] });
+    try {
+      await phonePage.route(`${hubEmpty.url}/health`, (route) => (offlineB ? route.abort("internetdisconnected") : route.continue()));
+      await phonePage.routeWebSocket(hubEmpty.url.replace("http", "ws") + "/ws", (ws) => {
+        if (offlineB) { void ws.close({ code: 1012 }); return; }
+        socketsB.add(ws);
+        const server = ws.connectToServer();
+        server.onMessage((raw) => ws.send(raw));
+        ws.onClose(() => { socketsB.delete(ws); return server.close(); });
+      });
+      await pairHost(phonePage, hubA, "Host Alpha Workstation", false, true);
+      await pairHost(phonePage, hubEmpty, "VeryLongRemoteStudioHostNameFor320pxCheck", true, true);
+      offlineB = true;
+      for (const sock of socketsB) void sock.close({ code: 1012 });
+      await openChat(phonePage, sourceA.title, true);
+      await messageAction(phonePage, workspace(phonePage).locator(`[data-message-id="${msg.id}"]`), "转发消息");
+      const phoneDialog = phonePage.getByRole("dialog", { name: "转发消息", exact: true });
+      await expect(phoneDialog).toBeVisible();
+      await expect(phoneDialog.getByText("主机未连接，连接后可跨主机转发", { exact: true })).toHaveCount(1);
+      const overflow = await phoneDialog.evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+      expect(overflow).toBe(false);
+    } finally {
+      await hubEmpty.close();
+    }
+  } finally {
+    await desktopContext.close();
+    await phoneContext.close();
+    await hubA.close();
+    await hubB.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

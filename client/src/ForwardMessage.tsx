@@ -168,7 +168,8 @@ export function ForwardMessage({
   const source = history.messages.find((item) => item.id === message.id);
   const sourceAvailable = conversations.some((item) => item.id === message.conversationId);
   const forwardReady = history.ready && sourceAvailable && !!source && ["complete", "error"].includes(source.status);
-  const recipients = bots.filter((id) => current?.botIds.includes(id) && targetState.bots.some((bot) => bot.id === id));
+  const targetBots = targetSection?.hostBots ?? targetState.bots;
+  const recipients = bots.filter((id) => current?.botIds.includes(id) && targetBots.some((bot) => bot.id === id));
   const automatic = !!mode && automaticGroupDiscussion(mode.mode);
   const modeProblem = (value: GroupReplyMode | undefined) => !value ? t("暂时无法确认目标群的回复方式，请连接后重试；仍可仅转发保存。")
     : value.activeRun ? t("群内已有进行中的讨论。可仅转发保存；需要 Bot 回复时，请结束讨论后再转发。")
@@ -182,7 +183,7 @@ export function ForwardMessage({
     if (recipients.length === bots.length) return;
     requestId.current = `forward_${crypto.randomUUID()}`;
     setBots(recipients);
-  }, [bots, current, targetState.bots]);
+  }, [bots, current, targetBots]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -297,7 +298,7 @@ export function ForwardMessage({
                       <strong>{host.name}</strong>
                       <i className={`status-dot ${hostState.status === "online" ? "online" : ""}`} aria-hidden="true"/>
                     </span>
-                    {unavailableReason && <span className="forward-host-reason">{unavailableReason}</span>}
+                    {unavailableReason && !showEmptyUnavailable && <span className="forward-host-reason">{unavailableReason}</span>}
                   </div>
                 )}
                 {showEmptyUnavailable && <p className="forward-host-empty">{unavailableReason}</p>}
@@ -318,8 +319,9 @@ export function ForwardMessage({
                           abandonPendingUploads();
                           requestId.current = `forward_${crypto.randomUUID()}`;
                           setSelectedTarget({ hostId: host.id, conversationId: c.id });
-                          setBots(c.botIds.slice(0, 1));
-                          setReply(c.type === "direct" && c.botIds.length > 0);
+                          const selectableBots = c.botIds.filter((id) => hostBots.some((bot) => bot.id === id));
+                          setBots(selectableBots.slice(0, 1));
+                          setReply(c.type === "direct" && selectableBots.length > 0);
                           setError("");
                         }
                       }}
@@ -378,7 +380,7 @@ export function ForwardMessage({
               {reply && automatic && !replyProblem && <small className="forward-delivery-note">{t("此群按顺序讨论，转发时请选择一位 Bot 回复。")}</small>}
               {reply && (
                 <div className="reply-bots" role={automatic ? "radiogroup" : "group"} aria-label={t("转发后回复的 Bot")}>
-                  {targetState.bots.filter((bot) => current.botIds.includes(bot.id)).map((bot) => (
+                  {targetBots.filter((bot) => current.botIds.includes(bot.id)).map((bot) => (
                     <button
                       type="button"
                       role={automatic ? "radio" : "checkbox"}

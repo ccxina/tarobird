@@ -8,10 +8,10 @@ dialog.forward-dialog[open] { display: flex; flex-direction: column; overflow: h
 .forward-dialog .forward-host-section { display: flex; flex-direction: column; gap: 4px; }
 .forward-dialog .forward-host-section + .forward-host-section { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
 .forward-dialog .forward-host-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 6px 4px; font-size: 12px; color: var(--muted); }
-.forward-dialog .forward-host-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--text); }
+.forward-dialog .forward-host-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; flex: 0 1 auto; color: var(--text); }
 .forward-dialog .forward-host-title strong { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.forward-dialog .forward-host-reason { font-size: 11px; color: var(--muted); }
-.forward-dialog .forward-host-empty { margin: 0; padding: 4px 8px 6px; font-size: 12px; color: var(--muted); }
+.forward-dialog .forward-host-reason { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.forward-dialog .forward-host-empty { margin: 0; padding: 4px 8px 6px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .forward-dialog .forward-host-section.is-unavailable .forward-target { opacity: 0.55; cursor: not-allowed; }
 .forward-dialog .forward-target { min-height: 64px; padding: 10px 8px; align-items: center; }
 .forward-dialog .forward-target > .profile-avatar { flex: none; }
