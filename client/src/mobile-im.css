@@ -97,7 +97,8 @@
   .mobile-home .mh-offline-dot { display:grid; place-items:center; flex:none; width:44px; height:44px; margin-block:-6px; margin-left:2px; padding:0; border:0; border-radius:50%; background:transparent; }
   .mobile-home .mh-offline-dot > i { width:8px; height:8px; border-radius:50%; background:#f59e0b; box-shadow:0 0 0 2px var(--bg); }
   .mobile-home .mh-heading:has(> .mh-offline-dot) { display:flex; flex-wrap:wrap; align-items:center; }
-  .mobile-home .mh-heading:has(> .mh-offline-dot) > .mh-title { flex:0 1 auto; min-width:0; }
+  .mobile-home .mh-heading:has(> .mh-host-switch):has(> .mh-offline-dot) { flex-wrap:nowrap; }
+  .mobile-home .mh-heading:has(> .mh-offline-dot) > :is(.mh-title, .mh-host-switch) { flex:0 1 auto; min-width:0; }
   .mobile-home .mh-heading:has(> .mh-offline-dot) > .mh-scope-host { flex-basis:100%; }
 
   /* Header: a large title, create menu, recessed search, segmented filters.
@@ -153,6 +154,136 @@
     font-weight: 600;
     line-height: 1.25;
     letter-spacing: -0.02em;
+  }
+
+  .mobile-home .mh-host-switch {
+    position: relative;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .mobile-home .mh-title-has-host {
+    display: flex;
+    align-items: center;
+    overflow: visible;
+  }
+
+  .mobile-home .mh-host-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    margin-left: -6px;
+    padding: 0 8px 0 6px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+  }
+
+  .mobile-home .mh-host-trigger:hover:not(:disabled) {
+    background: transparent;
+  }
+
+  .mobile-home .mh-host-trigger:active:not(:disabled),
+  .mobile-home .mh-host-trigger[aria-expanded='true'] {
+    background: var(--accent-soft);
+  }
+
+  .mobile-home .mh-host-trigger-title {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .mobile-home .mh-host-trigger-sep {
+    flex: 0 0 auto;
+    color: var(--muted);
+    font-size: 0.78em;
+    font-weight: 500;
+  }
+
+  .mobile-home .mh-host-trigger-name {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.76em;
+    font-weight: 550;
+    letter-spacing: -0.01em;
+  }
+
+  .mobile-home .mh-host-trigger-caret {
+    flex: 0 0 auto;
+    color: var(--muted);
+    transition: transform var(--t-fast) var(--ease);
+  }
+
+  .mobile-home .mh-host-trigger[aria-expanded='true'] .mh-host-trigger-caret {
+    transform: rotate(180deg);
+  }
+
+  .mobile-home .mh-host-menu {
+    left: 0;
+    right: auto;
+    min-width: 224px;
+    max-width: min(296px, calc(100vw - 24px));
+    max-height: min(60vh, 360px);
+    overflow-y: auto;
+    transform-origin: top left;
+  }
+
+  .mobile-home .mh-host-menu-divider {
+    height: 1px;
+    margin: 4px 10px;
+    background: var(--border);
+  }
+
+  .mobile-home .mh-host-option {
+    gap: 10px;
+    min-height: 44px;
+    font-size: 14.5px;
+  }
+
+  .mobile-home .mh-host-option[aria-checked='true'] {
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+
+  .mobile-home .mh-host-option-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mobile-home .mh-host-option-check {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    color: var(--accent);
+  }
+
+  @media (max-width: 360px) {
+    .mobile-home .mh-titlebar {
+      gap: 2px;
+    }
+
+    .mobile-home .mh-title-has-host[data-host-filtered='true'] {
+      font-size: 18px;
+    }
+
+    .mobile-home .mh-host-trigger {
+      gap: 3px;
+      margin-left: -4px;
+      padding: 0 5px 0 4px;
+    }
   }
 
   /* 44px target, 34px soft disc: the create action is present without shouting. */
@@ -1185,7 +1316,8 @@
   .mobile-home .mh-row:hover,
   .mobile-home button.mh-bot-main:hover,
   .mobile-home .mh-cell:hover:not(:disabled),
-  .mobile-home .mh-menu-item:hover {
+  .mobile-home .mh-menu-item:hover,
+  .mobile-home .mh-host-trigger:hover:not(:disabled):not([aria-expanded='true']) {
     background: var(--hover);
   }
 
