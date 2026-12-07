@@ -5042,11 +5042,23 @@ export class HubServer {
         const input = z.object({ conversationId: idSchema, url: linkUrlSchema }).strict().parse(await this.jsonBody(req));
         await reply(200, await this.linkPreviews.prepare(userId, input.conversationId, input.url)); return;
       }
+      const crossForward = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/forward-cross-host$/);
+      if (crossForward && req.method === "POST") {
+        const result = await this.attachments.forwardCrossHost(
+          userId,
+          idSchema.parse(crossForward[1]!),
+          await this.jsonBody(req, MAX_FRAME_BYTES * 4),
+          validateInQueue,
+        );
+        await reply(result.duplicate ? 200 : 201, result);
+        return;
+      }
       if (route === "/api/uploads" && req.method === "POST") { await reply(201, await this.attachments.create(userId, await this.jsonBody(req), validateInQueue)); return; }
       const upload = route.match(/^\/api\/uploads\/([A-Za-z0-9_-]+)(?:\/(complete|\d+))?$/);
       if (upload) {
         const id = upload[1]!;
         if (!upload[2] && req.method === "GET") { await reply(200, await this.attachments.status(userId, id)); return; }
+        if (!upload[2] && req.method === "DELETE") { await reply(200, await this.attachments.discardUnreferenced(userId, id, validateInQueue)); return; }
         if (upload[2] === "complete" && req.method === "POST") { const row = await this.attachments.complete(userId, id, validate); await reply(200, { id: row.id, sha256: row.sha256, size: row.size }); return; }
         if (upload[2] && req.method === "PUT") { await this.attachments.putChunk(userId, id, Number(upload[2]), await this.body(req, CHUNK_BYTES), validate); await reply(200, { ok: true }); return; }
       }

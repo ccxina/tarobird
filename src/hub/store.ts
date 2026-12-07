@@ -29,7 +29,7 @@ import { forwardedBlocks, messageAttachmentIds } from "../client-protocol/forwar
 import { isGeneratedVoiceFilename } from "../client-protocol/voice-presentation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { MAX_FRAME_BYTES, idSchema, blocksText, conversationSchema, eventSchema, messageSchema, type Block, type CardElement, type ClientFrame, type Conversation, type HubEvent, type Json, type Message } from "../client-protocol/index.js";
+import { MAX_FRAME_BYTES, MESSAGE_ATTACHMENT_LIMIT, crossHostForwardInputSchema, idSchema, blocksText, conversationSchema, eventSchema, messageSchema, type Block, type CardElement, type ClientFrame, type Conversation, type CrossHostForwardInput, type HubEvent, type Json, type Message } from "../client-protocol/index.js";
 import type { SnapshotFrame } from "../client-protocol/snapshot.js";
 import { enqueueEventPush } from "./push/model.js";
 import { HubDatabase, type SqlValue } from "./database.js";
@@ -1688,7 +1688,7 @@ export class HubStore {
       const old = await this.db.get<MessageRow>("SELECT * FROM messages WHERE author_id=? AND client_msg_id=?", [userId, input.clientMsgId]);
       if (old) {
         const message = this.decodeMessage(old);
-        if (message.conversationId !== input.conversationId || message.forwardedFrom?.messageId !== input.sourceMessageId || JSON.stringify(message.mentions ?? []) !== JSON.stringify([...new Set(input.mentions ?? [])])) throw new HubError("idempotency_conflict", 409);
+        if (message.conversationId !== input.conversationId || message.forwardedFrom?.crossHost || message.forwardedFrom?.messageId !== input.sourceMessageId || JSON.stringify(message.mentions ?? []) !== JSON.stringify([...new Set(input.mentions ?? [])])) throw new HubError("idempotency_conflict", 409);
         return { message, duplicate: true };
       }
       const row = await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=? AND NOT EXISTS(SELECT 1 FROM message_deletions d WHERE d.message_id=messages.id AND d.user_id=?)", [input.sourceMessageId, userId]);
@@ -1721,6 +1721,126 @@ export class HubStore {
       if (original.previewUrl !== undefined) message.previewUrl = original.previewUrl;
       if (original.previewStyle) message.previewStyle = original.previewStyle;
       if (original.linkPreview) message.linkPreview = { ...original.linkPreview, ...(original.linkPreview.imageAttachmentId ? { imageAttachmentId: remapped.get(original.linkPreview.imageAttachmentId)! } : {}) };
+      await this.saveMessage(message);
+      for (const bot of mentions) await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, bot, bot]);
+      return { message, duplicate: false, event: await this.append(conv.id, "message.created", message) };
+    });
+    if (result.event) this.emit(result.event);
+    return { message: result.message, duplicate: result.duplicate };
+  }
+  /** Accept a user-forwarded message originating from another Host. The target Hub
+   * cannot independently verify the source Host metadata, so the message is strictly
+   * stored as authored by the authenticated local user with `forwardedFrom.crossHost = true`
+   * and every referenced attachment must already be uploaded by that user into the target chat. */
+  async forwardCrossHostMessage(
+    userId: string,
+    conversationId: string,
+    rawInput: CrossHostForwardInput | unknown,
+    verifyBlob: (file: AttachmentRow) => Promise<void>,
+    validate?: TransactionGuard,
+  ): Promise<{ message: Message; duplicate: boolean }> {
+    const input = crossHostForwardInputSchema.parse(rawInput);
+    const blockIdentity = new Map<string, string>();
+    for (const id of messageAttachmentIds(input.blocks)) blockIdentity.set(id, id);
+    const sanitized = forwardedBlocks(input.blocks, blockIdentity);
+    if (!sanitized.length) throw new HubError("empty_forward", 400);
+    const attachmentIds = new Set(messageAttachmentIds(sanitized));
+    if (input.linkPreview?.imageAttachmentId) attachmentIds.add(input.linkPreview.imageAttachmentId);
+    if (attachmentIds.size > MESSAGE_ATTACHMENT_LIMIT) throw new HubError("too_many_attachments", 400);
+    const mentions = [...new Set(input.mentions ?? [])];
+    const normalizedFrom = {
+      messageId: input.forwardedFrom.messageId,
+      conversationId: input.forwardedFrom.conversationId,
+      conversationTitle: input.forwardedFrom.conversationTitle,
+      authorName: input.forwardedFrom.authorName.slice(0, 256),
+      createdAt: input.forwardedFrom.createdAt,
+      ...(input.forwardedFrom.sourceHostName ? { sourceHostName: input.forwardedFrom.sourceHostName } : {}),
+      ...(input.forwardedFrom.sourceHostId ? { sourceHostId: input.forwardedFrom.sourceHostId } : {}),
+      crossHost: true as const,
+    };
+    const compareShape = (blocks: readonly Block[]) => blocks.map((block) =>
+      block.type === "file"
+        ? { type: "file", attachmentId: block.attachmentId }
+        : block.type === "audio"
+          ? { type: "audio", attachmentId: block.attachmentId, name: block.name ?? null }
+          : block,
+    );
+    const result = await this.db.transaction(async () => {
+      await validate?.();
+      await this.requireMember(userId, conversationId);
+      const old = await this.db.get<MessageRow>("SELECT * FROM messages WHERE author_id=? AND client_msg_id=?", [userId, input.clientMsgId]);
+      if (old) {
+        const existing = this.decodeMessage(old);
+        const sameOrigin = existing.forwardedFrom?.crossHost === true
+          && existing.forwardedFrom.messageId === normalizedFrom.messageId
+          && existing.forwardedFrom.conversationId === normalizedFrom.conversationId
+          && existing.forwardedFrom.conversationTitle === normalizedFrom.conversationTitle
+          && existing.forwardedFrom.authorName === normalizedFrom.authorName
+          && existing.forwardedFrom.createdAt === normalizedFrom.createdAt
+          && existing.forwardedFrom.sourceHostName === normalizedFrom.sourceHostName
+          && existing.forwardedFrom.sourceHostId === normalizedFrom.sourceHostId;
+        const sameMentions = JSON.stringify(existing.mentions ?? []) === JSON.stringify(mentions);
+        const sameBlocks = JSON.stringify(compareShape(existing.blocks)) === JSON.stringify(compareShape(sanitized));
+        const samePreviews = existing.previewUrl === input.previewUrl
+          && existing.previewStyle === input.previewStyle
+          && JSON.stringify(existing.linkPreview ?? null) === JSON.stringify(input.linkPreview ?? null);
+        if (existing.conversationId !== conversationId || !sameOrigin || !sameMentions || !sameBlocks || !samePreviews) {
+          throw new HubError("idempotency_conflict", 409);
+        }
+        return { message: existing, duplicate: true };
+      }
+      await this.requireHistoryUnfencedInTransaction(conversationId);
+      const conv = await this.conversationRow(conversationId);
+      if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
+      for (const bot of mentions) if (!conv.botIds.includes(bot)) throw new HubError("mention_forbidden", 403);
+      await this.requireDiscussionAddressing(conv, mentions);
+      const verified = new Map<string, AttachmentRow & { recording: number | null }>();
+      for (const id of attachmentIds) {
+        const file = await this.db.get<AttachmentRow & { recording: number | null }>(
+          `SELECT a.*, ar.recording AS recording FROM attachments a
+           LEFT JOIN attachment_recording ar ON ar.attachment_id=a.id
+           WHERE a.id=? AND a.conversation_id=? AND a.owner_id=? AND a.complete=1
+           AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)`,
+          [id, conv.id, userId],
+        );
+        if (!file) throw new HubError("attachment_not_found", 404);
+        await verifyBlob(file);
+        verified.set(id, file);
+      }
+      const finalBlocks: Block[] = sanitized.map((block): Block => {
+        if (block.type === "file") {
+          const row = verified.get(block.attachmentId)!;
+          return { ...block, name: row.name, size: row.size, mime: row.mime };
+        }
+        if (block.type === "audio") {
+          const row = verified.get(block.attachmentId)!;
+          const recording = row.recording === 1 ? true : row.recording === 0 ? false : block.recording;
+          return {
+            type: "audio",
+            attachmentId: block.attachmentId,
+            ...(block.name !== undefined ? { name: block.name } : {}),
+            ...(recording !== undefined && /^audio\//i.test(row.mime) ? { recording } : {}),
+          };
+        }
+        return block;
+      });
+      const message: Message = {
+        id: newId("msg"),
+        conversationId: conv.id,
+        authorId: userId,
+        authorType: "user",
+        blocks: finalBlocks,
+        status: "complete",
+        version: 1,
+        clientMsgId: input.clientMsgId,
+        ...(mentions.length ? { mentions } : {}),
+        ...(conv.type === "group" ? { groupRecipientKeys: mentions.map(botId => `local:${botId}`) } : {}),
+        createdAt: await this.nextMessageCreatedAtInTransaction(conv.id),
+        forwardedFrom: normalizedFrom,
+      };
+      if (input.previewUrl !== undefined) message.previewUrl = input.previewUrl;
+      if (input.previewStyle) message.previewStyle = input.previewStyle;
+      if (input.linkPreview) message.linkPreview = input.linkPreview;
       await this.saveMessage(message);
       for (const bot of mentions) await this.db.run("INSERT INTO deliveries(message_id,bot_id,queue_position) SELECT ?,?,COALESCE(MAX(queue_position),0)+1 FROM deliveries WHERE bot_id=?", [message.id, bot, bot]);
       return { message, duplicate: false, event: await this.append(conv.id, "message.created", message) };

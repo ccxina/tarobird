@@ -222,6 +222,42 @@ export class HubAttachments {
       }, validate);
     } catch (error) { await Promise.all(created.map((file) => rm(file, { force: true }))); throw error; }
   }
+  async forwardCrossHost(userId: string, conversationId: string, rawInput: unknown, validate?: () => Promise<unknown>) {
+    return this.store.forwardCrossHostMessage(
+      userId,
+      conversationId,
+      rawInput,
+      async (row) => { await this.requireBlob(path.join(this.directory, `${row.id}.blob`), row.size); },
+      validate,
+    );
+  }
+  /** Remove an unreferenced upload owned by userId (for example after an aborted or
+   * failed cross-Host forward). Never deletes an attachment referenced by any message. */
+  async discardUnreferenced(userId: string, id: string, validateInTransaction?: () => Promise<void>): Promise<{ discarded: boolean }> {
+    return this.serial(id, async () => {
+      const retired = await this.store.db.transaction(async () => {
+        await validateInTransaction?.();
+        const row = await this.store.db.get<AttachmentRow>(
+          "SELECT * FROM attachments a WHERE id=? AND owner_id=? AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)",
+          [id, userId],
+        );
+        if (!row) return false;
+        await this.store.requireMember(userId, row.conversation_id);
+        if (await this.store.db.get("SELECT 1 FROM message_attachments WHERE attachment_id=?", [id])) return false;
+        await this.store.db.run("INSERT OR IGNORE INTO retired_attachments(attachment_id) VALUES(?)", [id]);
+        return true;
+      });
+      if (!retired) return { discarded: false };
+      await this.purge([id]);
+      await this.store.db.transaction(async () => {
+        await this.store.db.run(
+          "DELETE FROM attachments WHERE id=? AND EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=attachments.id) AND NOT EXISTS(SELECT 1 FROM message_attachments m WHERE m.attachment_id=attachments.id)",
+          [id],
+        );
+      });
+      return { discarded: true };
+    });
+  }
   private async requireBlob(file: string, size: number): Promise<void> {
     try { const info = await stat(file); if (!info.isFile() || info.size !== size) throw new HubError("attachment_unavailable", 410); }
     catch (error) {

@@ -37,6 +37,8 @@ export * from "./custom-agents.js";
 import { SPEED_SETTINGS_CAPABILITY } from "./speed.js";
 import { LOCAL_PLUGIN_PROOF_CAPABILITY } from "./local-plugin-package.js";
 import { OFFICIAL_PLUGIN_CATALOG_CAPABILITY } from "./plugin-catalog.js";
+import { CROSS_HOST_FORWARD_CAPABILITY } from "./forwarding.js";
+export { CROSS_HOST_FORWARD_CAPABILITY } from "./forwarding.js";
 
 export const PROTOCOL_VERSION = 1 as const;
 export const MAX_FRAME_BYTES = 1024 * 1024;
@@ -58,7 +60,7 @@ export const REQUEST_LOCALES_CAPABILITY = "locales.requests.v1";
 export const CAPABILITIES = [ GROUP_REMOTE_SPEAKERS_CAPABILITY, CROSS_HOST_GROUPS_CAPABILITY, WORKBENCH_DESIGN_SHARE_CAPABILITY, DESIGN_SHARE_CLIENT_CAPABILITY,"desktop.screen.v1", "desktop.screen.quality.v1", DISPATCH_CAPABILITY,WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_DESIGN_COMMENTS_CAPABILITY, WORKBENCH_DESIGN_HISTORY_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY, PAIRING_INVITES_CAPABILITY, "markdown", "katex", "cards.v1", "runs.v1", "runs.scopes.v1", "runs.tail.v1", "runs.scope-groups.v1", "forms.v1", "streaming.v1", "streaming.card-extra.v1", "snapshot.v1", "snapshot.delta.v1", "sync.conversations.v1", "sync.lineage.v1", "fragments.v1", "auth-status.v1", "conversation-folders.reorder.v1", "conversation-folders.pin.v1", "conversations.batch.v1", "conversations.restore.v1", "conversation-avatars.v1", "bots.delete.v1", "messages.delete.v1", "messages.clear.v1", "prompt-queue.v1", "workspace.diff.v1", "runs.changes.v1", "integrations.asr.v1", "integrations.voice.v2", "widgets.settings.v1", "engines.settings.v1", "bot-messages.v1", "groups.discussion.v1", "groups.discussion.composer.v1", "groups.discussion.recovery.v1", "groups.reply-guard.v1", "groups.parallel.v1", "conversations.side.v1", "conversations.tasks.v1", "claude.native-input.v1", "private-network.v2", "host-routes.v1", "host-routes.select-lan.v1", "voice", "push.apns", "push.fcm", "push.webpush", "push.unifiedpush"] as const;
 export const RENAME_UNFILED_CAPABILITY = "conversation-folders.rename-unfiled.v1";
 /** Host-only features need no client hello advertisement (legacy hosts cap it at 64). */
-export const SERVER_CAPABILITIES = [...CAPABILITIES, "backups.settings.v1", RENAME_UNFILED_CAPABILITY, GROUP_ROOM_IDEMPOTENCY_CAPABILITY, GROUP_HANDOFFS_CAPABILITY, GROUP_ROOM_ACTIVITY_CAPABILITY, GROUP_REMOTE_WAIT_STOP_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY, GROUP_WORK_ITEMS_ATTENTION_CAPABILITY, GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_REVIEW_RESUME_CAPABILITY, GROUP_ATTENTION_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, WORKBENCH_HOST_COPY_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, GROUP_RECIPIENT_KEYS_CAPABILITY, GROUP_RECIPIENT_RETRY_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, OFFICIAL_PLUGIN_CATALOG_CAPABILITY, LOCAL_PLUGIN_PROOF_CAPABILITY, DISPATCH_CROSS_HOST_CAPABILITY, ATTACHMENT_ADMIN_CAPABILITY, AUDIO_RECORDING_CAPABILITY, REQUEST_LOCALES_CAPABILITY,ENGINE_QUOTA_CAPABILITY, ENGINE_QUOTA_CURRENCY_CAPABILITY, PI_SESSION_CAPABILITY, CONVERSATION_HISTORY_CAPABILITY, CONVERSATION_PINS_CAPABILITY, CROSS_HOST_FOLDER_ORDER_CAPABILITY, CONTEXT_USAGE_CAPABILITY, CONVERSATION_BOT_COMMS_CAPABILITY, CONVERSATION_EFFORT_CAPABILITY, CONVERSATION_MODEL_CAPABILITY, WORKSPACE_FILES_CAPABILITY, WORKSPACE_FILES_DISPLAY_PATH_CAPABILITY, WORKSPACE_FILES_DOWNLOAD_CAPABILITY, SAVED_WORKSPACES_CAPABILITY, HOST_BALANCE_RESOURCES_CAPABILITY, SWARM_TASKS_CAPABILITY, HOST_RESOURCES_CAPABILITY, HOST_TERMINAL_CAPABILITY, "private-network.recovery.v1", "host-routes.share-direct.v1", "desktop.screen.flight.v1", HOST_CLOUDFLARE_CAPABILITY, "desktop.screen.udp-boost.v1", "desktop.screen.qhd.v1", CUSTOM_ACP_AGENTS_CAPABILITY, "desktop.screen.adaptive.v1", SPEED_SETTINGS_CAPABILITY] as const;
+export const SERVER_CAPABILITIES = [...CAPABILITIES, "backups.settings.v1", RENAME_UNFILED_CAPABILITY, GROUP_ROOM_IDEMPOTENCY_CAPABILITY, GROUP_HANDOFFS_CAPABILITY, GROUP_ROOM_ACTIVITY_CAPABILITY, GROUP_REMOTE_WAIT_STOP_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY, GROUP_WORK_ITEMS_ATTENTION_CAPABILITY, GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_REVIEW_RESUME_CAPABILITY, GROUP_ATTENTION_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, WORKBENCH_HOST_COPY_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, GROUP_RECIPIENT_KEYS_CAPABILITY, GROUP_RECIPIENT_RETRY_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, OFFICIAL_PLUGIN_CATALOG_CAPABILITY, LOCAL_PLUGIN_PROOF_CAPABILITY, DISPATCH_CROSS_HOST_CAPABILITY, ATTACHMENT_ADMIN_CAPABILITY, AUDIO_RECORDING_CAPABILITY, REQUEST_LOCALES_CAPABILITY,ENGINE_QUOTA_CAPABILITY, ENGINE_QUOTA_CURRENCY_CAPABILITY, PI_SESSION_CAPABILITY, CONVERSATION_HISTORY_CAPABILITY, CONVERSATION_PINS_CAPABILITY, CROSS_HOST_FOLDER_ORDER_CAPABILITY, CONTEXT_USAGE_CAPABILITY, CONVERSATION_BOT_COMMS_CAPABILITY, CONVERSATION_EFFORT_CAPABILITY, CONVERSATION_MODEL_CAPABILITY, WORKSPACE_FILES_CAPABILITY, WORKSPACE_FILES_DISPLAY_PATH_CAPABILITY, WORKSPACE_FILES_DOWNLOAD_CAPABILITY, SAVED_WORKSPACES_CAPABILITY, HOST_BALANCE_RESOURCES_CAPABILITY, SWARM_TASKS_CAPABILITY, HOST_RESOURCES_CAPABILITY, HOST_TERMINAL_CAPABILITY, "private-network.recovery.v1", "host-routes.share-direct.v1", "desktop.screen.flight.v1", HOST_CLOUDFLARE_CAPABILITY, "desktop.screen.udp-boost.v1", "desktop.screen.qhd.v1", CUSTOM_ACP_AGENTS_CAPABILITY, "desktop.screen.adaptive.v1", SPEED_SETTINGS_CAPABILITY, CROSS_HOST_FORWARD_CAPABILITY] as const;
 export const idSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 export const textSchema = z.string().refine((s) => new TextEncoder().encode(s).length <= MAX_TEXT_BYTES, "Text exceeds 200 KiB");
 export const jsonSchema = z.json();
@@ -98,7 +100,35 @@ export const blockSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("usage"), model: z.string().optional(), effort: z.string().optional(), contextPercent: z.number().optional(), inputTokens: z.number().optional(), outputTokens: z.number().optional() }),
 ]);
 export type Block = z.infer<typeof blockSchema>;
-export const forwardingSchema = z.object({ messageId: idSchema, conversationId: idSchema, conversationTitle: z.string().max(515), authorName: z.string().max(256), createdAt: z.number().int() });
+export const forwardingSchema = z.object({
+  messageId: idSchema,
+  conversationId: idSchema,
+  conversationTitle: z.string().max(515),
+  authorName: z.string().max(256),
+  createdAt: z.number().int(),
+  sourceHostName: z.string().max(128).optional(),
+  sourceHostId: idSchema.optional(),
+  crossHost: z.literal(true).optional(),
+});
+export const crossHostForwardSourceSchema = z.object({
+  messageId: idSchema,
+  conversationId: idSchema,
+  conversationTitle: z.string().max(515),
+  authorName: z.string().max(256),
+  createdAt: z.number().int(),
+  sourceHostName: z.string().max(128).optional(),
+  sourceHostId: idSchema.optional(),
+}).strict();
+export const crossHostForwardInputSchema = z.object({
+  clientMsgId: idSchema,
+  blocks: z.array(blockSchema).min(1).max(256),
+  forwardedFrom: crossHostForwardSourceSchema,
+  mentions: z.array(idSchema).max(64).optional(),
+  previewUrl: linkUrlSchema.nullable().optional(),
+  previewStyle: linkPreviewStyleSchema.optional(),
+  linkPreview: linkPreviewSchema.optional(),
+}).strict();
+export type CrossHostForwardInput = z.infer<typeof crossHostForwardInputSchema>;
 /** Hub-owned marker of a group-discussion topic or scheduler input. Written only
  * by the Hub's discussion scheduler; client and Bot writes cannot set it. */
 export const groupDiscussionMessageSchema = z.object({
