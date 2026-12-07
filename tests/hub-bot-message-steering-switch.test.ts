@@ -44,12 +44,19 @@ it("defaults on, persists an owner change with a one-use matching device proof, 
     const anonymous = await fetch(hub.url + "/api/bot-messages/steering?botId=codex"), anonymousGrants = await fetch(hub.url + "/api/bot-messages/grants");
     expect(anonymous.ok).toBe(false); expect([anonymous.status, await anonymous.text()]).toEqual([anonymousGrants.status, await anonymousGrants.text()]);
     expect(await hub.botMessages.readSteering("owner", "codex", guard)).toMatchObject({ allowed: false });
+    const agyOff = { botId: "agy", allowed: false };
+    const agyGood = await client.deviceAction({ operation: "bot-message-grant", target: hashSecret(botMessageSteeringProofPayload(agyOff)) });
+    expect(await client.request("/api/bot-messages/steering", "POST", { command: agyOff, proof: agyGood })).toEqual({ botId: "agy", allowed: false, supported: true });
     const audit = await hub.store.db.all<{ detail_json: string }>("SELECT detail_json FROM audit_log WHERE kind='bot-message.steering-updated'");
-    expect(audit.map(row => JSON.parse(row.detail_json))).toEqual([{ botId: "codex", allowed: false, previous: true }]);
+    expect(audit.map(row => JSON.parse(row.detail_json))).toEqual([
+      { botId: "codex", allowed: false, previous: true },
+      { botId: "agy", allowed: false, previous: true },
+    ]);
   } finally { client.close(); await closeControl(); }
   // Persisted with the Host.
   await hub.close(); hub = await HubServer.start({ stateDir: root });
   expect(await hub.botMessages.readSteering("owner", "codex", guard)).toEqual({ botId: "codex", allowed: false, supported: true });
+  expect(await hub.botMessages.readSteering("owner", "agy", guard)).toEqual({ botId: "agy", allowed: false, supported: true });
   await hub.store.db.run("INSERT INTO users VALUES('member','Member','member')");
   await expect(hub.botMessages.readSteering("member", "codex", guard)).rejects.toThrow();
   await expect(hub.botMessages.setSteering("member", { botId: "codex", allowed: true }, guard, guard, "member")).rejects.toThrow();

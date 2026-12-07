@@ -7,8 +7,10 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { blocksText } from "../src/client-protocol/index.js";
 import type { CodexAdapter, EngineApprovalDecision, EngineApprovalRequest, EngineStreamEvent } from "../src/codex/adapter.js";
 import {
+  ANTIGRAVITY_ACP_STEER_ADMISSION_TIMEOUT_MS,
   AntigravityAcpAdapter,
   type AgyAcpChildProcess,
   type SpawnAgyAcp,
@@ -19,6 +21,7 @@ import { createCoreServiceRuntime } from "../src/core/runtime.js";
 import { attachGateway } from "../src/gateway/service.js";
 import type { GatewayChannel } from "../src/gateway/channel.js";
 import { hashSecret } from "../src/hub/auth.js";
+import { STEER_CALL_TIMEOUT_MS } from "../src/hub/bot-message-steering.js";
 import { messageHostId } from "../src/hub/bot-messages.js";
 import { HubServer } from "../src/hub/server.js";
 import { HubError } from "../src/hub/store.js";
@@ -2118,17 +2121,17 @@ describe("AntigravityAcpAdapter Bot steering (#740)", () => {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => undefined);
   });
 
-  async function setupLiveAgyBot(extraAdapter: Record<string, unknown> = {}) {
+  async function setupLiveAgyBot(extraAdapter: Record<string, unknown> = {}, configOverrides: Record<string, unknown> = {}) {
     const root = await mkdtemp(path.join(os.tmpdir(), "agy-bot-steer-"));
     const hubDir = path.join(root, "hub");
     const stateDir = path.join(root, "worker");
     const workspace = path.join(root, "workspace");
     await Promise.all([hubDir, stateDir, workspace].map(dir => mkdir(dir, { recursive: true })));
     const configPath = path.join(stateDir, "config.json");
-    await writeFile(configPath, JSON.stringify({ engine: "antigravity", locale: "zh", approvalMode: "bypass", workspacePath: workspace }));
+    await writeFile(configPath, JSON.stringify({ engine: "antigravity", locale: "zh", approvalMode: "bypass", workspacePath: workspace, ...configOverrides }));
 
     const harness = createHarness();
-    const adapter = track(new AntigravityAcpAdapter("agy", {
+    const adapter = new AntigravityAcpAdapter("agy", {
       childEnv: { PATH: process.env.PATH },
       configPath,
       workspacePath: workspace,
@@ -2141,13 +2144,14 @@ describe("AntigravityAcpAdapter Bot steering (#740)", () => {
       turnTimeoutMs: null,
       inactivityTimeoutMs: null,
       ...extraAdapter,
-    }));
+    });
 
     const hub = await HubServer.start({ stateDir: hubDir });
     let channel: GatewayChannel | undefined;
     cleanups.push(async () => {
       await channel?.disconnect();
       await hub.close();
+      await adapter.destroy();
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     });
 
@@ -2192,8 +2196,19 @@ describe("AntigravityAcpAdapter Bot steering (#740)", () => {
     return { hub, harness, adapter, server, chat, task, local, deliveries };
   }
 
-  it("merges a Bot follow-up into a running AGY ACP turn and returns the merged turn reply", async () => {
-    const { server, chat, task, local, deliveries } = await setupLiveAgyBot();
+  it("keeps the default admission timeout strictly inside Hub's steer RPC deadline", () => {
+    expect(ANTIGRAVITY_ACP_STEER_ADMISSION_TIMEOUT_MS).toBeLessThan(STEER_CALL_TIMEOUT_MS);
+  });
+
+  it("merges a Bot follow-up into a running AGY ACP turn, splits the reply card without duplicating pre-steer text, and returns merged_turn", async () => {
+    const { hub, server, chat, task, local, deliveries } = await setupLiveAgyBot();
+
+    // Stream pre-steer text so the run card has visible content before the Bot follow-up lands.
+    server.text("Part one. ");
+    await vi.waitFor(async () => {
+      const msgs = (await hub.store.snapshot("owner", chat.conversationId)).messages;
+      expect(msgs.some(m => m.authorType === "bot" && blocksText(m.blocks).includes("Part one."))).toBe(true);
+    }, { timeout: 5_000 });
 
     const sending = local("send", { text: "Use the staging database", attachments: [], delivery: "steer", followUpTo: task.messageId }, chat.conversationId);
     await waitFor(() => server.prompts.length === 2, 5_000);
@@ -2224,12 +2239,19 @@ describe("AntigravityAcpAdapter Bot steering (#740)", () => {
       delivery: { requested: "steer", actual: "steered", turn: { messageId: task.messageId } },
       reply: { kind: "merged_turn", turnMessageId: task.messageId },
     });
+    expect(waited.text).toContain("Part one.");
     expect(waited.text).toContain("Plan updated for staging.");
+    expect(waited.text.match(/Part one\./g)).toHaveLength(1);
     const taskResult = await local("wait", { messageId: task.messageId }, chat.conversationId);
     expect(waited.text).toBe(taskResult.text);
+    const botCards = (await hub.store.snapshot("owner", chat.conversationId)).messages.filter(m => m.authorType === "bot" && m.status !== "deleted");
+    expect(botCards).toHaveLength(2);
+    expect(blocksText(botCards[0]!.blocks)).toContain("Part one.");
+    expect(blocksText(botCards[1]!.blocks)).toContain("Plan updated for staging.");
+    expect(blocksText(botCards[1]!.blocks)).not.toContain("Part one.");
   });
 
-  it("falls back with engine_not_ready (not unsupported_engine) when AGY refuses with -32603 while awaiting approval", async () => {
+  it("falls back with engine_not_ready (not unsupported_engine) when AGY refuses with -32603 or has a pending permission", async () => {
     const { hub, server, chat, task, local, deliveries } = await setupLiveAgyBot();
 
     const sending = local("send", { text: "Wait until staging is clean", attachments: [], delivery: "steer", followUpTo: task.messageId }, chat.conversationId);
@@ -2256,6 +2278,21 @@ describe("AntigravityAcpAdapter Bot steering (#740)", () => {
     await vi.waitFor(async () => {
       expect((await local("wait", { messageId: receipt.messageId }, chat.conversationId)).status).toBe("completed");
     }, { timeout: 5_000 });
+
+    // Also verify the normal-mode approval path: once an approval card is pending in Hub,
+    // the follow-up falls back with pending_card (not unsupported_engine) without sending a second prompt.
+    const normal = await setupLiveAgyBot({}, { approvalMode: "normal" });
+    normal.server.requestPermission("call_perm_1", { CommandLine: "echo hi" });
+    await vi.waitFor(async () => {
+      const msgs = (await normal.hub.store.snapshot("owner", normal.chat.conversationId)).messages;
+      expect(msgs.some(m => m.authorType === "bot" && JSON.stringify(m.blocks).includes("actionId"))).toBe(true);
+    }, { timeout: 5_000 });
+    const duringPerm = await normal.local("send", { text: "Hold on", attachments: [], delivery: "steer", followUpTo: normal.task.messageId }, normal.chat.conversationId);
+    expect(duringPerm).toMatchObject({
+      status: "queued",
+      delivery: { requested: "steer", actual: "fell_back_to_queue", reason: "pending_card" },
+    });
+    expect(normal.server.prompts).toHaveLength(1);
   });
 
   it("keeps an AGY admission timeout uncertain without queueing a duplicate copy, even if AGY takes it afterwards", async () => {
