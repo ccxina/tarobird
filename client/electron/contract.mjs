@@ -12,7 +12,7 @@ export const DESKTOP_EVENTS = Object.freeze(['focus', 'window-state', 'deep-link
 export const DESKTOP_COMMANDS = Object.freeze([
   'screen_service_status', 'screen_service_retry', 'screen_service_permission', 'screen_service_stop', 'screen_viewer_open', 'screen_viewer_close', 'screen_viewer_visibility',
   'github_update_info', 'github_update_login_start', 'github_update_login_poll', 'github_update_login_cancel',
-  'github_update_logout', 'github_update_check', 'github_update_install', 'github_update_close', 'restart_client',
+  'github_update_logout', 'github_update_check', 'github_update_download', 'github_update_install', 'github_update_close', 'restart_client',
   'desktop_migration_inspect', 'desktop_migration_prepare', 'desktop_migration_read', 'desktop_migration_complete',
   'desktop_canvas_network', 'desktop_recover', 'desktop_native_state', 'desktop_window_read', 'desktop_window_size', 'desktop_window_position', 'desktop_window_side_minimum',
   'desktop_window_fullscreen', 'desktop_window_focus', 'desktop_context_menu', 'desktop_open_url', 'desktop_clipboard_image',

@@ -9,7 +9,7 @@ import { JsonLines, helperEnvironment } from './helper-rpc.mjs';
  * update UI run unchanged. Payloads are the Tauri payloads. */
 export const UPDATE_COMMANDS = Object.freeze([
   'github_update_info', 'github_update_login_start', 'github_update_login_poll', 'github_update_login_cancel',
-  'github_update_logout', 'github_update_check', 'github_update_install', 'github_update_close', 'restart_client',
+  'github_update_logout', 'github_update_check', 'github_update_download', 'github_update_install', 'github_update_close', 'restart_client',
 ]);
 /** Desktop event carrying `{ offerId, event }` (a Tauri `DownloadEvent`). */
 export const UPDATE_EVENT = 'github-update-progress';
@@ -19,13 +19,14 @@ const empty = z.object({}).strict();
 const schemas = {
   github_update_info: empty, github_update_login_start: empty, github_update_logout: empty, github_update_check: empty,
   github_update_login_poll: z.object({ flowId: opaque }).strict(), github_update_login_cancel: z.object({ flowId: opaque }).strict(),
+  github_update_download: z.object({ offerId: opaque }).strict(),
   github_update_install: z.object({ offerId: opaque }).strict(), github_update_close: z.object({ offerId: opaque }).strict(),
   restart_client: empty,
 };
 const methods = {
   github_update_info: 'info', github_update_login_start: 'login_start', github_update_login_poll: 'login_poll',
   github_update_login_cancel: 'login_cancel', github_update_logout: 'logout', github_update_check: 'check',
-  github_update_install: 'install', github_update_close: 'close',
+  github_update_download: 'download', github_update_install: 'install', github_update_close: 'close',
 };
 const EVENTS = new Set(['Started', 'Progress', 'Finished', 'WaitingForHost', 'Installing', 'RestartingHost']);
 const MAX_LINE_BYTES = 256 * 1024;
@@ -63,13 +64,15 @@ const TIMEOUTS = { hello: 5000, info: 180000, login_start: 60000, login_poll: 12
  * still cancellable and finish a replacement already in progress. After a
  * protocol failure no new updater starts until the old one has exited. */
 export class UpdaterProcess {
-  #child; #retiring; #retiringInstall = false; #pending = new Map(); #late = new Set(); #sequence = 0; #listeners = new Map(); #installs = new Set(); #handoff = false; #restartRequired = false; #recoveryRequired = false;
+  #child; #retiring; #retiringInstall = false; #pending = new Map(); #late = new Set(); #sequence = 0; #listeners = new Map(); #downloads = new Set(); #installs = new Set(); #handoff = false; #restartRequired = false; #recoveryRequired = false;
   constructor(config, { spawnProcess = spawn, exists = existsSync, timeouts = TIMEOUTS } = {}) {
     this.config = config; this.spawnProcess = spawnProcess; this.timeouts = timeouts;
     // Development builds carry no signed update configuration or binary.
     this.available = Boolean(config) && exists(config.executable) && exists(config.configFile);
     if (this.available) this.args = updaterArguments(config);
   }
+  /** True while a background download is running; does not pause the Host or block helpers. */
+  get downloading() { return this.#downloads.size > 0; }
   /** True while a bundle replacement may be running, including in a retiring process. */
   get installing() { return this.#installs.size > 0 || this.#retiringInstall; }
   /** Windows: a verified installer waits for this App to exit. */
@@ -113,7 +116,7 @@ export class UpdaterProcess {
     // fence after process exit; only an explicit native result is conclusive.
     if ([...this.#pending.values()].some(pending => pending.method === 'install')) { this.#recoveryRequired = true; reason = 'github_update_recovery'; }
     for (const pending of this.#pending.values()) { clearTimeout(pending.timer); pending.reject(new Error(reason)); }
-    this.#pending.clear(); this.#late.clear(); this.#listeners.clear(); this.#installs.clear();
+    this.#pending.clear(); this.#late.clear(); this.#listeners.clear(); this.#downloads.clear(); this.#installs.clear();
   }
 
   /** Untrusted or unreachable: stop reading, hand over via stdin EOF, and
@@ -160,14 +163,14 @@ export class UpdaterProcess {
     if (this.#restartRequired || this.#handoff || this.#retiring || this.#pending.size >= MAX_PENDING_CALLS) return Promise.reject(new Error('github_update_busy'));
     // Keep the offer's cancellation path available; a second operation must
     // not change credentials, offers or install state while native owns it.
-    if (method !== 'close' && [...this.#pending.values()].some(pending => pending.method === 'install')) return Promise.reject(new Error('github_update_busy'));
+    if (method !== 'close' && [...this.#pending.values()].some(pending => pending.method === 'install' || pending.method === 'download')) return Promise.reject(new Error('github_update_busy'));
     const child = this.#start();
     const id = ++this.#sequence;
     const data = `${JSON.stringify({ id, method, params })}\n`;
     // A stalled pipe must not accumulate requests in the main process.
     if (child.stdin.writableLength + data.length > MAX_STDIN_BYTES) return Promise.reject(new Error('github_update_busy'));
     return new Promise((resolve, reject) => {
-      const timeout = method === 'install' ? undefined : this.timeouts[method];
+      const timeout = method === 'install' || method === 'download' ? undefined : this.timeouts[method];
       const timer = timeout === undefined ? undefined : setTimeout(() => {
         if (!this.#pending.has(id)) return;
         this.#pending.delete(id); this.#late.add(id);
@@ -179,6 +182,17 @@ export class UpdaterProcess {
       try { child.stdin.write(data); }
       catch { this.#retire(child, 'github_update_failed'); }
     });
+  }
+
+  /** Background download & signature verification; never pauses Host or triggers quit/relaunch. */
+  async download(offerId, receive) {
+    if (this.#listeners.has(offerId)) throw new Error('github_update_busy');
+    this.#listeners.set(offerId, receive); this.#downloads.add(offerId);
+    try {
+      const result = await this.call('download', { offerId });
+      if (isObject(result) && result.staged === true && typeof result.offerId === 'string' && typeof result.version === 'string') return result;
+      throw new Error('github_update_failed');
+    } finally { if (this.#listeners.get(offerId) === receive) { this.#listeners.delete(offerId); this.#downloads.delete(offerId); } }
   }
 
   /** Progress for one offer goes only to the document that started it. */
@@ -236,6 +250,9 @@ export class DesktopUpdates {
     }
     if (command === 'github_update_info' && !this.updater.available) {
       return { configured: false, version: this.version, provider: 'default', authenticated: false };
+    }
+    if (command === 'github_update_download') {
+      return this.updater.download(args.offerId, event => { if (active()) this.emit({ offerId: args.offerId, event }); });
     }
     if (command === 'github_update_install') {
       this.preparing = true; this.preparingOffer = args.offerId; this.preparingCancelled = false;

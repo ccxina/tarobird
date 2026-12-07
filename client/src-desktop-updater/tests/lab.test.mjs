@@ -33,6 +33,7 @@ before(async () => {
     return { file: path.join(dir, 'TaroBot.app.tar.gz'), bytes };
   };
   archives.next = build('next', { version: '1.2.4' });
+  archives.newer = build('newer', { version: '1.2.5' });
   archives.foreignIdentity = build('foreign-identity', { version: '1.2.4', identifier: 'com.example.other' });
 });
 
@@ -407,4 +408,131 @@ test('Electron main: verified replacement plus failed Host recovery fences helpe
     updater?.shutdown();
     for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
   }
+});
+
+test('background download stages without pausing Host, survives expired private login and installs offline', async () => {
+  const s = scenario('bg-download-expired-login', { vault: stored });
+  await publish();
+  const offer = await s.updater.call('check');
+  assert.equal(offer.version, '1.2.4');
+  assert.equal(offer.staged, undefined);
+  const staged = await s.updater.call('download', { offerId: offer.offerId });
+  assert.deepEqual(staged, { offerId: offer.offerId, version: '1.2.4', body: 'Lab notes', staged: true });
+  assert.deepEqual(s.offerEvents(offer.offerId).filter(e => e.event !== 'Progress').map(e => e.event), ['Started', 'Finished']);
+  assert.equal(plistValue(s.app, 'CFBundleShortVersionString'), '1.2.3');
+  assert.deepEqual(s.hostLog(), [], 'background download must not pause Host');
+  assert.deepEqual(s.leftovers(), [], 'background download must not create App backup');
+  assert.deepEqual(s.scratch(), ['staged.noindex']);
+  // Private GitHub login expires between download and install.
+  rmSync(s.vaultFile, { force: true });
+  const infoAfterExpiry = await s.updater.call('info');
+  assert.equal(infoAfterExpiry.authenticated, false);
+  assert.deepEqual(infoAfterExpiry.staged, { offerId: offer.offerId, version: '1.2.4', body: 'Lab notes', staged: true });
+  // Installing the staged update needs no network and no GitHub credential.
+  const reqCountBefore = net.requests.length;
+  assert.equal(await s.updater.call('install', { offerId: offer.offerId }), null);
+  assert.equal(net.requests.length, reqCountBefore, 'staged install must not re-download');
+  assert.equal(plistValue(s.app, 'CFBundleShortVersionString'), '1.2.4');
+  execFileSync('codesign', ['--verify', '--deep', '--strict', s.app]);
+  assert.deepEqual(s.hostLog(), ['start desktop-update ok', 'ready', 'finish']);
+  assert.deepEqual(s.leftovers(), []);
+  assert.deepEqual(s.scratch(), [], 'staged directory is cleaned after install');
+  await s.updater.end();
+});
+
+test('staged update is re-verified across updater restart, and tampered or missing staged files fail cleanly', async () => {
+  const s = scenario('bg-restart-reverify', { vault: stored });
+  await publish();
+  const offer = await s.updater.call('check');
+  await s.updater.call('download', { offerId: offer.offerId });
+  assert.deepEqual(await s.updater.end(), { code: 0, signal: null });
+  // Restarted updater re-verifies the staged archive on info().
+  const restarted = startUpdater(BIN, ['--config', s.main.configFile, '--app-version', '1.2.3', '--app-bundle', s.app,
+    '--resources-dir', s.main.resourcesDir, '--host-state-dir', s.main.hostStateDir, '--work-dir', s.main.workDir], s.env);
+  const info = await restarted.call('info');
+  assert.equal(info.staged.version, '1.2.4');
+  assert.equal(info.staged.staged, true);
+  // Deleting the archive before install surfaces github_update_redownload_required and cleans up.
+  const stagedArchive = path.join(s.main.workDir, 'staged.noindex', 'update.archive');
+  rmSync(stagedArchive);
+  await assert.rejects(restarted.call('install', { offerId: info.staged.offerId }), { code: 'github_update_redownload_required' });
+  assert.deepEqual(s.scratch(), []);
+  // Re-download, tamper, and restart: tampered staged archive is rejected and removed on info().
+  const fresh = await restarted.call('check');
+  await restarted.call('download', { offerId: fresh.offerId });
+  writeFileSync(stagedArchive, Buffer.from('tampered-bytes'));
+  await restarted.end();
+  const third = startUpdater(BIN, ['--config', s.main.configFile, '--app-version', '1.2.3', '--app-bundle', s.app,
+    '--resources-dir', s.main.resourcesDir, '--host-state-dir', s.main.hostStateDir, '--work-dir', s.main.workDir], s.env);
+  const infoTampered = await third.call('info');
+  assert.equal(infoTampered.staged, undefined);
+  assert.deepEqual(s.scratch(), []);
+  await third.end();
+});
+
+test('staged update cleanup: cancelled download, failed download, and superseded release leave no staged files', async () => {
+  // 1) Failed download (foreign signature) leaves no staged files.
+  const sFail = scenario('bg-fail-cleanup', { vault: stored });
+  await publish({ signer: foreign });
+  const badOffer = await sFail.updater.call('check');
+  await assert.rejects(sFail.updater.call('download', { offerId: badOffer.offerId }), { code: 'github_update_signature' });
+  assert.deepEqual(sFail.scratch(), []);
+  assert.deepEqual(sFail.hostLog(), []);
+  await sFail.updater.end();
+
+  // 2) Cancelled download leaves no staged files.
+  const sCancel = scenario('bg-cancel-cleanup', { vault: stored });
+  await publish();
+  let releaseStream;
+  net.route('GET', 'https://release-assets.githubusercontent.com/lab/12', (_req, res) => {
+    res.writeHead(200, { 'content-length': archives.next.bytes.length });
+    res.write(archives.next.bytes.subarray(0, 1024));
+    releaseStream = () => { try { res.end(); } catch {} };
+  });
+  const cancelOffer = await sCancel.updater.call('check');
+  const dl = sCancel.updater.call('download', { offerId: cancelOffer.offerId });
+  await until(() => sCancel.offerEvents(cancelOffer.offerId).some(e => e.event === 'Started'));
+  await sCancel.updater.call('close', { offerId: cancelOffer.offerId });
+  await assert.rejects(dl, { code: 'github_update_cancelled' });
+  releaseStream?.();
+  assert.deepEqual(sCancel.scratch(), []);
+  assert.deepEqual(sCancel.hostLog(), []);
+  await sCancel.updater.end();
+
+  // 3) Superseded release cleans up the older staged archive immediately on check().
+  const sSuper = scenario('bg-superseded-cleanup', { vault: stored });
+  await publish({ archive: archives.next, version: '1.2.4' });
+  const firstOffer = await sSuper.updater.call('check');
+  await sSuper.updater.call('download', { offerId: firstOffer.offerId });
+  assert.deepEqual(sSuper.scratch(), ['staged.noindex']);
+  await publish({ archive: archives.newer, version: '1.2.5' });
+  const nextOffer = await sSuper.updater.call('check');
+  assert.equal(nextOffer.version, '1.2.5');
+  assert.equal(nextOffer.staged, undefined);
+  assert.deepEqual(sSuper.scratch(), [], 'superseded staged update must be cleaned up');
+  await sSuper.updater.end();
+});
+
+test('cancelling WaitingForHost on a staged install resumes Host and keeps the staged update ready to retry', async () => {
+  const s = scenario('bg-cancel-waiting-retry', { vault: stored, hostMode: 'wait' });
+  await publish();
+  const offer = await s.updater.call('check');
+  await s.updater.call('download', { offerId: offer.offerId });
+  assert.deepEqual(s.hostLog(), []);
+  const install = s.updater.call('install', { offerId: offer.offerId });
+  const settled = install.then(() => 'resolved', error => error.code);
+  await until(() => s.hostLog().includes('start desktop-update wait'));
+  await s.updater.call('close', { offerId: offer.offerId });
+  assert.equal(await settled, 'github_update_cancelled');
+  await until(() => s.hostLog().includes('resumed'));
+  assert.equal(plistValue(s.app, 'CFBundleShortVersionString'), '1.2.3');
+  assert.deepEqual(s.scratch(), ['staged.noindex'], 'staged archive stays ready after WaitingForHost cancel');
+  // Now let Host accept and retry install without re-downloading.
+  writeFileSync(path.join(s.hostDir, 'lab-mode.json'), JSON.stringify({ mode: 'ok' }));
+  const reqCountBefore = net.requests.length;
+  assert.equal(await s.updater.call('install', { offerId: offer.offerId }), null);
+  assert.equal(net.requests.length, reqCountBefore);
+  assert.equal(plistValue(s.app, 'CFBundleShortVersionString'), '1.2.4');
+  assert.deepEqual(s.scratch(), []);
+  await s.updater.end();
 });

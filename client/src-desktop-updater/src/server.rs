@@ -51,6 +51,7 @@ async fn dispatch(service: &Service, method: &str, params: &Value) -> Result<Val
         "login_cancel" => value(service.login_cancel(&identifier(params, "flowId")?).await),
         "logout" => { no_params()?; value(service.logout().await) }
         "check" => { no_params()?; value(service.check().await) }
+        "download" => value(service.download(&identifier(params, "offerId")?).await),
         "install" => value(service.install(&identifier(params, "offerId")?).await),
         "close" => value(service.close(&identifier(params, "offerId")?).await),
         _ => Err("invalid_update_request".into()),

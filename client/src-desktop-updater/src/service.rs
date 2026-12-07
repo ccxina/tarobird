@@ -13,11 +13,11 @@ use crate::{
     transport,
     vault::{self, Vault},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    io::Write,
-    path::PathBuf,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -57,6 +57,9 @@ pub struct UpdateInfo {
     /// Public release repository: no GitHub sign-in is offered or needed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub public: bool,
+    /// Verified staged update ready to install from disk, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged: Option<UpdateOffer>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +91,8 @@ pub struct UpdateOffer {
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub staged: bool,
 }
 
 /// Cancels download, staging and the Host drain wait. The replacement itself
@@ -137,11 +142,29 @@ enum Source {
 struct Offer {
     id: String,
     version: String,
+    body: Option<String>,
     url: String,
     signature: String,
     source: Source,
 }
-struct Installing {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagedMetadata {
+    version: String,
+    signature: String,
+    filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+}
+#[derive(Clone)]
+struct Staged {
+    id: String,
+    version: String,
+    body: Option<String>,
+    signature: String,
+    filename: String,
+}
+struct ActiveTask {
     id: String,
     cancel: Arc<Cancel>,
 }
@@ -151,7 +174,9 @@ struct Inner {
     checks: Generation,
     flow: Option<DeviceFlow>,
     offer: Option<Offer>,
-    install: Option<Installing>,
+    staged: Option<Staged>,
+    download: Option<ActiveTask>,
+    install: Option<ActiveTask>,
 }
 impl Inner {
     fn finish_login(&mut self) {
@@ -174,14 +199,49 @@ impl Inner {
     fn invalidate(&mut self) -> u64 {
         self.flow = None;
         self.offer = None;
+        if let Some(download) = self.download.take() {
+            download.cancel.cancel();
+        }
         if let Some(install) = self.install.take() {
             install.cancel.cancel();
         }
         self.checks.advance();
         self.generation.advance()
     }
+    fn busy(&self) -> bool {
+        self.download.is_some() || self.install.is_some()
+    }
+    fn downloading(&self, generation: u64, id: &str) -> bool {
+        self.generation.matches(generation) && self.download.as_ref().is_some_and(|task| task.id == id)
+    }
     fn installing(&self, generation: u64, id: &str) -> bool {
-        self.generation.matches(generation) && self.install.as_ref().is_some_and(|install| install.id == id)
+        self.generation.matches(generation) && self.install.as_ref().is_some_and(|task| task.id == id)
+    }
+    fn set_staged(&mut self, meta: StagedMetadata) -> UpdateOffer {
+        let id = self
+            .staged
+            .as_ref()
+            .filter(|existing| {
+                existing.version == meta.version
+                    && existing.signature == meta.signature
+                    && existing.filename == meta.filename
+            })
+            .map(|existing| existing.id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let offer = UpdateOffer {
+            offer_id: id.clone(),
+            version: meta.version.clone(),
+            body: meta.body.clone(),
+            staged: true,
+        };
+        self.staged = Some(Staged {
+            id,
+            version: meta.version,
+            body: meta.body,
+            signature: meta.signature,
+            filename: meta.filename,
+        });
+        offer
     }
 }
 
@@ -254,6 +314,113 @@ impl Drop for InstallLock {
 pub const INSTALL_SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 const PROGRESS_BYTES: u64 = 256 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_STAGED_METADATA_BYTES: u64 = 64 * 1024;
+
+fn staged_dir(work_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        work_dir.join("installers.noindex")
+    }
+    #[cfg(not(windows))]
+    {
+        work_dir.join("staged.noindex")
+    }
+}
+
+fn staged_filename(version: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("TaroBird_{version}_x64-setup.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = version;
+        "update.archive".to_owned()
+    }
+}
+
+fn clear_staged(work_dir: &Path) {
+    let _ = std::fs::remove_dir_all(staged_dir(work_dir));
+}
+
+fn read_staged_metadata(work_dir: &Path) -> Option<StagedMetadata> {
+    let path = staged_dir(work_dir).join("staged.json");
+    let info = std::fs::symlink_metadata(&path).ok()?;
+    if !info.is_file() || info.len() == 0 || info.len() > MAX_STAGED_METADATA_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let meta: StagedMetadata = serde_json::from_slice(&bytes).ok()?;
+    if !policy::stable_version(&meta.version) || meta.filename != staged_filename(&meta.version) {
+        return None;
+    }
+    Some(meta)
+}
+
+fn verify_staged_file(pubkey: &str, path: &Path, version: &str, signature: &str) -> Result<std::fs::File, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("github_update_redownload_required".into())
+        }
+        Err(_) => return Err("github_update_install".into()),
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INSTALLER_BYTES {
+        return Err("github_update_redownload_required".into());
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("github_update_redownload_required".into())
+        }
+        Err(_) => return Err("github_update_install".into()),
+    };
+    let verifier = Verifier::new(pubkey, signature, version)?;
+    match verifier.stream() {
+        Some(mut stream) => {
+            let mut buffer = [0u8; 64 * 1024];
+            let mut seen = 0u64;
+            loop {
+                let read = file.read(&mut buffer).map_err(|_| "github_update_install")?;
+                if read == 0 {
+                    break;
+                }
+                seen = seen.saturating_add(read as u64);
+                if seen > MAX_INSTALLER_BYTES {
+                    return Err("github_update_bounds".into());
+                }
+                stream.update(&buffer[..read]);
+            }
+            if seen == 0 {
+                return Err("github_update_bounds".into());
+            }
+            verifier.finish(stream)?;
+        }
+        None => {
+            let mut bytes = Zeroizing::new(Vec::new());
+            Read::by_ref(&mut file)
+                .take(MAX_INSTALLER_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "github_update_install")?;
+            if bytes.is_empty() || bytes.len() as u64 > MAX_INSTALLER_BYTES {
+                return Err("github_update_bounds".into());
+            }
+            verifier.verify_bytes(&bytes)?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut magic = [0u8; 2];
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_exact(&mut magic))
+            .map_err(|_| "github_update_install")?;
+        if &magic != b"MZ" {
+            return Err("github_update_install".into());
+        }
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|_| "github_update_install")?;
+    Ok(file)
+}
 
 impl Service {
     pub fn new(args: Args, settings: Settings, vault: Option<Arc<dyn Vault>>, emit: Emit) -> Self {
@@ -318,6 +485,36 @@ impl Service {
         vault::run(&self.vault()?, |vault| vault.delete()).await
     }
 
+    async fn inspect_staged_on_disk(&self) -> Option<StagedMetadata> {
+        let dir = staged_dir(&self.args.work_dir);
+        if !dir.exists() {
+            return None;
+        }
+        let Some(meta) = read_staged_metadata(&self.args.work_dir) else {
+            clear_staged(&self.args.work_dir);
+            return None;
+        };
+        if !manifest::newer(&meta.version, &self.args.app_version) {
+            clear_staged(&self.args.work_dir);
+            return None;
+        }
+        let Some(pubkey) = self.settings.pubkey.clone() else {
+            return None;
+        };
+        let path = dir.join(&meta.filename);
+        let version = meta.version.clone();
+        let signature = meta.signature.clone();
+        let verified = tokio::task::spawn_blocking(move || verify_staged_file(&pubkey, &path, &version, &signature))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if verified.is_none() {
+            clear_staged(&self.args.work_dir);
+            return None;
+        }
+        Some(meta)
+    }
+
     pub async fn info(&self) -> Result<UpdateInfo, String> {
         let mut result = UpdateInfo {
             configured: self.settings.configured(),
@@ -326,20 +523,48 @@ impl Service {
             authenticated: false,
             login: None,
             public: false,
+            staged: None,
         };
+        let mut auth_error: Option<String> = None;
         if matches!(self.settings.provider, Provider::Github(_)) {
             result.provider = "github";
             if let Ok(config) = self.github() {
                 if self.settings.public_repository {
                     // No keychain read: a public repository never uses the credential.
                     result.public = true;
-                    return Ok(result);
+                } else {
+                    let _guard = self.inner.lock().await;
+                    match self.credential(config).await {
+                        Ok(Some(credential)) => {
+                            result.authenticated = true;
+                            result.login = Some(credential.login.clone());
+                        }
+                        Ok(None) => {}
+                        Err(error) => auth_error = Some(error),
+                    }
                 }
-                let _guard = self.inner.lock().await;
-                if let Some(credential) = self.credential(config).await? {
-                    result.authenticated = true;
-                    result.login = Some(credential.login.clone());
+            }
+        }
+        if result.configured && INSTALL_SUPPORTED {
+            let busy = self.inner.lock().await.busy();
+            if !busy {
+                let staged = self.inspect_staged_on_disk().await;
+                let mut inner = self.inner.lock().await;
+                if !inner.busy() {
+                    result.staged = match staged {
+                        Some(meta) => Some(inner.set_staged(meta)),
+                        None => {
+                            inner.staged = None;
+                            None
+                        }
+                    };
                 }
+            }
+        }
+        if let Some(error) = auth_error {
+            // An offline token refresh must not hide an already-verified staged update.
+            if !(error == "github_update_network" && result.staged.is_some()) {
+                return Err(error);
             }
         }
         Ok(result)
@@ -494,6 +719,8 @@ impl Service {
         self.github()?;
         let mut inner = self.inner.lock().await;
         inner.invalidate();
+        inner.staged = None;
+        clear_staged(&self.args.work_dir);
         self.forget().await
     }
 
@@ -507,11 +734,46 @@ impl Service {
         }
     }
 
+    async fn finish_check_none(&self, generation: u64, check: u64) -> Result<Option<UpdateOffer>, String> {
+        let mut inner = self.inner.lock().await;
+        if !inner.generation.matches(generation) || !inner.checks.matches(check) {
+            return Err("github_update_cancelled".into());
+        }
+        inner.staged = None;
+        clear_staged(&self.args.work_dir);
+        Ok(None)
+    }
+
+    async fn finish_check_offer(
+        &self,
+        generation: u64,
+        check: u64,
+        update: manifest::Release,
+        source: Source,
+    ) -> Result<Option<UpdateOffer>, String> {
+        let existing_staged = self.inspect_staged_on_disk().await;
+        let mut inner = self.inner.lock().await;
+        if !inner.generation.matches(generation) || !inner.checks.matches(check) {
+            return Err("github_update_cancelled".into());
+        }
+        if let Some(mut meta) = existing_staged {
+            if meta.version == update.version && meta.signature == update.signature {
+                meta.body = update.notes;
+                inner.offer = None;
+                return Ok(Some(inner.set_staged(meta)));
+            }
+        }
+        // A newer or different release supersedes any previously staged artifact.
+        inner.staged = None;
+        clear_staged(&self.args.work_dir);
+        Ok(Some(self.offer(&mut inner, update, source)))
+    }
+
     async fn check_github(&self) -> Result<Option<UpdateOffer>, String> {
         let config = self.github()?;
         let (generation, check, credential) = {
             let mut inner = self.inner.lock().await;
-            if inner.install.is_some() {
+            if inner.busy() {
                 return Err("github_update_busy".into());
             }
             inner.offer = None;
@@ -539,7 +801,7 @@ impl Service {
         let Some(release) =
             policy::select_release(&releases, &config.repository, policy::UpdatePlatform::current()?)?
         else {
-            return Ok(None);
+            return self.finish_check_none(generation, check).await;
         };
         let manifest = transport::github(true)?
             .get(&release.manifest_url)
@@ -551,28 +813,21 @@ impl Service {
         let update = manifest::parse(&manifest, &manifest::targets())?;
         // The plugin decides "no update" before the release/manifest binding.
         if !manifest::newer(&update.version, &self.args.app_version) {
-            return Ok(None);
+            return self.finish_check_none(generation, check).await;
         }
         if update.version != release.version {
             return Err("github_update_manifest".into());
         }
         let size = release.installer(&update.url, &config.repository)?;
-        let mut inner = self.inner.lock().await;
-        if !inner.generation.matches(generation) || !inner.checks.matches(check) {
-            return Err("github_update_cancelled".into());
-        }
-        Ok(Some(self.offer(
-            &mut inner,
-            update,
-            Source::Github { token: credential, size },
-        )))
+        self.finish_check_offer(generation, check, update, Source::Github { token: credential, size })
+            .await
     }
 
     async fn check_public(&self) -> Result<Option<UpdateOffer>, String> {
         let config = self.public()?;
         let (generation, check) = {
             let mut inner = self.inner.lock().await;
-            if inner.install.is_some() {
+            if inner.busy() {
                 return Err("github_update_busy".into());
             }
             inner.offer = None;
@@ -588,7 +843,7 @@ impl Service {
                 Err(_) => continue,
             };
             if response.status() == reqwest::StatusCode::NO_CONTENT {
-                return Ok(None);
+                return self.finish_check_none(generation, check).await;
             }
             if !response.status().is_success() {
                 continue;
@@ -606,19 +861,27 @@ impl Service {
         }
         let update = found.ok_or(last_error)?;
         if !manifest::newer(&update.version, &self.args.app_version) {
-            return Ok(None);
+            return self.finish_check_none(generation, check).await;
         }
-        let mut inner = self.inner.lock().await;
-        if !inner.generation.matches(generation) || !inner.checks.matches(check) {
-            return Err("github_update_cancelled".into());
-        }
-        Ok(Some(self.offer(&mut inner, update, Source::Public)))
+        self.finish_check_offer(generation, check, update, Source::Public).await
     }
 
     fn offer(&self, inner: &mut Inner, update: manifest::Release, source: Source) -> UpdateOffer {
         let id = uuid::Uuid::new_v4().to_string();
-        let offer = UpdateOffer { offer_id: id.clone(), version: update.version.clone(), body: update.notes };
-        inner.offer = Some(Offer { id, version: update.version, url: update.url, signature: update.signature, source });
+        let offer = UpdateOffer {
+            offer_id: id.clone(),
+            version: update.version.clone(),
+            body: update.notes.clone(),
+            staged: false,
+        };
+        inner.offer = Some(Offer {
+            id,
+            version: update.version,
+            body: update.notes,
+            url: update.url,
+            signature: update.signature,
+            source,
+        });
         offer
     }
 
@@ -626,6 +889,11 @@ impl Service {
         let mut inner = self.inner.lock().await;
         if inner.offer.as_ref().is_some_and(|offer| offer.id == offer_id) {
             inner.offer = None;
+        }
+        if inner.download.as_ref().is_some_and(|download| download.id == offer_id) {
+            if let Some(download) = inner.download.take() {
+                download.cancel.cancel();
+            }
         }
         if inner.install.as_ref().is_some_and(|install| install.id == offer_id) {
             if let Some(install) = inner.install.take() {
@@ -641,23 +909,196 @@ impl Service {
         self.inner.lock().await.invalidate();
     }
 
+    /// Downloads, verifies signature and stages an offer in the background without
+    /// pausing the local Host, replacing the App bundle or quitting Windows.
+    pub async fn download(&self, offer_id: &str) -> Result<UpdateOffer, String> {
+        if !INSTALL_SUPPORTED {
+            return Err("github_update_configuration".into());
+        }
+        let cancel = Arc::new(Cancel::default());
+        enum Target {
+            Fresh(Offer),
+            AlreadyStaged(Staged),
+        }
+        let (generation, target) = {
+            let mut inner = self.inner.lock().await;
+            if inner.busy() {
+                return Err("github_update_busy".into());
+            }
+            if let Some(staged) = inner.staged.as_ref().filter(|staged| staged.id == offer_id).cloned() {
+                inner.download = Some(ActiveTask { id: offer_id.to_owned(), cancel: cancel.clone() });
+                (inner.generation.current(), Target::AlreadyStaged(staged))
+            } else {
+                if !inner.offer.as_ref().is_some_and(|offer| offer.id == offer_id) {
+                    return Err("github_update_invalid_offer".into());
+                }
+                let offer = inner.offer.take().ok_or("github_update_invalid_offer")?;
+                inner.download = Some(ActiveTask { id: offer_id.to_owned(), cancel: cancel.clone() });
+                (inner.generation.current(), Target::Fresh(offer))
+            }
+        };
+        let result = match target {
+            Target::AlreadyStaged(staged) => {
+                let pubkey = self.settings.pubkey.clone().ok_or("github_update_configuration");
+                match pubkey {
+                    Ok(pubkey) => {
+                        let path = staged_dir(&self.args.work_dir).join(&staged.filename);
+                        let version = staged.version.clone();
+                        let signature = staged.signature.clone();
+                        let verified = tokio::task::spawn_blocking(move || verify_staged_file(&pubkey, &path, &version, &signature))
+                            .await
+                            .map_err(|_| "github_update_install".to_owned())
+                            .and_then(|res| res);
+                        match verified {
+                            Ok(_) => Ok(UpdateOffer {
+                                offer_id: staged.id,
+                                version: staged.version,
+                                body: staged.body,
+                                staged: true,
+                            }),
+                            Err(error) => {
+                                clear_staged(&self.args.work_dir);
+                                Err(error)
+                            }
+                        }
+                    }
+                    Err(error) => Err(error.to_owned()),
+                }
+            }
+            Target::Fresh(offer) => {
+                let res = self.perform_download(&offer, generation, &cancel).await;
+                if res.is_err() {
+                    clear_staged(&self.args.work_dir);
+                }
+                res
+            }
+        };
+        let mut inner = self.inner.lock().await;
+        if result.is_err() && inner.staged.as_ref().is_some_and(|s| s.id == offer_id) {
+            inner.staged = None;
+        }
+        if inner.download.as_ref().is_some_and(|download| download.id == offer_id) {
+            inner.download = None;
+        }
+        result
+    }
+
+    async fn perform_download(&self, offer: &Offer, generation: u64, cancel: &Arc<Cancel>) -> Result<UpdateOffer, String> {
+        let _lock = InstallLock::acquire(&self.args.work_dir)?;
+        let work = WorkDir::create(&self.args.work_dir)?;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut archive = self.download_archive(offer, cancel, &work).await?;
+        #[cfg(windows)]
+        {
+            let mut magic = [0u8; 2];
+            archive
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| archive.read_exact(&mut magic))
+                .map_err(|_| "github_update_install")?;
+            if &magic != b"MZ" {
+                return Err("github_update_install".into());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use crate::{archive, macos_core::validate_bundle, native_identity::APP_ID};
+            let mut file = archive.try_clone().map_err(|_| "github_update_install")?;
+            let into = work.0.join("verify.noindex");
+            let flag = cancel.clone();
+            let version = offer.version.clone();
+            tokio::task::spawn_blocking(move || {
+                let app = archive::extract_app(&mut file, &into, &flag.flag)?;
+                if flag.cancelled() {
+                    return Err("github_update_cancelled".to_owned());
+                }
+                validate_bundle(&app, &version, APP_ID)?;
+                let _ = std::fs::remove_dir_all(&into);
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|_| "github_update_install")??;
+        }
+        drop(archive);
+        let filename = staged_filename(&offer.version);
+        let ready_dir = work.0.join("ready");
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&ready_dir).map_err(|_| "github_update_install")?;
+        std::fs::rename(work.0.join("update.archive"), ready_dir.join(&filename))
+            .map_err(|_| "github_update_install")?;
+        let meta = StagedMetadata {
+            version: offer.version.clone(),
+            signature: offer.signature.clone(),
+            filename: filename.clone(),
+            body: offer.body.clone(),
+        };
+        let meta_bytes = serde_json::to_vec(&meta).map_err(|_| "github_update_install")?;
+        let mut meta_options = std::fs::OpenOptions::new();
+        meta_options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut meta_options, 0o600);
+        let mut meta_file = meta_options
+            .open(ready_dir.join("staged.json"))
+            .map_err(|_| "github_update_install")?;
+        meta_file.write_all(&meta_bytes).map_err(|_| "github_update_install")?;
+        meta_file.flush().map_err(|_| "github_update_install")?;
+        drop(meta_file);
+        let mut inner = self.inner.lock().await;
+        if !inner.downloading(generation, &offer.id) || cancel.cancelled() {
+            return Err("github_update_cancelled".into());
+        }
+        clear_staged(&self.args.work_dir);
+        std::fs::rename(&ready_dir, staged_dir(&self.args.work_dir)).map_err(|_| "github_update_install")?;
+        inner.staged = Some(Staged {
+            id: offer.id.clone(),
+            version: offer.version.clone(),
+            body: offer.body.clone(),
+            signature: offer.signature.clone(),
+            filename,
+        });
+        drop(inner);
+        (self.emit)(&offer.id, DownloadEvent::Finished);
+        Ok(UpdateOffer {
+            offer_id: offer.id.clone(),
+            version: offer.version.clone(),
+            body: offer.body.clone(),
+            staged: true,
+        })
+    }
+
     /// `None` (macOS: installed, restart when ready) or `{"quit": true}`
     /// (Windows: the App must exit so its installer can run).
     pub async fn install(&self, offer_id: &str) -> Result<Option<Value>, String> {
         let cancel = Arc::new(Cancel::default());
-        let (generation, offer) = {
+        enum Target {
+            Staged(Staged),
+            Fresh(Offer),
+        }
+        let (generation, target) = {
             let mut inner = self.inner.lock().await;
-            if inner.install.is_some() {
+            if inner.busy() {
                 return Err("github_update_busy".into());
             }
-            if !inner.offer.as_ref().is_some_and(|offer| offer.id == offer_id) {
+            if let Some(staged) = inner.staged.as_ref().filter(|staged| staged.id == offer_id).cloned() {
+                inner.install = Some(ActiveTask { id: offer_id.to_owned(), cancel: cancel.clone() });
+                (inner.generation.current(), Target::Staged(staged))
+            } else if inner.offer.as_ref().is_some_and(|offer| offer.id == offer_id) {
+                let offer = inner.offer.take().ok_or("github_update_invalid_offer")?;
+                inner.install = Some(ActiveTask { id: offer_id.to_owned(), cancel: cancel.clone() });
+                (inner.generation.current(), Target::Fresh(offer))
+            } else {
                 return Err("github_update_invalid_offer".into());
             }
-            let offer = inner.offer.take().ok_or("github_update_invalid_offer")?;
-            inner.install = Some(Installing { id: offer_id.to_owned(), cancel: cancel.clone() });
-            (inner.generation.current(), offer)
         };
-        let result = self.perform(&offer, generation, &cancel).await;
+        let result = match target {
+            Target::Staged(staged) => self.perform_staged_install(&staged, generation, &cancel).await,
+            Target::Fresh(offer) => self.perform(&offer, generation, &cancel).await,
+        };
         let mut inner = self.inner.lock().await;
         if inner.install.as_ref().is_some_and(|install| install.id == offer_id) {
             inner.install = None;
@@ -665,7 +1106,7 @@ impl Service {
         result
     }
 
-    async fn download(&self, offer: &Offer, cancel: &Cancel, work: &WorkDir) -> Result<std::fs::File, String> {
+    async fn download_archive(&self, offer: &Offer, cancel: &Cancel, work: &WorkDir) -> Result<std::fs::File, String> {
         let pubkey = self.settings.pubkey.as_deref().ok_or("github_update_configuration")?;
         let verifier = Verifier::new(pubkey, &offer.signature, &offer.version)?;
         let (github, size) = match &offer.source {
@@ -755,17 +1196,74 @@ impl Service {
         Err("github_update_configuration".into())
     }
 
+    #[cfg(not(any(target_os = "macos", windows)))]
+    async fn perform_staged_install(
+        &self,
+        _staged: &Staged,
+        _generation: u64,
+        _cancel: &Arc<Cancel>,
+    ) -> Result<Option<Value>, String> {
+        Err("github_update_configuration".into())
+    }
+
+    /// Re-verifies a staged Windows NSIS installer on disk before handing it off.
+    #[cfg(windows)]
+    async fn perform_staged_install(
+        &self,
+        staged: &Staged,
+        generation: u64,
+        cancel: &Arc<Cancel>,
+    ) -> Result<Option<Value>, String> {
+        let _lock = InstallLock::acquire(&self.args.work_dir)?;
+        if !manifest::newer(&staged.version, &self.args.app_version) {
+            clear_staged(&self.args.work_dir);
+            self.inner.lock().await.staged = None;
+            return Err("github_update_invalid_offer".into());
+        }
+        let pubkey = self.settings.pubkey.clone().ok_or("github_update_configuration")?;
+        let installer = staged_dir(&self.args.work_dir).join(&staged.filename);
+        let check_path = installer.clone();
+        let version = staged.version.clone();
+        let signature = staged.signature.clone();
+        let verified = cancel
+            .guard(async move {
+                tokio::task::spawn_blocking(move || verify_staged_file(&pubkey, &check_path, &version, &signature))
+                    .await
+                    .map_err(|_| "github_update_install".to_owned())?
+            })
+            .await?;
+        let file = match verified {
+            Ok(file) => file,
+            Err(error) => {
+                if matches!(error.as_str(), "github_update_redownload_required" | "github_update_signature" | "github_update_bounds") {
+                    clear_staged(&self.args.work_dir);
+                    self.inner.lock().await.staged = None;
+                }
+                return Err(error);
+            }
+        };
+        drop(file);
+        let mut inner = self.inner.lock().await;
+        if !inner.installing(generation, &staged.id) || cancel.cancelled() {
+            return Err("github_update_cancelled".into());
+        }
+        *self.handoff.lock().map_err(|_| "github_update_install")? = Some(installer);
+        inner.staged = None;
+        drop(inner);
+        (self.emit)(&staged.id, DownloadEvent::Finished);
+        Ok(Some(json!({"quit": true})))
+    }
+
     /// Tauri semantics: verify, then hand the NSIS installer `/P /UPDATE /R`
     /// to the OS and exit. Its hooks stop the local Host, keep data, replace
     /// files, re-register the notification shortcut and restart the App.
     #[cfg(windows)]
     async fn perform(&self, offer: &Offer, generation: u64, cancel: &Arc<Cancel>) -> Result<Option<Value>, String> {
-        use std::io::{Read, Seek};
         let _lock = InstallLock::acquire(&self.args.work_dir)?;
         let work = WorkDir::create(&self.args.work_dir)?;
-        let mut archive = self.download(offer, cancel, &work).await?;
+        let mut archive = self.download_archive(offer, cancel, &work).await?;
         let mut magic = [0u8; 2];
-        archive.seek(std::io::SeekFrom::Start(0)).and_then(|_| archive.read_exact(&mut magic)).map_err(|_| "github_update_install")?;
+        archive.seek(SeekFrom::Start(0)).and_then(|_| archive.read_exact(&mut magic)).map_err(|_| "github_update_install")?;
         if &magic != b"MZ" {
             return Err("github_update_install".into());
         }
@@ -774,10 +1272,10 @@ impl Service {
             return Err("github_update_cancelled".into());
         }
         // One staged installer at a time; older leftovers are not resumed.
-        let staged = self.args.work_dir.join("installers.noindex");
-        let _ = std::fs::remove_dir_all(&staged);
+        let staged = staged_dir(&self.args.work_dir);
+        clear_staged(&self.args.work_dir);
         std::fs::create_dir_all(&staged).map_err(|_| "github_update_install")?;
-        let installer = staged.join(format!("TaroBird_{}_x64-setup.exe", offer.version));
+        let installer = staged.join(staged_filename(&offer.version));
         std::fs::rename(work.0.join("update.archive"), &installer).map_err(|_| "github_update_install")?;
         *self.handoff.lock().map_err(|_| "github_update_install")? = Some(installer);
         (self.emit)(&offer.id, DownloadEvent::Finished);
@@ -785,19 +1283,83 @@ impl Service {
     }
 
     #[cfg(target_os = "macos")]
+    async fn perform_staged_install(
+        &self,
+        staged: &Staged,
+        generation: u64,
+        cancel: &Arc<Cancel>,
+    ) -> Result<Option<Value>, String> {
+        let _lock = InstallLock::acquire(&self.args.work_dir)?;
+        if !manifest::newer(&staged.version, &self.args.app_version) {
+            clear_staged(&self.args.work_dir);
+            self.inner.lock().await.staged = None;
+            return Err("github_update_invalid_offer".into());
+        }
+        let pubkey = self.settings.pubkey.clone().ok_or("github_update_configuration")?;
+        let path = staged_dir(&self.args.work_dir).join(&staged.filename);
+        let version = staged.version.clone();
+        let signature = staged.signature.clone();
+        let verified = cancel
+            .guard(async move {
+                tokio::task::spawn_blocking(move || verify_staged_file(&pubkey, &path, &version, &signature))
+                    .await
+                    .map_err(|_| "github_update_install".to_owned())?
+            })
+            .await?;
+        let archive_file = match verified {
+            Ok(file) => file,
+            Err(error) => {
+                if matches!(error.as_str(), "github_update_redownload_required" | "github_update_signature" | "github_update_bounds") {
+                    clear_staged(&self.args.work_dir);
+                    self.inner.lock().await.staged = None;
+                }
+                return Err(error);
+            }
+        };
+        if !self.inner.lock().await.installing(generation, &staged.id) {
+            return Err("github_update_cancelled".into());
+        }
+        let result = self
+            .install_macos_archive(&staged.id, &staged.version, archive_file, None, generation, cancel)
+            .await;
+        if result.is_ok() || result.as_ref().is_err_and(|e| e == "github_update_installed_host_failed") {
+            clear_staged(&self.args.work_dir);
+            let mut inner = self.inner.lock().await;
+            if inner.staged.as_ref().is_some_and(|s| s.id == staged.id) {
+                inner.staged = None;
+            }
+        }
+        result
+    }
+
+    #[cfg(target_os = "macos")]
     async fn perform(&self, offer: &Offer, generation: u64, cancel: &Arc<Cancel>) -> Result<Option<Value>, String> {
+        let _lock = InstallLock::acquire(&self.args.work_dir)?;
+        let work = WorkDir::create(&self.args.work_dir)?;
+        let archive_file = self.download_archive(offer, cancel, &work).await?;
+        if !self.inner.lock().await.installing(generation, &offer.id) {
+            return Err("github_update_cancelled".into());
+        }
+        self.install_macos_archive(&offer.id, &offer.version, archive_file, Some(work), generation, cancel)
+            .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn install_macos_archive(
+        &self,
+        offer_id: &str,
+        version: &str,
+        archive_file: std::fs::File,
+        work: Option<WorkDir>,
+        generation: u64,
+        cancel: &Arc<Cancel>,
+    ) -> Result<Option<Value>, String> {
         use crate::{
             archive,
             macos_core::{validate_bundle, AppBackup, HostPause},
             native_identity::{self, APP_ID},
         };
-        let _lock = InstallLock::acquire(&self.args.work_dir)?;
-        let work = WorkDir::create(&self.args.work_dir)?;
-        let archive_file = self.download(offer, cancel, &work).await?;
-        if !self.inner.lock().await.installing(generation, &offer.id) {
-            return Err("github_update_cancelled".into());
-        }
-        (self.emit)(&offer.id, DownloadEvent::WaitingForHost);
+        (self.emit)(offer_id, DownloadEvent::WaitingForHost);
         let backup = cancel.guard(AppBackup::at(&self.args.app_bundle)).await??;
         // Stage on the bundle's volume so the replacement is a rename, and
         // read back the staged bundle before the Host is paused.
@@ -807,7 +1369,7 @@ impl Service {
             // physical parent, so Spotlight/Launch Services ignore it.
             let into = backup.directory.join("staged.noindex");
             let flag = cancel.clone();
-            let version = offer.version.clone();
+            let version = version.to_owned();
             tokio::task::spawn_blocking(move || {
                 let app = archive::extract_app(&mut file, &into, &flag.flag)?;
                 if flag.cancelled() {
@@ -825,14 +1387,14 @@ impl Service {
         // Dropping the pause before `finish` closes its stdin: the Host resumes.
         let pause = cancel.guard(HostPause::prepare_at(&self.args.resources_dir, &directory)).await??;
         let inner = self.inner.lock().await;
-        if !inner.installing(generation, &offer.id) {
+        if !inner.installing(generation, offer_id) {
             drop(pause);
             return Err("github_update_cancelled".into());
         }
-        (self.emit)(&offer.id, DownloadEvent::Installing);
+        (self.emit)(offer_id, DownloadEvent::Installing);
         let mut backup = backup;
         backup.begin()?;
-        let version = offer.version.clone();
+        let version = version.to_owned();
         let replaced = tokio::task::spawn_blocking(move || {
             let installed = replace(&backup, &staged)
                 .and_then(|_| backup.validate(&version, APP_ID).map_err(|error| (error, true)));
@@ -865,7 +1427,7 @@ impl Service {
                 Err(recovery)
             }
             Ok(()) => {
-                (self.emit)(&offer.id, DownloadEvent::RestartingHost);
+                (self.emit)(offer_id, DownloadEvent::RestartingHost);
                 let result = pause.finish().await;
                 if result.is_ok() {
                     backup.commit();
@@ -878,7 +1440,7 @@ impl Service {
         };
         drop(inner);
         if result.is_ok() {
-            (self.emit)(&offer.id, DownloadEvent::Finished);
+            (self.emit)(offer_id, DownloadEvent::Finished);
         }
         result.map(|_| None)
     }
@@ -955,12 +1517,51 @@ mod tests {
     fn invalidation_cancels_an_install_and_fences_its_generation() {
         let mut inner = Inner::default();
         let cancel = Arc::new(Cancel::default());
-        inner.install = Some(Installing { id: "offer".into(), cancel: cancel.clone() });
+        let download_cancel = Arc::new(Cancel::default());
+        inner.install = Some(ActiveTask { id: "offer".into(), cancel: cancel.clone() });
+        inner.download = Some(ActiveTask { id: "dl".into(), cancel: download_cancel.clone() });
         let generation = inner.generation.current();
         assert!(inner.installing(generation, "offer"));
+        assert!(inner.downloading(generation, "dl"));
         inner.invalidate();
         assert!(cancel.cancelled());
+        assert!(download_cancel.cancelled());
         assert!(!inner.installing(generation, "offer"));
+        assert!(!inner.downloading(generation, "dl"));
+    }
+
+    #[test]
+    fn staged_verification_checks_signature_and_rejects_missing_or_tampered_files() {
+        const PUBKEY: &str = include_str!("../tests/fixtures/pubkey.b64");
+        const PREHASHED: &str = include_str!("../tests/fixtures/prehashed.sig.b64");
+        let root = std::env::temp_dir().join(format!("tarobot-updater-staged-{}.noindex", uuid::Uuid::new_v4()));
+        let dir = staged_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let filename = staged_filename("1.2.3");
+        let file_path = dir.join(&filename);
+        let meta = StagedMetadata {
+            version: "1.2.3".into(),
+            signature: PREHASHED.trim().into(),
+            filename: filename.clone(),
+            body: Some("Notes".into()),
+        };
+        std::fs::write(dir.join("staged.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert_eq!(read_staged_metadata(&root), Some(meta.clone()));
+        assert_eq!(
+            verify_staged_file(PUBKEY.trim(), &file_path, "1.2.3", PREHASHED.trim()).unwrap_err(),
+            "github_update_redownload_required"
+        );
+        std::fs::write(&file_path, b"tarobot-update-fixture").unwrap();
+        #[cfg(not(windows))]
+        verify_staged_file(PUBKEY.trim(), &file_path, "1.2.3", PREHASHED.trim()).unwrap();
+        std::fs::write(&file_path, b"tarobot-update-fixturX").unwrap();
+        assert_eq!(
+            verify_staged_file(PUBKEY.trim(), &file_path, "1.2.3", PREHASHED.trim()).unwrap_err(),
+            "github_update_signature"
+        );
+        clear_staged(&root);
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
