@@ -346,13 +346,16 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       const appPlatformTools = appOptions ? createAppPlatformTools(appOptions) : undefined;
       // Both publishers freeze the original recipient and share native receipts. Only the
       // foreground exposes arbitrary App tools. Its normal completion must not cancel a review.
-      const backgroundSignal = config.engine === "claude" && typeof input.authoredText === "string" && !source
+      const backgroundSignal = (config.engine === "claude" || config.engine === "codex") && typeof input.authoredText === "string" && !source
         && !taskKey && !groupSession && !discussionTurn && !input.suppressAppDelivery
         && instructionOptions.context === "chat" && !input.teamworkBackgroundArtifactSignal
         ? input.abortSignal ?? new AbortController().signal : undefined;
       const backgroundTools = appOptions && appPlatformTools && backgroundSignal
         ? createAppPlatformTools({ ...appOptions, signal: backgroundSignal }) : undefined;
-      if (appPlatformTools && backgroundTools) appPlatformTools.backgroundArtifactSignal = backgroundSignal;
+      if (appPlatformTools && backgroundTools && backgroundSignal) {
+        if (config.engine === "codex") appPlatformTools.codexBackgroundArtifacts = { signal: backgroundSignal, call: backgroundTools.call };
+        else appPlatformTools.backgroundArtifactSignal = backgroundSignal;
+      }
       const committedConfig = {
         ...(config.model?.trim() ? { model: config.model.trim() } : {}),
         ...(config.effort ? { effort: config.effort } : {}),

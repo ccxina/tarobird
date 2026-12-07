@@ -19,6 +19,7 @@ import type {
   CodexThreadGoal,
   EngineApprovalDecision,
   EngineApprovalRequest,
+  EngineBackgroundStopOptions,
   EngineContextUsage,
   EngineSessionRestartResult,
   EngineStreamEvent,
@@ -1155,7 +1156,7 @@ export class Bridge {
     return this.adapter.hasReceivedAdvertisedCommands?.() ?? false;
   }
 
-  async stopBackgroundWork(input: { chatId: number; conversationKey: string; locale?: "en" | "zh"; scope?: "swarm" | "all" }): Promise<{ stopped: boolean; summary?: string }> {
+  async stopBackgroundWork(input: EngineBackgroundStopOptions & { chatId: number; conversationKey: string }): Promise<{ stopped: boolean; summary?: string }> {
     if (!this.adapter.stopBackgroundWork || !this.sessionManager.getExistingSession) return { stopped: false };
     const session = await this.sessionManager.getExistingSession(this.conversationScope(input));
     if (!session) return { stopped: false };

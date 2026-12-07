@@ -919,8 +919,7 @@ export function renderCoreDroppedBurstNotice(count: number, locale: Locale): str
 }
 
 /** Interrupt current work, its outstanding questions and post-turn background
- * swarms while retaining all pending inputs. Shared by /stop and /restart: the
- * foreground abort runs synchronously; `backgroundStop` is the swarm stop, if any. */
+ * work while retaining pending inputs. Shared by /stop and /restart. */
 export function abortCoreConversation(
   runtime: CoreServiceRuntime,
   conversationKey: string,
@@ -945,13 +944,13 @@ export function abortCoreConversation(
   // When an active foreground turn (or surviving goal) already owns this stop,
   // its abort handler manages cancellation cleanly (preserving session/cancel
   // grace for ordinary ACP turns while still stopping active swarms). Only stop
-  // post-turn background swarms here when no foreground run owns the stop.
+  // post-turn background work here when no foreground run owns the stop.
   const backgroundStop: Promise<{ stopped: boolean; summary?: string }> | undefined = !hasForegroundRun && !survivingGoal && bridge?.stopBackgroundWork
     ? (async () => {
       const background: { stopped: boolean; summary?: string } = await bridge.stopBackgroundWork!({
         chatId: stableCoreNumericId(conversationKey),
         conversationKey,
-        scope: "swarm",
+        scope: "conversation",
         ...(locale ? { locale: isChineseLocale(locale) ? "zh" as const : "en" as const } : {}),
       }).catch(() => ({ stopped: false }));
       if (background.stopped) {
@@ -1012,12 +1011,12 @@ export function stopCoreRunForMessage(runtime: CoreServiceRuntime, conversationK
 export function renderCoreConversationStop(result: Awaited<ReturnType<typeof stopCoreConversation>>, locale: Locale, relatedStopped = false): string | undefined {
   const { active, droppedBurst, backgroundStopped, backgroundSummary } = result;
   const notice = [
-    backgroundStopped && !active?.hasRunCard ? backgroundSummary : "",
+    !active?.hasRunCard ? backgroundSummary : "",
     droppedBurst ? renderCoreDroppedBurstNotice(droppedBurst.members.length, locale) : "",
   ].filter(Boolean).join("\n");
   // A live run card supplies its own acknowledgment. A dropped burst has no card.
   if (active?.hasRunCard) return notice || undefined;
-  if (backgroundStopped && backgroundSummary) return [backgroundSummary, droppedBurst ? renderCoreDroppedBurstNotice(droppedBurst.members.length, locale) : ""].filter(Boolean).join("\n");
+  if (backgroundSummary) return notice;
   return [renderCoreStopResult(Boolean(active) || Boolean(droppedBurst) || result.cancelledQuestions > 0 || backgroundStopped || relatedStopped, locale), notice].filter(Boolean).join("\n");
 }
 

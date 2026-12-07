@@ -554,6 +554,8 @@ export type EngineStreamEvent = UnscopedEngineStreamEvent | {
 export interface AppPlatformTools {
   /** Owner input may outlive its foreground turn for authenticated background artifact delivery. */
   backgroundArtifactSignal?: AbortSignal;
+  /** Receipt-bearing publisher bound by the gateway to one original Codex chat input. */
+  codexBackgroundArtifacts?: { signal: AbortSignal; call: AppPlatformTools["call"] };
   definitions: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
   instructions: string;
   turnInstructions?: string;
@@ -656,6 +658,8 @@ export interface EngineSessionRestartOptions {
   confirmedTaskIds?: ReadonlySet<string>;
 }
 
+export type EngineBackgroundStopOptions = { locale?: "en" | "zh"; scope?: "swarm" | "conversation" | "all" };
+
 export interface CodexAdapter {
   /** Account quota only: never starts a model turn. Private proof must not enter public replies. */
   getAccountQuota?(options: EngineQuotaReadOptions): Promise<EngineQuotaReadResult>;
@@ -691,7 +695,7 @@ export interface CodexAdapter {
   /** Whether an authoritative advertised-commands snapshot has arrived. */
   hasReceivedAdvertisedCommands?(): boolean;
   /** Stop background native work (such as an active swarm) after its initiating turn ended. */
-  stopBackgroundWork?(sessionId: string, input?: { locale?: "en" | "zh"; scope?: "swarm" | "all" }): Promise<{ stopped: boolean; summary?: string }>;
+  stopBackgroundWork?(sessionId: string, input?: EngineBackgroundStopOptions): Promise<{ stopped: boolean; summary?: string }>;
   /** Native live tasks; absent means unsupported. Handles must be worker-scoped. */
   listTasks?(sessionId: string): Promise<EngineTaskSnapshot>;
   stopTask?(sessionId: string, input: { taskId: string; sourceInputId?: string }): Promise<EngineTaskControlResult>;

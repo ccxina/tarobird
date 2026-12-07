@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { EngineApprovalDecision, EngineApprovalRequest, EngineStreamEvent } from "../src/codex/adapter.js";
+import type { EngineApprovalDecision, EngineApprovalRequest, EngineBackgroundStopOptions, EngineStreamEvent } from "../src/codex/adapter.js";
 import {
   AntigravityAcpAdapter,
   type AgyAcpChildProcess,
@@ -683,7 +683,7 @@ describe("AntigravityAcpAdapter /swarm lifecycle", () => {
     expect((await adapter.listTasks("swarm-sess-1")).swarm?.active).toBe(true);
 
     const runtime = createCoreServiceRuntime();
-    const bridge = { stopBackgroundWork: vi.fn(async (input: { locale?: "en" | "zh"; scope?: "swarm" | "all" }) => {
+    const bridge = { stopBackgroundWork: vi.fn(async (input: EngineBackgroundStopOptions) => {
       const result = await adapter.stopBackgroundWork("swarm-sess-1", input);
       order.push(`swarm:${result.stopped}`);
       return result;
@@ -697,7 +697,7 @@ describe("AntigravityAcpAdapter /swarm lifecycle", () => {
     // the restart signals the same process only after the swarm stop finished.
     expect(order).toEqual(["kill", "swarm:true", "kill"]);
     expect(harness.log).toContain("close:swarm-sess-1");
-    expect(bridge.stopBackgroundWork).toHaveBeenCalledWith(expect.objectContaining({ scope: "swarm", locale: "en" }));
+    expect(bridge.stopBackgroundWork).toHaveBeenCalledWith(expect.objectContaining({ scope: "conversation", locale: "en" }));
     await new Promise((r) => setTimeout(r, 20));
     expect(settled).toBe(false);
     spawned[0]!.emit("close", null, "SIGKILL");

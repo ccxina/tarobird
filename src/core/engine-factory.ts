@@ -1,3 +1,4 @@
+import { captureAppToolVersion } from "../gateway/app-tool-registration.js";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rename, symlink, lstat, writeFile } from "node:fs/promises";
@@ -710,7 +711,9 @@ async function createAdapter(
       undefined,
       configPath,
       undefined, undefined, undefined,
-      { nativeSearchMcp },
+      { nativeSearchMcp, ...(options.transport === "gateway" ? {
+        hasAppToolRegistration: async (threadId: string) => Boolean(await captureAppToolVersion(config.stateDir, threadId)),
+      } : {}) },
     );
   }
 
