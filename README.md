@@ -262,7 +262,7 @@ Team work workflows can use conversations on every connected host in your privat
 - **Team work.** Build reusable [workflows](#teamwork-workspace) from conversations on any of your hosts, or have a Bot design one with you.
 - **Project groups.** Choose a remote Bot as the default speaker, address a specific member, and open work items from group settings. Late replies appear in the original discussion.
 - **Model and effort per conversation.** Each conversation can set its own model and reasoning effort; conversations that follow the Bot default pick up its changes.
-- **Plugins.** Refresh the official marketplace for new plugins and updates, uninstall from a plugin's card, or install a local plugin package for testing.
+- **Plugins.** Refresh the official marketplace for new plugins and updates, uninstall from a plugin's card, or install an official release file or a signed preview package from a file.
 - **Sidebar.** Filters are All, Unread, Pending and Working. Typing in the search box finds conversations; press Enter to search messages.
 
 ### Also new in 1.6 and 1.7
