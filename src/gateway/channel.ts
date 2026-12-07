@@ -876,9 +876,14 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       throw new GatewayArtifactUploadError(error instanceof GatewayArtifactUploadError ? error.code : "upload_failed", error instanceof GatewayArtifactUploadError ? error.status : undefined, index < input.artifacts.length ? index : undefined);
     }
     const blocks: Block[] = input.caption ? [{ type: "text", text: input.caption }] : [];
-    const images = uploaded.filter((artifact) => artifact.kind === "image");
-    if (images.length) blocks.push({ type: "card", elements: images.map((image) => ({ type: "image", attachmentId: image.attachmentId, text: image.caption || image.name })) });
-    for (const artifact of uploaded.filter((entry) => entry.kind !== "image")) {
+    for (const artifact of uploaded) {
+      if (artifact.kind === "image") {
+        const image = { type: "image" as const, attachmentId: artifact.attachmentId, text: artifact.caption || artifact.name };
+        const previous = blocks.at(-1);
+        if (previous?.type === "card") previous.elements.push(image);
+        else blocks.push({ type: "card", elements: [image] });
+        continue;
+      }
       if (artifact.caption) blocks.push({ type: "text", text: artifact.caption });
       blocks.push(artifact.kind === "audio" ? { type: "audio", attachmentId: artifact.attachmentId, name: artifact.name }
         : { type: "file", attachmentId: artifact.attachmentId, name: artifact.name, size: artifact.bytes.length, mime: artifact.mime });

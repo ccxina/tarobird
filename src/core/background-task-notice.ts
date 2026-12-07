@@ -5,6 +5,7 @@ import { channelProfile, type ChannelProfile } from "./channel-profile.js";
 
 type Notification = Extract<EngineStreamEvent, { type: "task_notification" }>;
 const NOTE_KEYS: Record<NonNullable<Notification["note"]>, string> = {
+  artifact_delivery_unconfirmed: "结果已生成，但附件或后续内容未确认送达。",
   review_timeout: "引擎没有在限定时间内完成对这个后台结果的复核。",
   review_failed: "引擎复核这个后台结果时失败了。",
   review_interrupted: "引擎对这个后台结果的复核被中断了。",

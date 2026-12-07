@@ -178,15 +178,17 @@ it.each([
   "foreground", "foreground sweep", "foreground stale stream", "reviewed", "failed reviewed", "stopped reviewed",
   "late start", "unconfirmed", "review engine error", "unconfirmed with late sibling", "stopped", "restarted", "ordinary chat",
   "App workflow", "App workflow without a confirmed review", "App workflow on older Host",
+  "ordinary native single", "ordinary native gallery", "ordinary native mixed", "ordinary native cancelled", "ordinary native stopped", "ordinary native missing",
   "App workflow native file", "App workflow missing native file", "Host workflow native file", "Host workflow missing native file",
-] as const)("keeps a Claude background draft out of a two-node Teamwork handoff (%s)", async scenario => {
+] as const)("routes the Claude background result to its owner (%s)", async scenario => {
   const author = await hub.store.createConversation("owner", ["alpha"], "Author", "author_fixture");
   const reader = await hub.store.createConversation("owner", ["alpha"], "Reader", "reader_fixture");
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     kill: () => { child.emit("close", 0); },
   });
-  const nativeFile = scenario.includes("native file");
+  const ordinaryArtifacts = scenario.startsWith("ordinary native");
+  const nativeFile = ordinaryArtifacts || scenario.includes("native file");
   const started = vi.fn();
   const nativeResponses: Array<{ response: { request_id: string; response: { mcp_response: {
     result: { isError?: boolean; content: Array<{ text: string }> };
@@ -225,6 +227,8 @@ it.each([
   const reviewed = scenario.includes("task reviewed") || previousTurn;
   let cachedForeground: Message[] | undefined;
   const appRead = Promise.withResolvers<void>();
+  const otherEntered = Promise.withResolvers<void>();
+  const otherRelease = Promise.withResolvers<void>();
   let legacyTaskRunning = true;
   let taskReads = 0;
   const fixtureSession = "3d8d6d42-74a0-4df0-8f90-21d4817fa195";
@@ -239,6 +243,11 @@ it.each([
           : [] };
       },
       handleAuthorizedMessage: async input => {
+        if (input.text === "Keep a different conversation active") {
+          otherEntered.resolve();
+          await otherRelease.promise;
+          return { text: "Other conversation finished." };
+        }
         if (input.conversationKey === buildCoreConversationKey(reader.id)) {
           readInputs.push(input.text);
           if (nativeFile) {
@@ -269,7 +278,7 @@ it.each([
       })),
       edges: [{ id: "handoff", fromNodeId: "author", toNodeId: "reader" }],
     } });
-    const ordinary = scenario === "ordinary chat";
+    const ordinary = ordinaryArtifacts || scenario === "ordinary chat";
     if (scenario.startsWith("App workflow")) {
       const device = testDevice("teamwork_app_owner");
       await bootstrapTrusted(hub.auth, deviceFields(device));
@@ -468,6 +477,77 @@ it.each([
     if (nativeFile) {
       const unrelated = await hub.store.createConversation("owner", ["alpha"], "Unrelated", "unrelated_fixture");
       const workspace = path.join(stateDir, "workspace");
+      if (ordinaryArtifacts) {
+        await mkdir(workspace, { recursive: true });
+        const kinds = scenario.endsWith("gallery") ? Array<string>(5).fill("image")
+          : scenario.endsWith("single") ? ["file"] : ["file", "image", "video", "audio", "image"];
+        const artifacts = kinds.map((kind, i) => ({
+          path: path.join(workspace, `sample-${i}.${kind === "image" ? "png" : kind === "video" ? "mp4" : kind === "audio" ? "mp3" : "txt"}`),
+          kind, caption: `Item ${i + 1}`,
+        }));
+        for (const file of artifacts) await writeFile(file.path, file.caption);
+        if (scenario.endsWith("missing")) artifacts[1]!.path = path.join(workspace, "missing.txt");
+        const name = kinds.length === 1 ? "app_send_file" : "app_send_batch";
+        const args = kinds.length === 1 ? artifacts[0]! : { artifacts, caption: "Review output" };
+        if (scenario.endsWith("mixed")) {
+          await hub.store.sendMessage("owner", { conversationId: unrelated.id, clientMsgId: "other_input",
+            text: "Keep a different conversation active", attachments: [] });
+          await otherEntered.promise;
+        }
+        const status = scenario.endsWith("stopped") ? "stopped" : "completed";
+        finishTask(status);
+        frame({ type: "user", origin: { kind: "task-notification" }, message: { content: [{
+          type: "text", text: `<task-notification><task-id>author-task</task-id><status>${status}</status></task-notification>`,
+        }] } });
+        const tool = { type: "tool_use", id: "review-delivery", name: `mcp__tarocub_app__${name}`, input: args };
+        frame({ type: "assistant", parent_tool_use_id: "foreign-child", message: { content: [{ ...tool, id: "child" }] } });
+        frame({ type: "assistant", message: { content: [{ ...tool, id: "recipient", input: { ...args, conversationId: unrelated.id } }, tool] } });
+        const rpc = (id: string, data: unknown, toolId = tool.id) => frame({ type: "control_request", request_id: id, request: {
+          subtype: "mcp_message", server_name: "tarocub_app", message: { jsonrpc: "2.0", id,
+            method: "tools/call", params: { name, arguments: data, _meta: { "claudecode/toolUseId": toolId } } },
+        } });
+        rpc("child", args, "child");
+        rpc("recipient", { ...args, conversationId: unrelated.id }, "recipient");
+        rpc("foreign", { ...args, conversationId: unrelated.id });
+        rpc("send", args);
+        rpc("replay", args);
+        const received = (id: string) => nativeResponses.find(item => item.response.request_id === id)?.response.response.mcp_response.result;
+        await until(async () => !!received("replay"));
+        for (const denied of ["child", "recipient", "foreign"]) expect(received(denied)?.isError).toBe(true);
+        expect(received("send")?.content[0]?.text).toContain("Queued");
+        expect(received("replay")).toEqual(received("send"));
+        const sent = async () => (await replies()).filter(message => message.blocks.some(block =>
+          block.type === "file" || block.type === "audio" || block.type === "card" && block.elements.some(e => e.type === "image")));
+        expect(await sent()).toHaveLength(0);
+        const terminal = { type: "result", subtype: "success", task_id: "author-task",
+          is_error: scenario.endsWith("cancelled"), result: `Review finished\n[send-file:${artifacts[0]!.path}]`, origin: { kind: "task-notification" } };
+        frame(terminal);
+        frame(terminal);
+        if (scenario.endsWith("missing") || scenario.endsWith("cancelled") || scenario.endsWith("stopped")) {
+          await until(async () => (await replies()).some(message => JSON.stringify(message.blocks).includes("Review finished")));
+          expect(await sent()).toHaveLength(0);
+          await until(async () => (await replies()).some(m => /not be confirmed|unconfirmed/i.test(JSON.stringify(m.blocks))));
+          expect(await sent()).toHaveLength(0);
+        } else {
+          await until(async () => (await sent()).length > 0);
+          const messages = await sent();
+          expect(messages).toHaveLength(1);
+          const original = (await hub.store.snapshot("owner", author.id)).messages.find(m => m.authorType === "user");
+          expect(original?.id).toBeTruthy();
+          expect(messages[0]!.replyTo).toBe(original!.id);
+          // Cards group adjacent images; mixed batches keep their interleaved positions.
+          const items = messages[0]!.blocks.flatMap(b => b.type === "file" || b.type === "audio" ? [b.name]
+            : b.type === "card" ? b.elements.filter(e => e.type === "image").map(e => e.text) : []);
+          expect(items).toEqual(artifacts.map(a => a.kind === "image" ? a.caption : path.basename(a.path)));
+          const content = JSON.stringify(messages[0]!.blocks);
+          for (const artifact of artifacts) expect(content).toContain(artifact.caption);
+          if (kinds.length > 1) expect(content).toContain("Review output");
+        }
+        expect((await hub.store.snapshot("owner", unrelated.id)).messages.some(m => m.blocks.some(b =>
+          b.type === "file" || b.type === "audio" || b.type === "card" && b.elements.some(e => e.type === "image")))).toBe(false);
+        otherRelease.resolve();
+        return;
+      }
       const artifact = path.join(workspace, "review.txt");
       const missing = scenario.includes("missing");
       await mkdir(workspace, { recursive: true });
@@ -663,6 +743,7 @@ it.each([
     }
     expect((await replies()).filter(message => blocksText(message.blocks).includes(deliverable))).toHaveLength(1);
   } finally {
+    otherRelease.resolve();
     appOrchestrator?.stop();
     appRead.resolve();
     await appRun?.catch(() => undefined);

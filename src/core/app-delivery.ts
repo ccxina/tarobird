@@ -14,8 +14,8 @@ export const appArtifactKey = (conversationId: string, filePath: string, sha256:
 
 /** Native delivery has already published these file versions. Suppress only duplicate
  * executable directives; preserve quoted examples and any unsent siblings. */
-export async function stripAlreadyDeliveredAppArtifacts(text: string, delivered: ReadonlyArray<AppDeliveryReceipt>): Promise<string> {
-  if (!delivered.length) return text;
+export async function stripAlreadyDeliveredAppArtifacts(text: string, delivered: ReadonlyArray<AppDeliveryReceipt>, queuedPaths?: ReadonlySet<string>): Promise<string> {
+  if (!delivered.length && !queuedPaths?.size) return text;
   const versions = new Map<string, Set<string>>();
   for (const receipt of delivered) {
     const hashes = versions.get(receipt.path) ?? new Set<string>();
@@ -23,6 +23,8 @@ export async function stripAlreadyDeliveredAppArtifacts(text: string, delivered:
   }
   const checked = new Map<string, boolean>();
   const alreadyDelivered = async (value: string): Promise<boolean> => {
+    // A marker echoing a deferred native intent must not retry a failed atomic batch piecemeal.
+    if (queuedPaths?.has(value)) return true;
     try {
       const canonical = await realpath(value);
       const hashes = versions.get(canonical);

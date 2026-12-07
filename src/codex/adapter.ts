@@ -1,3 +1,4 @@
+import type { BackgroundArtifactCall } from "../core/app-artifact-args.js";
 import type { NativeInputAction, NativeInputCapability, NativeInputControlResult, NativeInputObserver } from "../client-protocol/native-input.js";
 import type { SteeringApplication } from "../client-protocol/steering-outcome.js";
 import type { RunScope } from "../client-protocol/run.js";
@@ -516,7 +517,7 @@ type UnscopedEngineStreamEvent =
       reason?: "no_result" | "engine_exit";
       /** A Host-authored remark shown after the text, in the reader's language: why the engine's own review
        * of this result did not end normally. */
-      note?: "review_timeout" | "review_failed" | "review_interrupted";
+      note?: "review_timeout" | "review_failed" | "review_interrupted" | "artifact_delivery_unconfirmed";
       sessionId?: string;
       taskId?: string;
       status?: string;
@@ -528,6 +529,8 @@ type UnscopedEngineStreamEvent =
       reviewedAnswer?: boolean;
       /** Validated file intents from this review, consumed only by its waiting Teamwork turn. */
       teamworkArtifactDirectives?: string[];
+      /** Queued native calls authenticated by the originating App task. */
+      backgroundArtifacts?: BackgroundArtifactCall[];
       /** The foreground model read the terminal task output before writing its answer. */
       collectedByTurn?: boolean;
       /** Persist lifecycle state but do not render or deliver this internal transition to the user. */
@@ -549,6 +552,8 @@ export type EngineStreamEvent = UnscopedEngineStreamEvent | {
 /** Host-owned tools; closures are bound to one authorized App conversation.
  * Adapters that cannot expose native tools keep input.instructions unchanged. */
 export interface AppPlatformTools {
+  /** Owner input may outlive its foreground turn for authenticated background artifact delivery. */
+  backgroundArtifactSignal?: AbortSignal;
   definitions: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
   instructions: string;
   turnInstructions?: string;
