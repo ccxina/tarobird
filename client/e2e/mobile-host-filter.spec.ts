@@ -12,6 +12,7 @@ import { preparePairing } from './fixtures/pairing-invite.js';
 test.use({ serviceWorkers: 'block', hasTouch: true });
 
 const home = (page: Page) => page.locator('.host-workspace:not([hidden]) .mobile-home');
+const hostTrigger = (page: Page) => home(page).locator('button.mh-host-trigger');
 const back = (page: Page) => page.evaluate(() => !window.dispatchEvent(new Event('tarocub-native-back', { cancelable: true })));
 
 function approvalCard(title: string): Block[] {
@@ -63,7 +64,7 @@ async function pairHost(page: Page, hub: HubServer, name: string, add = false) {
 }
 
 async function selectHostFilter(page: Page, optionName: string, triggerLabel = '筛选运行主机') {
-  const trigger = home(page).getByRole('button', { name: triggerLabel, exact: true });
+  const trigger = hostTrigger(page);
   await expect(trigger).toBeVisible();
   await trigger.click();
   const menu = home(page).getByRole('menu', { name: triggerLabel, exact: true });
@@ -128,7 +129,7 @@ test('phone header Host filter scopes Messages list, filters, swipe, search, ove
 
     // Single Host: no Host switcher shown, plain header unchanged.
     await expect(home(page).getByRole('heading', { name: '消息', exact: true })).toBeVisible();
-    await expect(home(page).getByRole('button', { name: '筛选运行主机', exact: true })).toHaveCount(0);
+    await expect(hostTrigger(page)).toHaveCount(0);
 
     // Pair second Host.
     await pairHost(page, b, 'Fixture Bravo', true);
@@ -139,7 +140,7 @@ test('phone header Host filter scopes Messages list, filters, swipe, search, ove
     const allChip = () => home(page).getByRole('button', { name: '全部', exact: true });
 
     await expect(home(page).getByRole('heading', { name: '消息', exact: true })).toBeVisible();
-    await expect(home(page).getByRole('button', { name: '筛选运行主机', exact: true })).toBeVisible();
+    await expect(hostTrigger(page)).toBeVisible();
     await expect(home(page).locator(`[data-conversation-id="${alphaUnread.id}"]`)).toBeVisible();
     await expect(home(page).locator(`[data-conversation-id="${bravoUnread.id}"]`)).toBeVisible();
     await expect(unreadChip().locator('.sidebar-unread-total')).toHaveText('2');
@@ -229,7 +230,11 @@ test('phone header Host filter scopes Messages list, filters, swipe, search, ove
 
     // ＋ new chat defaults to Fixture Alpha (skips multi-host picker).
     await home(page).getByRole('button', { name: '新建', exact: true }).click();
-    await home(page).getByRole('menuitem', { name: '新建对话', exact: true }).click();
+    const newChatItem = home(page).getByRole('menuitem', { name: '新建对话', exact: true });
+    await expect(newChatItem).toHaveAccessibleDescription('在 Fixture Alpha 上新建');
+    await expect(home(page).getByRole('menuitem', { name: '新建群组', exact: true })).toHaveAccessibleDescription('在 Fixture Alpha 上新建');
+    await expect(home(page).getByRole('menuitem', { name: '新建 Bot', exact: true })).toHaveAccessibleDescription('');
+    await newChatItem.click();
     const newChatDialog = page.getByRole('dialog', { name: '新建对话', exact: true });
     await expect(newChatDialog).toBeVisible();
     await expect(newChatDialog).toContainText('Fixture Alpha');
@@ -238,7 +243,7 @@ test('phone header Host filter scopes Messages list, filters, swipe, search, ove
 
     // Bots tab stays multi-host and unchanged.
     await home(page).getByRole('navigation', { name: '主导航' }).getByRole('button', { name: 'Bot', exact: true }).click();
-    await expect(home(page).getByRole('button', { name: '筛选运行主机', exact: true })).toHaveCount(0);
+    await expect(hostTrigger(page)).toHaveCount(0);
     await expect(home(page).getByRole('button', { name: '查看 Alpha Bot 的全部对话', exact: true })).toBeVisible();
     await expect(home(page).getByRole('button', { name: '查看 Bravo Bot 的全部对话', exact: true })).toBeVisible();
     await home(page).getByRole('navigation', { name: '主导航' }).getByRole('button', { name: /^消息/ }).click();
@@ -307,7 +312,7 @@ test('phone header Host filter scopes Messages list, filters, swipe, search, ove
     await network.getByRole('button', { name: '关闭设备与网络', exact: true }).click();
     await home(page).getByRole('navigation', { name: '主导航' }).getByRole('button', { name: /^消息/ }).click();
     await expect(home(page).getByRole('heading', { name: '消息', exact: true })).toBeVisible();
-    await expect(home(page).getByRole('button', { name: '筛选运行主机', exact: true })).toHaveCount(0);
+    await expect(hostTrigger(page)).toHaveCount(0);
     await expect(home(page).locator(`[data-conversation-id="${bravoRead.id}"]`)).toBeVisible();
   } finally {
     await page.close();
@@ -387,6 +392,32 @@ creationTest('phone widens the Messages Host filter when creation opens a conver
   }
 });
 
+creationTest('phone stays on the filtered list after cancelling creation on a Host with an open chat', async ({ page, chats }) => {
+  const workspace = page.locator('.host-workspace:not([hidden])');
+  const bravoHostId = await workspace.getAttribute('data-active-host');
+  await selectHostFilter(page, 'Fixture Alpha');
+  await home(page).locator(`[data-conversation-id="${chats.alpha}"]`).click();
+  await expect(workspace.locator('.conversation-header')).toContainText('Alpha Chat');
+
+  await page.evaluate(detail => window.dispatchEvent(new CustomEvent('tarocub-navigate', { cancelable: true, detail })), { hostId: bravoHostId, conversationId: chats.bravo });
+  await expect(workspace.locator('.conversation-header')).toContainText('Bravo Chat');
+  await workspace.getByRole('button', { name: '打开会话列表', exact: true }).click();
+  await selectHostFilter(page, 'Fixture Bravo');
+
+  const nav = () => home(page).getByRole('navigation', { name: '主导航' });
+  await nav().getByRole('button', { name: 'Bot', exact: true }).click();
+  await home(page).getByRole('button', { name: '与 Alpha Bot 新建对话', exact: true }).click();
+  const form = page.getByRole('dialog', { name: '新建对话', exact: true });
+  await expect(form).toContainText('Fixture Alpha');
+  await form.getByRole('button', { name: '关闭新建对话', exact: true }).click();
+  await expect(home(page)).toBeVisible();
+  await expect(workspace.locator('.conversation-header')).toBeHidden();
+  await nav().getByRole('button', { name: /^消息/ }).click();
+  await expect(home(page).getByRole('heading', { name: '消息 · Fixture Bravo', exact: true })).toBeVisible();
+  await expect(home(page).locator(`[data-conversation-id="${chats.bravo}"]`)).toBeVisible();
+  await expect(home(page).locator(`[data-conversation-id="${chats.alpha}"]`)).toHaveCount(0);
+});
+
 test('phone header Host filter fits 320px width in zh, en and ja across light and dark themes without overflow', async ({ page }, info) => {
   test.setTimeout(120_000);
   const root = await mkdtemp(path.join(os.tmpdir(), 'mobile-host-filter-320-'));
@@ -406,7 +437,7 @@ test('phone header Host filter fits 320px width in zh, en and ja across light an
     await pairHost(page, b, 'Studio Desk', true);
 
     const assertNoOverflow = async (label: string, triggerLabel: string) => {
-      const trigger = home(page).getByRole('button', { name: triggerLabel, exact: true });
+      const trigger = hostTrigger(page);
       await expect(trigger).toBeVisible();
       const metrics = await home(page).evaluate(() => {
         const vw = window.innerWidth;
@@ -445,7 +476,7 @@ test('phone header Host filter fits 320px width in zh, en and ja across light an
     await assertNoOverflow('zh-light', '筛选运行主机');
 
     // Escape key also closes menu and restores focus.
-    const triggerZh = home(page).getByRole('button', { name: '筛选运行主机', exact: true });
+    const triggerZh = hostTrigger(page);
     await triggerZh.click();
     await expect(home(page).getByRole('menu', { name: '筛选运行主机', exact: true })).toBeVisible();
     await page.keyboard.press('Escape');
@@ -501,7 +532,101 @@ test('phone header Host filter fits 320px width in zh, en and ja across light an
     });
     expect(offlineMetrics).toEqual({ docOverflow: false, barOverflow: false, sameRow: true });
     await page.screenshot({ path: info.outputPath('320-ja-offline-dot.png'), animations: 'disabled' });
+
+    await offlineDot.click();
+    await expect(notice).toBeVisible();
+    await notice.locator('.mh-connection-close').click();
+    await hostTrigger(page).click();
+    await expect(home(page).getByRole('menuitemradio', { name: longHost, exact: true })).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+    await home(page).getByRole('button', { name: '会話の全体表示', exact: true }).click();
+    await expect(home(page).locator('.mh-scope-host')).toHaveText(longHost);
+    expect(await back(page)).toBe(true);
+    await home(page).getByRole('button', { name: '会話または Bot を検索', exact: true }).click();
+    await expect(home(page).getByRole('button', { name: '検索を閉じる', exact: true })).toHaveAttribute('aria-expanded', 'true');
+    await home(page).getByRole('button', { name: '検索を閉じる', exact: true }).click();
+    await home(page).getByRole('button', { name: '新規作成', exact: true }).click();
+    const create = home(page).getByRole('menuitem', { name: '新しい会話', exact: true });
+    await expect(create).toHaveAccessibleDescription('');
+    await create.click();
+    const picker = page.getByRole('dialog', { name: '新しい会話', exact: true });
+    await expect(picker.getByRole('tab', { name: 'ホストを手動で選択', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await expect(picker.getByRole('button', { name: new RegExp(longHost) })).toBeDisabled();
+    await expect(picker.getByRole('button', { name: /^Studio Desk/ })).toBeEnabled();
+    await page.keyboard.press('Escape');
+    await expect(hostTrigger(page)).toHaveAccessibleName(`メッセージ · ${longHost}`);
   } finally {
+    await page.close();
+    await a.close();
+    await b.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('phone Host titles show readable distinct names at narrow widths in all three locales', async ({ page }, info) => {
+  test.setTimeout(120_000);
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mobile-host-title-'));
+  const a = await HubServer.start({ stateDir: path.join(root, 'a'), clientDir: path.resolve('dist') });
+  const b = await HubServer.start({ stateDir: path.join(root, 'b'), origins: [a.url] });
+  const labels = {
+    zh: { nav: '主导航', me: '我的', settings: '设置', categories: '设置分类', back: '返回设置分类', close: '关闭设置', messages: '消息', filter: '筛选运行主机' },
+    en: { nav: 'Main navigation', me: 'Me', settings: 'Settings', categories: 'Settings categories', back: 'Back to settings categories', close: 'Close settings', messages: 'Message', filter: 'Filter runtime hosts' },
+    ja: { nav: 'メインナビゲーション', me: 'マイページ', settings: '設定', categories: '設定カテゴリ', back: '設定カテゴリに戻る', close: '設定を閉じる', messages: 'メッセージ', filter: 'ホストで絞り込む' },
+  };
+  type Locale = keyof typeof labels;
+  const measurements: object[] = [];
+  try {
+    await page.setViewportSize({ width: 320, height: 844 });
+    await pairHost(page, a, 'MacBook Pro');
+    await pairHost(page, b, 'Mac mini', true);
+
+    let current: Locale = 'zh';
+    for (const locale of ['ja', 'en', 'zh'] as const) {
+      const from = labels[current];
+      const to = labels[locale];
+      await home(page).getByRole('navigation', { name: from.nav }).getByRole('button', { name: from.me, exact: true }).click();
+      await home(page).getByRole('button', { name: from.settings, exact: true }).click();
+      await page.getByRole('navigation', { name: from.categories }).locator('button[data-section="general"]').click();
+      if (current === 'zh') await page.getByRole('radio', { name: '宽松', exact: true }).check();
+      await page.locator('#language').selectOption(locale);
+      await page.getByRole('button', { name: to.back, exact: true }).click();
+      await page.getByRole('button', { name: to.close, exact: true }).click();
+      await home(page).getByRole('navigation', { name: to.nav }).getByRole('button', { name: to.messages, exact: true }).click();
+      await expect(page.locator('html')).toHaveAttribute('data-density', 'comfortable');
+      current = locale;
+
+      for (const width of [320, 360, 390, 480]) {
+        await page.setViewportSize({ width, height: 844 });
+        for (const name of ['MacBook Pro', 'Mac mini']) {
+          await selectHostFilter(page, name, to.filter);
+          const trigger = hostTrigger(page);
+          await expect(trigger.locator('.mh-host-trigger-name')).toHaveText(name);
+          const geometry = await trigger.evaluate((node) => {
+            const title = node.querySelector<HTMLElement>('.mh-host-trigger-title')!;
+            const host = node.querySelector<HTMLElement>('.mh-host-trigger-name')!;
+            const bar = node.closest('.mh-titlebar')!;
+            const box = host.getBoundingClientRect();
+            const text = document.createRange();
+            text.selectNodeContents(host);
+            const ink = text.getBoundingClientRect();
+            return {
+              titleClipped: title.scrollWidth > title.clientWidth + 1,
+              hostClipped: ink.width > box.width + 1 || ink.width === 0,
+              hostWidth: Math.round(box.width),
+              textWidth: Math.round(ink.width),
+              sameRow: Math.abs(title.getBoundingClientRect().top - box.top) < 10,
+              overflow: bar.scrollWidth > bar.clientWidth + 1 || document.documentElement.scrollWidth > window.innerWidth + 1,
+            };
+          });
+          measurements.push({ locale, width, name, ...geometry });
+          expect(geometry, `${locale} ${width}px ${name}`).toMatchObject({ titleClipped: false, hostClipped: false, sameRow: true, overflow: false });
+          await expect(trigger).toHaveAccessibleName(`${to.messages} · ${name}`);
+        }
+        if (width === 320) await home(page).locator('.mh-header').screenshot({ path: info.outputPath(`${locale}-320-comfortable.png`), animations: 'disabled' });
+      }
+    }
+  } finally {
+    await info.attach('host-title-widths', { contentType: 'application/json', body: JSON.stringify(measurements, null, 2) });
     await page.close();
     await a.close();
     await b.close();

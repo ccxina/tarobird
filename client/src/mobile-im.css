@@ -132,6 +132,20 @@
     min-width: 0;
   }
 
+  .mobile-home .mh-title-actions { display: contents; }
+
+  /* Keep the complete heading on the first line. Move the tools as a group
+     when the title and the full-size tap targets cannot share that line. */
+  .mobile-home .mh-titlebar[data-host-filtered] { flex-wrap: wrap; row-gap: 0; }
+  .mobile-home .mh-titlebar[data-host-filtered] .mh-heading { flex: 1 1 max-content; max-width: 100%; }
+  .mobile-home .mh-titlebar[data-host-filtered] .mh-title-actions {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: inherit;
+    margin-inline-start: auto;
+  }
+
   .mobile-home .mh-titlebar[data-scoped] .mh-title { font-size: 20px; }
 
   .mobile-home .mh-scope-host {
@@ -275,8 +289,8 @@
       gap: 2px;
     }
 
-    .mobile-home .mh-title-has-host[data-host-filtered='true'] {
-      font-size: 18px;
+    .mobile-home .mh-titlebar[data-host-filtered] .mh-host-trigger {
+      font-size: min(1em, 20px);
     }
 
     .mobile-home .mh-host-trigger {
@@ -591,6 +605,15 @@
   .mobile-home .mh-menu-item svg {
     flex: none;
     color: var(--grey);
+  }
+
+  .mobile-home .mh-create-label { min-width: 0; }
+  .mobile-home .mh-create-label small {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--muted);
+    font-size: 12px;
   }
 
   .mobile-home .mh-menu-item:active,

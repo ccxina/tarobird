@@ -310,6 +310,8 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
     : scoped ? scopeBot ? t('{0} 的对话', scopeBot.name) : t('Bot 已不可用')
     : tab === 'messages' ? t('消息') : tab === 'bots' ? t('Bot') : t('我的');
   const showHostSwitch = tab === 'messages' && !overview && !scoped && hostFilterOptions.length > 1 && !!props.changeHostFilter;
+  const filteredCreateHost = tab === 'messages' && selectedFilterHost?.connection.state.status === 'online' ? selectedFilterHost : undefined;
+  const singleCreateHost = totalHosts === 1 && activeHost?.connection.state.status === 'online' && activeHost.connection.state.user?.role === 'owner' ? activeHost.name : undefined;
   const noticeHost = scopeHost ?? (tab === 'messages' && activeHostFilter ? selectedFilterHost : undefined) ?? activeHost;
   const episode = noticeHost && !noticeHost.viewingHistory ? offlineEpisode(noticeHost.connection) : undefined;
   const noticeHidden = useSyncExternalStore(subscribeNoticeDismissals,
@@ -320,7 +322,7 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
   const header = (<>
       <header className="mh-header">
         <ConversationBulkToolbar mobile/>
-        <div className="mh-titlebar" data-scoped={scoped || overview || undefined}>
+        <div className="mh-titlebar" data-scoped={scoped || overview || undefined} data-host-filtered={showHostSwitch && !!selectedFilterOption || undefined}>
           {overview ? <button type="button" className="mh-icon-button" aria-label={t('返回消息列表')} onClick={() => setOverview(false)}><ArrowLeft size={22}/></button>
             : scoped && <button type="button" className="mh-icon-button" aria-label={t('显示全部 Bot 的对话')} onClick={() => setScope(undefined)}><ArrowLeft size={22}/></button>}
           <div className="mh-heading">
@@ -340,20 +342,27 @@ const MobileHomeContent = memo(function MobileHome(props: MobileHomeProps) {
             {scoped && hosts.length > 1 && scopeHost && <span className="mh-scope-host">{scopeHost.name}</span>}
             {overview && selectedFilterOption && <span className="mh-scope-host">{selectedFilterOption.name}</span>}
           </div>
-          {tab === 'messages' && !scoped && <button type="button" className="mh-icon-button mh-overview-trigger" aria-label={t('对话全览')} title={t('对话全览')} aria-pressed={overview} onClick={() => setOverview(!overview)}><LayoutGrid size={20}/></button>}
-          {tab !== 'me' && !overview && <button ref={searchTrigger} type="button" className="mh-icon-button" aria-label={searching ? t('关闭搜索') : t('搜索会话或 Bot')} aria-expanded={searching} onClick={() => {
-            if (searching) closeSearch();
-            else { focusSearch.current = true; setSearchTab(tab); }
-          }}>{searching ? <CloseIcon size={22}/> : <SearchIcon size={22}/>}</button>}
-          {tab === 'messages' && !overview && scopeHost && scopeBot ? (
-            <button type="button" className="mh-icon-button" aria-label={t('与 {0} 新建对话', scopeBot.name)} onClick={() => props.newChat(scopeHost.id, scopeBot.id)}><PlusIcon size={22}/></button>
-          ) : tab !== 'me' && (
-            <CreateMenu
-              hostName={hosts.length === 1 ? activeHost?.name : undefined}
-              disabled={hosts.length === 0}
-              onCreate={(kind) => create(kind, tab === 'messages' ? undefined : { ignoreFilter: true })}
-            />
-          )}
+          <div className="mh-title-actions">
+            {tab === 'messages' && !scoped && <button type="button" className="mh-icon-button mh-overview-trigger" aria-label={t('对话全览')} title={t('对话全览')} aria-pressed={overview} onClick={() => setOverview(!overview)}><LayoutGrid size={20}/></button>}
+            {tab !== 'me' && !overview && <button ref={searchTrigger} type="button" className="mh-icon-button" aria-label={searching ? t('关闭搜索') : t('搜索会话或 Bot')} aria-expanded={searching} onClick={() => {
+              if (searching) closeSearch();
+              else { focusSearch.current = true; setSearchTab(tab); }
+            }}>{searching ? <CloseIcon size={22}/> : <SearchIcon size={22}/>}</button>}
+            {tab === 'messages' && !overview && scopeHost && scopeBot ? (
+              <button type="button" className="mh-icon-button" aria-label={t('与 {0} 新建对话', scopeBot.name)} onClick={() => props.newChat(scopeHost.id, scopeBot.id)}><PlusIcon size={22}/></button>
+            ) : tab !== 'me' && (
+              <CreateMenu
+                hostName={singleCreateHost}
+                targets={filteredCreateHost && {
+                  direct: filteredCreateHost.name,
+                  group: filteredCreateHost.name,
+                  schedule: filteredCreateHost.connection.state.user?.role === 'owner' ? filteredCreateHost.name : undefined,
+                }}
+                disabled={hosts.length === 0}
+                onCreate={(kind) => create(kind, tab === 'messages' ? undefined : { ignoreFilter: true })}
+              />
+            )}
+          </div>
         </div>
         {searching && <SearchField key={tab} inputRef={searchInput} value={query} onChange={setQuery} close={closeSearch} scoped={tab === 'messages' && !!botScope} />}
         {tab === 'messages' && !overview && <div className="mh-filter-toolbar"><FilterBar value={filter} onChange={setFilter} unread={filterUnread} attention={totalAttention} working={scopedWorkingRows.length}/><MobileListOptions
@@ -1086,7 +1095,7 @@ function HostFilterMenu({ title, options, value, disabled, visible, onChange }: 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuId = useId();
-  const valueId = useId();
+  const descriptionId = useId();
   const selectedOption = value ? options.find(option => option.id === value) : undefined;
   const headingLabel = selectedOption ? `${title} · ${selectedOption.name}` : title;
   useBackAction(menuRef, () => { setOpen(false); triggerRef.current?.focus(); });
@@ -1142,13 +1151,13 @@ function HostFilterMenu({ title, options, value, disabled, visible, onChange }: 
 
   return (
     <div className="mh-host-switch">
-      <h1 className="mh-title mh-title-has-host" data-host-filtered={selectedOption ? 'true' : undefined} aria-label={headingLabel} title={headingLabel}>
+      <h1 className="mh-title mh-title-has-host" aria-label={headingLabel} title={headingLabel}>
         <button
           ref={triggerRef}
           type="button"
           className="mh-host-trigger"
-          aria-label={t('筛选运行主机')}
-          aria-describedby={valueId}
+          aria-label={headingLabel}
+          aria-describedby={descriptionId}
           aria-haspopup="menu"
           aria-expanded={open}
           aria-controls={open ? menuId : undefined}
@@ -1165,7 +1174,7 @@ function HostFilterMenu({ title, options, value, disabled, visible, onChange }: 
           <ChevronDown size={16} className="mh-host-trigger-caret" aria-hidden="true" />
         </button>
       </h1>
-      <span id={valueId} className="mh-sr-only">{selectedOption?.name ?? t('全部主机')}</span>
+      <span id={descriptionId} className="mh-sr-only">{t('筛选运行主机')}{!selectedOption && ` · ${t('全部主机')}`}</span>
       {open && (
         <>
           <div className="mh-create-scrim" aria-hidden="true" onClick={() => setOpen(false)} />
@@ -1214,14 +1223,16 @@ function HostFilterMenu({ title, options, value, disabled, visible, onChange }: 
   );
 }
 
-function CreateMenu({ hostName, disabled, onCreate }: {
+function CreateMenu({ hostName, targets, disabled, onCreate }: {
   hostName?: string;
+  targets?: Partial<Record<MobileCreateKind, string>>;
   disabled: boolean;
   onCreate: (kind: MobileCreateKind) => void;
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const itemId = useId();
   useBackAction(menuRef, () => { setOpen(false); triggerRef.current?.focus(); });
 
   useEffect(() => {
@@ -1296,18 +1307,20 @@ function CreateMenu({ hostName, disabled, onCreate }: {
             onKeyDown={onMenuKeyDown}
           >
             {scope && <div className="mh-create-scope" aria-hidden="true">{scope}</div>}
-            {items.map((item) => (
-              <button
-                key={item.kind}
-                type="button"
-                role="menuitem"
-                className="mh-menu-item"
-                onClick={() => choose(item.kind)}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-              </button>
-            ))}
+            {items.map((item) => {
+              const target = targets?.[item.kind];
+              const labelId = `${itemId}-${item.kind}`;
+              const targetId = target ? `${labelId}-target` : undefined;
+              return (
+                <button key={item.kind} type="button" role="menuitem" className="mh-menu-item" aria-labelledby={labelId} aria-describedby={targetId} onClick={() => choose(item.kind)}>
+                  {item.icon}
+                  <span className="mh-create-label">
+                    <span id={labelId}>{item.label}</span>
+                    {target && <small id={targetId}>{t('在 {0} 上新建', target)}</small>}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </>
       )}
