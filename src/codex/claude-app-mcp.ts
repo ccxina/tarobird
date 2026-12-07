@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import path from "node:path";
+import { artifactArgs, parseBackgroundArtifactCall, type BackgroundArtifactCall } from "../core/app-artifact-args.js";
 import { z } from "zod";
 import type { AppPlatformTools } from "./adapter.js";
 
@@ -23,12 +23,6 @@ type Binding = {
   run: (signal: AbortSignal) => ToolResult | Promise<ToolResult>;
   execution?: Promise<ToolResult>;
 };
-const reviewFile = z.object({
-  path: z.string().min(1).max(4096).refine(path.isAbsolute),
-  kind: z.enum(["file", "image", "audio", "video"]),
-  caption: z.string().max(12_000).optional(),
-}).strict();
-
 /** SDK MCP over Claude's existing private stdio control channel. No listener,
  * global MCP edits or model-controlled recipient. Native actions require a
  * matching foreground tool_use. Teamwork review bindings only queue file intents. */
@@ -78,7 +72,7 @@ export class ClaudeAppMcp {
     isCurrent: () => boolean, enqueue: (path: string, directive: string) => void): void {
     if (name !== `${prefix}app_send_file` || !this.owns(name)) return;
     this.bind(id, { name: "app_send_file", arguments: canonical(args ?? {}), signal, isCurrent, run: callSignal => {
-      const parsed = reviewFile.safeParse(args);
+      const parsed = artifactArgs.safeParse(args);
       if (!parsed.success || callSignal.aborted || !isCurrent()) {
         return { text: "File was not queued. Provide an absolute local path and a supported artifact kind during the active review.", isError: true };
       }
@@ -86,6 +80,22 @@ export class ClaudeAppMcp {
       const directive = `[tool:${JSON.stringify({ name: `send.${kind}`, payload: { path, caption } })}]`;
       enqueue(path, directive);
       return { text: "Queued for this Teamwork result after the review finishes. Continue your review without resending the file. The file has not been delivered yet." };
+    } });
+  }
+
+  observeReviewArtifact(id: string, name: string | undefined, args: unknown, signal: AbortSignal,
+    isCurrent: () => boolean, slots: Map<string, BackgroundArtifactCall | undefined>): void {
+    if (!name || !this.owns(name) || !isCurrent()) return;
+    const tool = name.slice(prefix.length);
+    if (this.bindings.has(id) || slots.size >= 50) return;
+    const call = parseBackgroundArtifactCall(tool, args, id);
+    if (!call) return;
+    // Reserve stream order. Only a matching SDK tools/call can populate a slot.
+    slots.set(id, undefined);
+    this.bind(id, { name: tool, arguments: canonical(args), signal, isCurrent, run: callSignal => {
+      if (callSignal.aborted || !isCurrent()) return { text: "Review ended. Nothing was queued.", isError: true };
+      slots.set(id, call);
+      return { text: "Queued for the originating conversation after this review completes. No publication receipt yet. Do not resend with another tool or text marker." };
     } });
   }
 
@@ -174,7 +184,7 @@ export class ClaudeAppMcp {
     const name = rpc.params?.name;
     const args = rpc.params?.arguments ?? {};
     if (typeof name !== "string" || !this.permits(toolUseId, `${prefix}${name}`, args)) {
-      return response({ isError: true, content: [{ type: "text", text: "No matching active App tool call; nothing was sent. Follow this turn's channel instructions. Subagents must return artifact paths to their parent. Detached task reviews may use [send-file:/absolute/path] or [send-image:/absolute/path] in their final result; the existing notification handler owns routing. Do not claim native delivery." }] });
+      return response({ isError: true, content: [{ type: "text", text: "No matching active App tool call; nothing was sent. Follow this turn's channel instructions. Subagents must return artifact paths to their parent. If the originating task supports final-result file markers, use them only for files never queued or published. Do not claim native delivery." }] });
     }
     const binding = this.bindings.get(toolUseId!)!;
     if (!binding.execution) {

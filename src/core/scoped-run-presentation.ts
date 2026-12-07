@@ -205,6 +205,7 @@ export async function finishScopedRunPresentation(input: Pick<Context, "channel"
   // Seal capture now, even while the first publication is awaiting its receipt.
   // Otherwise a late delta can arm a timer behind the queued final and replace
   // the final body with an obsolete progress snapshot.
+  deliveryConfirmed = deliveryConfirmed && event.note !== "artifact_delivery_unconfirmed";
   state.closed = true; state.touchedAt = Date.now();
   cancelTimer(state);
   return await serial(state, async () => {

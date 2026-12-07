@@ -20,11 +20,12 @@ import { GatewayArtifactUploadError, type GatewayChannel } from "./channel.js";
 import { GatewayReceipts } from "./receipts.js";
 import { appArtifactKey, type AppDeliveryReceipt, type AppDeliveryCache } from "./app-delivery.js";
 import { widgetDefinition, reportWidgetDefinition, htmlWidgetDefinition, networkWidgetDefinition, deliverAppWidget } from "./app-widget.js";
+import { artifactArgs as fileArgs } from "../core/app-artifact-args.js";
 import { batchDefinition, deliverAppBatch } from "./app-batch.js";
 import { appendTimelineEventBestEffort } from "../runtime/timeline-events.js";
 import { buildCoreConversationKey } from "../core/message-normalizer.js";
 
-const fileArgs = z.object({ path: z.string().min(1).max(4096).refine(path.isAbsolute), kind: z.enum(["file", "image", "audio", "video"]), caption: z.string().max(12_000).optional() }).strict();
+
 const capabilityArgs = z.object({ topic: z.enum(APP_CAPABILITIES) }).strict();
 // Frozen v1 definitions: native threads persist this exact tool set. Keep its
 // digest stable when extending the contract for newly created threads.

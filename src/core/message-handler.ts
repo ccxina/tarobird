@@ -2480,7 +2480,7 @@ async function runNormalizedCoreMessage(
             // notification (sendText: false), then post the card carrying the text.
             const artifactDelivery = await deliverCoreResponse({ ...deliverArgs, text: bodyText, sendText: false });
             notificationDeliveryConfirmed = artifactDelivery.ok;
-            if (!artifactDelivery.ok && notificationCard.appBackgroundTask) notificationCard.appBackgroundTask = { ...(notificationCard.appBackgroundTask as object), delivery: "unconfirmed" };
+            if ((!artifactDelivery.ok || event.note === "artifact_delivery_unconfirmed") && notificationCard.appBackgroundTask) notificationCard.appBackgroundTask = { ...(notificationCard.appBackgroundTask as object), delivery: "unconfirmed" };
             if (!await finishScopedRunPresentation({ channel: input.channel, conversationKey: normalized.conversationKey, replyTo }, event, artifactDelivery.ok)) await sendCoreCardWithFallback({
               channel: input.channel,
               chatId: normalized.chatId,

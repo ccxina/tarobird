@@ -182,6 +182,31 @@ describe("ordinary input during a Claude background review", () => {
     expect(JSON.stringify(f.current)).not.toContain("Review survived");
     expect(f.kill).not.toHaveBeenCalled();
   });
+  it("keeps an authenticated artifact with its original input when a new prompt adopts the review", async () => {
+    const tools: AppPlatformTools = { backgroundArtifactSignal: new AbortController().signal, definitions: [
+      { name: "app_send_file", description: "Send a file", inputSchema: {} },
+    ], instructions: "File tools", isRegistered: async () => false, register: async () => {}, call: vi.fn() };
+    const f = await fixture({ tools });
+    const args = { path: "/fixture/output.txt", kind: "file" };
+    f.child.frame({ type: "assistant", message: { content: [{ type: "tool_use", id: "before-input",
+      name: "mcp__tarocub_app__app_send_file", input: args }] } });
+    f.child.frame({ type: "control_request", request_id: "queue-file", request: { subtype: "mcp_message", server_name: "tarocub_app",
+      message: { jsonrpc: "2.0", id: 17, method: "tools/call", params: { name: "app_send_file", arguments: args,
+        _meta: { "claudecode/toolUseId": "before-input" } } } } });
+    await until(() => f.child.lines.some(line => line.response?.request_id === "queue-file"));
+    expect(f.child.lines.find(line => line.response?.request_id === "queue-file").response.response.mcp_response.result.content[0].text).toContain("Queued");
+    const { turn, uuid } = await f.send({ appPlatformTools: tools });
+    f.child.life(uuid, "queued"); f.child.life(uuid, "started");
+    modelStarts(f.child, uuid); f.child.reply("New answer", uuid);
+    f.child.life(uuid, "completed"); f.child.result("New answer", uuid, true);
+    await expect(turn).resolves.toMatchObject({ text: "New answer" });
+    const deliveries = f.old.filter(e => e.type === "task_notification" && e.backgroundArtifacts?.length);
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]).toMatchObject({ origin: "bound", taskId: "task-bg", backgroundArtifacts: [{ arguments: args }] });
+    expect(deliveries[0]).not.toHaveProperty("note");
+    expect(f.current.some(e => e.type === "task_notification" && e.backgroundArtifacts?.length)).toBe(false);
+  });
+
   it("queues once, then adopts at started; old review, new answer and model receipt stay distinct", async () => {
     const f = await fixture();
     const target = f.adapter.backgroundInputTarget(SESSION, OWNER);

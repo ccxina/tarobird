@@ -1,6 +1,7 @@
 import { bindEngineTask, taskEventInput } from "../runtime/task-input.js";
 import { isLogicalSessionId } from "../runtime/logical-session.js";
 import { raceAbort } from "../runtime/abort-race.js";
+import type { BackgroundArtifactCall } from "../core/app-artifact-args.js";
 import type { EngineObservedSpeedState } from "./adapter.js";
 import { AdapterQuotaCache, type AdapterQuotaScope, type EngineQuotaReadOptions, type EngineQuotaReadResult } from "./adapter-account-quota.js";
 import { applyClaudeQuotaEvent, claudeQuotaForModel, parseClaudeUsage, QuotaReadError, QUOTA_TTL_MS, unavailableQuota } from "./account-quota.js";
@@ -451,10 +452,18 @@ type ClaudeTaskNotificationMetadata = {
 
 const CLAUDE_TERMINAL_BACKGROUND_STATUS = /^(completed|done|success|succeeded|failed|error|stopped|cancelled|canceled|interrupted|aborted|killed)$/;
 
+// A failed command can still return its diagnostic artifact. A user stop or an ongoing
+// monitor cannot authorize delivery; a successful review is separate from command success.
+const REVIEWABLE_ARTIFACT_STATUS = /^(completed|done|success|succeeded|failed|error)$/;
+
 type ClaudeBackgroundTask = ClaudeTaskNotificationMetadata & {
   inputOwnerKey?: string;
   teamworkBackgroundArtifactSignal?: AbortSignal;
   teamworkArtifactDirectives?: Map<string, string>;
+  backgroundArtifactSignal?: AbortSignal;
+  artifactSessionId?: string;
+  backgroundArtifactSlots?: Map<string, BackgroundArtifactCall | undefined>;
+  artifactBindingLifetime?: AbortController;
   reviewInputToken?: string;
   reviewScope?: ClaudeScope;
   parentToolUseId?: string;
@@ -471,6 +480,11 @@ type ClaudeBackgroundTask = ClaudeTaskNotificationMetadata & {
   discussionAnswerTask?: boolean;
   discussionWork?: ClaudeDiscussionWork;
 };
+
+function hasQueuedBackgroundArtifacts(task: ClaudeBackgroundTask): boolean {
+  for (const call of task.backgroundArtifactSlots?.values() ?? []) if (call) return true;
+  return false;
+}
 
 type ClaudeDiscussionWork = {
   taskIds: Set<string>;
@@ -522,7 +536,7 @@ type ClaudeWorker = {
   onEngineEvent?: (event: EngineStreamEvent) => void | Promise<void>;
   backgroundTasks: Map<string, ClaudeBackgroundTask>;
   finishedBackgroundTaskIds: Set<string>;
-  retiredDiscussionTaskIds: Set<string>;
+  retiredBackgroundTaskIds: Set<string>;
   discussionAnswer?: ClaudeDiscussionAnswer;
   /** Tasks whose terminal result was consumed through TaskOutput in a user turn.
    *  A late out-of-band task-notification must not deliver them a second time. */
@@ -2293,7 +2307,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       onEngineEvent: undefined,
       backgroundTasks: new Map(),
       finishedBackgroundTaskIds: new Set(),
-      retiredDiscussionTaskIds: new Set(),
+      retiredBackgroundTaskIds: new Set(),
       collectedBackgroundTaskIds: new Set(),
       taskOutputToolUseIds: new Map(),
       explicitBackgroundToolUseIds: new Set(),
@@ -2632,7 +2646,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
 
     if (parsed.type === "system" && parsed.subtype === "task_notification") {
       const metadata = toTaskNotificationMetadata(parsed);
-      if (metadata.taskId && (worker.collectedBackgroundTaskIds.has(metadata.taskId) || worker.retiredDiscussionTaskIds.has(metadata.taskId))) {
+      if (metadata.taskId && (worker.collectedBackgroundTaskIds.has(metadata.taskId) || worker.retiredBackgroundTaskIds.has(metadata.taskId))) {
         // Preserve the id until the associated origin=result arrives so that a
         // result without task_id can still be recognized and suppressed.
         const collectedEntry = {
@@ -2800,6 +2814,18 @@ export class ClaudeStreamAdapter implements CodexAdapter {
               && worker.pendingTaskNotification === review;
             worker.appMcp?.observeReviewFile(item.id, item.name, item.input, artifactSignal, isCurrent,
               (filePath, directive) => artifactDirectives.set(filePath, directive));
+          }
+          if (!parsed.parent_tool_use_id && review?.taskId && review.backgroundArtifactSignal && review.backgroundArtifactSlots
+            && !review.parentToolUseId && !review.isMonitorEvent && !review.discussionOwned && !worker.stopFence
+            && REVIEWABLE_ARTIFACT_STATUS.test(review.status ?? "")) {
+            const owner = worker.backgroundTasks.get(review.taskId);
+            if (owner && owner.backgroundArtifactSlots === review.backgroundArtifactSlots) {
+              owner.artifactBindingLifetime ??= new AbortController();
+              const signal = AbortSignal.any([owner.artifactBindingLifetime.signal, review.backgroundArtifactSignal]);
+              worker.appMcp?.observeReviewArtifact(item.id, item.name, item.input, signal,
+                () => worker.taskNotificationTurnActive && !worker.stopFence && worker.pendingTaskNotification === review,
+                review.backgroundArtifactSlots);
+            }
           }
           if (isExplicitBackgroundToolInput(item.input)) {
             const owner = worker.pendingTaskNotification;
@@ -3235,7 +3261,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       this.anchorQueuedTaskNotifications(worker, eventSeenAt);
       this.resolveTaskNotificationWaiters(worker);
     };
-    if (collectedTaskId && (worker.collectedBackgroundTaskIds.delete(collectedTaskId) || worker.retiredDiscussionTaskIds.has(collectedTaskId))) {
+    if (collectedTaskId && (worker.collectedBackgroundTaskIds.delete(collectedTaskId) || worker.retiredBackgroundTaskIds.has(collectedTaskId))) {
       if (reviewScope) void worker.scoped.finish(reviewScope, "unknown");
       clearOwnedReview();
       return;
@@ -3276,7 +3302,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     };
     if (taskId && !metadata.isMonitorEvent) {
       worker.backgroundTasks.delete(taskId);
-      if (discussionOwned) this.retireDiscussionTask(worker, taskId);
+      if (discussionOwned) this.retireBackgroundTask(worker, taskId);
     }
     if (metadata.toolUseId && !metadata.isMonitorEvent) {
       worker.explicitBackgroundToolUseIds.delete(backgroundCallKey(metadata.toolUseId, metadata.parentToolUseId));
@@ -3288,6 +3314,18 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const resultText = sanitizeClaudeUserVisibleText(rawResultText);
     const confirmedReview = !adopted && !parsed.is_error && !metadata.isMonitorEvent
       && CLAUDE_TERMINAL_BACKGROUND_STATUS.test(metadata.status ?? "");
+    const artifactSlots = ownsReviewSlot && worker.taskNotificationTurnActive && registeredReview
+      && registeredReview.backgroundArtifactSlots === activeReview?.backgroundArtifactSlots
+      ? activeReview?.backgroundArtifactSlots : undefined;
+    const queuedArtifacts = artifactSlots ? [...artifactSlots.values()].filter(call => call !== undefined) : [];
+    // Adoption seals the old review's authenticated calls before switching to the new input.
+    const publishArtifacts = !parsed.is_error && !metadata.isMonitorEvent && !metadata.parentToolUseId && !worker.stopFence
+      && registeredReview?.artifactSessionId === worker.currentSessionId && !registeredReview?.backgroundArtifactSignal?.aborted
+      && REVIEWABLE_ARTIFACT_STATUS.test(metadata.status ?? "");
+    registeredReview?.artifactBindingLifetime?.abort();
+    if (registeredReview) delete registeredReview.artifactBindingLifetime;
+    if (taskId && queuedArtifacts.length && !metadata.isMonitorEvent) this.retireBackgroundTask(worker, taskId);
+    artifactSlots?.clear();
     const hasReviewText = !!resultText.trim() && !isClaudeNoResponsePlaceholder(resultText);
     const artifactDirectives = confirmedReview && ownsReviewSlot && activeReview?.teamworkBackgroundArtifactSignal
       && !activeReview.teamworkBackgroundArtifactSignal.aborted ? [...(activeReview.teamworkArtifactDirectives?.values() ?? [])] : [];
@@ -3313,17 +3351,19 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       else if (finished) wait.finish({ text: resultText });
     }
     const text = adopted && !resultText.trim() ? "" : renderBackgroundTaskTurnResult(metadata, resultText);
-    if (text) {
+    if (text || queuedArtifacts.length) {
       const notificationText = artifactDirectives.length && !hasReviewText ? "" : text;
       const settlesCurrentTurn = !adopted && !metadata.isMonitorEvent && metadata.turnId !== undefined && worker.pendingTurn?.turnId === metadata.turnId && !worker.pendingTurn.assistantError;
       const deliver = () => this.emitEngineEvent(worker, {
         type: "task_notification",
         ...(reviewScope ? { scopeId: reviewScope.scope.id } : {}),
         text: notificationText,
+        ...(queuedArtifacts.length ? { backgroundArtifacts: queuedArtifacts } : {}),
+        ...(queuedArtifacts.length && !publishArtifacts ? { note: "artifact_delivery_unconfirmed" as const } : {}),
         ...(confirmedReview && (artifactDirectives.length || hasReviewText) ? { reviewedAnswer: true } : {}),
         ...(artifactDirectives.length ? { teamworkArtifactDirectives: artifactDirectives } : {}),
         origin: metadata.turnId !== undefined && (pendingNotification?.onEngineEvent || resultTask?.onEngineEvent) ? "bound" : "unattributed",
-        ...(!artifactDirectives.length && !resultText.trim() && !metadata.summary?.trim() ? { reason: "no_result" as const } : {}),
+        ...(!queuedArtifacts.length && !artifactDirectives.length && !resultText.trim() && !metadata.summary?.trim() ? { reason: "no_result" as const } : {}),
         sessionId: worker.currentSessionId ?? undefined,
         taskId,
         status: parsed.is_error ? "failed" : metadata.isMonitorEvent ? "update" : metadata.status,
@@ -3391,9 +3431,10 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const status = terminal.status === "completed" ? "done" : /^(failed|error)$/.test(terminal.status) ? "error" : "unknown";
     worker.scoped.finishTask(terminal.taskId, status);
     if (task.reviewScope) void worker.scoped.finish(task.reviewScope, status);
+    task.artifactBindingLifetime?.abort();
     worker.backgroundTasks.delete(terminal.taskId);
     worker.collectedBackgroundTaskIds.add(terminal.taskId);
-    if (task.discussionOwned) this.retireDiscussionTask(worker, terminal.taskId);
+    if (task.discussionOwned) this.retireBackgroundTask(worker, terminal.taskId);
     if (task.toolUseId) {
       worker.explicitBackgroundToolUseIds.delete(backgroundCallKey(task.toolUseId, task.parentToolUseId));
       worker.backgroundToolOwners.delete(backgroundCallKey(task.toolUseId, task.parentToolUseId));
@@ -3692,9 +3733,10 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     if (work && (worker.discussionAnswer?.work === work || work.timedOut)) return;
 
     if (pending.reviewScope) void worker.scoped.finish(pending.reviewScope, "unknown");
+    task.artifactBindingLifetime?.abort();
     worker.backgroundTasks.delete(taskId);
     worker.collectedBackgroundTaskIds.add(taskId);
-    if (task.discussionOwned) this.retireDiscussionTask(worker, taskId);
+    if (task.discussionOwned) this.retireBackgroundTask(worker, taskId);
     const toolUseId = pending.toolUseId ?? task.toolUseId;
     if (toolUseId) {
       worker.explicitBackgroundToolUseIds.delete(backgroundCallKey(toolUseId, pending.parentToolUseId ?? task.parentToolUseId));
@@ -3781,6 +3823,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     const turn = this.activePendingTurn(worker);
     if (!owner.parentToolUseId && !worker.taskNotificationTurnActive && turn?.appPlatformTools && owner.turnId === turn.turnId) {
       owner.teamworkBackgroundArtifactSignal = turn.teamworkBackgroundArtifactSignal;
+      owner.backgroundArtifactSignal = turn.appPlatformTools.backgroundArtifactSignal;
+      owner.artifactSessionId = worker.currentSessionId ?? undefined;
     }
     worker.backgroundToolOwners.set(key, owner); worker.explicitBackgroundToolUseIds.add(key);
   }
@@ -3814,7 +3858,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   }
 
   private trackBackgroundTask(worker: ClaudeWorker, metadata: ClaudeTaskNotificationMetadata, childOwner?: ClaudeBackgroundTask): void {
-    if (!metadata.taskId || worker.retiredDiscussionTaskIds.has(metadata.taskId)) return;
+    if (!metadata.taskId || worker.retiredBackgroundTaskIds.has(metadata.taskId)) return;
     // The CLI can report task_started AFTER the originating foreground turn
     // completed. A call-id binding outranks whichever turn is active now.
     const captured = metadata.toolUseId ? worker.backgroundToolOwners.get(backgroundCallKey(metadata.toolUseId, childOwner?.parentToolUseId)) : undefined;
@@ -3834,6 +3878,11 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       ...(childOwner ? { parentToolUseId: childOwner.parentToolUseId } : {}), lastSeenAt: Date.now() };
     task.discussionWork?.taskIds.add(metadata.taskId);
     worker.backgroundTasks.set(metadata.taskId, task);
+    if (captured?.backgroundArtifactSignal && captured.artifactSessionId && !childOwner) {
+      task.artifactSessionId = captured.artifactSessionId;
+      task.backgroundArtifactSignal = captured.backgroundArtifactSignal;
+      task.backgroundArtifactSlots = new Map();
+    }
     if (captured?.teamworkBackgroundArtifactSignal && !childOwner) {
       task.teamworkBackgroundArtifactSignal = captured.teamworkBackgroundArtifactSignal;
       task.teamworkArtifactDirectives = new Map();
@@ -3845,7 +3894,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
   }
 
   private ensureReviewScope(worker: ClaudeWorker, task: ClaudeBackgroundTask): void {
-    if (task.taskId && (worker.collectedBackgroundTaskIds.has(task.taskId) || worker.retiredDiscussionTaskIds.has(task.taskId))) return;
+    if (task.taskId && (worker.collectedBackgroundTaskIds.has(task.taskId) || worker.retiredBackgroundTaskIds.has(task.taskId))) return;
     task.reviewIdentity ??= {};
     const registered = task.taskId ? worker.backgroundTasks.get(task.taskId) : undefined;
     // Native notification replays copy the registered task into a fresh slot
@@ -5247,9 +5296,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     this.settleTurnSuccess(worker, pending, text, continuation.usage, continuation.dropped);
   }
 
-  private retireDiscussionTask(worker: ClaudeWorker, taskId: string): void {
-    worker.retiredDiscussionTaskIds.add(taskId);
-    while (worker.retiredDiscussionTaskIds.size > 1024) worker.retiredDiscussionTaskIds.delete(worker.retiredDiscussionTaskIds.values().next().value!);
+  private retireBackgroundTask(worker: ClaudeWorker, taskId: string): void {
+    worker.retiredBackgroundTaskIds.add(taskId);
+    while (worker.retiredBackgroundTaskIds.size > 1024) worker.retiredBackgroundTaskIds.delete(worker.retiredBackgroundTaskIds.values().next().value!);
   }
 
   private attributeDiscussionReceiptsToRequest(worker: ClaudeWorker, pending: PendingTurn, frame: ClaudeStreamEvent): void {
@@ -5589,6 +5638,9 @@ export class ClaudeStreamAdapter implements CodexAdapter {
     let prunedPendingTaskNotification = false;
     for (const [taskId, task] of worker.backgroundTasks.entries()) {
       if (now - task.lastSeenAt >= this.backgroundTaskMaxAgeMs) {
+        const pendingArtifacts = hasQueuedBackgroundArtifacts(task);
+        task.artifactBindingLifetime?.abort();
+        if (pendingArtifacts) this.retireBackgroundTask(worker, taskId);
         worker.scoped.finishTask(taskId);
         if (task.reviewScope) void worker.scoped.finish(task.reviewScope, "unknown");
         worker.backgroundTasks.delete(taskId);
@@ -5613,7 +5665,7 @@ export class ClaudeStreamAdapter implements CodexAdapter {
           sessionId: worker.currentSessionId ?? undefined,
           taskId: task.taskId,
           status: "unknown",
-          suppressUserDelivery: true,
+          ...(pendingArtifacts ? { reason: "no_result" as const, note: "artifact_delivery_unconfirmed" as const } : { suppressUserDelivery: true }),
           ...(task.summary ? { summary: task.summary } : {}),
         }, task.onEngineEvent);
       }
@@ -5733,6 +5785,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       // interruption worth reporting.
       const silentMs = now - task.lastSeenAt;
       const suppressAfterMs = this.backgroundTaskSilentSuppressMs;
+      const pendingArtifacts = hasQueuedBackgroundArtifacts(task);
+      task.artifactBindingLifetime?.abort();
       const terminalObserved = Boolean(task.taskId && worker.finishedBackgroundTaskIds.has(task.taskId));
       const status = terminalObserved ? task.status ?? "unknown" : "interrupted";
       deliveries.push(this.emitEngineEvent(worker, {
@@ -5746,7 +5800,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
         sessionId: worker.currentSessionId ?? undefined,
         taskId: task.taskId,
         status,
-        ...(terminalObserved || silentMs >= suppressAfterMs ? { suppressUserDelivery: true } : {}),
+        ...(pendingArtifacts ? { note: "artifact_delivery_unconfirmed" as const }
+          : terminalObserved || silentMs >= suppressAfterMs ? { suppressUserDelivery: true } : {}),
         ...(task.summary ? { summary: task.summary } : {}),
         ...(task.outputFile ? { outputFile: task.outputFile } : {}),
       }, task.onEngineEvent));

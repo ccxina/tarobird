@@ -1,3 +1,4 @@
+import type { AppPlatformTools, EngineStreamEvent } from "../codex/adapter.js";
 import { gatewayTeamworkStop } from "./teamwork-stop.js";
 import { buildEngineEnvironment } from "../core/engine-factory.js";
 import { gatewayConversationHistory } from "./conversation-history.js";
@@ -72,6 +73,27 @@ import { GROUP_DISCUSSION_LATE_REPLY_CAPABILITY } from "../client-protocol/group
 import { stripDeliveryTags } from "../core/shared/delivery-tags.js";
 import { GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES } from "../client-protocol/group-handoff.js";
 import { antigravitySupportsSwarm, resolveAntigravityExecutable } from "../codex/antigravity-acp-support.js";
+
+/** Consume authenticated intents using the original gateway's native publisher and durable receipts. */
+async function publishBackgroundArtifacts(event: Extract<EngineStreamEvent, { type: "task_notification" }>,
+  tools: AppPlatformTools | undefined, signal: AbortSignal | undefined, delivered: AppDeliveryReceipt[]) {
+  const { backgroundArtifacts = [], ...notification } = event;
+  const queuedPaths = new Set<string>();
+  const authorized = tools && signal && !signal.aborted && event.origin === "bound" && event.taskId && event.sessionId
+    && !event.suppressUserDelivery && !event.note;
+  let confirmed = Boolean(authorized);
+  for (const call of backgroundArtifacts) {
+    if (call.name === "app_send_file") queuedPaths.add(call.arguments.path);
+    else if (call.name === "app_send_batch") for (const file of call.arguments.artifacts) queuedPaths.add(file.path);
+    else { confirmed = false; continue; }
+    if (authorized) {
+      const result = await tools.call({ ...call, sessionId: event.sessionId!, abortSignal: signal }).catch(() => ({ isError: true }));
+      if (result.isError) confirmed = false;
+    }
+  }
+  return { ...notification, text: await stripAlreadyDeliveredAppArtifacts(event.text, delivered, queuedPaths),
+    ...(!confirmed ? { note: "artifact_delivery_unconfirmed" as const } : {}) };
+}
 
 export interface GatewayServiceOptions extends GatewayTransportOptions { bridge: CoreBridgeLike; recoverDeliveries?: boolean; notifyRouteAlert?: (alert: RouteAlert) => Promise<void>; requireMentionInGroup?: boolean; runtime: CoreServiceRuntime; getActiveWorkCount?: () => number; isQueueAdmissionPaused?: () => boolean; assertCliReadyForChildSpawn?: () => boolean; confirmEngineInputCommitted?: () => void }
 /** A surface adapter, not another engine/runtime. All maps, the queue, session
@@ -311,16 +333,26 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
       const lifetime = new AbortController();
       const delivered: AppDeliveryReceipt[] = [];
       const signal = input.abortSignal ? AbortSignal.any([input.abortSignal, lifetime.signal]) : lifetime.signal;
-      const appPlatformTools = conversationId && (taskKey || input.conversationKey === buildCoreConversationKey(conversationId))
-        ? createAppPlatformTools({ channel, stateDir: options.stateDir, conversationId, requestOutputDir: input.requestOutputDir,
+      const appOptions = conversationId && (taskKey || input.conversationKey === buildCoreConversationKey(conversationId))
+        ? { channel, stateDir: options.stateDir, conversationId, requestOutputDir: input.requestOutputDir,
           workspaceOverride: effectiveWorkspace, options: instructionOptions, receipts: appReceipts, signal,
           suppressDelivery: input.suppressAppDelivery,
           replyTo: input.appDeliveryReplyTo ?? channel.currentMessageId(),
-          deliveryCache: input.appDeliveryCache,
+          deliveryCache: input.appDeliveryCache ?? new Map(),
           turnText: capabilityText,
           executionInstructions: !discussionTurn && config.role === "dispatcher" ? dispatcherExecutionInstructions(channel.currentMessageId(), dispatcherContext) : workerInstructions,
           turnInstructions: mergeTurnInstructions(botContext, input.turnInstructions?.replace(/Delivery follow-up for THIS turn:[^\n]*/gu, "Delivery follow-up: verify the file and send with the available native App delivery tools if the user requested it again. Report the current receipt or the exact failure; never claim delivery from session memory.")),
-          onDelivered: (file) => { delivered.push(file); input.onAppDelivery?.(file); } }) : undefined;
+          onDelivered: (file: AppDeliveryReceipt) => { delivered.push(file); input.onAppDelivery?.(file); } } : undefined;
+      const appPlatformTools = appOptions ? createAppPlatformTools(appOptions) : undefined;
+      // Both publishers freeze the original recipient and share native receipts. Only the
+      // foreground exposes arbitrary App tools. Its normal completion must not cancel a review.
+      const backgroundSignal = config.engine === "claude" && typeof input.authoredText === "string" && !source
+        && !taskKey && !groupSession && !discussionTurn && !input.suppressAppDelivery
+        && instructionOptions.context === "chat" && !input.teamworkBackgroundArtifactSignal
+        ? input.abortSignal ?? new AbortController().signal : undefined;
+      const backgroundTools = appOptions && appPlatformTools && backgroundSignal
+        ? createAppPlatformTools({ ...appOptions, signal: backgroundSignal }) : undefined;
+      if (appPlatformTools && backgroundTools) appPlatformTools.backgroundArtifactSignal = backgroundSignal;
       const committedConfig = {
         ...(config.model?.trim() ? { model: config.model.trim() } : {}),
         ...(config.effort ? { effort: config.effort } : {}),
@@ -394,7 +426,13 @@ export async function attachGateway(options: GatewayServiceOptions): Promise<Gat
                 await input.onHistoryAnchor?.(evidence);
               } : input.onHistoryAnchor,
             extraEnv: { ...input.extraEnv, TAROBOT_MESSAGE_ID: discussionTurn ? "" : channel.currentMessageId() ?? "", TAROBOT_HOST_DIR: process.env.TAROBOT_HOST_DIR ?? "", TAROBOT_CLI_ENTRYPOINT: process.env.TAROBOT_CLI_ENTRYPOINT ?? "", TAROBOT_NODE_EXECUTABLE: process.env.TAROBOT_NODE_EXECUTABLE ?? "" },
-            onEngineEvent: onEngineEvent ? event => { markTurnConfigReady(); return withChannelProfile("gateway", () => onEngineEvent(event)); } : undefined,
+            onEngineEvent: onEngineEvent ? event => {
+              markTurnConfigReady();
+              return withChannelProfile("gateway", async () => {
+                if (event.type !== "task_notification" || !event.backgroundArtifacts?.length) return onEngineEvent(event);
+                return onEngineEvent(await publishBackgroundArtifacts(event, backgroundTools, backgroundSignal, delivered));
+              });
+            } : undefined,
             onNativeGoal: input.onNativeGoal ? update => withChannelProfile("gateway", () => input.onNativeGoal!(update)) : undefined,
             onApprovalRequest: input.onApprovalRequest ? request => withChannelProfile("gateway", () => input.onApprovalRequest!(request)) : undefined,
             turnInstructions: mergeTurnInstructions(botContext, mergeTurnInstructions(input.turnInstructions, appTurnInstructions(capabilityText, instructionOptions))) }),

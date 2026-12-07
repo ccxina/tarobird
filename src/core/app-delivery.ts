@@ -1,3 +1,4 @@
+import path from "node:path";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
@@ -14,17 +15,25 @@ export const appArtifactKey = (conversationId: string, filePath: string, sha256:
 
 /** Native delivery has already published these file versions. Suppress only duplicate
  * executable directives; preserve quoted examples and any unsent siblings. */
-export async function stripAlreadyDeliveredAppArtifacts(text: string, delivered: ReadonlyArray<AppDeliveryReceipt>): Promise<string> {
-  if (!delivered.length) return text;
+export async function stripAlreadyDeliveredAppArtifacts(text: string, delivered: ReadonlyArray<AppDeliveryReceipt>, queuedPaths?: ReadonlySet<string>): Promise<string> {
+  if (!delivered.length && !queuedPaths?.size) return text;
   const versions = new Map<string, Set<string>>();
   for (const receipt of delivered) {
     const hashes = versions.get(receipt.path) ?? new Set<string>();
     hashes.add(receipt.sha256); versions.set(receipt.path, hashes);
   }
+  const claimed = new Set<string>();
+  for (const value of queuedPaths ?? []) {
+    claimed.add(path.normalize(value));
+    try { claimed.add(await realpath(value)); } catch { /* The batch may contain a missing file. */ }
+  }
   const checked = new Map<string, boolean>();
   const alreadyDelivered = async (value: string): Promise<boolean> => {
+    // A marker echoing a deferred native intent must not retry a failed atomic batch piecemeal.
+    if (claimed.has(path.normalize(value))) return true;
     try {
       const canonical = await realpath(value);
+      if (claimed.has(canonical)) return true;
       const hashes = versions.get(canonical);
       if (!hashes) return false;
       if (checked.has(canonical)) return checked.get(canonical)!;
