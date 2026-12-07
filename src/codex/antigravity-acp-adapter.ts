@@ -62,6 +62,7 @@ import type {
   CodexUserMessageInput,
   EngineApprovalDecision,
   EngineApprovalRequest,
+  EngineBackgroundStopOptions,
   EngineContextUsage,
   EngineStreamEvent,
   EngineTask,
@@ -1367,7 +1368,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     };
   }
 
-  async stopBackgroundWork(sessionId: string, input?: { locale?: "en" | "zh"; scope?: "swarm" | "all" }): Promise<{ stopped: boolean; summary?: string }> {
+  async stopBackgroundWork(sessionId: string, input?: EngineBackgroundStopOptions): Promise<{ stopped: boolean; summary?: string }> {
     const worker = this.liveWorker(sessionId);
     if (!worker || worker.closing) return { stopped: false };
     const swarmOnly = input?.scope !== "all";

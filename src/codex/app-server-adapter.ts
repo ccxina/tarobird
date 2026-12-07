@@ -1,3 +1,4 @@
+import { parseBackgroundArtifactCall } from "../core/app-artifact-args.js";
 import { TEAMWORK_STOP_REASON } from "../runtime/turn-cancellation.js";
 import { raceAbort } from "../runtime/abort-race.js";
 import { addCodexWebSources, renderCodexWebCitations, type CodexWebSource, type CodexWebSources } from "../runtime/codex-web-citations.js";
@@ -21,6 +22,7 @@ import { StdoutLineBuffer } from "./stdout-line-buffer.js";
 import type {
   AdapterUsage,
   AppPlatformTools,
+  EngineBackgroundStopOptions,
   CodexAdapter,
   CodexAdapterResponse,
   CodexSessionHandle,
@@ -276,6 +278,7 @@ type AppServerDependencies = {
   findThreadWriterLockHolder: typeof findThreadWriterLockHolder;
   /** Host-managed Brave/Tavily MCP, added per thread when credentials are effective. */
   nativeSearchMcp: NativeSearchMcpPlanner;
+  hasAppToolRegistration: (threadId: string) => Promise<boolean>;
 };
 
 /** Collab calls that only observe or stop child agents; any other collab tool
@@ -298,6 +301,7 @@ type CodexChildWorkLedger = {
   seenItems: Set<string>;
   unattributed: boolean;
 };
+const childWorkLedger = (): CodexChildWorkLedger => ({ children: new Map(), launchStarts: new Map(), launchesInFlight: new Set(), seenItems: new Set(), unattributed: false });
 
 type PendingTurn = {
   threadId: string;
@@ -313,6 +317,7 @@ type PendingTurn = {
   /** Structured `codexErrorInfo` and `willRetry` from that same notification. */
   notificationErrorInfo?: unknown;
   notificationWillRetry?: boolean;
+  mixedArtifactTurn?: true;
   /** Child agents this turn started or continued (collabAgentToolCall). */
   childWork?: CodexChildWorkLedger;
   /** Exact native command items observed on this foreground turn. */
@@ -363,6 +368,16 @@ type PendingTurn = {
   abortCleanup?: () => void;
   resolve: (result: { text: string; usage?: AdapterUsage }) => void;
   reject: (error: Error) => void;
+};
+
+type ArtifactOwner = {
+  threadId: string;
+  names: Set<string>;
+  publisher: NonNullable<AppPlatformTools["codexBackgroundArtifacts"]>;
+  lifetime: AbortController;
+  calls: NonNullable<PendingTurn["appToolCalls"]>;
+  childWork?: CodexChildWorkLedger;
+  childLease?: ReturnType<typeof setTimeout>;
 };
 
 type ThreadContextUsage = {
@@ -959,7 +974,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
   private stdoutDiagnosticTail = "";
   private childGeneration = 0;
   private historyLegacyItemsGeneration?: number;
-  private readonly interactiveRequests = new Map<JsonRpcId, { threadId: string; controller: AbortController; resolved: boolean }>();
+  private readonly interactiveRequests = new Map<JsonRpcId, { threadId: string; controller: AbortController; resolved: boolean; artifactTurnId?: string }>();
   private nextRequestId = 1;
   private readonly pendingRequests = new Map<number, PendingRequest>();
   private readonly nonBlockingRequestIds = new Set<number>();
@@ -1005,6 +1020,11 @@ export class CodexAppServerAdapter implements CodexAdapter {
   private readonly settledCompactionTurnIds = new Set<string>();
   private readonly retiredTurnIds = new Set<string>();
   private readonly settledTurnIds = new Set<string>();
+  private readonly artifactOwners = new Map<string, ArtifactOwner>();
+  private readonly artifactPublications = new Set<AbortSignal>();
+  private readonly artifactWakes = new Map<string, { turnId: string; rootId: string; settled: Promise<string | undefined>; finish: (status?: string) => void }>();
+  private readonly wakeEnabledThreads = new Set<string>();
+  private readonly hasAppToolRegistration?: AppServerDependencies["hasAppToolRegistration"];
   /** Pins the native owner while a failed turn's yielded commands are checked. */
   private readonly retryToolLeases = new Set<() => void>();
   /** Order of child-work evidence on this app-server stream. */
@@ -1065,6 +1085,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         : spawnCodexArg ?? (spawnEngine as unknown as AppServerSpawnCodex);
     this.findWriterLockHolder = dependencies.findThreadWriterLockHolder ?? findThreadWriterLockHolder;
     this.nativeSearchMcp = dependencies.nativeSearchMcp;
+    this.hasAppToolRegistration = dependencies.hasAppToolRegistration;
     this.instructionsPath = instructionsPath;
     this.configPath = configPath;
     this.quotaCache = new AdapterQuotaCache("codex", codexExecutable, this.childEnv, cwd, configPath);
@@ -1222,8 +1243,10 @@ export class CodexAppServerAdapter implements CodexAdapter {
           await announce();
         }
         const suppliedTools = input.appPlatformTools;
-        const appTools = suppliedTools?.forSession ? await suppliedTools.forSession(threadId)
+        const registeredTools = suppliedTools?.forSession ? await suppliedTools.forSession(threadId)
           : suppliedTools && await suppliedTools.isRegistered(threadId) ? suppliedTools : undefined;
+        const appTools = registeredTools && suppliedTools?.codexBackgroundArtifacts
+          ? { ...registeredTools, codexBackgroundArtifacts: suppliedTools.codexBackgroundArtifacts } : registeredTools;
         const appInstructions = input.appPlatformTools ? combineInstructions(
           personaInstructions,
           appTools?.instructions ?? input.instructions ?? null,
@@ -1291,6 +1314,17 @@ export class CodexAppServerAdapter implements CodexAdapter {
             }
           }
         }
+        // turn/start can steer an already running native turn. Wait for this
+        // thread's delivery review so new user input keeps its own reply target.
+        const preparedGeneration = this.childGeneration;
+        for (let wake = this.artifactWakes.get(threadId); wake; wake = this.artifactWakes.get(threadId)) {
+          const { settled } = wake;
+          if (input.abortSignal) {
+            await raceAbort(() => settled, input.abortSignal, () => undefined);
+            input.abortSignal.throwIfAborted();
+          } else await settled;
+          if (preparedGeneration !== this.childGeneration || !this.child) throw new Error("Codex app-server closed before the new input was sent");
+        }
         if (!inputCommitted) {
           input.assertBeforeInputCommit?.();
         }
@@ -1309,7 +1343,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
           input.abortSignal,
           input.disableRuntimeTimeout ? null : this.turnTimeoutMs,
           appTools,
-          input.appPlatformTools ? [appInstructions, appTools ? appTools.turnInstructions : input.turnInstructions].filter(Boolean).join("\n\n") : undefined,
+          input.appPlatformTools ? [appInstructions, appTools ? appTools.turnInstructions : input.turnInstructions,
+            appTools?.codexBackgroundArtifacts ? "When a delegated task produces files the user requested, the parent can send them to the original chat with app_send_file or app_send_batch when it wakes. Check the receipt and do not republish confirmed attachments. If the engine cannot wake the parent, collect the result before finishing." : undefined,
+          ].filter(Boolean).join("\n\n") : undefined,
           false,
           [],
           effectiveTurnSettings,
@@ -1680,6 +1716,76 @@ export class CodexAppServerAdapter implements CodexAdapter {
     return readClearedResponse(result);
   }
 
+  async stopBackgroundWork(sessionId: string, input?: EngineBackgroundStopOptions): Promise<{ stopped: boolean; summary?: string }> {
+    if (input?.scope === "swarm") return { stopped: false };
+    const revoked = this.revokeArtifactOwners(sessionId);
+    const wake = this.artifactWakes.get(sessionId);
+    if (!wake && !revoked) return { stopped: false };
+
+    let stopped = false;
+    if (wake && this.child?.stdin) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), CODEX_APP_SERVER_TURN_INTERRUPT_TIMEOUT_MS);
+      });
+      try {
+        const interrupt = this.request("turn/interrupt", { threadId: sessionId, turnId: wake.turnId }, {
+          idleBlocking: false,
+          timeoutMs: CODEX_APP_SERVER_TURN_INTERRUPT_TIMEOUT_MS,
+        });
+        const status = await Promise.race([wake.settled, timeout, interrupt.then(() => wake.settled, () => undefined)]);
+        stopped = status === "interrupted" || status === "cancelled";
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const summary = input?.locale === "zh"
+      ? stopped
+        ? "已停止 Codex 的后台交付轮。仍在执行的子代理是否停止，尚未确认。"
+        : "已取消 Codex 的后续后台附件交付。引擎的后台任务是否停止，尚未确认。"
+      : stopped
+        ? "Stopped the Codex background delivery turn. Termination of any remaining child agents is unconfirmed."
+        : "Cancelled further Codex background attachment delivery. Termination of the engine's background work is unconfirmed.";
+    return { stopped, summary };
+  }
+
+  private revokeArtifactOwners(threadId?: string, remove = false): boolean {
+    let revoked = false;
+    for (const [rootId, owner] of this.artifactOwners) {
+      if (threadId !== undefined && owner.threadId !== threadId) continue;
+      if (!owner.lifetime.signal.aborted && !owner.publisher.signal.aborted) revoked = true;
+      owner.lifetime.abort();
+      this.updateArtifactChildLease(owner);
+      if (remove) this.artifactOwners.delete(rootId);
+    }
+    return revoked;
+  }
+
+  private updateArtifactChildLease(owner: ArtifactOwner): void {
+    const live = !owner.lifetime.signal.aborted && !owner.publisher.signal.aborted
+      && [...(owner.childWork?.children.values() ?? [])].some(child => child.live);
+    if (live && !owner.childLease) {
+      // A missing child terminal must not pin a shared worker indefinitely.
+      // Releasing this lease does not revoke the original publisher.
+      owner.childLease = setTimeout(() => {
+        owner.childLease = undefined;
+        this.notifyIdleWaitersIfIdle();
+      }, CODEX_APP_SERVER_INACTIVITY_TIMEOUT_MS);
+      owner.childLease.unref?.();
+    } else if (!live && owner.childLease) {
+      clearTimeout(owner.childLease);
+      owner.childLease = undefined;
+      queueMicrotask(() => this.notifyIdleWaitersIfIdle());
+    }
+  }
+
+  private cancelArtifactWakeRequests(threadId: string, turnId: string): void {
+    for (const active of this.interactiveRequests.values()) {
+      if (active.threadId === threadId && active.artifactTurnId === turnId) active.controller.abort();
+    }
+  }
+
   // ---- Native history: fork and rewind --------------------------------------
   // Observed on codex-cli 0.170.0: a persistent `thread/fork` keeps the source's
   // turn ids, and `thread/revert` does not refuse a running turn, it interrupts
@@ -1697,6 +1803,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
   private historyBlock(threadId: string): "busy" | "goal_active" | undefined {
     if (this.goalWatchers.has(threadId)) return "goal_active";
     return this.pendingTurns.has(threadId) || this.activeTurnEntries.has(threadId) || this.pendingCompactions.has(threadId)
+      || this.artifactWakes.has(threadId)
       || (this.unresolvedTurnStarts.get(threadId)?.size ?? 0) > 0 ? "busy" : undefined;
   }
 
@@ -2249,8 +2356,8 @@ export class CodexAppServerAdapter implements CodexAdapter {
         return;
       }
       if (threadId && turnId && this.settledTurnIds.has(`${threadId}:${turnId}`)) {
-        // Preserve the App tool's explicit non-delivery receipt after the
-        // authorized turn ended; the settled ID can never match a new owner.
+        // Only an exact retained owner can publish a late artifact. All
+        // other calls on a completed turn receive an explicit failure.
         if (parsed.method === "item/tool/call") void this.handleAppToolRequest(parsed as AppServerRequest);
         else this.settleUnmatchedBufferedServerRequest(parsed, "Codex turn already completed");
         return;
@@ -2291,7 +2398,12 @@ export class CodexAppServerAdapter implements CodexAdapter {
       const notificationThreadId = this.readString(parsed.params?.threadId);
       const notificationTurnId = this.readTurnIdFromParams(parsed.params);
       if (notificationThreadId && notificationTurnId && this.retiredTurnIds.has(`${notificationThreadId}:${notificationTurnId}`)) return;
-      if (notificationThreadId && notificationTurnId && this.settledTurnIds.has(`${notificationThreadId}:${notificationTurnId}`)) return;
+      if (notificationThreadId && notificationTurnId && this.settledTurnIds.has(`${notificationThreadId}:${notificationTurnId}`)) {
+        if (parsed.method === "item/completed") {
+          this.settleArtifactChild(notificationThreadId, notificationTurnId, codexSubagentActivity(parsed.params?.item));
+        }
+        return;
+      }
       if (notificationThreadId) {
         this.noteTurnActivity(notificationThreadId, parsed.method);
         const watcher = this.goalWatchers.get(notificationThreadId);
@@ -2361,8 +2473,45 @@ export class CodexAppServerAdapter implements CodexAdapter {
       return;
     }
 
+    if (parsed.method === "thread/closed" || parsed.method === "thread/archived" || parsed.method === "thread/deleted" || parsed.method === "thread/reverted") {
+      const threadId = this.readString(parsed.params?.threadId);
+      if (threadId) {
+        this.revokeArtifactOwners(threadId, true);
+        if (parsed.method !== "thread/reverted") {
+          for (const owner of this.artifactOwners.values()) {
+            const child = owner.childWork?.children.get(threadId);
+            if (child?.live) {
+              child.live = false;
+              this.updateArtifactChildLease(owner);
+            }
+          }
+        }
+        if (parsed.method !== "thread/reverted" && this.wakeEnabledThreads.delete(threadId)) this.loadedThreads.delete(threadId);
+        this.finishArtifactWake(threadId);
+      }
+    }
     if (parsed.method === "turn/started" || parsed.method === "turn/completed") {
-      this.observeChildTurn(parsed.method, this.readString(parsed.params?.threadId), this.readTurnIdFromParams(parsed.params));
+      const threadId = this.readString(parsed.params?.threadId);
+      const turnId = this.readTurnIdFromParams(parsed.params);
+      const rootId = this.readString((parsed.params?.turn as { rootTurnId?: unknown } | undefined)?.rootTurnId);
+      if (threadId && turnId) {
+        const root = rootId ? this.artifactOwners.get(rootId) : undefined;
+        if (parsed.method === "turn/started" && rootId && rootId !== turnId && root?.threadId === threadId
+          && !this.pendingTurnsByTurnId.has(turnId) && !this.goalWatchers.has(threadId)) {
+          if (this.artifactWakes.get(threadId)?.turnId !== turnId) {
+            this.finishArtifactWake(threadId, undefined, false);
+            let finish!: (status?: string) => void;
+            const settled = new Promise<string | undefined>(resolve => { finish = resolve; });
+            this.artifactWakes.set(threadId, { turnId, rootId, settled, finish });
+          }
+          return;
+        }
+        if (parsed.method === "turn/completed" && this.artifactWakes.get(threadId)?.turnId === turnId) {
+          this.finishArtifactWake(threadId, this.readString((parsed.params?.turn as { status?: unknown } | undefined)?.status) ?? undefined);
+          return;
+        }
+      }
+      this.observeChildTurn(parsed.method, threadId, turnId, rootId);
     }
 
     if (parsed.method === "turn/started") {
@@ -2727,6 +2876,33 @@ export class CodexAppServerAdapter implements CodexAdapter {
         return;
       }
 
+      if (turnId && (completedTurn as { status?: unknown })?.status === "completed" && !pending.ephemeral) {
+        const tools = pending.appPlatformTools;
+        if (tools?.codexBackgroundArtifacts && Array.isArray(finalItems)) {
+          for (const item of finalItems) {
+            const activity = codexSubagentActivity(item);
+            if (activity) this.trackNativeChildActivity(pending, activity);
+            else this.trackChildWork(pending, item, "completed", true);
+          }
+        }
+        if (pending.childWork?.children.size && tools?.codexBackgroundArtifacts && !tools.codexBackgroundArtifacts.signal.aborted) {
+          const names = new Set(tools.definitions.map(tool => tool.name).filter(name => name === "app_send_file" || name === "app_send_batch"));
+          if (names.size) {
+            const owner: ArtifactOwner = { threadId, names, publisher: tools.codexBackgroundArtifacts,
+              lifetime: new AbortController(), calls: pending.appToolCalls ?? new Map(), childWork: pending.childWork };
+            this.artifactOwners.set(turnId, owner);
+            this.updateArtifactChildLease(owner);
+            // Match the completed-turn replay window; retain no transcript or foreground tools.
+            if (this.artifactOwners.size > 256) {
+              const oldest = this.artifactOwners.keys().next().value!;
+              const evicted = this.artifactOwners.get(oldest)!;
+              evicted.lifetime.abort();
+              this.updateArtifactChildLease(evicted);
+              this.artifactOwners.delete(oldest);
+            }
+          }
+        }
+      }
       void this.completeTurn(threadId, turnId ?? undefined, pending).catch((error) => {
         pending.reject(this.withDiagnostics(error instanceof Error ? error.message : String(error), pending.stderrOffset));
       }).finally(() => {
@@ -2914,7 +3090,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     if (!pending || typeof value !== "object" || value === null) return;
     const call = value as { type?: unknown; id?: unknown; tool?: unknown; status?: unknown; receiverThreadIds?: unknown; agentsStates?: unknown };
     if (call.type !== "collabAgentToolCall") return;
-    const ledger = pending.childWork ??= { children: new Map(), launchStarts: new Map(), launchesInFlight: new Set(), seenItems: new Set(), unattributed: false };
+    const ledger = pending.childWork ??= childWorkLedger();
     const id = typeof call.id === "string" && call.id ? call.id : undefined;
     if (fromTerminalSummary && id && ledger.seenItems.has(id)) return;
     if (id) ledger.seenItems.add(id);
@@ -2975,7 +3151,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
 
   /** Child-thread turn lifecycle; only a turn that started after the child's
    * latest launch and then completed releases it. */
-  private observeChildTurn(method: "turn/started" | "turn/completed", threadId: string | null, turnId: string | null): void {
+  private observeChildTurn(method: "turn/started" | "turn/completed", threadId: string | null, turnId: string | null, rootId?: string | null): void {
     if (!threadId || !turnId || this.pendingTurns.has(threadId)) return;
     const seq = ++this.childWorkSeq;
     const recent = method === "turn/started"
@@ -2984,19 +3160,29 @@ export class CodexAppServerAdapter implements CodexAdapter {
     this.recentChildTurns.delete(threadId);
     this.recentChildTurns.set(threadId, recent);
     if (this.recentChildTurns.size > CODEX_RECENT_CHILD_TURNS_MAX) this.recentChildTurns.delete(this.recentChildTurns.keys().next().value!);
-    for (const pending of new Set([...this.pendingTurns.values(), ...this.pendingTurnsByTurnId.values()])) {
-      const child = pending.childWork?.children.get(threadId);
-      if (!child) continue;
+    const update = (child: CodexChildWork) => {
       if (method === "turn/started") {
-        if (seq > child.launchSeq) {
+        if (seq > child.launchSeq && child.startedTurnId !== turnId) {
           // A new child turn means its work is running again, whatever ended before.
           child.live = true;
           child.startedTurnId = turnId;
           child.startedSeq = seq;
+          return true;
         }
-      } else if (child.startedTurnId === turnId && child.startedSeq! > child.launchSeq) {
+      } else if (child.live && child.startedTurnId === turnId && child.startedSeq! > child.launchSeq) {
         child.live = false;
+        return true;
       }
+      return false;
+    };
+    for (const pending of new Set([...this.pendingTurns.values(), ...this.pendingTurnsByTurnId.values()])) {
+      const child = pending.childWork?.children.get(threadId);
+      if (child) update(child);
+    }
+    for (const [parentId, owner] of this.artifactOwners) {
+      if (rootId && rootId !== parentId) continue;
+      const child = owner.childWork?.children.get(threadId);
+      if (child && update(child)) this.updateArtifactChildLease(owner);
     }
   }
 
@@ -3040,11 +3226,43 @@ export class CodexAppServerAdapter implements CodexAdapter {
     if (!activity) return false;
     if (threadId) {
       const pending = this.matchPendingTurn(threadId, turnId);
+      if (pending?.appPlatformTools?.codexBackgroundArtifacts && turnId && pending.turnId === turnId) {
+        this.trackNativeChildActivity(pending, activity);
+      } else if (turnId) {
+        this.settleArtifactChild(threadId, turnId, activity);
+      }
       if (pending || this.matchGoalWatcher(threadId, turnId)) {
         this.emitEngineEvent(threadId, { ...activity, sessionId: threadId }, pending ?? null);
       }
     }
     return true;
+  }
+
+  private settleArtifactChild(threadId: string, turnId: string, activity: ReturnType<typeof codexSubagentActivity>): void {
+    if (!activity || (activity.kind !== "completed" && activity.kind !== "interrupted")) return;
+    const owner = this.artifactOwners.get(turnId);
+    if (owner?.threadId === threadId && !owner.lifetime.signal.aborted && this.trackNativeChildActivity(owner, activity)) {
+      this.updateArtifactChildLease(owner);
+    }
+  }
+
+  private trackNativeChildActivity(owner: { childWork?: CodexChildWorkLedger }, activity: NonNullable<ReturnType<typeof codexSubagentActivity>>): boolean {
+    if (activity.kind === "interacted") return false;
+    const ledger = owner.childWork ??= childWorkLedger();
+    const receiptId = `activity:${activity.kind}:${activity.id}`;
+    if (ledger.seenItems.has(receiptId)) return false;
+    const child = ledger.children.get(activity.agentId);
+    if (!child && activity.kind !== "started") return false;
+    ledger.seenItems.add(receiptId);
+    if (!child) {
+      ledger.children.set(activity.agentId, { launchSeq: ++this.childWorkSeq, live: true });
+      return true;
+    }
+    if (activity.kind !== "started" && child.live) {
+      child.live = false;
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -3102,7 +3320,8 @@ export class CodexAppServerAdapter implements CodexAdapter {
    */
   private matchPendingTurn(threadId: string, turnId: string | null | undefined, options: { adopt?: boolean } = {}): PendingTurn | undefined {
     if (turnId && this.retiredTurnIds.has(`${threadId}:${turnId}`)) return undefined;
-    if (turnId && this.settledTurnIds.has(`${threadId}:${turnId}`)) return undefined;
+    if (turnId && (this.settledTurnIds.has(`${threadId}:${turnId}`) || this.artifactWakes.get(threadId)?.turnId === turnId
+      || this.artifactOwners.get(turnId)?.threadId === threadId)) return undefined;
     if (turnId) {
       const byTurnId = this.pendingTurnsByTurnId.get(turnId);
       if (byTurnId) {
@@ -3245,6 +3464,10 @@ export class CodexAppServerAdapter implements CodexAdapter {
       if (this.readTurnIdFromParams(parsed.params) === pending.turnId || parsed.id === undefined) {
         // Once the foreground response establishes identity, replay goal
         // notifications too. Dropping them lost goal start/end boundaries.
+        this.handleMessage(line);
+      } else if (
+        parsed.method === "item/tool/call" && this.artifactOwner(this.readString(parsed.params?.threadId), this.readTurnIdFromParams(parsed.params))
+      ) {
         this.handleMessage(line);
       } else if (
         typeof parsed.method === "string" && GOAL_OWNED_SERVER_REQUESTS.has(parsed.method)
@@ -3408,6 +3631,23 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
   }
 
+  private finishArtifactWake(threadId: string, status?: string, notifyIdle = true): void {
+    const wake = this.artifactWakes.get(threadId);
+    if (!wake) return;
+    this.artifactWakes.delete(threadId);
+    if (status) this.rememberRetiredTurn(threadId, wake.turnId);
+    this.cancelArtifactWakeRequests(threadId, wake.turnId);
+    wake.finish(status);
+    if (notifyIdle) this.notifyIdleWaitersIfIdle();
+  }
+
+  private artifactOwner(threadId: string | null, turnId: string | null): ArtifactOwner | undefined {
+    if (!threadId || !turnId || this.goalWatchers.get(threadId)?.activeTurnId === turnId) return;
+    const wake = this.artifactWakes.get(threadId);
+    const owner = this.artifactOwners.get(wake?.turnId === turnId ? wake.rootId : turnId);
+    return owner?.threadId === threadId && !owner.lifetime.signal.aborted && !owner.publisher.signal.aborted ? owner : undefined;
+  }
+
   private async handleAppToolRequest(request: AppServerRequest): Promise<void> {
     const params = request.params ?? {};
     const threadId = this.readString(params.threadId);
@@ -3416,8 +3656,16 @@ export class CodexAppServerAdapter implements CodexAdapter {
     const name = this.readString(params.tool);
     const pending = threadId && turnId ? this.matchPendingTurn(threadId, turnId) : undefined;
     const tools = pending?.appPlatformTools;
+    const background = !pending ? this.artifactOwner(threadId, turnId) : undefined;
+    const artifact = background && name && callId && background.names.has(name)
+      ? parseBackgroundArtifactCall(name, params.arguments, callId) : undefined;
     const response = (value: { text: string; isError?: boolean }) => ({ success: !value.isError, contentItems: [{ type: "inputText", text: value.text }] });
-    if (!pending || !tools || !threadId || !callId || !name || params.namespace != null || !tools.definitions.some((tool) => tool.name === name)) {
+    if (pending?.mixedArtifactTurn) {
+      this.respondToServerRequest(request.id, response({ text: "The user input joined a background review. This call did not run. Report any undelivered file so the user can request it in a separate turn.", isError: true }));
+      return;
+    }
+    const authorized = tools?.definitions.some(tool => tool.name === name) || artifact;
+    if (!authorized || !threadId || !callId || !name || params.namespace != null) {
       const fallback = name === "app_send_file" || name === "app_send_batch"
         ? " No active authorized App turn owns this request. This call did not deliver a file. Background goals and child threads cannot deliver by emitting text markers. State clearly that the file was not delivered, keep its workspace path in the summary, and ask the user to request it in an ordinary chat turn."
         : "";
@@ -3426,12 +3674,14 @@ export class CodexAppServerAdapter implements CodexAdapter {
     }
     if (this.interactiveRequests.has(request.id)) return;
     const generation = this.childGeneration;
-    const active = { threadId, controller: new AbortController(), resolved: false };
+    const active = { threadId, controller: new AbortController(), resolved: false,
+      ...(background && turnId ? { artifactTurnId: turnId } : {}) };
     this.interactiveRequests.set(request.id, active);
     const signal = active.controller.signal;
     const abort = () => active.controller.abort();
-    pending.interactionAbortController.signal.addEventListener("abort", abort, { once: true });
-    if (pending.interactionAbortController.signal.aborted) abort();
+    const ownerSignal = background ? AbortSignal.any([background.publisher.signal, background.lifetime.signal]) : pending!.interactionAbortController.signal;
+    ownerSignal.addEventListener("abort", abort, { once: true });
+    if (ownerSignal.aborted) abort();
     const cancelled = { text: "App tool cancelled; verify any in-flight delivery before resending.", isError: true };
     let cancelWait!: () => void;
     const cancellation = new Promise<typeof cancelled>((resolve) => {
@@ -3439,7 +3689,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
       if (signal.aborted) cancelWait(); else signal.addEventListener("abort", cancelWait, { once: true });
     });
     try {
-      const calls = pending.appToolCalls ??= new Map();
+      const calls = background?.calls ?? (pending!.appToolCalls ??= new Map());
       const signature = JSON.stringify([name, params.arguments]);
       let call = calls.get(callId);
       if (call && call.signature !== signature) {
@@ -3449,11 +3699,19 @@ export class CodexAppServerAdapter implements CodexAdapter {
       if (!call) {
         const result = Promise.resolve().then(async () => {
           signal.throwIfAborted();
-          await pending.onEngineEvent?.({ type: "tool_use", toolName: name, toolInput: params.arguments, toolUseId: callId, sessionId: threadId });
+          if (background && artifact) {
+            this.artifactPublications.add(signal);
+            try {
+              return await background.publisher.call({ ...artifact, sessionId: threadId, abortSignal: signal });
+            } finally {
+              if (this.artifactPublications.delete(signal)) this.notifyIdleWaitersIfIdle();
+            }
+          }
+          await pending!.onEngineEvent?.({ type: "tool_use", toolName: name, toolInput: params.arguments, toolUseId: callId, sessionId: threadId });
           signal.throwIfAborted();
-          const value = await tools.call({ name, arguments: params.arguments, callId, sessionId: threadId, abortSignal: signal });
+          const value = await tools!.call({ name, arguments: params.arguments, callId, sessionId: threadId, abortSignal: signal });
           // A progress-display failure cannot invalidate a confirmed side effect.
-          if (!signal.aborted) await Promise.resolve().then(() => pending.onEngineEvent?.({ type: "tool_result", toolName: name, toolUseId: callId, output: value.text, isError: value.isError, sessionId: threadId })).catch(() => undefined);
+          if (!signal.aborted) await Promise.resolve().then(() => pending!.onEngineEvent?.({ type: "tool_result", toolName: name, toolUseId: callId, output: value.text, isError: value.isError, sessionId: threadId })).catch(() => undefined);
           return value;
         }).catch(() => ({ text: "App tool failed; no successful delivery receipt was confirmed.", isError: true }));
         call = { signature, result };
@@ -3463,8 +3721,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
       if (generation === this.childGeneration && !active.resolved) this.respondToServerRequest(request.id, response(value));
     } finally {
       signal.removeEventListener("abort", cancelWait);
-      pending.interactionAbortController.signal.removeEventListener("abort", abort);
+      ownerSignal.removeEventListener("abort", abort);
       if (this.interactiveRequests.get(request.id) === active) this.interactiveRequests.delete(request.id);
+      if (background) this.notifyIdleWaitersIfIdle();
     }
   }
 
@@ -3838,7 +4097,8 @@ export class CodexAppServerAdapter implements CodexAdapter {
   }
 
   private async startThread(cwd: string = this.cwd, appTools?: AppPlatformTools): Promise<string> {
-    const searchConfig = await this.managedSearchConfig(cwd);
+    const searchConfig = { ...await this.managedSearchConfig(cwd),
+      ...(appTools?.codexBackgroundArtifacts ? { "features.wake_on_agent_messages": true } : {}) };
     const requestedTier = this.currentModelSettings.serviceTier;
     const baseParams = {
       cwd,
@@ -3888,16 +4148,20 @@ export class CodexAppServerAdapter implements CodexAdapter {
     this.threadOverriddenEffort.delete(threadId);
     // A failed capability receipt must not lose a newly created session. The
     // next isRegistered check selects the compatible prompt for that thread.
+    if (appTools?.codexBackgroundArtifacts) this.wakeEnabledThreads.add(threadId);
     await appTools?.register(threadId).catch(() => undefined);
     return threadId;
   }
 
-  private async ensureThreadLoaded(threadId: string, cwd: string = this.cwd): Promise<string> {
+  private async ensureThreadLoaded(threadId: string, cwd: string = this.cwd, enableWake = false): Promise<string> {
     if (this.loadedThreads.has(threadId)) {
       return threadId;
     }
 
     const requestGeneration = this.childGeneration;
+    // A history or goal read may be the first caller to load a saved thread.
+    // Native warm resumes ignore config overrides; apply this at the first load.
+    enableWake ||= await this.hasAppToolRegistration?.(threadId).catch(() => false) ?? false;
     // Codex can prefer persisted thread settings to the app-server's startup
     // config. Supply the running Bot's explicit choices again at resume.
     const { model, effort, serviceTier } = this.currentModelSettings;
@@ -3905,6 +4169,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     const resumeServiceTier = serviceTier ?? (previousObserved && previousObserved !== "default" ? "default" : undefined);
     const config = {
       ...await this.managedSearchConfig(cwd),
+      ...(enableWake ? { "features.wake_on_agent_messages": true } : {}),
       ...(effort ? { model_reasoning_effort: effort } : {}),
     };
     const baseResumeParams = {
@@ -3947,6 +4212,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
       throw new Error(`codex app-server could not resume thread ${threadId}`);
     }
 
+    if (enableWake) this.wakeEnabledThreads.add(resumedThreadId);
     this.recordObservedThreadSpeed(resumedThreadId, result, serviceTier);
     this.loadedThreads.add(resumedThreadId);
     this.resumedThreads.add(resumedThreadId);
@@ -3967,7 +4233,9 @@ export class CodexAppServerAdapter implements CodexAdapter {
 
   private async resolveThreadForMessage(threadId: string, cwd: string = this.cwd, appTools?: AppPlatformTools, whenGone: "start" | "fail" = "start"): Promise<string> {
     try {
-      return await this.ensureThreadLoaded(threadId, cwd);
+      const enableWake = !!appTools?.codexBackgroundArtifacts && !this.loadedThreads.has(threadId)
+        && await appTools.isRegistered(threadId);
+      return await this.ensureThreadLoaded(threadId, cwd, enableWake);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (THREAD_GONE_PATTERN.test(message)) {
@@ -4021,7 +4289,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     // bridge's logical conversation lock. Never compact underneath the live
     // writer; startTurn will reject the duplicate before it can overwrite the
     // first PendingTurn.
-    if (this.pendingTurns.has(threadId)) {
+    if (this.pendingTurns.has(threadId) || this.artifactWakes.has(threadId)) {
       return threadId;
     }
     // A self-running /goal owns this same thread outside the ordinary turn
@@ -4471,10 +4739,23 @@ export class CodexAppServerAdapter implements CodexAdapter {
         // this turn's notifications can be told apart from any other turn running
         // on the same thread. This response is id-correlated, so it is the
         // authoritative source for the turn id.
-        const turn = (result as { turn?: { id?: unknown } } | null | undefined)?.turn;
+        const turn = (result as { turn?: { id?: unknown; rootTurnId?: unknown } } | null | undefined)?.turn;
         const startedTurnId = turn && typeof turn.id === "string" ? turn.id : undefined;
         if (this.isPendingTurnTracked(threadId, pendingTurn) && !pendingTurn.turnId) {
           if (startedTurnId) {
+            // A wake can start in the gap between sending turn/start and its
+            // response. Codex may append the input to that native review.
+            // Settle the accepted input exactly once; calls on a mixed turn
+            // cannot prove which input authorized their side effects.
+            const root = typeof turn?.rootTurnId === "string" ? this.artifactOwners.get(turn.rootTurnId) : undefined;
+            if (this.artifactWakes.get(threadId)?.turnId === startedTurnId
+              || (root?.threadId === threadId && turn?.rootTurnId !== startedTurnId)) {
+              this.finishArtifactWake(threadId);
+              pendingTurn.appPlatformTools = undefined;
+              pendingTurn.onApprovalRequest = undefined;
+              pendingTurn.onUserInputRequest = undefined;
+              pendingTurn.mixedArtifactTurn = true;
+            }
             this.registerTurnId(pendingTurn, startedTurnId);
           }
         } else if (pendingTurn.abortedBeforeTurnId && startedTurnId) {
@@ -5094,7 +5375,13 @@ export class CodexAppServerAdapter implements CodexAdapter {
   }
 
   private isIdle(): boolean {
-    if (this.retryToolLeases.size) return false;
+    if (this.retryToolLeases.size || this.artifactWakes.size || this.artifactPublications.size) return false;
+    for (const active of this.interactiveRequests.values()) {
+      if (active.artifactTurnId) return false;
+    }
+    for (const owner of this.artifactOwners.values()) {
+      if (owner.childLease && !owner.publisher.signal.aborted) return false;
+    }
     for (const requestId of this.pendingRequests.keys()) {
       if (!this.nonBlockingRequestIds.has(requestId)) {
         return false;
@@ -5208,6 +5495,10 @@ export class CodexAppServerAdapter implements CodexAdapter {
     this.settledCompactionTurnIds.clear();
     this.retiredTurnIds.clear();
     this.settledTurnIds.clear();
+    this.revokeArtifactOwners(undefined, true);
+    this.artifactPublications.clear();
+    for (const threadId of this.artifactWakes.keys()) this.finishArtifactWake(threadId, undefined, false);
+    this.wakeEnabledThreads.clear();
     for (const release of [...this.retryToolLeases]) {
       this.retryToolLeases.delete(release);
       release();

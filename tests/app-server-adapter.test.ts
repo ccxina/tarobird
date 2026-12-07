@@ -4427,6 +4427,234 @@ describe("Codex native App platform tools", () => {
       expect(h.tools.call).not.toHaveBeenCalled();
     } finally { h.adapter.destroy(); }
   });
+  function artifactFixture() {
+    const stop = new AbortController();
+    const call = vi.fn<AppPlatformTools["call"]>(async () => ({ text: "original message receipt" }));
+    const configure = (tools: AppPlatformTools) => {
+      tools.definitions.push({ name: "app_send_batch", description: "Batch", inputSchema: {} });
+      tools.codexBackgroundArtifacts = { signal: stop.signal, call };
+      return async () => tools;
+    };
+    return { stop, call, configure };
+  }
+
+  async function bootArtifactOwner() {
+    const fixture = artifactFixture();
+    const h = await boot(false, false, undefined, false, fixture.configure);
+    const threadId = "app-thread";
+    const frame = (method: string, params: object) => h.child.stdout.emitData(JSON.stringify({ method, params }) + "\n");
+    frame("item/started", { threadId, turnId: "app-turn", item: {
+      type: "subAgentActivity", id: "spawn", kind: "started", agentThreadId: "worker", agentPath: "/worker",
+    } });
+    h.finish();
+    await h.turn;
+    const wake = () => frame("turn/started", { threadId, turn: { id: "wake", rootTurnId: "app-turn" } });
+    const file = { kind: "file", path: "/report.pdf" };
+    return { ...h, fixture, threadId, frame, wake, file };
+  }
+
+  it("revokes a background publisher before a wake exists without claiming its native work stopped", async () => {
+    const h = await bootArtifactOwner();
+    const state = h.adapter as unknown as { isIdle(): boolean };
+    try {
+      expect(state.isIdle()).toBe(false);
+      await expect(h.adapter.stopBackgroundWork("other-thread")).resolves.toEqual({ stopped: false });
+      await expect(h.adapter.stopBackgroundWork(h.threadId, { scope: "swarm" })).resolves.toEqual({ stopped: false });
+      expect(state.isIdle()).toBe(false);
+      await expect(h.adapter.stopBackgroundWork(h.threadId, { scope: "conversation" })).resolves.toMatchObject({
+        stopped: false, summary: expect.stringContaining("Cancelled further Codex background attachment delivery"),
+      });
+      expect(state.isIdle()).toBe(true);
+      h.wake();
+      h.request("rpc-stopped-wake", { turnId: "wake", arguments: h.file });
+      h.request("rpc-stopped-root", { arguments: h.file });
+      await waitFor(() => h.responses().length === 2);
+      expect(h.responses().every(response => response.result.success === false)).toBe(true);
+      expect(h.fixture.call).not.toHaveBeenCalled();
+    } finally { await h.adapter.destroy(); }
+  });
+
+  it("holds the native worker for attributed child work, and releases it on the original child terminal", async () => {
+    const h = await bootArtifactOwner();
+    const state = h.adapter as unknown as { isIdle(): boolean };
+    const finishChild = (turnId: string, agentThreadId: string) => h.frame("item/completed", {
+      threadId: h.threadId, turnId,
+      item: { type: "subAgentActivity", id: "terminated", kind: "completed", agentThreadId, agentPath: "/worker" },
+    });
+    try {
+      expect(state.isIdle()).toBe(false);
+      const started = { threadId: "worker", turn: { id: "worker-turn", rootTurnId: "app-turn" } };
+      h.frame("turn/started", started);
+      finishChild("other-root", "worker");
+      finishChild("app-turn", "other-worker");
+      expect(state.isIdle()).toBe(false);
+      finishChild("app-turn", "worker");
+      expect(state.isIdle()).toBe(true);
+      h.frame("turn/started", started);
+      expect(state.isIdle()).toBe(true);
+      h.wake();
+      h.request("rpc-on-original-wake", { turnId: "wake", arguments: h.file });
+      await waitFor(() => h.responses().length === 1);
+      expect(h.responses()[0].result.success).toBe(true);
+    } finally { await h.adapter.destroy(); }
+  });
+
+  it.each(["interrupted", "completed"])("reports only a confirmed interruption as stopped (native status %s)", async status => {
+    const h = await bootArtifactOwner();
+    try {
+      h.wake();
+      const stop = h.adapter.stopBackgroundWork(h.threadId, { scope: "conversation" });
+      const interrupt = JSON.parse(h.child.stdin.lines.at(-1)!);
+      expect(interrupt).toMatchObject({ method: "turn/interrupt", params: { threadId: h.threadId, turnId: "wake" } });
+      const observed = vi.fn();
+      void stop.then(observed);
+      h.child.stdout.emitData(JSON.stringify({ id: interrupt.id, result: {} }) + "\n");
+      await new Promise(resolve => setImmediate(resolve));
+      expect(observed).not.toHaveBeenCalled();
+      h.frame("turn/completed", { threadId: h.threadId, turn: { id: "wake", status } });
+      await expect(stop).resolves.toMatchObject({ stopped: status === "interrupted" });
+      h.request("rpc-after-stop", { arguments: h.file });
+      await waitFor(() => h.responses().length === 1);
+      expect(h.responses()[0].result.success).toBe(false);
+      expect(h.fixture.call).not.toHaveBeenCalled();
+    } finally { await h.adapter.destroy(); }
+  });
+
+  it.each(["thread/closed", "thread/archived", "thread/deleted", "thread/reverted"])("revokes an in-flight publisher on %s and waits for its receipt to settle before declaring idle", async method => {
+    const h = await bootArtifactOwner();
+    let settleUpload!: (result: { text: string }) => void;
+    const upload = new Promise<{ text: string }>(resolve => { settleUpload = resolve; });
+    const state = h.adapter as unknown as { isIdle(): boolean; historyBlock(threadId: string): "busy" | "goal_active" | undefined };
+    h.fixture.call.mockImplementationOnce(() => upload);
+    try {
+      h.frame("item/completed", { threadId: h.threadId, turnId: "app-turn", item: { type: "subAgentActivity", id: "completed",
+        kind: "completed", agentThreadId: "worker", agentPath: "/worker" } });
+      expect(state.isIdle()).toBe(true);
+      h.wake();
+      expect(state.isIdle()).toBe(false);
+      expect(state.historyBlock(h.threadId)).toBe("busy");
+      expect(state.historyBlock("another-thread")).toBeUndefined();
+      h.request("rpc-uploading", { turnId: "wake", arguments: h.file });
+      await waitFor(() => h.fixture.call.mock.calls.length === 1);
+      const signal = h.fixture.call.mock.calls[0]![0].abortSignal;
+      h.frame(method, { threadId: "another-thread" });
+      expect(signal.aborted).toBe(false);
+      h.frame(method, { threadId: h.threadId });
+      expect(signal.aborted).toBe(true);
+      await waitFor(() => h.responses().length === 1);
+      expect(h.responses()[0].result.success).toBe(false);
+      expect(state.isIdle()).toBe(false);
+      settleUpload({ text: "late receipt" });
+      await waitFor(() => state.isIdle());
+      h.request("rpc-after-revocation", { arguments: h.file });
+      await waitFor(() => h.responses().length === 2);
+      expect(h.responses()[1].result.success).toBe(false);
+      expect(h.fixture.call).toHaveBeenCalledTimes(1);
+    } finally {
+      settleUpload({ text: "settled at test cleanup" });
+      await h.adapter.destroy();
+    }
+  });
+
+  it("publishes a late file and a delegated parent wake's ordered batch to the originating input", async () => {
+    const fixture = artifactFixture();
+    const h = await boot(false, false, undefined, false, fixture.configure);
+    const frame = (method: string, params: object) => h.child.stdout.emitData(JSON.stringify({ method, params }) + "\n");
+    const threadId = "app-thread";
+    const file = { kind: "file", path: "/report.pdf" };
+    const batch = { artifacts: [file, { kind: "image", path: "/chart.png", caption: "Chart" }] };
+    try {
+      expect(JSON.parse(h.child.stdin.lines[1]!).params.config["features.wake_on_agent_messages"]).toBe(true);
+      frame("item/started", { threadId, turnId: "app-turn", item: { type: "subAgentActivity",
+        id: "spawn", kind: "started", agentThreadId: "worker", agentPath: "/worker" } });
+      h.finish(); await h.turn;
+      h.request("rpc-file", { arguments: file });
+      await waitFor(() => h.responses().length === 1);
+      expect(h.responses()[0].result).toMatchObject({ success: true, contentItems: [{ text: "original message receipt" }] });
+
+      frame("turn/started", { threadId, turn: { id: "wake", rootTurnId: "app-turn" } });
+      const request = { tool: "app_send_batch", turnId: "wake", callId: "batch", arguments: batch };
+      h.request("rpc-batch", request); h.request("rpc-replay", request);
+      await waitFor(() => h.responses().length === 3);
+      expect(h.responses().every(r => r.result.success)).toBe(true);
+      expect(fixture.call).toHaveBeenCalledTimes(2);
+      expect(fixture.call).toHaveBeenLastCalledWith(expect.objectContaining({ name: "app_send_batch",
+        arguments: batch, sessionId: threadId }));
+      expect(h.tools.call).not.toHaveBeenCalled();
+
+      h.request("rpc-collision", { ...request, arguments: { artifacts: [file] } });
+      frame("turn/completed", { threadId, turn: { id: "wake", status: "completed" } });
+      h.request("rpc-old-wake", { ...request, callId: "late" });
+      fixture.stop.abort();
+      h.request("rpc-stopped", { arguments: file, callId: "late-file" });
+      await waitFor(() => h.responses().length === 6);
+      expect(h.responses().slice(3).every(r => !r.result.success)).toBe(true);
+      expect(fixture.call).toHaveBeenCalledTimes(2);
+    } finally { h.adapter.destroy(); }
+  });
+
+  it("rejects foreign, unrelated and unregistered background tool calls and recipient overrides", async () => {
+    const fixture = artifactFixture();
+    const h = await boot(true, true, undefined, false, fixture.configure);
+    const start = (threadId: string, id: string, rootTurnId: string) => h.child.stdout.emitData(JSON.stringify({
+      method: "turn/started", params: { threadId, turn: { id, rootTurnId } },
+    }) + "\n");
+    try {
+      expect(JSON.parse(h.child.stdin.lines[1]!).params.config["features.wake_on_agent_messages"]).toBe(true);
+      h.finish(); await h.turn;
+      start("worker", "child", "app-turn");
+      start("app-thread", "unrelated", "other-root");
+      start("app-thread", "no-delegation", "app-turn");
+      const args = { kind: "file", path: "/report.pdf" };
+      for (const [i, overrides] of [
+        { threadId: "worker", turnId: "child" }, { threadId: "other", turnId: "app-turn" },
+        { turnId: "unrelated" }, { turnId: "no-delegation" }, { tool: "app_workbench" },
+        { arguments: { ...args, conversationId: "other" } }, { namespace: "foreign" },
+      ].entries()) h.request("rpc-denied-" + i, { arguments: args, ...overrides });
+      await waitFor(() => h.responses().length === 7);
+      expect(h.responses().every(r => !r.result.success)).toBe(true);
+      expect(fixture.call).not.toHaveBeenCalled();
+    } finally { h.adapter.destroy(); }
+  });
+  it("waits for a known artifact wake before starting another user turn on the same thread", async () => {
+    const h = await bootArtifactOwner();
+    try {
+      h.wake();
+      const turn = h.adapter.sendUserMessage(h.threadId, { text: "Second user input", files: [], appPlatformTools: h.tools });
+      const starts = () => h.child.stdin.lines.map(line => JSON.parse(line)).filter(r => r.method === "turn/start");
+      await new Promise(resolve => setImmediate(resolve));
+      expect(starts()).toHaveLength(1);
+      h.frame("turn/completed", { threadId: h.threadId, turn: { id: "wake", status: "completed" } });
+      await waitFor(() => starts().length === 2);
+      h.child.stdout.emitData(JSON.stringify({ id: starts()[1].id, result: { turn: { id: "second" } } }) + "\n");
+      h.wake(); // a replayed start of the completed review must not re-open it
+      h.request("rpc-replay-wake", { turnId: "wake", arguments: h.file });
+      h.frame("turn/completed", { threadId: h.threadId, turn: { id: "second", status: "completed",
+        items: [{ type: "agentMessage", text: "Second answer" }] } });
+      await expect(turn).resolves.toMatchObject({ text: "Second answer" });
+      expect(h.responses()[0].result.success).toBe(false);
+      expect(h.fixture.call).not.toHaveBeenCalled();
+    } finally { h.adapter.destroy(); }
+  });
+
+  it("settles a new input if the native server steered it into a racing wake, without granting ambiguous tools", async () => {
+    const h = await bootArtifactOwner();
+    try {
+      const next = h.adapter.sendUserMessage(h.threadId, { text: "Second user input", files: [], appPlatformTools: h.tools });
+      await waitFor(() => h.child.stdin.lines.filter(line => JSON.parse(line).method === "turn/start").length === 2);
+      const start = JSON.parse(h.child.stdin.lines.at(-1)!);
+      h.wake();
+      h.request("rpc-mixed", { turnId: "wake", arguments: h.file });
+      h.child.stdout.emitData(JSON.stringify({ id: start.id, result: { turn: { id: "wake", rootTurnId: "app-turn" } } }) + "\n");
+      h.frame("turn/completed", { threadId: h.threadId, turn: { id: "wake", status: "completed",
+        items: [{ type: "agentMessage", text: "Input accepted" }] } });
+      await expect(next).resolves.toMatchObject({ text: "Input accepted" });
+      expect(h.responses()[0].result).toMatchObject({ success: false, contentItems: [{ text: expect.stringContaining("joined a background review") }] });
+      expect(h.fixture.call).not.toHaveBeenCalled();
+      expect(h.tools.call).not.toHaveBeenCalled();
+    } finally { h.adapter.destroy(); }
+  });
+
   it("rejects changed arguments under a repeated call ID", async () => {
     const h = await boot();
     try {

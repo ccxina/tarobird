@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { stopCoreConversation } from "../src/core/card-actions.js";
+import { renderCoreConversationStop, stopCoreConversation } from "../src/core/card-actions.js";
 import { CoreGoalRunController, claimCoreRunSlot, isCoreRunActive } from "../src/core/bus.js";
 import { buildCoreCronExecutor } from "../src/core/cron.js";
 import { handleCoreMessage } from "../src/core/message-handler.js";
@@ -752,6 +752,17 @@ it("keeps concurrent board commands stoppable after the ordinary turn finishes",
   expect(other.abortController.signal.aborted).toBe(false);
   releaseSecond(); releaseOther();
   expect(runtime.activeRuns.size).toBe(0); expect(runtime.concurrentRuns.size).toBe(0);
+});
+
+it("shows the background stop notice even when the engine interruption is unconfirmed", async () => {
+  const runtime = createCoreServiceRuntime();
+  const summary = "Cancelled further attachment delivery. Engine stop is unconfirmed.";
+  const bridge = { stopBackgroundWork: vi.fn(async () => ({ stopped: false, summary })) };
+  const result = await stopCoreConversation(runtime, "chat", undefined, bridge, "en");
+  expect(bridge.stopBackgroundWork).toHaveBeenCalledWith(expect.objectContaining({ scope: "conversation" }));
+  expect(result.backgroundStopped).toBe(false);
+  expect(renderCoreConversationStop(result, "en")).toBe(summary);
+  expect(renderCoreConversationStop({ ...result, active: { abortController: new AbortController(), hasRunCard: true } }, "en")).toBeUndefined();
 });
 
 it("keeps every concurrent turn reachable while a goal owns the slot", async () => {
