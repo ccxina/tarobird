@@ -188,6 +188,16 @@ final class ScreenClock: @unchecked Sendable {
         let delivered = try await event(manager, log, id, "screen"), value = delivered["value"] as? [String: Any]
         try check(value?["encoder"] as? String == "VideoToolbox" && value?["powerEfficient"] as? Bool == true, "rtcFrameMetadataDelivered")
         _ = try await call(manager, "screenAck", ["id": id, "deliverySequence": delivered["deliverySequence"]!])
+        var decision = command(join, "rtc-promotion", ["nonce": String(repeating: "n", count: 43),
+            "streamGeneration": 1, "frameSequence": 0x80000000])
+        for accepted in [false, true] {
+            if accepted { decision["expiresAt"] = 2000 }
+            try peer(fixture, join, "control", decision)
+            let result = try await event(manager, log, id, "screen")
+            let payload = result["value"] as? [String: Any]
+            try check((payload?["expiresAt"] != nil) == accepted, "rtcPromotionDelivered" + String(accepted))
+            _ = try await call(manager, "screenAck", ["id": id, "deliverySequence": result["deliverySequence"]!])
+        }
         frame["powerEfficient"] = "true"
         try peer(fixture, join, "control", frame)
         let closed = try await event(manager, log, id, "close")
@@ -572,6 +582,12 @@ final class ScreenClock: @unchecked Sendable {
         try await reject("viewOnlyControlRejected") { _ = try await call(transport, "screenSend", ["id": id, "command": command(good, "control", ["frameSequence": 1])]) }
         var stale = command(good, "keyframe"); stale["generation"] = "stale"
         try await reject("generationMismatchRejected") { _ = try await call(transport, "screenSend", ["id": id, "command": stale]) }
+        var promote = command(good, "rtc-promote", ["nonce": String(repeating: "p", count: 43), "frameSequence": 0x80000001])
+        _ = try await call(transport, "screenSend", ["id": id, "command": promote])
+        promote["activate"] = true
+        _ = try await call(transport, "screenSend", ["id": id, "command": promote])
+        promote["nonce"] = "invalid"
+        try await reject("invalidRtcPromotionNonceRejected") { _ = try await call(transport, "screenSend", ["id": id, "command": promote]) }
         _ = try await call(transport, "screenSend", ["id": id, "command": command(good, "keyframe")])
         _ = try await call(transport, "screenClose", ["id": id]); _ = try await call(transport, "screenClose", ["id": id])
         _ = try await event(transport, log, id, "close"); try await peerClosed(fixture, good)

@@ -160,6 +160,7 @@ export type ScreenInput = z.infer<typeof screenInputSchema>;
 export const screenViewerCommandSchema = z.discriminatedUnion("type", [
   screenInputSchema,
   z.object({ type: z.literal("control"), sessionId: idSchema, generation: idSchema, frameSequence: revision }).strict(),
+  z.object({ type: z.literal("rtc-promote"), sessionId: idSchema, generation: idSchema, nonce: token, frameSequence: revision, activate: z.literal(true).optional() }).strict(),
   z.object({ type: z.literal("renew"), sessionId: idSchema, generation: idSchema, leaseId: token, frameSequence: revision, challenge: token }).strict(),
   z.object({ type: z.literal("release"), sessionId: idSchema, generation: idSchema }).strict(),
   z.object({ type: z.literal("visibility"), sessionId: idSchema, generation: idSchema, visible: z.boolean() }).strict(),
@@ -220,6 +221,8 @@ export const screenServiceHelloSchema = screenHelloSchema.extend({ desktop: scre
 export const screenStopSchema = z.object({ sessionId: idSchema.optional() }).strict();
 export const screenViewerEventSchema = z.discriminatedUnion("type", [
   screenRtcViewerFrameSchema, cursorEvent,
+  z.object({ type: z.literal("rtc-promotion"), sessionId: idSchema, generation: idSchema, nonce: token,
+    frameSequence: revision, streamGeneration: revision, expiresAt: integer.optional() }).strict(),
   z.object({ type: z.literal("attached"), sessionId: idSchema }).strict(),
   z.object({ type: z.literal("state"), session: screenSessionSchema, serverTime: integer, controlPending: z.boolean().optional(), streamGeneration: revision.optional(),
     lease: z.object({ id: token, expiresAt: integer, challenge: token, challengeExpiresAt: integer }).strict().optional() }).strict(),

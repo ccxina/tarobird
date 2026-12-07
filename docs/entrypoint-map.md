@@ -263,7 +263,20 @@ Returning foreground requires a new connection and never replays old input.
 Opt-in WebRTC signaling uses `screen-rtc.ts` and the same Hub session authority.
 `screen-rtc-sender.mjs` supplies the isolated renderer's RTP capture proofs;
 `screen-rtc-receiver.ts` paints packets through the existing viewer and control
-flow. The `screen-udp` relay runs on the shared tunnel port and negotiates
+flow, tolerates missing route stats while frames keep painting, retries UDP with
+exponential backoff after genuine TCP fallback, and probes direct paths
+make-before-break when `screen.rtc-probe-v1` is negotiated with both Hub and
+target (preserving legacy peers, TCP-only sessions, and active control leases).
+The target confirms a decoded probe frame while the relay keeps playing. Only
+the viewer's `rtc-promote` activation after receiving the Host's approval retires that relay,
+so a cancelled probe or a simultaneous Start control can keep the current path.
+`RemoteScreenViewer` dispatches the first wheel event immediately, coalesces
+continuous scrolling without losing overflow displacement, and flushes the final
+drag coordinate strictly ahead of button release. Regressions:
+`remote-screen-input-feedback`, `screen-rtc-recovery-and-probing`,
+`screen-rtc-receiver`, `remote-screen-viewer-seams`, `remote-screen-poor-link`,
+`hub-remote-screen`, and Electron `screen-capture`. The `screen-udp` relay runs
+on the shared tunnel port and negotiates
 short-lived paired allocations through mTLS v3. See
 [screen UDP and the real media regression](client/screen-udp-transport.md).
 

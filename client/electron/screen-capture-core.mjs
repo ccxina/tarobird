@@ -120,27 +120,54 @@ export function createCaptureCore(env) {
       case 'reset': if (session) await restart(session, message.streamGeneration, message.geometryRevision); return;
       case 'pause':
         if (!session) return;
-        if (message.paused) { session.rtc?.close(); session.rtc = undefined; session.rtcOnly = false; retire(session); session.paused = true; return; }
+        if (message.paused) { session.rtc?.close(); session.rtc = undefined; session.rtcProbe?.close(); session.rtcProbe = undefined; session.rtcOnly = false; retire(session); session.paused = true; return; }
         session.paused = false; await restart(session, message.streamGeneration, session.geometryRevision); return;
       case 'cursor-capture':
         if (session) await setCursorCapture(session, message.leaseId, message.enable);
         return;
       case 'rtc-offer': {
         if (!session || session.paused || !rtcEnv) { send({ type: 'rtc-failed', sessionId: message.sessionId, nonce: message.nonce }); return; }
-        session.rtc?.close();
         const rtc = new ScreenRtcSender({ command: message, send, nextSequence: () => session.nextRtcSequence++,
           encode: session.baseEncode ?? session.encode, profile: { ...session.profile, fps: session.baseFps ?? session.profile.fps },
           streamGeneration: session.streamGeneration, VideoFrame, OffscreenCanvas, now, perf, rtcEnv });
-        session.rtc = rtc;
+        if (session.rtc && session.rtcOnly) {
+          // Keep the active UDP stream untouched while probing a candidate direct path.
+          session.rtcProbe?.close();
+          session.rtcProbe = rtc;
+        } else {
+          session.rtc?.close();
+          session.rtcProbe?.close();
+          session.rtcProbe = undefined;
+          session.rtc = rtc;
+        }
         // Gathering must not delay pause, reset or local takeover.
         void rtc.open().catch(() => rtc.fail());
         return;
       }
       case 'rtc-activate':
-        if (session?.rtc?.command.nonce === message.nonce && !session.rtc.abort.signal.aborted) { session.rtcOnly = true; retire(session); }
+        if (session?.rtcProbe?.command.nonce === message.nonce && !session.rtcProbe.abort.signal.aborted) {
+          const promoted = session.rtcProbe;
+          session.rtcProbe = undefined;
+          session.rtc?.close();
+          session.rtc = promoted;
+          session.rtcOnly = true;
+          retire(session);
+        } else if (session?.rtc?.command.nonce === message.nonce && !session.rtc.abort.signal.aborted) {
+          session.rtcProbe?.close();
+          session.rtcProbe = undefined;
+          session.rtcOnly = true;
+          retire(session);
+        }
         return;
       case 'rtc-close':
-        if (session?.rtc?.command.nonce === message.nonce) { session.rtc.close(); session.rtc = undefined; session.rtcOnly = false; }
+        if (session?.rtcProbe?.command.nonce === message.nonce) {
+          session.rtcProbe.close();
+          session.rtcProbe = undefined;
+        } else if (session?.rtc?.command.nonce === message.nonce) {
+          session.rtc.close();
+          session.rtc = undefined;
+          session.rtcOnly = false;
+        }
         return;
       case 'credit': if (session) credit(session, message); return;
       case 'keyframe': if (session) session.needKey = true; return;
@@ -333,6 +360,7 @@ export function createCaptureCore(env) {
     const epoch = session.epoch;
     session.streamGeneration = streamGeneration; session.geometryRevision = geometryRevision; session.needKey = true; session.chainStarted = false;
     session.rtc?.onGeneration?.(streamGeneration);
+    session.rtcProbe?.onGeneration?.(streamGeneration);
     if (session.rtcOnly) return;
     const chosen = session.chosen ?? await config(session);
     // A stop, pause or newer reset that ran while we awaited wins.
@@ -368,9 +396,10 @@ export function createCaptureCore(env) {
       try { result = await reader.read(); } catch (error) { if (sessions.get(session.sessionId) === session) fail(session, 'screen_capture_failed', error); return; }
       if (result.done) { if (sessions.get(session.sessionId) === session) fail(session, 'screen_capture_failed', new Error('capture_done')); return; }
       const frame = result.value, captureMs = now();
-      if (sessions.get(session.sessionId) !== session || session.paused || !session.encoder && !session.rtc) { frame.close(); if (sessions.get(session.sessionId) !== session) return; continue; }
+      if (sessions.get(session.sessionId) !== session || session.paused || !session.encoder && !session.rtc && !session.rtcProbe) { frame.close(); if (sessions.get(session.sessionId) !== session) return; continue; }
       send({ type: 'captured', sessionId: session.sessionId, captureMs });
       try { session.rtc?.sample(frame, captureMs, session.streamGeneration); } catch { session.rtc?.fail(); }
+      if (session.rtcProbe) { try { session.rtcProbe.sample(frame, captureMs, session.streamGeneration); } catch { session.rtcProbe.fail(); } }
       if (!session.encoder) { frame.close(); continue; }
       // Latest wins: a frame that never got its turn is dropped before encode.
       // Only one the viewer or the encoder held up counts as crowding, not one
@@ -600,6 +629,7 @@ export function createCaptureCore(env) {
   }
   function close(session) {
     session.rtc?.close();
+    session.rtcProbe?.close();
     sessions.delete(session.sessionId);
     timers.clearInterval(session.adapt);
     retire(session);

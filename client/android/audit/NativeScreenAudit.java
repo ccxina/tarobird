@@ -57,6 +57,14 @@ public final class NativeScreenAudit {
         JSONObject value=delivery.getJSONObject("value");
         check("VideoToolbox".equals(value.getString("encoder"))&&value.getBoolean("powerEfficient"),"rtcFrameMetadataDelivered");
         transport.screenAck(id,delivery.getLong("deliverySequence"));
+        JSONObject decision=command(join,"rtc-promotion").put("nonce",String.join("",Collections.nCopies(43,"n"))).put("frameSequence",0x80000000L).put("streamGeneration",1);
+        for(boolean accepted:new boolean[]{false,true}){
+            if(accepted) decision.put("expiresAt",System.currentTimeMillis()+1500);
+            request(message.put("value",decision));
+            JSONObject result=event(id,"screen");
+            check(result.getJSONObject("value").has("expiresAt")==accepted,"rtcPromotionDelivered"+accepted);
+            transport.screenAck(id,result.getLong("deliverySequence"));
+        }
         request(message.put("value",frame.put("powerEfficient","true")));
         check("screen_protocol_invalid".equals(event(id,"close").getString("reason")),"invalidRtcFrameMetadataRejected");
         closedOnPeer(sid);
@@ -171,6 +179,10 @@ public final class NativeScreenAudit {
             byte[] a=transport.screenRead(id,n,0,262144),b=transport.screenRead(id,n,a.length,262144);check(a.length==262144&&a.length+b.length==binary.getInt("byteLength")&&b[b.length-1]==97,"binaryReassembledExactly");transport.screenAck(id,n);
             reject(()->transport.screenAck(id,n),"duplicateAckRejected");reject(()->transport.screenRead(id,n,0,1),"ackedPacketUnavailable");
             reject(()->transport.screenSend(id,command(good,"control").put("frameSequence",1)),"viewOnlyControlRejected");
+            JSONObject promote=command(good,"rtc-promote").put("nonce",String.join("",Collections.nCopies(43,"p"))).put("frameSequence",0x80000001L);
+            transport.screenSend(id,promote);
+            transport.screenSend(id,new JSONObject(promote.toString()).put("activate",true));
+            reject(()->transport.screenSend(id,new JSONObject(promote.toString()).put("nonce","invalid")),"invalidRtcPromotionNonceRejected");
             transport.screenSend(id,command(good,"keyframe"));
             reject(()->transport.screenSend(id,command(good,"keyframe").put("generation","stale")),"generationMismatchRejected");
             check(transport.screenClose(id)&&transport.screenClose(id),"closeIdempotent");event(id,"close");closedOnPeer(good.getJSONObject("session").getString("id"));

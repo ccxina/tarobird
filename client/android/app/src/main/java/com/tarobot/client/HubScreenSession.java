@@ -183,6 +183,12 @@ final class HubScreenSession {
                 if(value.has("encoder") && !text(value,"encoder").matches("[A-Za-z0-9 ._:/-]{1,64}")) throw invalid();
                 if(value.has("powerEfficient")) bool(value,"powerEfficient");
             }
+            else if(type.equals("rtc-promotion")) {
+                keys(value,"type sessionId generation nonce frameSequence streamGeneration","expiresAt");
+                if(!sessionId.equals(text(value,"sessionId"))||!generation.equals(text(value,"generation"))) throw invalid();
+                token(value,"nonce"); integer(value,"frameSequence",1,0xffffffffL); integer(value,"streamGeneration",1,0xffffffffL);
+                if(value.has("expiresAt")) integer(value,"expiresAt",0,9007199254740991L);
+            }
             else if(type.equals("frame-ready")) {
                 keys(value,"type sessionId generation streamGeneration frameSequence expiresAt","");
                 if(!sessionId.equals(text(value,"sessionId"))||!generation.equals(text(value,"generation"))) throw invalid();
@@ -240,6 +246,7 @@ final class HubScreenSession {
         else if(type.equals("renew")) { keys(command,"type sessionId generation leaseId frameSequence challenge",""); token(command,"leaseId"); token(command,"challenge"); integer(command,"frameSequence",1,0xffffffffL); if(!canControl||!inputFocused||!visible) throw controlEnded(); }
         else if(type.equals("input")) { validateInput(command); if(!canControl||!inputFocused||!visible) throw controlEnded(); }
         // heldMs: how long the page held the frame, from a viewer that named its capacity.
+        else if(type.equals("rtc-promote")) { keys(command,"type sessionId generation nonce frameSequence","activate"); token(command,"nonce"); integer(command,"frameSequence",1,0xffffffffL); if(!visible||(command.has("activate")&&!bool(command,"activate"))) throw invalid(); }
         else if(type.equals("ack")) { keys(command,"type sessionId generation frameSequence","heldMs"); integer(command,"frameSequence",1,0xffffffffL); if(command.has("heldMs")) integer(command,"heldMs",0,2000); }
         else if(Arrays.asList("release","disconnect","keyframe").contains(type)) { keys(command,"type sessionId generation",""); if(!type.equals("keyframe")) { inputFocused=false; canControl=false; } }
         else throw invalid();
