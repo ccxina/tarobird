@@ -15,7 +15,7 @@ export type UploadSource = Pick<File, "name" | "size" | "type"> & {
 export const UPLOAD_CONCURRENCY = 3;
 const WEBCRYPTO_HASH_MAX_BYTES = 32 * 1024 * 1024;
 type UploadConnection = Pick<HubConnection, "state" | "subscribe" | "http" | "resume" | "isClosed" | "beginFileTransfer">;
-export type UploadOptions = { signal?: AbortSignal; recovering?: (value: boolean) => void; concurrency?: number };
+export type UploadOptions = { signal?: AbortSignal; recovering?: (value: boolean) => void; concurrency?: number; initPath?: string };
 export function formatFileLimit(bytes: number): string {
   const unit = bytes >= 1024 ** 3 ? 3 : bytes >= 1024 ** 2 ? 2 : bytes >= 1024 ? 1 : 0;
   return `${Number((bytes / 1024 ** unit).toFixed(2))} ${["B", "KiB", "MiB", "GiB"][unit]}`;
@@ -99,7 +99,7 @@ export async function uploadFile(connection: UploadConnection, conversationId: s
       checkFileSize(connection, file);
       try {
         if (!id) {
-          const created = await connection.http<{ id: string; chunkBytes?: number }>("/api/uploads", { method: "POST", body: metadata, signal: options.signal });
+          const created = await connection.http<{ id: string; chunkBytes?: number }>(options.initPath ?? "/api/uploads", { method: "POST", body: metadata, signal: options.signal });
           id = created.id;
           if (typeof created.chunkBytes === "number" && Number.isSafeInteger(created.chunkBytes) && created.chunkBytes > 0 && created.chunkBytes <= CHUNK_BYTES) {
             chunkBytes = created.chunkBytes;

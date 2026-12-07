@@ -162,15 +162,18 @@ export function crossHostForwardErrorMessage(error: unknown): string {
   return t("转发失败，请重试");
 }
 
+function forwardUploadsPath(conversationId: string, clientMsgId: string): string {
+  return `/api/conversations/${encodeURIComponent(conversationId)}/forward-cross-host/${encodeURIComponent(clientMsgId)}/uploads`;
+}
+
 export function cleanupCrossHostUploads(
   targetConnection: Pick<HubConnection, "http">,
-  attachmentIds: Iterable<string>,
+  conversationId: string,
+  clientMsgId: string,
 ): void {
-  for (const id of attachmentIds) {
-    void targetConnection
-      .http(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE", signal: timeoutSignal(5_000) })
-      .catch(() => undefined);
-  }
+  void targetConnection
+    .http(forwardUploadsPath(conversationId, clientMsgId), { method: "DELETE", signal: timeoutSignal(5_000) })
+    .catch(() => undefined);
 }
 
 export type CrossHostForwardTransferOptions = {
@@ -185,8 +188,6 @@ export type CrossHostForwardTransferOptions = {
   mentions?: string[];
   /** Preserved across retries of the same clientMsgId + target so uploaded attachments are reused. */
   uploadedMap: Map<string, string>;
-  /** Tracks attachments uploaded during this transfer so abort/abandon can clean up unreferenced files. */
-  uploadedIds: Set<string>;
   signal?: AbortSignal;
   onProgress?: (statusText: string) => void;
 };
@@ -218,7 +219,6 @@ export async function transferCrossHostForward(
     clientMsgId,
     mentions,
     uploadedMap,
-    uploadedIds,
     signal,
     onProgress,
   } = options;
@@ -264,10 +264,9 @@ export async function transferCrossHostForward(
       (fraction) => {
         onProgress?.(t("正在传输附件（{0}/{1}）{2}%…", index + 1, total, Math.round(fraction * 100)));
       },
-      { signal },
+      { signal, initPath: forwardUploadsPath(targetConversationId, clientMsgId) },
     );
     uploadedMap.set(item.id, targetAttachmentId);
-    uploadedIds.add(targetAttachmentId);
   }
 
   if (signal?.aborted) throw new Error(t("已取消跨主机转发"));

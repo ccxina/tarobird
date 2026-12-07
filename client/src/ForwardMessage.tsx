@@ -100,14 +100,15 @@ export function ForwardMessage({
     key: string;
     targetConnection: HubConnection;
     uploadedMap: Map<string, string>;
-    uploadedIds: Set<string>;
+    conversationId: string;
+    clientMsgId: string;
   } | undefined>(undefined);
 
   const abandonPendingUploads = useCallback(() => {
     const currentCache = transferCache.current;
     transferCache.current = undefined;
-    if (currentCache && currentCache.uploadedIds.size > 0) {
-      cleanupCrossHostUploads(currentCache.targetConnection, currentCache.uploadedIds);
+    if (currentCache) {
+      cleanupCrossHostUploads(currentCache.targetConnection, currentCache.conversationId, currentCache.clientMsgId);
     }
   }, []);
 
@@ -188,6 +189,7 @@ export function ForwardMessage({
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (sending.current || !forwardReady || !current || !targetHost || targetUnavailableReason || (reply && !recipients.length) || replyProblem) return;
+    const clientMsgId = requestId.current;
     sending.current = true; setBusy(true); setError(""); setProgressText("");
     try {
       // Recheck the selected destination before queueing or posting. The Hub still
@@ -206,20 +208,21 @@ export function ForwardMessage({
       const sourceTitle = sourceConv ? conversationLabel(sourceConv, conversations) : "";
 
       if (!isCrossHost) {
-        rememberForwardedMessage(connection, requestId.current, source, sourceTitle || undefined, forwardedAuthorName(source, connection.state));
-        await connection.send({ v: 1, type: "message.forward", clientMsgId: requestId.current, conversationId: current.id, sourceMessageId: message.id, ...(reply ? { mentions: recipients } : {}) });
+        rememberForwardedMessage(connection, clientMsgId, source, sourceTitle || undefined, forwardedAuthorName(source, connection.state));
+        await connection.send({ v: 1, type: "message.forward", clientMsgId, conversationId: current.id, sourceMessageId: message.id, ...(reply ? { mentions: recipients } : {}) });
         sent(current.id, targetHost.id);
         return;
       }
 
-      const attemptKey = `${requestId.current}:${targetHost.id}:${current.id}`;
+      const attemptKey = `${clientMsgId}:${targetHost.id}:${current.id}`;
       if (transferCache.current?.key !== attemptKey) {
         abandonPendingUploads();
         transferCache.current = {
           key: attemptKey,
           targetConnection,
           uploadedMap: new Map(),
-          uploadedIds: new Set(),
+          conversationId: current.id,
+          clientMsgId,
         };
       }
       const attempt = transferCache.current!;
@@ -235,10 +238,9 @@ export function ForwardMessage({
           sourceMessage: source,
           targetConnection,
           targetConversationId: current.id,
-          clientMsgId: requestId.current,
+          clientMsgId,
           ...(reply ? { mentions: recipients } : {}),
           uploadedMap: attempt.uploadedMap,
-          uploadedIds: attempt.uploadedIds,
           signal: controller.signal,
           onProgress: setProgressText,
         });
@@ -251,13 +253,12 @@ export function ForwardMessage({
           setError(t("已取消跨主机转发"));
           return;
         }
-        if (transferError instanceof HubHttpError && transferError.code === "idempotency_conflict") {
+        if (transferError instanceof HubHttpError && transferError.code === "attachment_not_found") {
+          attempt.uploadedMap.clear();
+        } else if (isPermanentSourceAttachmentError(transferError)
+          || transferError instanceof HubHttpError && ["idempotency_conflict", "forward_cancelled"].includes(transferError.code)) {
           abandonPendingUploads();
           requestId.current = `forward_${crypto.randomUUID()}`;
-        } else if (transferError instanceof HubHttpError && transferError.code === "attachment_not_found") {
-          attempt.uploadedMap.clear();
-        } else if (isPermanentSourceAttachmentError(transferError)) {
-          abandonPendingUploads();
         }
         setError(crossHostForwardErrorMessage(transferError));
       } finally {

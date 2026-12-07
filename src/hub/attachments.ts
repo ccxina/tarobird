@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
-import { CHUNK_BYTES, MAX_FILE_BYTES, fileSizeSchema, uploadSchema, type Upload, type ClientFrame } from "../client-protocol/index.js";
+import { CHUNK_BYTES, MAX_FILE_BYTES, MESSAGE_ATTACHMENT_LIMIT, fileSizeSchema, uploadSchema, type Upload, type ClientFrame } from "../client-protocol/index.js";
 import { HubError, HubStore, newId, type AttachmentRow } from "./store.js";
 import { withFileMutex } from "../state/file-mutex.js";
 
@@ -44,19 +44,41 @@ export class HubAttachments {
     void result.finally(() => { if (this.tails.get(id) === result) this.tails.delete(id); }).catch(() => undefined);
     return result;
   }
-  async create(userId: string, raw: unknown, validateInTransaction?: () => Promise<void>): Promise<{ id: string; chunkBytes: number }> {
+  async create(
+    userId: string,
+    raw: unknown,
+    validateInTransaction?: () => Promise<void>,
+    forward?: { conversationId: string; clientMsgId: string },
+  ): Promise<{ id: string; chunkBytes: number }> {
     const input = uploadSchema.parse(raw);
+    if (forward && forward.conversationId !== input.conversationId) throw new HubError("invalid_request");
     return this.store.db.transaction(async () => {
       await validateInTransaction?.();
       await this.store.requireMember(userId, input.conversationId);
       this.checkSize(input.size);
-      // Repeating upload-init is resumable by (owner, conversation, hash, size, recording).
+      const scope = forward?.clientMsgId ?? null;
+      if (forward) await this.store.requireCrossHostForwardActive(userId, input.conversationId, forward.clientMsgId);
+
+      // Ordinary uploads keep their existing resume behavior. A forward can
+      // only resume uploads belonging to its own request.
       const expectedRecording = input.recording === undefined ? null : input.recording ? 1 : 0;
-      const old = await this.store.db.get<AttachmentRow & { recording: number | null }>("SELECT a.*, ar.recording AS recording FROM attachments a LEFT JOIN attachment_recording ar ON ar.attachment_id=a.id WHERE a.owner_id=? AND a.conversation_id=? AND a.sha256=? AND a.size=? AND a.name=? AND ar.recording IS ? AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)", [userId, input.conversationId, input.sha256, input.size, input.name, expectedRecording]);
+      const old = await this.store.db.get<{ id: string }>(`SELECT a.id FROM attachments a
+        LEFT JOIN attachment_recording ar ON ar.attachment_id=a.id
+        LEFT JOIN cross_host_forward_uploads fu ON fu.attachment_id=a.id
+        WHERE a.owner_id=? AND a.conversation_id=? AND a.sha256=? AND a.size=? AND a.name=? AND ar.recording IS ?
+          AND fu.client_msg_id IS ? AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)`,
+        [userId, input.conversationId, input.sha256, input.size, input.name, expectedRecording, scope]);
       if (old) return { id: old.id, chunkBytes: CHUNK_BYTES };
+      if (forward) {
+        const count = await this.store.db.get<{ total: number }>(`SELECT COUNT(*) AS total FROM cross_host_forward_uploads fu
+          JOIN attachments a ON a.id=fu.attachment_id WHERE fu.client_msg_id=? AND a.owner_id=? AND a.conversation_id=?`,
+          [scope, userId, input.conversationId]);
+        if (count && count.total >= MESSAGE_ATTACHMENT_LIMIT) throw new HubError("too_many_attachments", 400);
+      }
       const id = newId("att");
       await this.store.db.run("INSERT INTO attachments VALUES(?,?,?,?,?,?,?,?,0,?)", [id, input.conversationId, userId, input.sha256, input.size, input.mime, input.name, `${id}.blob`, Date.now()]);
       if (expectedRecording !== null) await this.store.db.run("INSERT INTO attachment_recording(attachment_id, recording) VALUES(?, ?)", [id, expectedRecording]);
+      if (forward) await this.store.db.run("INSERT INTO cross_host_forward_uploads VALUES(?,?)", [id, scope]);
       return { id, chunkBytes: CHUNK_BYTES };
     });
   }
@@ -231,32 +253,31 @@ export class HubAttachments {
       validate,
     );
   }
-  /** Remove an unreferenced upload owned by userId (for example after an aborted or
-   * failed cross-Host forward). Never deletes an attachment referenced by any message. */
-  async discardUnreferenced(userId: string, id: string, validateInTransaction?: () => Promise<void>): Promise<{ discarded: boolean }> {
-    return this.serial(id, async () => {
-      const retired = await this.store.db.transaction(async () => {
-        await validateInTransaction?.();
-        const row = await this.store.db.get<AttachmentRow>(
-          "SELECT * FROM attachments a WHERE id=? AND owner_id=? AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)",
-          [id, userId],
-        );
-        if (!row) return false;
-        await this.store.requireMember(userId, row.conversation_id);
-        if (await this.store.db.get("SELECT 1 FROM message_attachments WHERE attachment_id=?", [id])) return false;
-        await this.store.db.run("INSERT OR IGNORE INTO retired_attachments(attachment_id) VALUES(?)", [id]);
-        return true;
-      });
-      if (!retired) return { discarded: false };
-      await this.purge([id]);
-      await this.store.db.transaction(async () => {
-        await this.store.db.run(
-          "DELETE FROM attachments WHERE id=? AND EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=attachments.id) AND NOT EXISTS(SELECT 1 FROM message_attachments m WHERE m.attachment_id=attachments.id)",
-          [id],
-        );
-      });
-      return { discarded: true };
+  async cancelCrossHostUploads(
+    userId: string, conversationId: string, clientMsgId: string, validateInTransaction?: () => Promise<void>,
+  ): Promise<{ discarded: number }> {
+    const ids = await this.store.db.transaction(async () => {
+      await validateInTransaction?.();
+      await this.store.requireMember(userId, conversationId);
+      // Fence late upload-init requests even when the client never received an attachment ID.
+      await this.store.db.run("INSERT OR IGNORE INTO cancelled_cross_host_forwards VALUES(?,?,?,?)",
+        [userId, conversationId, clientMsgId, Date.now()]);
+      const rows = await this.store.db.all<{ id: string }>(`SELECT a.id FROM cross_host_forward_uploads fu
+        JOIN attachments a ON a.id=fu.attachment_id WHERE fu.client_msg_id=? AND a.owner_id=? AND a.conversation_id=?
+        AND NOT EXISTS(SELECT 1 FROM message_attachments m WHERE m.attachment_id=a.id)`, [clientMsgId, userId, conversationId]);
+      // The reference check must share a transaction with retirement so a
+      // concurrent forward either commits first or sees the cancellation.
+      for (const { id } of rows) await this.store.db.run("INSERT OR IGNORE INTO retired_attachments VALUES(?)", [id]);
+      return rows.map(({ id }) => id);
     });
+    if (!ids.length) return { discarded: 0 };
+    await this.purge(ids);
+    await this.store.db.transaction(async () => {
+      for (const id of ids) await this.store.db.run(
+        "DELETE FROM attachments WHERE id=? AND EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=attachments.id) AND NOT EXISTS(SELECT 1 FROM message_attachments m WHERE m.attachment_id=attachments.id)", [id],
+      );
+    });
+    return { discarded: ids.length };
   }
   private async requireBlob(file: string, size: number): Promise<void> {
     try { const info = await stat(file); if (!info.isFile() || info.size !== size) throw new HubError("attachment_unavailable", 410); }
@@ -276,7 +297,7 @@ export class HubAttachments {
       await this.store.requireMember(ownerId, targetConversationId);
       if (row.conversation_id === targetConversationId) return { row, existingId: row.id };
       const existing = await this.store.db.get<{ id: string }>(
-        "SELECT id FROM attachments a WHERE owner_id=? AND conversation_id=? AND sha256=? AND size=? AND name=? AND complete=1 AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)",
+        "SELECT id FROM attachments a WHERE owner_id=? AND conversation_id=? AND sha256=? AND size=? AND name=? AND complete=1 AND NOT EXISTS(SELECT 1 FROM cross_host_forward_uploads fu WHERE fu.attachment_id=a.id) AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)",
         [ownerId, targetConversationId, row.sha256, row.size, row.name],
       );
       return { row, existingId: existing?.id };
@@ -305,7 +326,7 @@ export class HubAttachments {
       const inserted = await this.store.db.transaction(async () => {
         await this.store.requireMember(ownerId, targetConversationId);
         const dup = await this.store.db.get<{ id: string }>(
-          "SELECT id FROM attachments a WHERE owner_id=? AND conversation_id=? AND sha256=? AND size=? AND name=? AND complete=1 AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)",
+          "SELECT id FROM attachments a WHERE owner_id=? AND conversation_id=? AND sha256=? AND size=? AND name=? AND complete=1 AND NOT EXISTS(SELECT 1 FROM cross_host_forward_uploads fu WHERE fu.attachment_id=a.id) AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)",
           [ownerId, targetConversationId, source.row.sha256, source.row.size, source.row.name],
         );
         if (dup) return dup.id;

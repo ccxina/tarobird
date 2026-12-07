@@ -222,12 +222,18 @@ test("cross-Host retry after dropped response does not duplicate and abort clean
 
     // Drop the first cross-Host forward HTTP response AFTER the server already committed it.
     let dropFirstPost = true;
-    let uploadInitsForRetry = 0;
-    await page.route(`${hubB.url}/api/uploads`, async (route) => {
-      if (route.request().method() === "POST" && (route.request().postData() ?? "").includes("retry.txt")) {
-        uploadInitsForRetry++;
+    const scopedUploads = `${hubB.url}/api/conversations/${targetB.id}/forward-cross-host/*/uploads`;
+    const initIds: string[] = [];
+    await page.route(scopedUploads, async (route) => {
+      if (route.request().method() !== "POST" || route.request().postDataJSON()?.name !== "retry.txt") {
+        await route.continue();
+        return;
       }
-      await route.continue();
+      const response = await route.fetch();
+      expect(response.status()).toBe(201);
+      initIds.push((await response.json()).id);
+      if (initIds.length === 1) await route.abort("failed");
+      else await route.fulfill({ response });
     });
     await page.route(`${hubB.url}/api/conversations/${targetB.id}/forward-cross-host`, async (route) => {
       if (dropFirstPost) {
@@ -258,16 +264,27 @@ test("cross-Host retry after dropped response does not duplicate and abort clean
     await dialog.getByRole("button", { name: "确认转发", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     expect((await hubB.store.snapshot("owner", targetB.id)).messages).toHaveLength(1);
-    expect(uploadInitsForRetry).toBe(1);
+    expect(initIds).toHaveLength(2);
+    expect(initIds[1]).toBe(initIds[0]);
 
-    // Now test aborting mid-transfer after the first attachment uploads and the second stalls.
-    let releaseSecondDownload!: () => void;
-    const secondDownloadStarted = new Promise<void>((resolve) => {
-      void page.route(`${hubA.url}/api/attachments/${fileAbort2}`, async (route) => {
-        resolve();
-        await new Promise<void>((done) => { releaseSecondDownload = done; });
-        await route.abort("aborted").catch(() => undefined);
-      });
+    // An identical ordinary draft is left open while the forward starts.
+    const draftId = await uploadFixture(hubB, targetB.id, "first.txt", "text/plain", Buffer.from("first abort file"));
+    let releaseChunk!: () => void;
+    const chunkHeld = new Promise<void>((resolve) => { releaseChunk = resolve; });
+    let secondChunkStarted!: () => void;
+    const chunkStored = new Promise<void>((resolve) => { secondChunkStarted = resolve; });
+    await page.route(`${hubB.url}/api/uploads/*/0`, async (route) => {
+      const id = new URL(route.request().url()).pathname.split("/")[3];
+      const upload = await hubB.store.db.get<{ name: string }>("SELECT name FROM attachments WHERE id=?", [id]);
+      if (upload?.name !== "second.txt") {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      secondChunkStarted();
+      await chunkHeld;
+      await route.abort("aborted").catch(() => undefined);
     });
 
     await openChat(page, sourceA.title, false);
@@ -276,17 +293,21 @@ test("cross-Host retry after dropped response does not duplicate and abort clean
     await abortDialog.getByRole("button", { name: `${targetB.title} · Host Beta`, exact: true }).click();
     await abortDialog.getByRole("button", { name: "确认转发", exact: true }).click();
 
-    await secondDownloadStarted;
+    await chunkStored;
+    expect(await hubB.store.db.get("SELECT complete FROM attachments WHERE name='second.txt'")).toMatchObject({ complete: 0 });
     await abortDialog.getByRole("button", { name: "取消", exact: true }).click();
-    releaseSecondDownload();
+    releaseChunk();
     await expect(abortDialog.getByRole("alert")).toContainText("已取消跨主机转发");
 
-    // Verify first.txt uploaded during the cancelled attempt was cleaned up on Host Beta.
+    // The complete forward copy and the partial upload both disappear. The
+    // original draft still sends successfully with its original attachment ID.
     await expect.poll(async () => {
-      const rows = await hubB.store.db.all<{ name: string }>("SELECT name FROM attachments WHERE conversation_id=?", [targetB.id]);
-      return rows.map((r) => r.name);
-    }).toEqual(["retry.txt"]);
+      const rows = await hubB.store.db.all<{ id: string }>("SELECT id FROM attachments WHERE conversation_id=? ORDER BY name", [targetB.id]);
+      return rows.map((row) => row.id);
+    }).toEqual([draftId, initIds[0]]);
     expect((await hubB.store.snapshot("owner", targetB.id)).messages).toHaveLength(1);
+    const draft = await hubB.store.sendMessage("owner", { conversationId: targetB.id, clientMsgId: "ordinary_draft", text: "Original draft", attachments: [draftId] });
+    expect(draft.message.blocks).toContainEqual(expect.objectContaining({ attachmentId: draftId }));
   } finally {
     await context.close();
     await hubA.close();

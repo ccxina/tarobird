@@ -1728,6 +1728,11 @@ export class HubStore {
     if (result.event) this.emit(result.event);
     return { message: result.message, duplicate: result.duplicate };
   }
+  async requireCrossHostForwardActive(userId: string, conversationId: string, clientMsgId: string): Promise<void> {
+    if (await this.db.get("SELECT 1 FROM cancelled_cross_host_forwards WHERE owner_id=? AND conversation_id=? AND client_msg_id=?",
+      [userId, conversationId, clientMsgId])) throw new HubError("forward_cancelled", 409);
+  }
+
   /** Accept a user-forwarded message originating from another Host. The target Hub
    * cannot independently verify the source Host metadata, so the message is strictly
    * stored as authored by the authenticated local user with `forwardedFrom.crossHost = true`
@@ -1789,6 +1794,7 @@ export class HubStore {
         }
         return { message: existing, duplicate: true };
       }
+      await this.requireCrossHostForwardActive(userId, conversationId, input.clientMsgId);
       await this.requireHistoryUnfencedInTransaction(conversationId);
       const conv = await this.conversationRow(conversationId);
       if (conv.archived || conv.parentId && (await this.conversationRow(conv.parentId)).archived) throw new HubError("conversation_archived", 409);
@@ -1800,8 +1806,9 @@ export class HubStore {
           `SELECT a.*, ar.recording AS recording FROM attachments a
            LEFT JOIN attachment_recording ar ON ar.attachment_id=a.id
            WHERE a.id=? AND a.conversation_id=? AND a.owner_id=? AND a.complete=1
+           AND NOT EXISTS(SELECT 1 FROM cross_host_forward_uploads fu WHERE fu.attachment_id=a.id AND fu.client_msg_id<>?)
            AND NOT EXISTS(SELECT 1 FROM retired_attachments r WHERE r.attachment_id=a.id)`,
-          [id, conv.id, userId],
+          [id, conv.id, userId, input.clientMsgId],
         );
         if (!file) throw new HubError("attachment_not_found", 404);
         await verifyBlob(file);

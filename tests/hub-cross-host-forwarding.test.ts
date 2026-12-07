@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { CROSS_HOST_FORWARD_CAPABILITY, SERVER_CAPABILITIES, type Block } from "../src/client-protocol/index.js";
+import { CHUNK_BYTES, CROSS_HOST_FORWARD_CAPABILITY, SERVER_CAPABILITIES, type Block } from "../src/client-protocol/index.js";
 import { HubAttachments } from "../src/hub/attachments.js";
 import { HubServer } from "../src/hub/server.js";
 import { HubStore } from "../src/hub/store.js";
@@ -168,30 +168,61 @@ describe("cross-Host forwarding (Hub store, attachments, and HTTP API)", () => {
     await expect(files.forwardCrossHost("owner", topic, { ...base, clientMsgId: "xfwd_sec_6", blocks: [{ type: "text", text: "hi" }] })).rejects.toMatchObject({ code: "conversation_archived", status: 409 });
   });
 
-  it("discards unreferenced complete or incomplete uploads while preserving committed message attachments", async () => {
-    const incomplete = await upload(target, "partial.bin", "application/octet-stream", "partial", "owner", false);
-    const orphan = await upload(target, "orphan.txt", "text/plain", "orphan bytes", "owner", true);
-    const committed = await upload(target, "kept.txt", "text/plain", "kept bytes", "owner", true);
+  it("cancels one scoped upload without disrupting an identical draft or a concurrent forward", async () => {
+    const data = Buffer.alloc(CHUNK_BYTES + 3, 1);
+    const input = { conversationId: target, name: "notes.txt", mime: "text/plain", size: data.length, sha256: createHash("sha256").update(data).digest("hex") };
+    const create = (clientMsgId?: string) => files.create("owner", input, undefined, clientMsgId ? { conversationId: target, clientMsgId } : undefined);
+    const firstChunk = data.subarray(0, CHUNK_BYTES);
+    const lastChunk = data.subarray(CHUNK_BYTES);
+    const finish = async (id: string) => {
+      await files.putChunk("owner", id, 1, lastChunk);
+      await files.complete("owner", id);
+    };
+    const draft = await create();
+    await files.putChunk("owner", draft.id, 0, firstChunk);
+    await finish(draft.id);
+    const [a, b] = await Promise.all([create("xfwd_a"), create("xfwd_b")]);
+    expect(new Set([draft.id, a.id, b.id]).size).toBe(3);
+    expect(await create()).toEqual(draft);
+    expect(await create("xfwd_b")).toEqual(b);
 
-    await files.forwardCrossHost("owner", target, {
-      clientMsgId: "xfwd_keep",
-      blocks: [{ type: "file", attachmentId: committed, name: "kept.txt", mime: "text/plain", size: 10 }],
+    await files.putChunk("owner", a.id, 0, firstChunk);
+    await files.putChunk("owner", b.id, 0, firstChunk);
+    expect(await files.cancelCrossHostUploads("member", target, "xfwd_a")).toEqual({ discarded: 0 });
+    expect(await files.cancelCrossHostUploads("owner", group, "xfwd_a")).toEqual({ discarded: 0 });
+    expect(await files.status("owner", a.id)).toMatchObject({ complete: false, chunks: [0] });
+
+    const [cancelled] = await Promise.all([files.cancelCrossHostUploads("owner", target, "xfwd_a"), finish(b.id)]);
+    expect(cancelled).toEqual({ discarded: 1 });
+    expect(await files.cancelCrossHostUploads("owner", target, "xfwd_a")).toEqual({ discarded: 0 });
+    await expect(files.putChunk("owner", a.id, 1, lastChunk)).rejects.toMatchObject({ code: "upload_not_found" });
+    expect((await readdir(files.directory)).some((name) => name.startsWith(a.id))).toBe(false);
+
+    // A restart retains both the resume key and the cancellation fence.
+    await store.db.close();
+    store = await HubStore.open(root);
+    files = new HubAttachments(store, root);
+    await expect(create("xfwd_a")).rejects.toMatchObject({ code: "forward_cancelled" });
+    expect(await create("xfwd_b")).toEqual(b);
+    const sent = await store.sendMessage("owner", { conversationId: target, clientMsgId: "draft", text: "Draft", attachments: [draft.id] });
+    const forward = {
+      clientMsgId: "xfwd_b",
+      blocks: [{ type: "file", attachmentId: b.id, name: input.name, mime: input.mime, size: input.size }],
       forwardedFrom: { messageId: "m1", conversationId: "c1", conversationTitle: "Src", authorName: "A", createdAt: 1_700_000_000_000 },
-    });
+    };
+    expect(sent.message.blocks).toContainEqual(expect.objectContaining({ attachmentId: draft.id }));
+    await expect(files.forwardCrossHost("owner", target, { ...forward, clientMsgId: "xfwd_c" })).rejects.toMatchObject({ code: "attachment_not_found" });
+    const committed = await files.forwardCrossHost("owner", target, forward);
+    expect(await files.cancelCrossHostUploads("owner", target, "xfwd_b")).toEqual({ discarded: 0 });
+    expect(await files.forwardCrossHost("owner", target, forward)).toEqual({ ...committed, duplicate: true });
+    expect(await readFile((await files.download({ userId: "owner" }, b.id)).path)).toEqual(data);
+  });
 
-    // Non-owner cannot discard owner's upload.
-    expect(await files.discardUnreferenced("member", orphan)).toEqual({ discarded: false });
-    // Committed attachment is NEVER deleted.
-    expect(await files.discardUnreferenced("owner", committed)).toEqual({ discarded: false });
-    expect(await readFile((await files.download({ userId: "owner" }, committed)).path, "utf8")).toBe("kept bytes");
-
-    // Unreferenced complete and incomplete uploads are cleanly deleted from DB and disk.
-    expect(await files.discardUnreferenced("owner", orphan)).toEqual({ discarded: true });
-    expect(await files.discardUnreferenced("owner", incomplete)).toEqual({ discarded: true });
-    await expect(files.download({ userId: "owner" }, orphan)).rejects.toThrow("attachment_not_found");
-    const diskFiles = await readdir(files.directory);
-    expect(diskFiles.some((name) => name.startsWith(orphan) || name.startsWith(incomplete))).toBe(false);
-    expect(diskFiles).toContain(`${committed}.blob`);
+  it("fences an upload init that arrives after cancellation without a known attachment ID", async () => {
+    const input = { conversationId: target, name: "late.txt", mime: "text/plain", size: 1, sha256: createHash("sha256").update("x").digest("hex") };
+    expect(await files.cancelCrossHostUploads("owner", target, "xfwd_late")).toEqual({ discarded: 0 });
+    await expect(files.create("owner", input, undefined, { conversationId: target, clientMsgId: "xfwd_late" })).rejects.toMatchObject({ code: "forward_cancelled" });
+    expect(await store.db.all("SELECT id FROM attachments")).toEqual([]);
   });
 
   it("exposes cross-Host forward and upload cleanup over authenticated HubServer HTTP routes", async () => {
@@ -206,7 +237,8 @@ describe("cross-Host forwarding (Hub store, attachments, and HTTP API)", () => {
       const bytes = Buffer.from("hello over http");
       const sha = createHash("sha256").update(bytes).digest("hex");
 
-      const initRes = await fetch(`${hub.url}/api/uploads`, {
+      const forwardRoute = `${hub.url}/api/conversations/${conv.id}/forward-cross-host`;
+      const initRes = await fetch(`${forwardRoute}/http_xfwd_1/uploads`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ conversationId: conv.id, name: "note.txt", mime: "text/plain", size: bytes.length, sha256: sha }),
@@ -217,17 +249,20 @@ describe("cross-Host forwarding (Hub store, attachments, and HTTP API)", () => {
       expect((await fetch(`${hub.url}/api/uploads/${attId}/0`, { method: "PUT", headers: { Authorization: `Bearer ${token}` }, body: bytes })).status).toBe(200);
       expect((await fetch(`${hub.url}/api/uploads/${attId}/complete`, { method: "POST", headers: { Authorization: `Bearer ${token}` } })).status).toBe(200);
 
-      // Upload a second file that will be abandoned and discarded via DELETE /api/uploads/:id.
+      // Abandon a different request before sending its first chunk.
+      const abandonRoute = `${forwardRoute}/http_xfwd_abandoned/uploads`;
       const extraBytes = Buffer.from("abandoned");
-      const extraRes = await fetch(`${hub.url}/api/uploads`, {
+      const extraRes = await fetch(abandonRoute, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ conversationId: conv.id, name: "drop.txt", mime: "text/plain", size: extraBytes.length, sha256: createHash("sha256").update(extraBytes).digest("hex") }),
       });
       const { id: dropId } = (await extraRes.json()) as { id: string };
-      const delRes = await fetch(`${hub.url}/api/uploads/${dropId}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+      const oldDelete = await fetch(`${hub.url}/api/uploads/${dropId}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+      expect(oldDelete.status).toBe(404);
+      const delRes = await fetch(abandonRoute, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
       expect(delRes.status).toBe(200);
-      expect(await delRes.json()).toEqual({ discarded: true });
+      expect(await delRes.json()).toEqual({ discarded: 1 });
 
       const body = JSON.stringify({
         clientMsgId: "http_xfwd_1",
