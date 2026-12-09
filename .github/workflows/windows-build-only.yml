@@ -1,0 +1,51 @@
+name: Windows build only
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      TAROBOT_SOURCE_COMMIT: ${{ github.sha }}
+      TAROBOT_DESKTOP_OUTPUT: ${{ runner.temp }}/tarobot-electron-output.noindex
+      TAROBOT_ELECTRON_CACHE: ${{ runner.temp }}/tarobot-electron-cache.noindex
+      TAROBOT_DESKTOP_TARGET: ${{ runner.temp }}/tarobot-electron-target.noindex
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y
+          "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - run: npm ci
+      - run: npm ci --prefix client
+
+      - name: Build TaroBird
+        run: npm run desktop:windows --prefix client -- --arch x64
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: TaroBird-windows-x64
+          path: |
+            ${{ runner.temp }}/tarobot-electron-output.noindex/*-setup.exe
+            ${{ runner.temp }}/tarobot-electron-output.noindex/*.sha256
+          if-no-files-found: error
