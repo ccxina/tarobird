@@ -203,7 +203,7 @@ jobs:
           Copy-Item -LiteralPath $files[0].FullName -Destination test-results/windows-signed
           Copy-Item -LiteralPath ($files[0].FullName + '.sig') -Destination test-results/windows-signed
       - uses: actions/upload-artifact@v4
-        if: ${{ !inputs.signed_updates }}
+        if: ${{ always() && !inputs.signed_updates }}
         with:
           name: TaroBird-windows-${{ inputs.arch }}-unsigned
           path: |
