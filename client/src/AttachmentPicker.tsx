@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Camera, FilePlus2, Image, Paperclip, ScanLine } from "lucide-react";
 import { Capacitor } from "@capacitor/core";
-import { isDesktop } from "./desktop-bridge.js";
+import { nativePlatform } from "./native.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { DesktopMenu } from "./DesktopMenu.js";
 import { captureDesktopScreenshot, screenshotError } from "./desktop-screenshot.js";
@@ -17,6 +17,8 @@ export function useAttachmentPicker({ scope, hostActive, active, phone, disabled
 }) {
   // An unfolded iPhone still needs Camera / Photos / Files.
   const mobilePicker = phone || Capacitor.getPlatform() === "ios";
+  const platform = nativePlatform();
+  const desktopScreenshot = !mobilePicker && (platform === "macos" || platform === "windows");
   const menuId = useId();
   const input = useRef<HTMLInputElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -89,7 +91,7 @@ export function useAttachmentPicker({ scope, hostActive, active, phone, disabled
     trigger, expanded: open, capturing, menuId,
     show: () => {
       if (disabled || !active || captureBusy.current) return;
-      if (!mobilePicker && !isDesktop()) { choose("files"); return; }
+      if (!mobilePicker && !desktopScreenshot) { choose("files"); return; }
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       setOpen(true);
     },
@@ -100,7 +102,7 @@ export function useAttachmentPicker({ scope, hostActive, active, phone, disabled
         reset(event.currentTarget); origin.current = undefined;
         if (chosen.length && active && !disabled && belongsHere) add(chosen);
       }}/>,
-    desktopMenu: !mobilePicker && isDesktop() && <DesktopMenu id={menuId} label={t("添加附件")} open={open && active && !disabled} close={() => setOpen(false)} trigger={trigger} placement="up-start" onDismiss={settle}>
+    desktopMenu: desktopScreenshot && <DesktopMenu id={menuId} label={t("添加附件")} open={open && active && !disabled} close={() => setOpen(false)} trigger={trigger} placement="up-start" onDismiss={settle}>
       <button type="button" onClick={() => choose("files")}><Paperclip size={17}/>{t("上传附件")}</button>
       <button type="button" onClick={() => void capture()}><ScanLine size={17}/><span className="desktop-menu-text">{t("截屏")}<small>{t("框选后添加到草稿，Esc 取消")}</small></span></button>
     </DesktopMenu>,

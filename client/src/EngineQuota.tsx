@@ -18,11 +18,14 @@ const engines: Record<QuotaEngine, string> = {
   deepseek: "DeepSeek",
   pi: "Pi",
   omp: "oh-my-pi (omp)",
+  opencode: "OpenCode",
 };
 
 function reasonText(reason: QuotaReason | undefined, engine: QuotaEngine, authMode?: QuotaAuthMode): string {
   switch (reason) {
-    case "not_adapted": return t("此引擎尚未接入原生额度。");
+    case "not_adapted": return engine === "opencode"
+      ? t("OpenCode 不提供统一账号原生额度接口，仅统计本会话 token 与费用。")
+      : t("此引擎尚未接入原生额度。");
     case "not_loaded": return t("尚未读取原生额度，可点击刷新。");
     case "native_unverified": return t("此引擎的原生额度接口尚未验证。");
     case "mode_not_supported":

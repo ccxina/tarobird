@@ -34,14 +34,24 @@ export const crossHostMessageGrantsCommandSchema = z.object({
 }).strict().refine(value => new Set(value.changes.map(change => change.targetBot)).size === value.changes.length,
   { message: "invalid_message_grant_targets" });
 export type CrossHostMessageGrantsCommand = z.infer<typeof crossHostMessageGrantsCommandSchema>;
+/** One Host's consent. A signed assertion from the other Host is also required on delivery. */
+export const crossHostPairGrantCommandSchema = z.object({
+  operation: z.literal("cross-host-pair-grant"),
+  sourceHost: messageHostIdSchema,
+  networkId: z.string().regex(/^net_[a-f0-9]{64}$/),
+  revision: z.string().regex(/^[a-f0-9]{64}$/),
+  enabled: z.boolean(),
+}).strict();
+export type CrossHostPairGrantCommand = z.infer<typeof crossHostPairGrantCommandSchema>;
 export const crossHostMessageGrantsSnapshotSchema = z.object({
   revision: z.string().regex(/^[a-f0-9]{64}$/),
   host: z.object({ id: messageHostIdSchema, name: z.string() }),
   // `available` is current signed membership eligibility, not reachability.
   // Unavailable entries are sources with remaining edges: revoke only.
-  hosts: z.array(z.object({ id: messageHostIdSchema, name: z.string(), available: z.boolean() })),
+  hosts: z.array(z.object({ id: messageHostIdSchema, name: z.string(), available: z.boolean(), pairScope: z.string().regex(/^[a-f0-9]{64}$/).optional() })),
+  mutual: z.object({ networkId: z.string(), sources: z.array(messageHostIdSchema) }).optional(),
   // A deleted target appears only while it still has a visible edge: revoke only.
-  bots: z.array(z.object({ id: idSchema, name: z.string(), online: z.boolean(), deleted: z.literal(true).optional() })),
+  bots: z.array(z.object({ id: idSchema, name: z.string(), online: z.boolean(), deleted: z.literal(true).optional(), pairExcluded: z.literal(true).optional() })),
   grants: z.array(z.object({ sourceHost: messageHostIdSchema, sourceBot: idSchema, targetBot: idSchema })),
 });
 export type CrossHostMessageGrantsSnapshot = z.infer<typeof crossHostMessageGrantsSnapshotSchema>;

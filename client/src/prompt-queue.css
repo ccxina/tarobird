@@ -72,7 +72,7 @@
 
 /* Paused prompts retain their position and remain editable; status is text, not just colour. */
 .prompt-queue-paused{display:inline-flex;align-items:center;gap:4px;margin:5px 0 0;padding:2px 6px;border-radius:5px;font-size:11px;line-height:1.5;color:var(--text);background:color-mix(in srgb,var(--accent) 12%,var(--bg))}
-.prompt-queue-actions .prompt-queue-toggle{color:var(--accent)}
+.prompt-queue-actions :is(.prompt-queue-toggle,.prompt-queue-steer){color:var(--accent)}
 @media(pointer:coarse){.prompt-queue-item{-webkit-touch-callout:none}}
 
 /* Leave room for Pause / Start without expanding every phone card. */

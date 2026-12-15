@@ -3,19 +3,31 @@ import { createFullscreenController, type FullscreenController, type FullscreenT
 import { invoke, isElectron } from "./desktop-bridge.js";
 import type { DesktopWindowState } from "./desktop-window.js";
 
+/** How long Escape must be held while fullscreen shortcut capture is active
+ * before leaving fullscreen locally (short Escape goes to the controlled computer). */
+export const SCREEN_ESCAPE_HOLD_EXIT_MS = 800;
+
 /** Fullscreen the actual viewer, including its controls, without remounting the
  * canvas or borrowing another surface's fullscreen ownership. Electron uses
  * this HTML fullscreen request to enter the native window's fullscreen mode. */
-export function useScreenFullscreen(panel: RefObject<HTMLElement | null>, visible: boolean, release: () => void) {
+export function useScreenFullscreen(panel: RefObject<HTMLElement | null>, visible: boolean, release: () => void, captureEscape = false) {
   const [, render] = useReducer(value => value + 1, 0);
   const controller = useRef<FullscreenController>(undefined);
   const releaseNow = useRef(release); releaseNow.current = release;
+  const captureEscapeNow = useRef(captureEscape); captureEscapeNow.current = captureEscape;
+  const escapeHoldTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const clearEscapeHold = useCallback(() => {
+    clearTimeout(escapeHoldTimer.current);
+    escapeHoldTimer.current = undefined;
+  }, []);
+  useEffect(() => { if (!captureEscape) clearEscapeHold(); }, [captureEscape, clearEscapeHold]);
   useEffect(() => {
     const element = panel.current;
     if (!element || !document.fullscreenEnabled || !element.requestFullscreen) return;
     const target: FullscreenTarget = {
       read: async () => document.fullscreenElement === element,
       set: async active => {
+        clearEscapeHold();
         releaseNow.current();
         if (active) {
           await element.requestFullscreen({ navigationUI: "hide" });
@@ -37,16 +49,44 @@ export function useScreenFullscreen(panel: RefObject<HTMLElement | null>, visibl
         }
       },
       watch: changed => {
-        const sync = () => { releaseNow.current(); changed(); };
+        const sync = () => { clearEscapeHold(); releaseNow.current(); changed(); };
         document.addEventListener("fullscreenchange", sync);
         return () => document.removeEventListener("fullscreenchange", sync);
       },
     };
     const current = createFullscreenController(target, render); controller.current = current; render();
     const escape = (event: KeyboardEvent) => {
+      const modified = event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
+      if (event.key !== "Escape") {
+        if (escapeHoldTimer.current !== undefined) clearEscapeHold();
+        return;
+      }
       // This chord belongs to remote-control release, even in fullscreen.
-      if (event.key !== "Escape" || event.ctrlKey && event.altKey && event.shiftKey) return;
+      if (event.ctrlKey && event.altKey && event.shiftKey) {
+        clearEscapeHold();
+        return;
+      }
+      // While fullscreen shortcut capture is active, short Escape (and modified
+      // Escape chords such as Cmd+Shift+Esc / Cmd+Option+Esc) goes to the
+      // controlled computer; only holding unmodified Escape exits fullscreen.
+      if (captureEscapeNow.current && current.active) {
+        if (modified) {
+          clearEscapeHold();
+          return;
+        }
+        if (!event.repeat && escapeHoldTimer.current === undefined) {
+          escapeHoldTimer.current = setTimeout(() => {
+            escapeHoldTimer.current = undefined;
+            releaseNow.current();
+            current.consumeEscape();
+          }, SCREEN_ESCAPE_HOLD_EXIT_MS);
+        }
+        return;
+      }
       if (current.consumeEscape()) { event.preventDefault(); event.stopPropagation(); }
+    };
+    const escapeUp = (event: KeyboardEvent) => {
+      if (escapeHoldTimer.current !== undefined || event.key === "Escape") clearEscapeHold();
     };
     // A dialog's native Escape can arrive after the browser already left
     // fullscreen. The controller's short exit guard prevents closing both.
@@ -54,19 +94,27 @@ export function useScreenFullscreen(panel: RefObject<HTMLElement | null>, visibl
       if (current.consumeEscape()) { event.preventDefault(); event.stopPropagation(); }
     };
     const dialog = element.closest("dialog");
-    document.addEventListener("keydown", escape, true); dialog?.addEventListener("cancel", cancel, true);
+    document.addEventListener("keydown", escape, true);
+    document.addEventListener("keyup", escapeUp, true);
+    window.addEventListener("blur", clearEscapeHold);
+    dialog?.addEventListener("cancel", cancel, true);
     return () => {
-      document.removeEventListener("keydown", escape, true); dialog?.removeEventListener("cancel", cancel, true);
+      clearEscapeHold();
+      document.removeEventListener("keydown", escape, true);
+      document.removeEventListener("keyup", escapeUp, true);
+      window.removeEventListener("blur", clearEscapeHold);
+      dialog?.removeEventListener("cancel", cancel, true);
       current.dispose(); if (controller.current === current) controller.current = undefined;
     };
-  }, [panel]);
-  useEffect(() => { if (!visible) controller.current?.consumeEscape(); }, [visible]);
-  const toggle = useCallback(() => { releaseNow.current(); controller.current?.toggle(); }, []);
+  }, [panel, clearEscapeHold]);
+  useEffect(() => { if (!visible) { clearEscapeHold(); controller.current?.consumeEscape(); } }, [visible, clearEscapeHold]);
+  const toggle = useCallback(() => { clearEscapeHold(); releaseNow.current(); controller.current?.toggle(); }, [clearEscapeHold]);
   const exit = useCallback(async () => {
+    clearEscapeHold();
     releaseNow.current();
     const current = controller.current;
     if (!current) return true;
     return await current.exit() && controller.current === current;
-  }, []);
+  }, [clearEscapeHold]);
   return { active: controller.current?.active ?? false, error: controller.current?.error, supported: !!controller.current, toggle, exit };
 }

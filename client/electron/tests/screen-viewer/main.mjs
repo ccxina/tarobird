@@ -42,7 +42,10 @@ ipcMain.handle('screen-smoke',async(event,command,args)=>{
  if(command==='screen_viewer_open')return viewers.open(args,()=>true);
  if(command==='screen_viewer_close'){viewers.close(args.sessionId);return null;}
  if(command==='result'){
-  viewers.retire();const passed=args.decoded>=40&&sourcePackets>=40&&ticks>=50&&maxGap<2000&&args.copyPreserved&&args.pixelVerified&&args.canvasResizes===2&&args.stateChanges<=5;
+  viewers.retire();
+  const metricsPaced = args.metricsOnlyAt.length > 0 && args.metricsOnlyAt.every((at, i, samples) =>
+    Number.isFinite(at) && (i === 0 || at - samples[i - 1] >= 500));
+  const passed=metricsPaced&&args.decoded>=40&&sourcePackets>=40&&ticks>=50&&maxGap<2000&&args.copyPreserved&&args.pixelVerified&&args.canvasResizes===2&&args.stateChanges<=5;
   await writeFile(path.join(root,'verification.json'),JSON.stringify({passed,quality,...args,sourcePackets,captureProbeRequests,captureProbeGesture,mainHeartbeatTicks:ticks,mainHeartbeatMaxMs:maxGap,scope:'Actual Electron MessagePortMain copy in both directions, production ScreenViewers and RemoteScreenViewer, loopback WebSocket and WebCodecs; synthetic pixels only. No capture or native input.'},null,2));
   setTimeout(()=>app.exit(passed?0:1),100);return null;
  }

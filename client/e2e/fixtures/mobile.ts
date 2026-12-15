@@ -1,14 +1,14 @@
 import { expect, type Page } from '@playwright/test';
-import { revealDesktopAction, dismissReplyBots } from './desktop-actions.js';
+import { clickAppAction, dismissReplyBots } from './desktop-actions.js';
 export const mobileHome = (page: Page) => page.locator('.host-workspace:not([hidden]) .mobile-home');
 export const isPhone = (page: Page) => (page.viewportSize()?.width ?? 1360) <= 760;
 /** Connection state remains available in the mounted workspace; the phone
- * deliberately keeps its desktop header hidden while showing the IM inbox. */
+ * deliberately keeps its desktop header hidden while showing the IM inbox, and
+ * the desktop header only shows the pill while connecting or offline. */
 export async function waitForClientOnline(page: Page) {
   const workspace = page.locator('.host-workspace:not([hidden])');
   await expect(workspace.locator('.connection-pill.online')).toBeAttached();
   await expect(workspace.locator('.app-shell')).toBeVisible();
-  if (!isPhone(page)) await expect(workspace.locator('.connection-pill.online')).toBeVisible();
 }
 export async function openMobileHome(page: Page) {
   if (!isPhone(page)) return;
@@ -53,8 +53,7 @@ export async function openWorkspacePage(page: Page, name: string) {
     await mobileHome(page).getByRole('navigation', {name:'主导航'}).getByRole('button', {name:'我的',exact:true}).click();
     await mobileHome(page).getByRole('button', {name,exact:true}).click();
   } else {
-    await revealDesktopAction(page, name);
-    await page.getByRole('button', {name,exact:true}).filter({visible:true}).click();
+    await clickAppAction(page, name);
   }
 }
 /** The phone lands on its IM inbox; opening a conversation is an explicit action. */

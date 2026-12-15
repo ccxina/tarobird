@@ -95,12 +95,26 @@ export function signatureProblems(records, { team, requireTimestamp = false } = 
   return problems;
 }
 
+function machOArchForClang(file) {
+  const fd = openSync(file, 'r');
+  try {
+    const head = Buffer.alloc(8);
+    if (readSync(fd, head, 0, 8, 0) === 8 && head.readUInt32LE(0) === 0xfeedfacf) {
+      const cpu = head.readUInt32LE(4);
+      if (cpu === 0x0100000c) return 'arm64';
+      if (cpu === 0x01000007) return 'x86_64';
+    }
+  } finally { closeSync(fd); }
+  return process.arch === 'arm64' ? 'arm64' : 'x86_64';
+}
+
 /** The signed Node must load a Node-API module signed by someone else. Checking
  * only components signed with the App's own Team ID cannot catch DD1. */
-export function verifyForeignAddon(node, workdir) {
+export function verifyForeignAddon(node, workdir, { arch } = {}) {
   const source = path.join(workdir, 'foreign-addon.c'), addon = path.join(workdir, 'foreign-addon.node');
   writeFileSync(source, FOREIGN_ADDON_C);
-  run('xcrun', ['clang', '-bundle', '-undefined', 'dynamic_lookup', '-arch', process.arch === 'arm64' ? 'arm64' : 'x86_64', '-o', addon, source]);
+  const clangArch = arch === 'arm64' ? 'arm64' : arch === 'x64' || arch === 'x86_64' ? 'x86_64' : machOArchForClang(node);
+  run('xcrun', ['clang', '-bundle', '-undefined', 'dynamic_lookup', '-arch', clangArch, '-o', addon, source]);
   run('codesign', ['--force', '--sign', '-', addon]);
   const signer = inspectSignature(addon);
   if (!signer.adhoc || signer.team) throw new Error('Foreign addon fixture must be ad-hoc signed without a Team ID');

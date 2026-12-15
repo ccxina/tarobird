@@ -262,7 +262,7 @@ test("App switching retained Host workspaces flushes the last state without cros
     await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
     await expect(visible()).toHaveAttribute("data-active-host", `hub_${createHash("sha256").update(Buffer.from(hub.auth.publicKey, "base64")).digest("hex")}`);
-    await expect(visible().locator(".connection-pill.online")).toBeVisible();
+    await expect(visible().locator(".connection-pill.online")).toBeAttached();
     await showDisconnectedBots(page);
     if (add) await setListOption(page, '按主机分组', true);
   };

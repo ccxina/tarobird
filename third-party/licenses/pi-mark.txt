@@ -1,5 +1,5 @@
-Pi project mark from https://pi.dev (https://github.com/badlogic/pi-mono)
+Pi project mark from https://pi.dev (https://github.com/earendil-works/pi, formerly https://github.com/badlogic/pi-mono; MIT License, Copyright (c) 2026 Earendil Inc.)
 
-Used in monochrome in assets/product/engines.png to identify the supported Pi engine.
+Used in monochrome in client/src/assets/model-brands/pi.svg and assets/product/engines.png to identify the supported Pi engine.
 The Pi name and logo remain the trademarks/property of their respective owners.
 Use here is solely for nominative identification of the supported engine.

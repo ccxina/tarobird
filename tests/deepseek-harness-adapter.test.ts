@@ -516,7 +516,10 @@ describe("DeepSeekHarnessAdapter", () => {
     }
   });
 
-  it.each(["office_render", "office_convert", "office_recalculate"])("bounds a stuck %s call without resetting on unrelated activity", async name => {
+  it.each([
+    "office_render", "office_convert", "office_recalculate",
+    "document_render", "document_convert", "document_recalculate",
+  ])("bounds a stuck %s call without resetting on unrelated activity", async name => {
     vi.useFakeTimers();
     const gateway = new FakeGateway();
     gateway.officeToolTimeoutMs = 10 * 60_000;
@@ -524,7 +527,7 @@ describe("DeepSeekHarnessAdapter", () => {
     try {
       const { sessionId } = await adapter.createSession(310);
       const turn = adapter.sendUserMessage(sessionId, { text: "render", files: [] });
-      const rejected = expect(turn).rejects.toThrow(/turn timed out after 10 minutes.*office_/);
+      const rejected = expect(turn).rejects.toThrow(`turn timed out after 10 minutes waiting for ${name}`);
       await waitForCall(gateway, "session.prompt");
       await gateway.emitSessionEvent(sessionId, "turn/start", { turn: 1 }, 1);
       await gateway.emitSessionEvent(sessionId, "tool/call", { turn: 1, step: 1, callId: "office-1", name, arguments: "{}" }, 2);
@@ -569,7 +572,10 @@ describe("DeepSeekHarnessAdapter", () => {
     } finally { await adapter.destroy(); vi.useRealTimers(); }
   });
 
-  it.each([["allow", "call-first"], ["deny", "call-first"], ["allow", "approval-first"]] as const)("excludes a user's Office approval wait, then resumes after %s (%s)", async (behavior, order) => {
+  it.each([
+    ["office_render", "allow", "call-first"], ["office_render", "deny", "call-first"], ["office_render", "allow", "approval-first"],
+    ["document_render", "allow", "call-first"], ["document_convert", "deny", "call-first"], ["document_recalculate", "allow", "approval-first"],
+  ] as const)("excludes a user's %s approval wait, then resumes after %s (%s)", async (name, behavior, order) => {
     vi.useFakeTimers();
     const gateway = new FakeGateway(); gateway.officeToolTimeoutMs = 600_000;
     const { adapter } = createAdapter(gateway, { turnTimeoutMs: null, inactivityTimeoutMs: null });
@@ -578,14 +584,14 @@ describe("DeepSeekHarnessAdapter", () => {
     try {
       const { sessionId } = await adapter.createSession(314);
       const turn = adapter.sendUserMessage(sessionId, { text: "render", files: [], onApprovalRequest });
-      const rejected = expect(turn).rejects.toThrow(/waiting for office_render/);
+      const rejected = expect(turn).rejects.toThrow(`waiting for ${name}`);
       await waitForCall(gateway, "session.prompt");
       await gateway.emitSessionEvent(sessionId, "turn/start", { turn: 1 }, 1);
-      if (order === "call-first") await gateway.emitSessionEvent(sessionId, "tool/call", { turn: 1, step: 1, callId: "office-1", name: "office_render", arguments: "{}" }, 2);
-      const approval = gateway.emitMux({ type: "approval/requested", sessionId, approvalId: "office-approval", callId: "office-1", toolName: "office_render" }, "office-rpc");
+      if (order === "call-first") await gateway.emitSessionEvent(sessionId, "tool/call", { turn: 1, step: 1, callId: "office-1", name, arguments: "{}" }, 2);
+      const approval = gateway.emitMux({ type: "approval/requested", sessionId, approvalId: "office-approval", callId: "office-1", toolName: name }, "office-rpc");
       await vi.advanceTimersByTimeAsync(1);
       expect(onApprovalRequest).toHaveBeenCalledTimes(1);
-      const lateCall = order === "approval-first" ? gateway.emitSessionEvent(sessionId, "tool/call", { turn: 1, step: 1, callId: "office-1", name: "office_render", arguments: "{}" }, 2) : Promise.resolve();
+      const lateCall = order === "approval-first" ? gateway.emitSessionEvent(sessionId, "tool/call", { turn: 1, step: 1, callId: "office-1", name, arguments: "{}" }, 2) : Promise.resolve();
       await vi.advanceTimersByTimeAsync(11 * 60_000);
       expect(gateway.calls.some(call => call.method === "native.cancelPrompt")).toBe(false);
       answer({ behavior }); await approval; await lateCall;

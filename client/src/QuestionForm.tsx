@@ -7,6 +7,7 @@ import { MarkdownText } from "./MarkdownText.js";
 import { t, useLocale } from "./i18n.js";
 import "./question-form.css";
 import { questionDraftKey, questionDraftSchema, type Question, type QuestionData, type QuestionDraft } from "./question-draft.js";
+import { isDuplicateStepHeader, presentQuestionOption } from "./question-presentation.js";
 export { nativeQuestionData } from "./question-draft.js";
 function answerCount(q: Question, index: number, values: Record<string, Json>): number {
   const selected = values[`q${index}`], other = values[`q${index}_other`];
@@ -29,6 +30,7 @@ export function QuestionForm({ data, element, connection, messageId, values: ini
   useLocale();
   const cache = connection.cache;
   const [step, setStep] = useState(0), [error, setError] = useState(""), [pending, setPending] = useState(false), [deliveryError, setDeliveryError] = useState(false);
+  const [otherExpandedStep, setOtherExpandedStep] = useState<number | null>(null);
   const [values, setValues] = useState<QuestionDraft["values"]>(() => { const defaults = questionDraftSchema.shape.values.safeParse(initialValues); return { ...Object.fromEntries(data.questions.flatMap((q, i) => q.allowFreeText && q.input?.prefill !== undefined ? [[`q${i}_other`, q.input.prefill]] : [])), ...(defaults.success ? defaults.data : {}) }; });
   const [loaded, setLoaded] = useState(false), [loadAttempt, setLoadAttempt] = useState(0), [draftError, setDraftError] = useState(false);
   const draft = useRef<QuestionDraft>({ values, step: 0 }), saveRevision = useRef(0);
@@ -70,7 +72,7 @@ export function QuestionForm({ data, element, connection, messageId, values: ini
     setValues(next.values); save(next);
   };
   const [queued, setQueued] = useState(false);
-  const locked = useRef(false), failed = useRef(false), heading = useRef<HTMLElement | null>(null), prefix = useId();
+  const locked = useRef(false), failed = useRef(false), heading = useRef<HTMLElement | null>(null), otherTextarea = useRef<HTMLTextAreaElement | null>(null), prefix = useId();
   const [focusRevision, setFocusRevision] = useState(0);
   useLayoutEffect(() => {
     if (!focusRevision) return;
@@ -115,7 +117,7 @@ export function QuestionForm({ data, element, connection, messageId, values: ini
     }).catch(() => undefined);
     return () => { active = false; };
   }, [outboxRevision, messageId, submit.actionId, loaded]);
-  const move = (next: number) => { setFocusRevision((revision) => revision + 1); setStep(next); save({ ...draft.current, step: next }); setError(""); };
+  const move = (next: number) => { setFocusRevision((revision) => revision + 1); if (next !== step) setOtherExpandedStep(null); setStep(next); save({ ...draft.current, step: next }); setError(""); };
   const finish = async () => {
     if (locked.current) return;
     for (let i = 0; i < data.questions.length; i++) {
@@ -131,35 +133,62 @@ export function QuestionForm({ data, element, connection, messageId, values: ini
   const answered = data.questions.filter((question, i) => answerCount(question, i, values) > 0).length;
   const multiple = data.questions.length > 1;
   const title = !multiple && /^(?:问题|Question)\s*1$/i.test(q.header.trim()) ? t("请确认") : q.header;
-  const sameHeadingAndPrompt = title.trim() === q.question.trim();
+  const sameHeadingAndPrompt = !title.trim() || title.trim() === q.question.trim();
+  const compactOther = q.options.length > 0 && q.input?.kind !== "multiline";
+  const hasOther = other.trim().length > 0;
+  const otherExpanded = hasOther || otherExpandedStep === step;
+  useLayoutEffect(() => {
+    if (compactOther && !otherExpanded && otherTextarea.current?.style.height) otherTextarea.current.style.height = "";
+  }, [compactOther, otherExpanded, step]);
+  const completionRatio = data.questions.length > 0 ? answered / data.questions.length : 0;
   return <section className="native-question" aria-label={t("回答问题")} aria-busy={pending}>
-    {multiple && <div className="question-progress"><span>{t("问题 {0} / {1}", step + 1, data.questions.length)}</span><span>{t("已回答 {0} 项", answered)}</span></div>}
-    {data.questions.length > 1 && <nav className="question-steps" aria-label={t("切换问题")}>{data.questions.map((question, i) => <button type="button" key={i} disabled={pending || !loaded} aria-current={step === i ? "step" : undefined} aria-label={t("第 {0} 题：{1}", i + 1, question.header)} onClick={() => move(i)}>{answerCount(question, i, values) > 0 ? <Check size={13}/> : i + 1}<span>{question.header}</span></button>)}</nav>}
+    {multiple && <div className="question-header">
+      <div className="question-progress"><span>{t("问题 {0} / {1}", step + 1, data.questions.length)}</span><span>{t("已回答 {0} 项", answered)}</span></div>
+      <div className="question-progress-track" aria-hidden="true"><div className="question-progress-fill" data-complete={answered === data.questions.length ? "true" : undefined} style={{ transform: `scaleX(${completionRatio})` }}/></div>
+      <nav className="question-steps" aria-label={t("切换问题")}>{data.questions.map((question, i) => {
+        const isAnswered = answerCount(question, i, values) > 0;
+        const compactStep = isDuplicateStepHeader(question);
+        const stepSummary = question.header.trim() || question.question.trim();
+        return <button type="button" key={i} className={`question-step${compactStep ? " is-compact" : ""}${isAnswered ? " is-answered" : ""}`} data-answered={isAnswered ? "true" : undefined} disabled={pending || !loaded} aria-current={step === i ? "step" : undefined} aria-label={stepSummary ? t("第 {0} 题：{1}", i + 1, stepSummary) : t("第 {0} 题", i + 1)} title={stepSummary || undefined} onClick={() => move(i)}>
+          {compactStep
+            ? <>{isAnswered && <Check size={12} strokeWidth={2.4} className="question-step-check" aria-hidden="true"/>}<span className="question-step-label">{t("第 {0} 题", i + 1)}</span></>
+            : <><span className="question-step-index" aria-hidden="true">{isAnswered ? <Check size={11} strokeWidth={2.5}/> : i + 1}</span><span className="question-step-label">{question.header}</span></>}
+        </button>;
+      })}</nav>
+    </div>}
     {data.notice && <p className="error-text" role="alert">{data.notice}</p>}
     {sameHeadingAndPrompt
       ? <div ref={(el) => { heading.current = el; }} role="heading" aria-level={3} tabIndex={-1} id={`${prefix}-prompt`} className="question-prompt-heading"><MarkdownText key={step} text={q.question}/></div>
-      : <><h3 ref={(el) => { heading.current = el; }} tabIndex={-1}>{title}</h3><div id={`${prefix}-prompt`}><MarkdownText key={step} text={q.question}/></div></>}
+      : <><h3 ref={(el) => { heading.current = el; }} tabIndex={-1}>{title}</h3><div id={`${prefix}-prompt`} className="question-prompt"><MarkdownText key={step} text={q.question}/></div></>}
     <fieldset className="question-options" disabled={pending || !loaded || element.disabled} aria-labelledby={`${prefix}-prompt`}>
       {(q.options.length > 0 || !q.required || q.minSelections !== undefined || q.maxSelections !== undefined) && <legend>{q.multiSelect ? t("可多选") : q.options.length ? t("请选择一项") : t("填写你的回答")}{!q.required && t("（选填）")}{q.minSelections !== undefined && t(" · 至少 {0} 项", q.minSelections)}{q.maxSelections !== undefined && t(" · 最多 {0} 项", q.maxSelections)}</legend>}
       {q.options.map((option, i) => {
         const value = String(i), selected = q.multiSelect ? Array.isArray(current) && current.includes(value) : current === value;
-        return <div key={i}><label className={`question-option ${selected ? "selected" : ""}`}>
-          <input type={q.multiSelect ? "checkbox" : "radio"} name={`${prefix}-${name}`} aria-label={option.label} aria-describedby={option.description ? `${prefix}-option-${i}` : undefined} checked={selected} onChange={() => {
+        const presented = presentQuestionOption(option);
+        const hasExplicitDescription = Boolean(option.description?.trim());
+        return <div key={i} className="question-option-item"><label className={`question-option${selected ? " selected" : ""}`}>
+          <input type={q.multiSelect ? "checkbox" : "radio"} name={`${prefix}-${name}`} aria-label={option.label} aria-describedby={hasExplicitDescription ? `${prefix}-option-${i}` : undefined} checked={selected} onChange={() => {
             setError("");
-            if (q.multiSelect) change(name, selected ? (current as Json[]).filter((v) => v !== value) : [...(Array.isArray(current) ? current : []), value]);
-            else { change(name, value); change(otherName, ""); }
+            if (q.multiSelect) { change(name, selected ? (current as Json[]).filter((v) => v !== value) : [...(Array.isArray(current) ? current : []), value]); if (!hasOther) setOtherExpandedStep(null); }
+            else { change(name, value); change(otherName, ""); setOtherExpandedStep(null); }
           }}/>
-          <span><strong>{option.label}</strong>{option.description && <span className="question-description" id={`${prefix}-option-${i}`}>{option.description}</span>}</span>
+          <span className="question-option-copy">
+            <span className="question-option-title-row">
+              <strong className="question-option-title">{presented.title}</strong>
+              {presented.recommended && <span className="question-recommended-badge">{t("推荐")}</span>}
+            </span>
+            {presented.description && <span className="question-description" id={hasExplicitDescription ? `${prefix}-option-${i}` : undefined}>{presented.description}</span>}
+          </span>
         </label>{option.preview && <details className="question-preview"><summary>{t("查看选项预览")}</summary><pre>{option.preview}</pre></details>}</div>;
       })}
-      {q.allowFreeText && <label className="question-custom">{q.options.length ? q.multiSelect ? t("补充其他选项") : t("其他答案") : t("填写你的回答")}<textarea name={otherName} rows={q.input?.kind === "multiline" ? 6 : q.input?.kind === "text" ? 1 : 3} maxLength={16000} value={other} placeholder={q.input?.placeholder ?? (q.options.length ? t("选项不合适？写下你的答案") : t("填写你的回答"))} onChange={(event) => { change(otherName, event.target.value); if (!q.multiSelect && event.target.value.trim()) change(name, ""); setError(""); }}/></label>}
+      {q.allowFreeText && <label className={`question-custom${compactOther ? " is-compact" : ""}${otherExpanded ? " is-expanded" : ""}${hasOther ? " is-filled" : ""}`}><span className="question-custom-label">{q.options.length ? q.multiSelect ? t("补充其他选项") : t("其他答案") : t("填写你的回答")}</span><textarea key={step} ref={otherTextarea} name={otherName} rows={q.input?.kind === "multiline" ? 6 : compactOther || q.input?.kind === "text" ? 1 : 3} maxLength={16000} value={other} placeholder={q.input?.placeholder ?? (q.options.length ? t("选项不合适？写下你的答案") : t("填写你的回答"))} onFocus={() => { if (compactOther) setOtherExpandedStep(step); }} onChange={(event) => { change(otherName, event.target.value); if (!q.multiSelect && event.target.value.trim()) change(name, ""); setError(""); }}/></label>}
     </fieldset>
     {error && <p className="error-text" role="alert">{error}</p>}
     {!loaded && error && <button type="button" onClick={() => setLoadAttempt((n) => n + 1)}>{t("重新读取")}</button>}
     {draftError && <p className="error-text" role="alert">{t("草稿未能保存在此设备，请先提交或复制答案再离开。")}</p>}
     {pending && <p className={deliveryError ? "error-text" : "muted"} role="status">{deliveryError ? t("答案发送失败，请在待发送项中重试或移除。") : !queued ? t("正在保存答案…") : state.status === "online" ? t("答案已进入发送队列，等待任务确认…") : t("答案已保存，联网后自动提交。")}</p>}
-    <footer className={`question-footer${multiple ? "" : " is-single"}`}>{multiple && <button type="button" disabled={pending || !loaded || step === 0} onClick={() => move(step - 1)}><ChevronLeft size={16}/>{t("上一题")}</button>}
-      {step < data.questions.length - 1 ? <button type="button" className="primary" disabled={pending || !loaded} onClick={() => { const problem = validation(q, step, values); if (problem) setError(problem); else move(step + 1); }}>{t("下一题")}<ChevronRight size={16}/></button> : <button type="button" className="primary" disabled={pending || !loaded || submit.disabled} onClick={() => { void finish(); }}>{pending && <LoaderCircle size={15} className="spin"/>}{t("提交")}</button>}
+    <footer className={`question-footer${multiple ? "" : " is-single"}`}>{multiple && <button type="button" className="question-secondary" disabled={pending || !loaded || step === 0} onClick={() => move(step - 1)}><ChevronLeft size={15}/>{t("上一题")}</button>}
+      {step < data.questions.length - 1 ? <button type="button" className="primary question-primary" disabled={pending || !loaded} onClick={() => { const problem = validation(q, step, values); if (problem) setError(problem); else move(step + 1); }}>{t("下一题")}<ChevronRight size={15}/></button> : <button type="button" className="primary question-primary" disabled={pending || !loaded || submit.disabled} onClick={() => { void finish(); }}>{pending && <LoaderCircle size={15} className="spin"/>}{t("提交")}</button>}
     </footer>
     {!pending && <small className="question-footnote">{t("选择后可修改，点击提交才会发送答案。")}</small>}
   </section>;

@@ -131,6 +131,10 @@ try {
         { id: 'e4', fromNodeId: 'n_review', toNodeId: 'n_launch', relation: 'handoff', taskPrompt: data.edges.e4 },
       ];
       const workflow = await studio.teamworks.create('owner', { requestId: 'readme-teamwork', config: { name: data.name, description: '', triggerMode: 'manual', questionPolicy: 'auto_resolve', layoutPreset: 'free', nodes, edges } });
+      // 1.10 Past goals (#783): one earlier, completed run of this workflow (yesterday, no node detail kept) gives the
+      // Past goals list an entry, so the recording picks the goal from it instead of typing it.
+      const workflowId = (workflow.workflow ?? workflow).id, pastStart = Date.now() - 26 * 3_600_000;
+      await studio.teamworks.saveRun('owner', workflowId, { run: { id: 'readme-past-run', workflowId, goal: data.goal, triggerMode: 'manual', questionPolicy: 'auto_resolve', status: 'completed', startedAt: pastStart, finishedAt: pastStart + 9 * 60_000, nodeStates: {}, edgeStates: {}, resolvedQuestions: [] } });
 
       // Scripted Bot replies: answer each Team work input (client id twmsg_*) in a node conversation after a short pause.
       const nodeOf = Object.fromEntries(bots.map(([key, host, botId]) => [chats[key].id, { key, hub: hubs[host], botId }]));
@@ -201,15 +205,15 @@ try {
         await page.goto(studio.url);
         await page.getByLabel(anyReadmeLabel('主机名称')).fill(data.hosts[0]);
         await prepareReadmePairing(page, studio); await pairReadmeDevice(page, studio);
-        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
         await page.getByRole('button', { name: /^(?:工作台：|Workspace:|ワークスペース：)/ }).filter({ visible: true }).click();
         await page.getByRole('button', { name: anyReadmeLabel('连接另一台主机') }).click();
         await page.getByLabel(anyReadmeLabel('主机名称')).fill(data.hosts[1]);
         await page.getByLabel(anyReadmeLabel('Hub 地址')).fill(build.url);
         await prepareReadmePairing(page, build); await pairReadmeDevice(page, build);
-        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
         await readmePreferences(page, locale, 'conversations'); await page.reload();
-        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
         // Start from Studio Mac's latest conversation, the way the owner would open the App.
         const studioTab = page.getByRole('button', { name: /^(?:工作台：|Workspace:|ワークスペース：)/ }).filter({ visible: true });
         if (!(await studioTab.innerText()).includes(data.hosts[0])) {
@@ -222,7 +226,7 @@ try {
         return page;
       };
       const quiet = async page => { await page.evaluate(() => { document.activeElement instanceof HTMLElement && document.activeElement.blur(); }); await page.mouse.move(2, 2); };
-      const enter = async page => {
+      const enter = async (page, zoomOut = true) => {
         await page.locator('.host-workspace:not([hidden]) .agent-bus-entry').click();
         const stage = page.getByRole('application', { name: label('工作流画布') }).or(page.getByLabel(label('工作流画布')));
         await stage.first().waitFor();
@@ -231,6 +235,10 @@ try {
         // Give the canvas the whole width and frame the four cards.
         await page.getByRole('button', { name: label('收起左侧会话栏'), exact: true }).click();
         await page.getByTitle(label('自适应视野'), { exact: true }).click();
+        await page.waitForTimeout(300);
+        // 1.10's taller command bar and the minimap sit over the fitted graph's lower right in the 1440 recording;
+        // one step out clears them. The 1920 still keeps the fitted view.
+        if (zoomOut) await page.getByRole('button', { name: label('缩小画布'), exact: true }).click();
         await page.waitForTimeout(450);
         return stage.first();
       };
@@ -246,8 +254,13 @@ try {
         await enter(page); await quiet(page);
         await expect(permBar(page)).toHaveClass(/\bis-ready\b/);
         await page.waitForTimeout(1500);
-        await goalInput.click(); await goalInput.pressSequentially(data.goal, { delay: 14 });
-        await page.waitForTimeout(500);
+        // Pick the goal from Past goals (1.10) rather than typing it.
+        await page.getByRole('button', { name: label('查看历史目标'), exact: true }).click();
+        await page.waitForTimeout(1100);
+        await page.locator('.teamwork-past-goal-pick').filter({ visible: true }).first().click();
+        await expect(goalInput).toHaveValue(data.goal);
+        await page.mouse.move(1250, 200); // park the pointer on empty canvas so no card keeps a hover state
+        await page.waitForTimeout(900);
         await page.getByRole('button', { name: label('开始执行'), exact: true }).click(); await quiet(page);
         await expect(page.locator('.teamwork-node.is-running')).toHaveCount(1, { timeout: 15_000 });
         await expect(page.locator('.teamwork-node.is-completed')).toHaveCount(4, { timeout: 60_000 });
@@ -263,7 +276,7 @@ try {
       // ---- Still: the same completed run at 2x ----------------------------------------------------------------
       pace = 900;
       const still = await open(1920, 1040, 2);
-      await enter(still);
+      await enter(still, false);
       await expect(permBar(still)).toHaveClass(/\bis-ready\b/);
       await expect(still.locator('.teamwork-node.is-completed')).toHaveCount(4, { timeout: 20_000 });
       await quiet(still); await still.waitForTimeout(800);
@@ -283,7 +296,7 @@ try {
   const keep = items => (items ?? []).filter(item => !locales.includes(item.locale));
   await writeFile(manifestPath, JSON.stringify({
     clientVersion: version, ...provenance, captured: new Date().toISOString(),
-    source: 'Built shared desktop client paired to two disposable loopback Hubs through the visible pairing flow; a real saved Team work workflow bound to four existing conversations (two per Host). The run is started from the real command bar and executed by the App’s own Team work orchestrator. Demonstration parts: Bot replies are scripted and published through each Hub’s store (no model runs); the receiving Hubs’ cross-host grant snapshots and the single cross-host handoff transport (passport attestation and delivery) are answered by the capture script instead of a signed Host-to-Host exchange. Not native acceptance.',
+    source: 'Built shared desktop client paired to two disposable loopback Hubs through the visible pairing flow; a real saved Team work workflow bound to four existing conversations (two per Host). The run is started from the real command bar and executed by the App’s own Team work orchestrator. Demonstration parts: Bot replies are scripted and published through each Hub’s store (no model runs); one earlier completed run of the workflow (no node detail) is seeded through the Hub store so Past goals has an entry to pick; the receiving Hubs’ cross-host grant snapshots and the single cross-host handoff transport (passport attestation and delivery) are answered by the capture script instead of a signed Host-to-Host exchange. Not native acceptance.',
     images: [...keep(earlier?.images), ...images], animations: [...keep(earlier?.animations), ...animations],
   }, null, 2) + '\n');
 } finally { await browser.close(); }

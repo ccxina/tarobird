@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { idSchema } from "../client-protocol/index.js";
-import { SWARM_TASKS_CAPABILITY, stripSwarmTaskFields, engineSessionRecoverySchema, engineTaskSnapshotSchema, engineTaskStopSchema, engineTaskControlResultSchema } from "../client-protocol/engine-tasks.js";
+import { ENGINE_TASK_DETAILS_CAPABILITY, SWARM_TASKS_CAPABILITY, stripSwarmTaskFields, stripTaskDetailFields, engineSessionRecoverySchema, engineTaskDetailResponseSchema, engineTaskSnapshotSchema, engineTaskStopSchema, engineTaskControlResultSchema } from "../client-protocol/engine-tasks.js";
 import { buildCoreConversationKey, stableCoreNumericId } from "../core/message-normalizer.js";
 import { resolveCoreLocale } from "../core/locale.js";
 import { isChineseLocale } from "../runtime/locale.js";
@@ -21,7 +21,18 @@ export function gatewayEngineTasks(bridge: CoreBridgeLike, channel: GatewayChann
       const snapshot = engineTaskSnapshotSchema.parse(await bridge.listTasks({ chatId: stableCoreNumericId(conversationKey), conversationKey }));
       if (!await channel.canSteerConversation?.(conversationId)) return { supported: true, tasks: [] };
       const hubCapabilities = channel.transport?.capabilities;
-      return hubCapabilities && !hubCapabilities.includes(SWARM_TASKS_CAPABILITY) ? stripSwarmTaskFields(snapshot) : snapshot;
+      if (hubCapabilities && !hubCapabilities.includes(SWARM_TASKS_CAPABILITY)) return stripSwarmTaskFields(snapshot);
+      if (hubCapabilities && !hubCapabilities.includes(ENGINE_TASK_DETAILS_CAPABILITY)) return stripTaskDetailFields(snapshot);
+      return snapshot;
+    }
+    if (method === "tasks.detail") {
+      const { conversationId, taskId } = z.object({ conversationId: idSchema, taskId: idSchema }).strict().parse(raw);
+      if (!bridge.getTaskDetail) return engineTaskDetailResponseSchema.parse({ supported: false, detail: null });
+      if (!await channel.canSteerConversation?.(conversationId)) return engineTaskDetailResponseSchema.parse({ supported: true, detail: null });
+      const conversationKey = buildCoreConversationKey(conversationId);
+      const detail = await bridge.getTaskDetail({ chatId: stableCoreNumericId(conversationKey), conversationKey, taskId });
+      if (!await channel.canSteerConversation?.(conversationId)) return engineTaskDetailResponseSchema.parse({ supported: true, detail: null });
+      return engineTaskDetailResponseSchema.parse({ supported: true, detail });
     }
     if (method === "tasks.recover") {
       const p = engineSessionRecoverySchema.omit({ botId: true }).extend({ conversationId: idSchema, userId: idSchema }).strict().parse(raw);

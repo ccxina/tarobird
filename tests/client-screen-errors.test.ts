@@ -3,8 +3,9 @@
 import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import english from "../client/src/locales/en.json" with { type: "json" };
+import japanese from "../client/src/locales/ja.json" with { type: "json" };
 import { setLocale } from "../client/src/i18n.js";
-import { SCREEN_ERROR_MESSAGES, SCREEN_ERROR_MESSAGES_UNKNOWN_TARGET, SCREEN_ERROR_MESSAGES_WINDOWS, isScreenReasonCode, screenError } from "../client/src/screen-errors.js";
+import { SCREEN_ERROR_MESSAGES, SCREEN_ERROR_MESSAGES_LINUX, SCREEN_ERROR_MESSAGES_UNKNOWN_TARGET, SCREEN_ERROR_MESSAGES_WINDOWS, isScreenReasonCode, screenError } from "../client/src/screen-errors.js";
 
 afterEach(() => { setLocale("zh"); vi.unstubAllGlobals(); });
 const placeholders = (value: string) => [...value.matchAll(/\{\d+\}/g)].map(match => match[0]).sort().join();
@@ -128,4 +129,54 @@ it("when the target's platform is unknown, no sentence assumes a Mac or a Window
   setLocale("zh");
   expect(screenError("screen_locked", "macos")).toBe(SCREEN_ERROR_MESSAGES.screen_locked);
   expect(screenError("screen_input_denied", "windows")).toBe(SCREEN_ERROR_MESSAGES_WINDOWS.screen_input_denied);
+  expect(screenError("screen_input_denied", "linux")).toBe(SCREEN_ERROR_MESSAGES_LINUX.screen_input_denied);
+  expect(screenError("screen_platform_unsupported", "unknown")).toContain("X11");
+  expect(screenError("screen_linux_wayland_unsupported", "unknown")).toContain("仅支持查看");
+  expect(screenError("screen_linux_libs_missing", "linux")).toContain("libXtst");
+  expect(screenError("screen_linux_libs_missing", "linux")).toContain("libXi");
+  expect(screenError("screen_linux_libs_missing", "linux")).not.toContain("重新安装");
+  for (const [reason, message] of Object.entries(SCREEN_ERROR_MESSAGES_LINUX)) {
+    expect(SCREEN_ERROR_MESSAGES[reason], reason).toBeTruthy();
+    expect(mac.test(message) || windowsOnly.test(message), reason).toBe(false);
+    expect(dictionary[message]?.trim(), reason).toBeTruthy();
+    expect((japanese as Record<string, string>)[message]?.trim(), reason).toBeTruthy();
+  }
+  for (const reason of Object.keys(SCREEN_ERROR_MESSAGES)) {
+    const text = screenError(reason, "linux");
+    expect(mac.test(text) || windowsOnly.test(text), `linux:${reason}: ${text}`).toBe(false);
+  }
+  setLocale("en");
+  expect(screenError("screen_platform_unsupported", "unknown")).toContain("Linux");
+  expect(screenError("screen_platform_unsupported", "unknown")).toContain("view-only");
+  expect(screenError("screen_linux_wayland_unsupported", "unknown")).toContain("view-only");
+  expect(screenError("screen_linux_libs_missing", "linux")).toContain("libXtst");
+  expect(screenError("screen_linux_libs_missing", "linux")).not.toMatch(/reinstall/i);
+  for (const reason of Object.keys(SCREEN_ERROR_MESSAGES)) {
+    const text = screenError(reason, "linux");
+    expect(macEnglish.test(text) || windowsEnglish.test(text), `linux-en:${reason}: ${text}`).toBe(false);
+  }
+  setLocale("ja");
+  expect(screenError("screen_platform_unsupported", "unknown")).toContain("Linux");
+  expect(screenError("screen_platform_unsupported", "unknown")).toContain("表示のみ");
+  expect(screenError("screen_linux_wayland_unsupported", "unknown")).toContain("表示のみ");
+  expect(screenError("screen_linux_libs_missing", "linux")).toContain("libXtst");
+  setLocale("zh");
+});
+
+it("screen_local_takeover accurately describes local mouse/keyboard takeover in zh, en, and ja", () => {
+  const zh = screenError("screen_local_takeover");
+  expect(zh).toContain("鼠标");
+  expect(zh).toContain("键盘");
+  expect(zh).not.toContain("停止共享");
+  vi.stubGlobal("document", { documentElement: { lang: "zh-CN" } });
+  setLocale("en");
+  const en = screenError("screen_local_takeover");
+  expect(en).toMatch(/mouse/i);
+  expect(en).toMatch(/key/i);
+  expect(en).not.toMatch(/stopped sharing/i);
+  setLocale("ja");
+  const ja = screenError("screen_local_takeover");
+  expect(ja).toBe((japanese as Record<string, string>)[SCREEN_ERROR_MESSAGES.screen_local_takeover!]);
+  expect(ja).toContain("マウス");
+  expect(ja).toContain("キーボード");
 });

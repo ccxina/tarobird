@@ -213,10 +213,10 @@ it.each([
   }
 });
 
-it('applies Windows cold-read timing only when the caller opts in', async () => {
+it('applies interactive DeepSeek timing only when the caller opts in', async () => {
   const { readModelCatalogAnswer } = await import('../src/runtime/model-catalog.js');
   const native = await import('../src/runtime/deepseek-model-discovery.js');
-  const timing = vi.spyOn(native, 'windowsDeepSeekCreationTiming').mockReturnValue({
+  const timing = vi.spyOn(native, 'deepSeekInteractiveCatalogTiming').mockReturnValue({
     preparationDeadlineMs: 60_000, refreshDeadlineMs: 30_000, deadlineMs: 30_000,
   });
   const discovery = vi.mocked(discoverDeepSeekModels);

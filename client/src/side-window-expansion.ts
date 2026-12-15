@@ -11,9 +11,23 @@ export type SideWindowPort = {
   minimum?(width: number | null): Promise<void>;
 };
 export type SideWindowRequest = {
-  owner: object; panel: number; viewport: number; sidebar: number; minimumViewport?: number;
+  owner: object; panel?: number; viewport: number; sidebar: number; minimumViewport?: number;
   changed(state: { expanded: boolean; viewport: number; panel: number; sidebar: number }): void;
 };
+export const SIDE_PANEL_WIDTH_PROPERTY = "--side-panel-width";
+export const SIDE_DIVIDER_COMMITTED = "side-divider-committed";
+const MINIMUM_EXPANDED_PANEL = 320;
+
+export function sideWindowOpeningPanelWidth(viewport: number, preferred?: number): number {
+  const defaultWidth = viewport >= 1500 ? 440 : 400;
+  return preferred === undefined ? defaultWidth : Math.max(MINIMUM_EXPANDED_PANEL, preferred);
+}
+
+export function sideWindowLivePanelWidth(viewport: number, mainAndSidebar: number): number | undefined {
+  const available = viewport - mainAndSidebar;
+  return available >= MINIMUM_EXPANDED_PANEL - 1 ? Math.max(MINIMUM_EXPANDED_PANEL, available) : undefined;
+}
+
 const near = (a: number, b: number) => Math.abs(a - b) <= 2;
 export function sameSideWindow(a: SideWindowFrame, b: SideWindowFrame): boolean {
   return [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height, a.outerWidth - b.outerWidth, a.outerHeight - b.outerHeight].every(value => Math.abs(value) <= 2)
@@ -47,17 +61,22 @@ export function createSideWindowExpansion(load: () => Promise<SideWindowPort>) {
   let desired: SideWindowRequest | undefined, version = 0, processed = 0, pending: Promise<void> | undefined;
   let lease: { port: SideWindowPort; before: SideWindowFrame; after: SideWindowFrame; request: SideWindowRequest; minimum?: number } | undefined;
   const publish = (request: SideWindowRequest, expanded: boolean, original = request) => {
-    if (desired === request) request.changed({ expanded, viewport: original.viewport, panel: original.panel, sidebar: original.sidebar });
+    if (desired === request) request.changed({ expanded, viewport: original.viewport, panel: sideWindowOpeningPanelWidth(original.viewport, original.panel), sidebar: original.sidebar });
   };
   let closingReceipt: { viewport?: number } | undefined;
-  let restored: { before: SideWindowFrame; original: SideWindowRequest; next?: SideWindowRequest } | undefined;
+  let restored: {
+    before: SideWindowFrame;
+    original: SideWindowRequest;
+    previousViewport: number;
+    next?: SideWindowRequest;
+  } | undefined;
   const clearMinimum = async (owned: NonNullable<typeof lease>) => {
     if (owned.minimum === undefined) return;
     await owned.port.minimum?.(null); owned.minimum = undefined;
   };
   const protect = async (owned: NonNullable<typeof lease>, request: SideWindowRequest) => {
     if (!owned.port.minimum) return;
-    const width = Math.round((request.minimumViewport ?? owned.request.viewport + 320) * owned.before.width / owned.request.viewport);
+    const width = Math.round((request.minimumViewport ?? owned.request.viewport + MINIMUM_EXPANDED_PANEL) * owned.before.width / owned.request.viewport);
     if (owned.minimum === width) return;
     owned.minimum = width; // also clear after an uncertain/rejected native write
     await owned.port.minimum(width);
@@ -85,7 +104,12 @@ export function createSideWindowExpansion(load: () => Promise<SideWindowPort>) {
         await owned.port.position(owned.before.x, owned.before.y);
       // A new side may mount during the shrink IPC and measure the old wide
       // viewport. Carry the original CSS geometry through that handoff.
-      if (closing && sizeRestored) restored = { before: restoredFrame, original: owned.request, next: desired };
+      if (closing && sizeRestored) restored = {
+        before: restoredFrame,
+        original: owned.request,
+        previousViewport: current.width * owned.request.viewport / owned.before.width,
+        next: desired,
+      };
     } catch { await clearMinimum(owned).catch(() => {}); lease = undefined; /* Do not force a second resize after uncertain native results. */ }
   };
   const run = async () => {
@@ -104,11 +128,13 @@ export function createSideWindowExpansion(load: () => Promise<SideWindowPort>) {
       catch { publish(request, false); continue; }
       if (revision !== version) continue;
       const original = restored && (!restored.next || restored.next === request) && restorableSideWindow(before, restored.before)
-        && (near(request.viewport, restored.original.viewport) || near(request.viewport, restored.original.viewport + restored.original.panel))
+        && (near(request.viewport, restored.original.viewport)
+          || near(request.viewport, restored.previousViewport)
+          || near(request.viewport, restored.original.viewport + sideWindowOpeningPanelWidth(restored.original.viewport, restored.original.panel)))
         ? { ...request, viewport: restored.original.viewport, sidebar: restored.original.sidebar } : request;
       restored = undefined;
-      const target = planSideWindow(before, original.panel, original.viewport);
-      if (!target) { publish(request, false); continue; }
+      const target = planSideWindow(before, sideWindowOpeningPanelWidth(original.viewport, original.panel), original.viewport);
+      if (!target) { publish(request, false, original); continue; }
       try {
         // Native reads can race a manual move while the module is loading.
         if (revision !== version) continue;

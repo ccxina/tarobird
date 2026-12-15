@@ -92,16 +92,20 @@ export class PersonalBrowserController {
     if (this.disposed || !event.tab) return;
     const index = this.snapshot.tabs.findIndex(tab => tab.tab === event.tab);
     if (event.kind === "closed") {
+      const closing = this.snapshot.tabs[index];
       const tabs = this.snapshot.tabs.filter(tab => tab.tab !== event.tab);
       this.publish({ tabs });
-      if (this.snapshot.active === event.tab) this.select(tabs[Math.min(Math.max(0, index), tabs.length - 1)]?.tab);
+      if (this.snapshot.active === event.tab) {
+        const openerTab = closing?.opener && tabs.find(tab => tab.tab === closing.opener)?.tab;
+        this.select(openerTab || tabs[Math.min(Math.max(0, index), tabs.length - 1)]?.tab);
+      }
       return;
     }
     if (index < 0 && !admitted && !this.opening.has(event.tab) && !(event.kind === "opened" && (this.snapshot.tabs.some(tab => tab.tab === event.opener) || typeof event.opener === "string" && this.opening.has(event.opener)))) return;
     if (index < 0 && this.snapshot.tabs.length >= 64) return;
     const previous = this.snapshot.tabs[index], state: BrowserTabState = { ...previous, tab: event.tab };
     if (event.kind === "state" || event.kind === "opened") {
-      for (const name of ["url", "title"] as const) if (typeof event[name] === "string") state[name] = event[name];
+      for (const name of ["url", "title", "opener"] as const) if (typeof event[name] === "string") state[name] = event[name];
       for (const name of ["loading", "canGoBack", "canGoForward"] as const) if (typeof event[name] === "boolean") state[name] = event[name];
       if (typeof event.navigation === "number") state.navigation = event.navigation;
       if (typeof event.zoomFactor === "number") state.zoomFactor = event.zoomFactor;

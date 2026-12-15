@@ -8,6 +8,7 @@ import type { WorkbenchBroker } from "../../src/hub/workbench.js";
 import { workbenchContentTargets } from "./fixtures/workbench-targets.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
+import { createFromStartPage, openStartImport } from "./fixtures/side-panel.js";
 
 // Opus CC1: real App collaboration between two paired devices of the same
 // owner (separate browser contexts = separate device identities and IndexedDB),
@@ -21,11 +22,10 @@ async function connect(page: Page, hub: HubServer, title: string, userId = "owne
   await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner", userId); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
   await waitForClientOnline(page); await showDisconnectedBots(page); await selectConversation(page, title);
-  await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(panel(page)).toBeVisible();
+  await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(panel(page)).toBeVisible();
 }
 async function newDesign(page: Page) {
-  await panel(page).getByRole("button", { name: "新建内容", exact: true }).click();
-  await panel(page).getByRole("menu").getByRole("button", { name: "演示文稿", exact: true }).click();
+  await createFromStartPage(page, "演示文稿");
   // The product hides this entry. Reveal it only in this legacy collaboration
   // fixture so the retained sharing component/protocol still has coverage.
   await panel(page).locator(".workbench-design-sharing-entry").evaluate(node => node.removeAttribute("hidden"));
@@ -190,8 +190,7 @@ test("owner deletes a shared PPT offline, then ends its orphan share from the em
     await page.getByRole("button", { name: "删除设计", exact: true }).click();
     await expect.poll(async () => (await records()).map(record => record.state)).toEqual(["open"]);
     await page.context().setOffline(false); await waitForClientOnline(page);
-    await panel(page).getByRole("button", { name: "新建内容", exact: true }).click();
-    await panel(page).getByRole("button", { name: "共享给我的项目", exact: true }).click();
+    await openStartImport(page, "共享给我的项目");
     const shared = page.getByRole("region", { name: "共享给我的项目", exact: true });
     const row = shared.locator(".design-sharing-list li").filter({ hasText: "演示文稿" });
     await expect(row).toContainText("源设备离线", { timeout: 15000 });

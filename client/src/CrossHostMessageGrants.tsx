@@ -4,12 +4,12 @@ import { idSchema } from "../../src/client-protocol/index.js";
 import { crossHostMessageGrantsSnapshotSchema, type CrossHostMessageGrantsSnapshot, type CrossHostMessageGrantsCommand } from "../../src/client-protocol/bot-message-grants.js";
 import type { HubConnection } from "./connection.js";
 import { Avatar } from "./Avatar.js";
-import { BotMessageHostsContext, isInternalMessageSource, messageSourceBots } from "./bot-message-hosts.js";
+import { BotMessageHostsContext, botMessageHostId, isInternalMessageSource, messageSourceBots } from "./bot-message-hosts.js";
 import { applyCrossHostGrantPageSelection, CROSS_HOST_GRANT_PAGE_LIMIT, summarizeCrossHostGrantPage } from "./cross-host-grant-selection.js";
 import { HubHttpError } from "./http-error.js";
 import { t } from "./i18n.js";
-
-const route = "/api/bot-messages/cross-host-grants";
+import { CrossHostPairGrant } from "./CrossHostPairGrant.js";
+import { crossHostGrantsRoute as route } from "./cross-host-pair-grants.js";
 type Edge = { sourceHost: string; sourceBot: string; targetBot: string };
 const same = (a: Edge, b: Edge) => a.sourceHost === b.sourceHost && a.sourceBot === b.sourceBot && a.targetBot === b.targetBot;
 const allowed = (view: CrossHostMessageGrantsSnapshot, edge: Edge) => view.grants.some(grant => same(grant, edge));
@@ -34,10 +34,13 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
 }) {
   const entries = useContext(BotMessageHostsContext);
   const [view, setView] = useState<CrossHostMessageGrantsSnapshot>();
+  const [pairSnapshot, setPairSnapshot] = useState<CrossHostMessageGrantsSnapshot>();
+  const [pairRefresh, setPairRefresh] = useState(0);
   // The source tuple only selects what is shown; changing it is not an edit.
   const [sourceHost, setSourceHost] = useState(""), [sourceBot, setSourceBot] = useState(""), [manual, setManual] = useState(false);
   const [edits, setEdits] = useState<Record<string, boolean>>({});
-  const [busy, setBusy] = useState(false), [checking, setChecking] = useState(false);
+  const [operation, setOperation] = useState<"individual" | "pair">(), [checking, setChecking] = useState(false);
+  const busy = operation !== undefined;
   const [stale, setStale] = useState(false), [uncertain, setUncertain] = useState(false);
   const [error, setError] = useState(""), [notice, setNotice] = useState("");
   const [query, setQuery] = useState(""), [recordQuery, setRecordQuery] = useState("");
@@ -48,6 +51,7 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   const idField = useRef<HTMLInputElement>(null), focusIdField = useRef(false), titleId = useId();
   const selectPageRef = useRef<HTMLInputElement>(null);
   const selection = useRef(sourceHost);
+  const selectedHostRecord = useRef<CrossHostMessageGrantsSnapshot["hosts"][number] | undefined>(undefined);
   const dirty = Object.keys(edits).length > 0;
   selection.current = sourceHost; current.current = view; draft.current = edits;
   // Parent navigation must see the current draft/write before the next input.
@@ -61,9 +65,14 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   }, [busy, checking, error, notice]);
   useEffect(() => { if (manual && focusIdField.current) { focusIdField.current = false; idField.current?.focus(); } }, [manual]);
   const adopt = useCallback((fresh: CrossHostMessageGrantsSnapshot) => {
-    current.current = fresh; draft.current = {}; setView(fresh); setEdits({}); setStale(false); setUncertain(false);
     const oldHost = selection.current;
-    const nextHost = fresh.hosts.some(host => host.id === oldHost && host.available) ? oldHost : fresh.hosts.find(host => host.available)?.id ?? "";
+    const previous = current.current;
+    const oldRecord = fresh.hosts.find(host => host.id === oldHost) ?? previous?.hosts.find(host => host.id === oldHost);
+    if (oldRecord) selectedHostRecord.current = oldRecord;
+    const sameNetwork = !!fresh.mutual && fresh.mutual.networkId === previous?.mutual?.networkId;
+    const keepSelection = oldHost && (sameNetwork || fresh.hosts.some(host => host.id === oldHost && host.available));
+    const nextHost = keepSelection ? oldHost : fresh.hosts.find(host => host.available)?.id ?? "";
+    current.current = fresh; draft.current = {}; setView(fresh); setEdits({}); setStale(false); setUncertain(false);
     if (nextHost !== oldHost) { setSourceHost(nextHost); setSourceBot(""); setManual(false); }
   }, []);
   const refresh = useCallback(async (discard = false, explicit = false) => {
@@ -76,6 +85,7 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
     try {
       const fresh = crossHostMessageGrantsSnapshotSchema.parse(await connection.http(route, { signal: controller.signal }));
       if (!mounted.current || generation.current !== epoch) return;
+      setPairSnapshot(fresh);
       if (discard) { failedWrite.current = false; unknownWrite.current = false; setError(""); adopt(fresh); setNotice(t("已重新载入主机当前权限。")); }
       // A GET is not a write receipt. An explicit recheck may clear a known
       // rejection; an unknown outcome is cleared only by discarding.
@@ -86,7 +96,10 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
         else { setStale(fresh.revision !== current.current?.revision); setView(old => old ? { ...old, hosts: fresh.hosts, bots: fresh.bots } : fresh); }
       }
     } catch (failure) {
-      if (mounted.current && generation.current === epoch && !unknownWrite.current) { setError(errorText(failure)); setNotice(""); }
+      if (mounted.current && generation.current === epoch) {
+        setPairSnapshot(undefined);
+        if (!unknownWrite.current) { setError(errorText(failure)); setNotice(""); }
+      }
     } finally {
       clearTimeout(timeout);
       if (generation.current === epoch) { reading.current = false; manualRead.current = false; if (mounted.current) setChecking(false); }
@@ -105,7 +118,8 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
     const item = items.find(value => value.id === id);
     return item ? items.filter(value => value.name === item.name).length > 1 ? `${item.name} · …${id.slice(-6)}` : item.name : id;
   };
-  const hostName = (id: string) => label(view?.hosts ?? [], id);
+  const historicalHost = selectedHostRecord.current?.id === sourceHost && !view?.hosts.some(host => host.id === sourceHost) ? selectedHostRecord.current : undefined;
+  const hostName = (id: string) => id === historicalHost?.id ? historicalHost.name : label(view?.hosts ?? [], id);
   const targetName = (id: string) => label(view?.bots ?? [], id);
   // Source names come from an authenticated connection to that host, never
   // from this host's Bots: a remote ID gets no local avatar or presence.
@@ -156,7 +170,7 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   const locked = busy || checking || !online || stale || uncertain;
   const blocked = locked || !!error;
   const selectPageDisabled = locked || pageSelection.eligibleIds.length === 0;
-  const formShown = !!view && view.hosts.some(host => host.available);
+  const formShown = !!view && (view.hosts.some(host => host.available || host.id === sourceHost) || !!historicalHost);
   useEffect(() => {
     if (!internalSource || !Object.keys(draft.current).length) return;
     // Sender directory reconnected and identified this manual ID as an internal worker:
@@ -195,12 +209,13 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
     if (!current.current || writing.current || manualRead.current) return;
     writing.current = true; const epoch = ++generation.current; request.current?.abort(); reading.current = false;
     const controller = new AbortController(); request.current = controller; const timeout = setTimeout(() => controller.abort(), 30_000);
-    focusBefore.current = document.activeElement; focusAfter.current = true; setBusy(true); setChecking(false); setError(""); setNotice("");
+    focusBefore.current = document.activeElement; focusAfter.current = true; setOperation("individual"); setChecking(false); setError(""); setNotice("");
     let submitted = false, confirmed = false;
     try {
       await connection.saveCrossHostMessageGrants(command, controller.signal, () => { submitted = true; }); confirmed = true;
       const fresh = crossHostMessageGrantsSnapshotSchema.parse(await connection.http(route, { signal: controller.signal }));
       if (!mounted.current || generation.current !== epoch) return;
+      setPairSnapshot(fresh);
       // Every change in the batch must read back as written; a partial result is not a save.
       const verified = command.changes.every(change => allowed(fresh, { sourceHost: command.sourceHost, sourceBot: command.sourceBot, targetBot: change.targetBot }) === change.allowed
         && (!change.allowed || fresh.hosts.some(host => host.id === command.sourceHost && host.available) && fresh.bots.some(bot => bot.id === change.targetBot && !bot.deleted)));
@@ -212,7 +227,7 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
       const unknown = confirmed || submitted && (!(failure instanceof HubHttpError) || failure.code === "device_action_cancelled" || failure.status < 400 || failure.status >= 500 || failure.status === 408);
       unknownWrite.current = unknown; setUncertain(unknown); setStale(!unknown && failure instanceof HubHttpError && [409, 410].includes(failure.status));
       setError(unknown ? t("尚未确认保存结果。请重新载入并核对，系统不会自动重复提交授权。") : errorText(failure));
-    } finally { clearTimeout(timeout); writing.current = false; if (mounted.current && generation.current === epoch) setBusy(false); }
+    } finally { clearTimeout(timeout); writing.current = false; if (mounted.current && generation.current === epoch) setOperation(undefined); }
   };
   const save = () => {
     if (!view || !canSave) return;
@@ -225,7 +240,27 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
       changes: [{ targetBot: edge.targetBot, allowed: false }] }, t("已撤销授权，并从接收主机核对生效。"));
   };
 
+  const beginPairChange = () => {
+    if (writing.current || manualRead.current || Object.keys(draft.current).length || unknownWrite.current) return false;
+    writing.current = true; generation.current++; request.current?.abort(); reading.current = false;
+    setOperation("pair"); setNotice("");
+    return true;
+  };
+  const finishPairChange = (fresh?: CrossHostMessageGrantsSnapshot) => {
+    writing.current = false;
+    if (!mounted.current) return;
+    setPairSnapshot(fresh);
+    if (fresh && !failedWrite.current && !Object.keys(draft.current).length) { setError(""); adopt(fresh); }
+    setOperation(undefined);
+  };
+  const pairPeer = entries.find(entry => entry.host.publicKey && botMessageHostId(entry.host.publicKey) === sourceHost);
+  const pairNetwork = pairSnapshot?.mutual?.networkId ?? view?.mutual?.networkId ?? connection.state.network?.membership?.manifest.id;
+  const recheckPair = () => { setPairRefresh(value => value + 1); void refresh(false, true); };
   const hosts = view?.hosts.filter(host => host.available || host.id === sourceHost) ?? [];
+  if (historicalHost) hosts.push({ ...historicalHost, available: false });
+  const receiverName = view?.host.name ?? "";
+  const selectedHostName = hosts.find(host => host.id === sourceHost)?.name;
+  const sameHostNames = selectedHostName === receiverName;
   const records = view?.grants.filter(revokeOnly) ?? [];
   const shownRecords = records.filter(edge => edgeText(edge).toLocaleLowerCase().includes(recordQuery.trim().toLocaleLowerCase()));
   const direction = (edge: Edge) => { const [from, to] = edgeParts(edge); return <><span>{from}</span>{" "}<span>→ {to}</span></>; };
@@ -235,7 +270,7 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
   const reload = <button type="button" className="secondary" disabled={busy || checking || !online} onClick={() => { void refresh(true, true); }}>{checking ? t("正在载入…") : t("重新载入并核对")}</button>;
   return <div className="cross-host-message-grants">
     <div className="message-grants-intro"><p>{t("允许其他主机的指定 Bot 向这台主机发送协作消息与文件。")}</p>
-      <button type="button" className="icon-button" aria-label={t("刷新跨主机授权")} aria-busy={checking} disabled={busy || checking || !online} onClick={() => { void refresh(false, true); }}><RefreshCw size={17} className={checking ? "is-loading" : ""}/></button></div>
+      <button type="button" className="icon-button" aria-label={t("刷新跨主机授权")} aria-busy={checking} disabled={busy || checking || !online} onClick={recheckPair}><RefreshCw size={17} className={checking ? "is-loading" : ""}/></button></div>
     {view && <p className="cross-grants-receiver"><ShieldCheck size={16}/>{t("接收主机：{0}", view.host.name)}</p>}
     {!online && <p role="status">{t("连接恢复后即可操作")}</p>}
     {!view && !error && online && <p role="status">{t("正在读取主机授权…")}</p>}
@@ -247,6 +282,14 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
         <select aria-label={t("发送方电脑")} title={sourceLock} value={sourceHost} disabled={busy || checking || dirty} onChange={event => chooseHost(event.target.value)}>
           {hosts.map(host => <option key={host.id} value={host.id}>{host.available ? hostName(host.id) : `${hostName(host.id)} · ${t("不可用")}`}</option>)}
         </select></label>
+      {!!sourceHost && <CrossHostPairGrant key={`${view.host.id}:${sourceHost}:${pairNetwork ?? ""}`} connection={connection}
+        peerConnection={pairPeer?.host.networkBlocked ? undefined : pairPeer?.connection} peerAvailable={available(sourceHost)}
+        active={active} online={online} receiverId={view.host.id} peerId={sourceHost}
+        receiverName={sameHostNames ? `${receiverName} · …${view.host.id.slice(-6)}` : receiverName}
+        peerName={sameHostNames ? `${selectedHostName} · …${sourceHost.slice(-6)}` : hostName(sourceHost)}
+        networkId={pairNetwork} snapshot={pairSnapshot} blocked={busy || checking || dirty || uncertain} draftLocked={dirty || uncertain}
+        refreshKey={pairRefresh} onRecheck={recheckPair} onStart={beginPairChange} onFinish={finishPairChange}/>}
+      {(available(sourceHost) || dirty || stale || uncertain) && <>
       {byId ? <label className="message-grants-source">{sourceTitle(t("发送方 Bot ID"))}
           <input ref={idField} aria-label={t("发送方 Bot ID")} title={sourceLock} autoComplete="off" autoCapitalize="off" spellCheck={false} maxLength={128} value={sourceBot} disabled={busy || checking || dirty} onChange={event => { setSourceBot(event.target.value); setNotice(""); }}/></label>
         : <label className="message-grants-source">{sourceTitle(t("发送方 Bot"))}
@@ -290,8 +333,9 @@ export function CrossHostMessageGrants({ connection, initialBotId, active, onlin
       {changes.length > 256 && <p role="alert">{t("一次最多修改 256 个接收方，请减少本次修改后保存。")}</p>}
       <div className="message-grants-actions">
         <button type="button" className="secondary" disabled={busy || checking || !online || (!dirty && !stale && !uncertain && !error)} onClick={() => { void refresh(stale || uncertain || !error, true); }}>{checking ? t("正在载入…") : stale || uncertain ? t("重新载入并核对") : error ? t("重新核对") : t("放弃修改")}</button>
-        <button type="button" className="primary" disabled={!canSave} onClick={save}>{busy ? t("正在保存并核对…") : t("保存授权")}</button>
+        <button type="button" className="primary" disabled={!canSave} onClick={save}>{operation === "individual" ? t("正在保存并核对…") : t("保存授权")}</button>
       </div>
+      </>}
     </>)}
     {view && records.length > 0 && <section className="cross-grants-unavailable"><h4>{t("仅可撤销的授权")}</h4>
       <p className="message-grants-hint">{t("包含通过命令行设置的授权。主机离网后授权不会放行，仍可在此撤销记录。")}</p>

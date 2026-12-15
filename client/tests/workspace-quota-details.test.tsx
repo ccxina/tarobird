@@ -8,7 +8,7 @@ import { UsageDetails } from "../src/UsageIndicators.js";
 import { setLocale } from "../src/i18n.js";
 import type { QuotaView } from "../src/usage-readings.js";
 
-vi.mock("@capacitor/core", () => ({ Capacitor: { isNativePlatform: () => false } }));
+vi.mock("@capacitor/core", () => ({ Capacitor: { isNativePlatform: () => false, getPlatform: () => "web" } }));
 vi.mock("../src/workbench-library.js", () => ({ listWorkbenchLibrary: async () => ({ entries: [] }) }));
 
 const baseline = Date.parse("2026-11-28T10:00:00Z");

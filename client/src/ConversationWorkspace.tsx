@@ -20,7 +20,6 @@ import {
   RefreshCw,
   ShieldCheck,
   Users,
-  X,
   XCircle,
 } from "lucide-react";
 import { type Conversation, type Message } from "../../src/client-protocol/index.js";
@@ -38,6 +37,7 @@ import { BotName } from "./BotName.js";
 import type { Bot, HubConnection } from "./connection.js";
 import { DiffViewerTrigger } from "./DiffViewerTrigger.js";
 import { useConnectionSelection } from "./connection-selection.js";
+import { WorkspaceRailFooter } from "./WorkspaceRailFooter.js";
 import { WorkspaceRunChanges } from "./WorkspaceRunChanges.js";
 import { engineTaskStatus } from "./EngineTasks.js";
 import {
@@ -411,8 +411,8 @@ export function ConversationWorkspace({
     if (directBot) {
       if (connState.engineTasksAvailable && directBot.online) {
         setTasksRead("loading");
-        // `swarmTasks=1`: opt into post-1.6.0 Swarm task metadata and board snapshots; older Hosts ignore it.
-        void connection.http(`/api/conversations/${encodeURIComponent(convId)}/tasks?botId=${encodeURIComponent(directBot.id)}&swarmTasks=1`, { signal: abort.signal })
+        // `swarmTasks=1&taskDetails=1`: opt into Swarm and extended workflow/subagent metadata; older Hosts ignore unknown params.
+        void connection.http(`/api/conversations/${encodeURIComponent(convId)}/tasks?botId=${encodeURIComponent(directBot.id)}&swarmTasks=1&taskDetails=1`, { signal: abort.signal })
           .then(raw => {
             if (abort.signal.aborted) return;
             const snap = engineTaskSnapshotSchema.parse(raw);
@@ -566,8 +566,8 @@ export function ConversationWorkspace({
   }, [messages, conversation.id, connState.role, locale]);
 
   const activeTasks = useMemo(() => tasks.filter(task => task.status === "running"), [tasks]);
-  const subagentTasks = useMemo(() => activeTasks.filter(task => task.kind === "subagent"), [activeTasks]);
-  const otherActiveTasks = useMemo(() => activeTasks.filter(task => task.kind !== "subagent"), [activeTasks]);
+  const subagentTasks = useMemo(() => activeTasks.filter(task => task.kind === "subagent" && task.taskKind !== "workflow"), [activeTasks]);
+  const otherActiveTasks = useMemo(() => activeTasks.filter(task => task.kind !== "subagent" || task.taskKind === "workflow"), [activeTasks]);
 
   const localMessagesById = useMemo(() => {
     const map = new Map<string, Message>();
@@ -1223,7 +1223,7 @@ export function ConversationWorkspace({
                     <HostComputerArt online={online} />
                     <span className="workspace-env-hostname">{hostName}</span>
                   </span>
-                  <span className={`workspace-env-signal is-${signal.tone}`} title={connectionSummary}>
+                  <span className={`workspace-env-signal is-${signal.tone}`} title={online ? [connectionSummary, t("到主机的往返延迟")].filter(Boolean).join(" · ") : connectionSummary}>
                     <SignalBarsArt bars={signal.bars} tone={signal.tone} />
                     <span>{signal.label}</span>
                   </span>
@@ -1392,7 +1392,7 @@ export function ConversationWorkspace({
                       <span className="workspace-item-icon"><WorkingMotionArt animated={animatedMotion} /></span>
                       <span className="workspace-item-main">
                         <span className="workspace-item-title">{task.label || task.id}</span>
-                        <span className="workspace-item-meta">{task.swarmState ? `${t("Swarm Worker")} · ${engineTaskStatus(task)}` : task.kind === "shell" ? t("正在运行命令") : t("后台小任务")}</span>
+                        <span className="workspace-item-meta">{task.swarmState ? `${t("Swarm Worker")} · ${engineTaskStatus(task)}` : task.taskKind === "workflow" ? (task.progress ? `${t("工作流")} · ${task.progress}` : t("工作流")) : task.kind === "shell" ? t("正在运行命令") : t("后台小任务")}</span>
                       </span>
                     </div>
                   ))}
@@ -1609,34 +1609,19 @@ export function ConversationWorkspace({
           <Layers size={15} aria-hidden="true"/>
           <h2>{t("工作区")}</h2>
         </div>
-        <div className="workspace-rail-actions">
-          <button
-            type="button"
-            className="icon-button"
-            aria-label={t("刷新工作区")}
-            title={t("刷新工作区")}
-            disabled={commsLoading}
-            onClick={handleRefreshAll}
-          >
-            <RefreshCw size={14} className={commsLoading ? "spin" : undefined}/>
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label={t("关闭工作区")}
-            title={t("关闭工作区")}
-            onClick={close}
-          >
-            <X size={15}/>
-          </button>
-        </div>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={t("刷新工作区")}
+          title={t("刷新工作区")}
+          disabled={commsLoading}
+          onClick={handleRefreshAll}
+        >
+          <RefreshCw size={14} className={commsLoading ? "spin" : undefined}/>
+        </button>
       </header>
       {content}
-      {footerTools && (
-        <footer className="workspace-rail-footer">
-          {footerTools}
-        </footer>
-      )}
+      <WorkspaceRailFooter connection={connection} hostName={hostName} resources={footerTools}/>
     </aside>
   );
 }

@@ -2127,4 +2127,169 @@ describe("AntigravityAcpAdapter /swarm lifecycle", () => {
       await hub.close();
     }
   }, 20_000);
+
+  it("snapshots scoped baseline on session bind, cancels pending run_workflow entries on sync/failed/taskKey completion, and never hijacks run_command logs", async () => {
+    const brainDir = await mkdtemp(path.join(os.tmpdir(), "agy-wf-lifecycle-"));
+    tempRoots.push(brainDir);
+    const sessionId = "wf-lifecycle-sess";
+    const sysDir = path.join(brainDir, sessionId, ".system_generated");
+
+    // Pre-existing subagent and task log present BEFORE session/resume must be baselined on bind.
+    await mkdir(path.join(sysDir, "subagents"), { recursive: true });
+    await mkdir(path.join(sysDir, "tasks"), { recursive: true });
+    await writeFile(path.join(sysDir, "subagents", "preexisting-sub.json"), JSON.stringify({
+      conversationId: "preexisting-sub",
+      subagentDescriptor: { typeName: "research", role: "Old Sub" },
+      state: "SUBAGENT_STATE_ALIVE",
+      spawnStepIndex: 1,
+    }));
+    await writeFile(path.join(sysDir, "tasks", "task-1.log"), "- [phase] Old\n- [agent:self] Old Lane: running (old-lane)\n");
+
+    const harness = createSwarmHarness((server) => { server.sessionId = sessionId; });
+    const adapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: brainDir,
+      brainDir,
+      spawnFn: harness.spawnFn,
+      killProcessTreeFn: harness.killProcessTreeFn,
+      supportsSwarmFn: async () => true,
+    });
+    adapters.push(adapter);
+
+    const emitted: EngineStreamEvent[] = [];
+    const turn = adapter.sendUserMessage(sessionId, {
+      text: "run workflows and shell command",
+      files: [],
+      onEngineEvent: (ev) => { emitted.push(ev); },
+      onApprovalRequest: async () => ({ behavior: "allow", scope: "once" }),
+    });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+
+    // 1. Failed run_workflow launch: must cancel its pending entry.
+    server.sendUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "wf_fail",
+      name: "run_workflow",
+      kind: "other",
+      title: "Run Broken workflow",
+      status: "in_progress",
+      rawInput: { Description: "Broken workflow" },
+    });
+    server.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "wf_fail",
+      status: "failed",
+      content: [{ type: "content", content: { type: "text", text: "SyntaxError" } }],
+    });
+
+    // 2. Synchronous run_workflow completion (no taskKey): must cancel its pending entry, NOT push a second one.
+    server.sendUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "wf_sync",
+      name: "run_workflow",
+      kind: "other",
+      title: "Run Sync workflow",
+      status: "in_progress",
+      rawInput: { Description: "Sync workflow" },
+    });
+    server.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "wf_sync",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: 'Workflow "Sync workflow" completed.' } }],
+    });
+
+    // 3. Background run_workflow: in_progress -> completed with taskKey, plus concurrent background run_command log.
+    server.sendUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "wf_bg",
+      name: "run_workflow",
+      kind: "other",
+      title: "Run Async workflow",
+      status: "in_progress",
+      rawInput: { Description: "Async workflow" },
+    });
+    await writeFile(path.join(sysDir, "tasks", "task-99.log"), "npm run build\ncompiling...\n");
+    await writeFile(path.join(sysDir, "tasks", "task-5.log"), "- [phase] Audit\n- [agent:research] Scout A: running (live-wf-child)\n");
+    server.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "wf_bg",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: `Tool is running as a background task with task id: ${sessionId}/task-5` } }],
+    });
+
+    server.text("Dispatched.");
+    server.respondPrompt();
+    await turn;
+
+    const worker = (adapter as unknown as { workers: Map<string, { scopedMonitor?: { pollNow(): Promise<void>; hasActiveScopes(): boolean } }> }).workers.get(sessionId);
+    expect(worker?.scopedMonitor).toBeDefined();
+    await worker!.scopedMonitor!.pollNow();
+
+    // Only live-wf-child was streamed; pre-existing old-lane/preexisting-sub and shell task-99 were NOT hijacked.
+    const scopedLabels = emitted
+      .filter((e): e is Extract<EngineStreamEvent, { type: "scoped" }> => e.type === "scoped" && e.event.type === "scope_status" && e.event.status === "running")
+      .map((e) => e.scope.label);
+    expect(scopedLabels).toEqual(["research: Scout A · Audit"]);
+
+    // Finish task-5 while shell task-99.log stays open with no completion message: monitor must become idle (reapable).
+    await writeFile(path.join(sysDir, "tasks", "task-5.log"), '- [phase] Audit\n- [agent:research] Scout A: done (live-wf-child): "ok"\nOutput:\n"done"\n');
+    await worker!.scopedMonitor!.pollNow();
+    expect(worker!.scopedMonitor!.hasActiveScopes()).toBe(false);
+  });
+
+  it("stops post-turn non-swarm background subagents on scope: 'conversation' while ignoring scope: 'swarm' and stale ended-swarm files", async () => {
+    const brainDir = await mkdtemp(path.join(os.tmpdir(), "agy-stop-conv-"));
+    tempRoots.push(brainDir);
+    const sessionId = "stop-conv-sess";
+    const sysDir = path.join(brainDir, sessionId, ".system_generated");
+    await mkdir(path.join(sysDir, "subagents"), { recursive: true });
+
+    const harness = createSwarmHarness((server) => { server.sessionId = sessionId; });
+    const adapter = new AntigravityAcpAdapter("agy", {
+      workspacePath: brainDir,
+      brainDir,
+      spawnFn: harness.spawnFn,
+      killProcessTreeFn: harness.killProcessTreeFn,
+      supportsSwarmFn: async () => true,
+      cancelGraceMs: 200,
+    });
+    adapters.push(adapter);
+
+    const first = adapter.sendUserMessage(sessionId, {
+      text: "hello",
+      files: [],
+      onApprovalRequest: async () => ({ behavior: "allow", scope: "once" }),
+    });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    harness.children[0]!.server.text("Done.");
+    harness.children[0]!.server.respondPrompt();
+    await first;
+
+    // Stale ended-swarm subagent file (typeName: "swarm", SUBAGENT_STATE_ALIVE) must NOT falsely trigger stop.
+    await writeFile(path.join(sysDir, "subagents", "stale-swarm-worker.json"), JSON.stringify({
+      conversationId: "stale-swarm-worker",
+      subagentDescriptor: { typeName: "swarm", role: "worker" },
+      state: "SUBAGENT_STATE_ALIVE",
+      spawnStepIndex: 1,
+    }));
+    expect(await adapter.stopBackgroundWork(sessionId, { scope: "conversation", locale: "en" })).toEqual({ stopped: false });
+
+    // Now add a genuinely running non-swarm subagent after the turn.
+    await writeFile(path.join(sysDir, "subagents", "live-research-1.json"), JSON.stringify({
+      conversationId: "live-research-1",
+      subagentDescriptor: { typeName: "research", role: "Scout" },
+      state: "SUBAGENT_STATE_ALIVE",
+      spawnStepIndex: 2,
+    }));
+
+    // Default / scope: "swarm" remains a no-op for non-swarm background work.
+    expect(await adapter.stopBackgroundWork(sessionId, { locale: "en" })).toEqual({ stopped: false });
+    expect(await adapter.stopBackgroundWork(sessionId, { scope: "swarm", locale: "en" })).toEqual({ stopped: false });
+
+    // scope: "conversation" (/stop, run card stop, composer stop) stops the post-turn background subagent.
+    const stopped = await adapter.stopBackgroundWork(sessionId, { scope: "conversation", locale: "en" });
+    expect(stopped.stopped).toBe(true);
+    expect(stopped.summary).toContain("Stopped background work");
+  });
 });

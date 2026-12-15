@@ -26,7 +26,6 @@ import {
   createDefaultPluginStorage,
   getPluginRegistry,
   pluginScopeId,
-  resolvePluginScopeId,
   type PluginCredentialVault,
   type PluginStorageAdapter,
 } from "../client/src/plugin-registry.js";
@@ -331,12 +330,12 @@ describe("Infinite Canvas extension manifest, on-demand install & lifecycle (#81
     expect(encodedNotice?.replaceAll("&gt;", ">").replaceAll("&lt;", "<").replaceAll("&amp;", "&")).toBe(license.trimEnd() + "\n\n" + notices);
   });
 
-  it("isolates concurrent per-host registries without mutating shared global state and avoids synthetic 'user' scope pre-hydration", () => {
-    expect(resolvePluginScopeId("host_alpha", undefined, "dev_1")).toBeNull();
-    expect(resolvePluginScopeId("host_alpha", "", "dev_1")).toBeNull();
-    expect(resolvePluginScopeId(undefined, undefined, undefined)).toBe("default");
-    const scopeA = resolvePluginScopeId("host_alpha_1234567890", "user_a", "dev_1")!;
-    const scopeB = resolvePluginScopeId("host_beta_1234567890", "user_b", "dev_1")!;
+  it("keeps registries for different scope ids separate without mutating shared global state", () => {
+    expect(() => pluginScopeId("host_alpha", undefined, "dev_1")).toThrow("plugin_scope_incomplete");
+    expect(() => pluginScopeId("host_alpha", "", "dev_1")).toThrow("plugin_scope_incomplete");
+    expect(pluginScopeId(undefined, undefined, undefined)).toBe("default");
+    const scopeA = pluginScopeId("host_alpha_1234567890", "user_a", "dev_1");
+    const scopeB = pluginScopeId("host_beta_1234567890", "user_b", "dev_1");
     expect(scopeA).not.toBe(scopeB);
 
     const regA = getPluginRegistry(scopeA);

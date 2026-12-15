@@ -73,9 +73,13 @@ describe("existing Bot model settings", () => {
     const saved = JSON.parse(await readFile(path.join(root, "config.json"), "utf8")); expect(saved).not.toHaveProperty("model"); expect(saved).not.toHaveProperty("effort");
   });
   it("checks Claude and host-discovered Antigravity model-specific effort", async () => {
-    for (const [engine, model, effort] of [["claude", "haiku", "high"], ["antigravity", "gemini-4-argon-medium", "ultra"], ["antigravity", "unknown", "high"]] as const) {
+    for (const [engine, model, effort] of [["claude", "claude-haiku-4-5-20251001", "high"], ["antigravity", "gemini-4-argon-medium", "ultra"], ["antigravity", "unknown", "high"]] as const) {
       await config({ engine }); const before = await read(engine);
       expect(await modelSettings(root, engine, 0, { revision: before.revision, model, effort })).toEqual({ ok: false, error: "model_effort_incompatible" });
+    }
+    for (const [model, effort] of [["haiku", "high"], ["claude-haiku-5-5", "xhigh"]] as const) {
+      await config({ engine: "claude" }); const before = await read("claude");
+      expect(await modelSettings(root, "claude", 0, { revision: before.revision, model, effort })).toMatchObject({ ok: true, settings: { model, effort } });
     }
   });
   it("rejects stale devices, effort-picker updates and CLI command config edits", async () => {

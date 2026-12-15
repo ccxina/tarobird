@@ -11,7 +11,7 @@ import { desktopControllerMarkerKey } from "../src/hub/local-controller.js";
 import { markDeviceNameAlias } from "../src/hub/network-device-name.js";
 import { PrivateNetwork, mergeNetworkManifests, networkId, networkMemberId } from "../src/hub/private-network.js";
 import { deviceActionProofText } from "../src/client-protocol/device-actions.js";
-import { PRIVATE_NETWORK_RECOVERY_CAPABILITY, networkCanonical, networkCommandSchema, sharedRoutesSchema, type NetworkManifest, type SignedNetworkPeerRequest, type NetworkCommandInput, type NetworkCommandResult, type SignedNetworkManifest } from "../src/client-protocol/private-network.js";
+import { PRIVATE_NETWORK_RECOVERY_CAPABILITY, networkCanonical, networkCommandSchema, networkDeviceSchema, sharedRoutesSchema, type NetworkManifest, type SignedNetworkPeerRequest, type NetworkCommandInput, type NetworkCommandResult, type SignedNetworkManifest } from "../src/client-protocol/private-network.js";
 import { z } from "zod";
 import { hostNameSchema } from "../src/client-protocol/host-profile.js";
 import { deviceActionProofSchema, deviceActionStatementSchema } from "../src/client-protocol/device-actions.js";
@@ -215,6 +215,23 @@ it("joins three independent Hubs, imports per-host phone keys, and keeps direct 
   expect(await b.auth.authorize(active.token)).toBe(active.session);
   expect((await a.store.device("phone_a"))?.public_key).toBe(phone.publicKey);
   expect((await b.store.device("phone_b"))?.public_key).not.toBe(phone.publicKey);
+});
+
+it("publishes Linux and newer device platforms as values released Hosts and Apps parse", async () => {
+  // main (1.9.0) networkDeviceSchema: a strict platform enum is the only difference.
+  const mainDevice = networkDeviceSchema.extend({ platform: z.enum(["web", "macos", "windows", "ios", "android"]) }).strict();
+  const a = await host("a"), b = await host("b");
+  const keys = generateKeyPairSync("ed25519"), publicKey = keys.publicKey.export({ format: "der", type: "spki" }).toString("base64");
+  await a.auth.approve((await a.auth.pair({ deviceId: "linux_box", name: "linux_box", publicKey, platform: "linux" }, "127.0.0.1")).code, "local-owner", "owner");
+  expect((await a.store.device("linux_box"))?.platform).toBe("linux");
+  await create(a); await create(b); await join(a, b);
+  const other = generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).toString("base64");
+  await mutation(a, { operation: "attest", device: { id: "newer_b", host: b.auth.publicKey, name: "newer", platform: "freebsd", publicKey: other } });
+  await b.network.tick();
+  const { manifest } = (await b.network.view()).membership!;
+  expect(manifest.devices.find(device => device.id === "linux_box")?.platform).toBe("web");
+  expect(manifest.devices.find(device => device.id === "newer_b")?.platform).toBe("web");
+  for (const device of manifest.devices) expect(mainDevice.safeParse(device).success, device.id).toBe(true);
 });
 
 it("requires fresh owner proof and does not install a stranger's signed network before joining", async () => {

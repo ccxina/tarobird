@@ -19,27 +19,37 @@ export class ScreenGeometry {
   /** `uuidOf(nativeId)` returns the CoreGraphics display UUID (stable across
    * reconnects) or null; the native id is only a fallback identity. */
   #physical = new Map();
-  /** `platform`: the target platform (`macos` | `windows`). `monitors()`:
-   * Windows only, the physical rectangles of every monitor from the native addon. */
-  constructor({ screen, uuidOf = () => null, platform = 'macos', monitors = () => [] }) { Object.assign(this, { screen, uuidOf, platform, monitors }); }
+  /** `platform`: the target platform (`macos` | `windows` | `linux`). `monitors()`:
+   * Windows and Linux X11, the physical rectangles of every monitor from the native addon. */
+  constructor({ screen, uuidOf = () => null, platform = 'macos', monitors = () => [], identify }) { Object.assign(this, { screen, uuidOf, platform, monitors, identify }); }
 
-  displays() {
-    const result = [], windows = this.platform === 'windows', seen = new Set();
+  displays(refreshIdentity = true) {
+    const result = [], physicalMonitors = this.platform === 'windows' || this.platform === 'linux', seen = new Set();
     let monitors = [];
-    if (windows) { try { monitors = this.monitors(); } catch { monitors = []; } }
+    if (physicalMonitors) { try { monitors = this.monitors(); } catch { monitors = []; } }
     for (const [index, display] of this.screen.getAllDisplays().entries()) {
       if (!Number.isSafeInteger(display.id) || display.id < 0) continue;
       const nativeId = String(display.id);
       const uuid = this.uuidOf(display.id);
-      const id = typeof uuid === 'string' && KEY.test(uuid) ? uuid : `${windows ? 'win' : 'cg'}-${nativeId}`;
+      const prefix = this.platform === 'windows' ? 'win' : this.platform === 'linux' ? 'x11' : 'cg';
+      const id = typeof uuid === 'string' && KEY.test(uuid) ? uuid : `${prefix}-${nativeId}`;
       const { x, y, width, height } = display.bounds;
       if (![x, y, width, height].every(Number.isFinite) || width < 1 || height < 1) continue;
-      const physical = windows ? this.#monitorOf(display, monitors) : undefined;
-      if (windows && !physical) continue;
+      const physical = physicalMonitors ? this.#monitorOf(display, monitors) : undefined;
+      if (physicalMonitors && !physical) continue;
       seen.add(id);
+      // Pin a private Windows device identity to the revision we advertise.
+      // Do not enumerate PnP devices on every pointer move or frame ack.
+      if (physical && this.platform === 'windows' && this.identify) {
+        try {
+          const key = refreshIdentity ? this.identify(physical.x, physical.y, physical.width, physical.height)
+            : this.#physical.get(id)?.monitorKey;
+          if (typeof key === 'string' && key) physical.monitorKey = key;
+        } catch { /* Browser capture only when identity is unavailable. */ }
+      }
       if (physical) this.#physical.set(id, physical);
       const shape = [Math.round(x), Math.round(y), Math.round(width), Math.round(height), display.scaleFactor, display.rotation, nativeId,
-        ...(physical ? [physical.x, physical.y, physical.width, physical.height] : [])].join(',');
+        ...(physical ? [physical.x, physical.y, physical.width, physical.height, physical.monitorKey] : [])].join(',');
       if (this.#shapes.get(id) !== shape) { this.#shapes.set(id, shape); this.#revisions.set(id, this.#next++); }
       const name = typeof display.label === 'string' && display.label.trim() ? display.label.trim().slice(0, 128) : `Display ${index + 1}`;
       result.push({ id, nativeId, name, revision: this.#revisions.get(id), x: Math.round(x), y: Math.round(y),
@@ -51,7 +61,7 @@ export class ScreenGeometry {
   }
 
   /** The current description of `id`, or undefined if it is gone. */
-  find(id) { return this.displays().find(display => display.id === id); }
+  find(id, refreshIdentity = false) { return this.displays(refreshIdentity).find(display => display.id === id); }
   /** Windows: the physical rectangle of display `id` as of the last
    * `displays()`/`find()`, or undefined. Never part of the wire description. */
   physical(id) { return this.#physical.get(id); }
@@ -59,7 +69,13 @@ export class ScreenGeometry {
    * size is the display's size at its scale (to the pixel rounding lost). */
   #monitorOf(display, monitors) {
     let origin;
-    try { origin = this.screen.dipToScreenPoint({ x: display.bounds.x, y: display.bounds.y }); } catch { return undefined; }
+    try {
+      origin = typeof this.screen.dipToScreenPoint === 'function'
+        ? this.screen.dipToScreenPoint({ x: display.bounds.x, y: display.bounds.y })
+        : this.platform === 'linux'
+          ? { x: Math.round(display.bounds.x * display.scaleFactor), y: Math.round(display.bounds.y * display.scaleFactor) }
+          : undefined;
+    } catch { return undefined; }
     if (!Number.isInteger(origin?.x) || !Number.isInteger(origin?.y) || !(display.scaleFactor > 0)) return undefined;
     const integers = monitor => [monitor?.x, monitor?.y, monitor?.width, monitor?.height].every(Number.isInteger) && monitor.width > 0 && monitor.height > 0;
     const matches = (Array.isArray(monitors) ? monitors : []).filter(monitor => integers(monitor) && monitor.x === origin.x && monitor.y === origin.y);

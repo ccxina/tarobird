@@ -16,11 +16,17 @@ import {
   createDefaultPluginStorage,
   getPluginRegistry,
   pluginScopeId,
-  resolvePluginScopeId,
   type PluginBundleStore,
   type PluginCatalogEntry,
   type PluginStorageAdapter,
 } from "../client/src/plugin-registry.js";
+import {
+  extractBotTurnSnapshot,
+  type BotBridgeAdapter,
+  type BotBridgeSendInput,
+} from "../client/src/plugin-bot-bridge.js";
+import type { PluginSensitiveAction } from "../client/src/plugin-sensitive-action.js";
+import type { Message } from "../src/client-protocol/index.js";
 import {
   MAX_PLUGIN_STORAGE_BYTES,
   MAX_PLUGIN_STORAGE_KEYS,
@@ -441,13 +447,12 @@ describe("Plugin manifest, integrity and registry (#101)", () => {
   });
 
   it("isolates full host identities and does not import ambiguous preview installs or KV", async () => {
-    expect(resolvePluginScopeId("host_alpha", undefined, "dev_1")).toBeNull();
-    expect(resolvePluginScopeId(undefined, "owner", "dev_1")).toBeNull();
-    expect(resolvePluginScopeId("host_alpha", "owner", undefined)).toBeNull();
-    expect(resolvePluginScopeId()).toBe("default");
-    const scopeA = resolvePluginScopeId("MCowBQYDK2VwAyEA_host_a", "owner", "dev_1")!;
-    const scopeB = resolvePluginScopeId("MCowBQYDK2VwAyEA_host_b", "owner", "dev_1")!;
-    expect(scopeA).toBe(pluginScopeId("MCowBQYDK2VwAyEA_host_a", "owner", "dev_1"));
+    expect(() => pluginScopeId("host_alpha", undefined, "dev_1")).toThrow("plugin_scope_incomplete");
+    expect(() => pluginScopeId(undefined, "owner", "dev_1")).toThrow("plugin_scope_incomplete");
+    expect(() => pluginScopeId("host_alpha", "owner", undefined)).toThrow("plugin_scope_incomplete");
+    expect(pluginScopeId()).toBe("default");
+    const scopeA = pluginScopeId("MCowBQYDK2VwAyEA_host_a", "owner", "dev_1");
+    const scopeB = pluginScopeId("MCowBQYDK2VwAyEA_host_b", "owner", "dev_1");
     expect(scopeA).not.toBe(scopeB);
 
     const store = memoryStorage();
@@ -600,10 +605,12 @@ describe("Plugin manifest, integrity and registry (#101)", () => {
 
   it("accepts the official plugin icons and shows the puzzle glyph for an icon name this build does not know", () => {
     const base = OFFICIAL_PLUGIN_CATALOG[0]!.manifest;
-    for (const icon of ["calculator", "currency", "weather", "dictionary", "stocks", "image", "drawing"] as const) {
+    for (const icon of ["calculator", "currency", "weather", "dictionary", "stocks", "image", "drawing", "gamepad"] as const) {
       const parsed = pluginManifestSchema.parse({ ...base, icon, contributions: [{ kind: "side-panel", id: "main", title: "Main", icon }] });
       expect(parsed.icon).toBe(icon);
       expect(parsed.contributions[0]!.icon).toBe(icon);
+      expect(displayPluginIcon(parsed.icon)).toBe(icon);
+      expect(displayPluginIcon(parsed.contributions[0]!.icon, "sparkles")).toBe(icon);
     }
     const future = pluginManifestSchema.parse({ ...base, icon: "telescope", contributions: [{ kind: "side-panel", id: "main", title: "Main", icon: "telescope" }] });
     expect(future.icon).toBe("telescope");
@@ -854,6 +861,229 @@ describe("Plugin CSP wrapping, WebRTC hardening, domain filtering and theme reso
       { grantedCapabilities: ["storage.device", "runtime.wasm"] },
     );
     expect(installedWithGrant.grantedCapabilities).toEqual(["storage.device", "runtime.wasm"]);
+  });
+
+  it("gates bot.bridge RPCs by capability, host-verified consent and turn-scoped isolation", async () => {
+    const html = "<!doctype html><html><head></head><body>bot-bridge</body></html>";
+    const manifest = pluginManifestSchema.parse({
+      schemaVersion: 1,
+      id: "community.bot-bridge-fixture",
+      name: "Bot Bridge Fixture",
+      version: "1.0.0",
+      description: "Verifies opt-in bot.bridge capability.",
+      source: { repository: "example/tarobird-plugins", commit: "1234567890abcdef1234567890abcdef12345678" },
+      artifact: { sha256: await sha256Hex(html), sizeBytes: new TextEncoder().encode(html).byteLength },
+      entry: "bot-bridge-1.0.0.html",
+      platforms: ["desktop"],
+      contributions: [{ kind: "side-panel", id: "bot-bridge", title: "Bot Bridge" }],
+      domains: [],
+      capabilities: ["bot.bridge"],
+      requiresHost: false,
+      official: false,
+    });
+    expect(manifest.capabilities).toContain("bot.bridge");
+
+    const storage = memoryStorage();
+    const sentInputs: BotBridgeSendInput[] = [];
+    const seenActions: PluginSensitiveAction[] = [];
+    const botBridge: BotBridgeAdapter = {
+      async listTargets() {
+        return {
+          currentConversationId: "conv_arcade",
+          targets: [{
+            conversationId: "conv_arcade",
+            title: "街机分析助手",
+            type: "direct",
+            bots: [{ id: "bot_1", name: "Antigravity", online: true, engine: "antigravity", model: "gemini" }],
+            isCurrent: true,
+          }],
+        };
+      },
+      async describeTarget(conversationId, botId) {
+        if (conversationId !== "conv_arcade") return null;
+        if (botId && botId !== "bot_1") return null;
+        return { conversationId, conversationTitle: "街机分析助手", botNames: ["Antigravity"], targetBotId: "bot_1" };
+      },
+      async sendTurn(input) {
+        sentInputs.push(input);
+        return { turnId: "pturn_1", conversationId: input.conversationId, clientMsgId: "plugin_msg_1" };
+      },
+      async pollTurn(turnId) {
+        if (turnId !== "pturn_1") return null;
+        return {
+          turnId,
+          conversationId: "conv_arcade",
+          status: "complete",
+          botId: "bot_1",
+          botName: "Antigravity",
+          phase: "done",
+          tools: [{ name: "run_command", status: "done", detail: "unzip wofj.zip" }],
+          todos: [{ text: "Extract 68k vectors", done: true }],
+          text: "```json\n{\"game_id\":\"wofj\"}\n```",
+        };
+      },
+      async cancelTurn(turnId) {
+        return turnId === "pturn_1";
+      },
+      dispose() {},
+    };
+
+    const baseCtx = {
+      pluginId: "community.bot-bridge-fixture",
+      theme: "dark" as const,
+      locale: "zh",
+      storage,
+      botBridge,
+    };
+
+    // Denied without explicit bot.bridge grant
+    const denied = await handlePluginHostMessage(
+      { protocol: PLUGIN_HOST_PROTOCOL, id: "b1", method: "bot.targets.list" },
+      { ...baseCtx, grantedCapabilities: ["theme.read"] },
+    );
+    expect(denied).toEqual({ protocol: PLUGIN_HOST_PROTOCOL, id: "b1", ok: false, error: "capability_denied" });
+
+    // Rejects path-traversal attachment filenames at schema validation
+    const badFile = await handlePluginHostMessage(
+      {
+        protocol: PLUGIN_HOST_PROTOCOL,
+        id: "b2",
+        method: "bot.turn.send",
+        conversationId: "conv_arcade",
+        prompt: "Analyze ROM",
+        attachments: [{ filename: "../etc/passwd", content: new Uint8Array([1, 2, 3]) }],
+      },
+      { ...baseCtx, grantedCapabilities: ["bot.bridge"] },
+    );
+    expect(badFile).toEqual({ protocol: PLUGIN_HOST_PROTOCOL, id: "b2", ok: false, error: "method_not_allowed" });
+
+    // Rejects unknown/archived target BEFORE requesting consent
+    const unknownTarget = await handlePluginHostMessage(
+      {
+        protocol: PLUGIN_HOST_PROTOCOL,
+        id: "b3",
+        method: "bot.turn.send",
+        conversationId: "conv_archived",
+        prompt: "Analyze ROM",
+      },
+      {
+        ...baseCtx,
+        grantedCapabilities: ["bot.bridge"],
+        runSensitiveAction: async (action, run) => { seenActions.push(action); return run(); },
+      },
+    );
+    expect(unknownTarget).toEqual({ protocol: PLUGIN_HOST_PROTOCOL, id: "b3", ok: false, error: "bot_target_unavailable" });
+    expect(seenActions).toHaveLength(0);
+
+    // Denies send when user declines consent dialog
+    const declined = await handlePluginHostMessage(
+      {
+        protocol: PLUGIN_HOST_PROTOCOL,
+        id: "b4",
+        method: "bot.turn.send",
+        conversationId: "conv_arcade",
+        prompt: "Unpack wofj.zip",
+        attachments: [{ filename: "wofj.zip", mime: "application/zip", content: new Uint8Array([0x50, 0x4b, 0x03, 0x04]) }],
+      },
+      {
+        ...baseCtx,
+        grantedCapabilities: ["bot.bridge"],
+        runSensitiveAction: async (action) => { seenActions.push(action); return false; },
+      },
+    );
+    expect(declined).toEqual({ protocol: PLUGIN_HOST_PROTOCOL, id: "b4", ok: false, error: "user_consent_required" });
+    expect(sentInputs).toHaveLength(0);
+    expect(seenActions[0]).toMatchObject({
+      kind: "bot-turn",
+      conversationTitle: "街机分析助手",
+      botNames: ["Antigravity"],
+      attachments: [{ filename: "wofj.zip", sizeBytes: 4 }],
+    });
+
+    // Succeeds when user confirms consent, then polls & cancels strictly by turnId
+    const sent = await handlePluginHostMessage(
+      {
+        protocol: PLUGIN_HOST_PROTOCOL,
+        id: "b5",
+        method: "bot.turn.send",
+        conversationId: "conv_arcade",
+        botId: "bot_1",
+        prompt: "Unpack wofj.zip and return Bot2pProfile JSON",
+        attachments: [{ filename: "wofj.zip", mime: "application/zip", content: new Uint8Array([0x50, 0x4b, 0x03, 0x04]) }],
+      },
+      {
+        ...baseCtx,
+        grantedCapabilities: ["bot.bridge"],
+        runSensitiveAction: async (_action, run) => run(),
+      },
+    );
+    expect(sent).toEqual({
+      protocol: PLUGIN_HOST_PROTOCOL,
+      id: "b5",
+      ok: true,
+      result: { turnId: "pturn_1", conversationId: "conv_arcade", clientMsgId: "plugin_msg_1" },
+    });
+    expect(sentInputs).toHaveLength(1);
+
+    const polled = await handlePluginHostMessage(
+      { protocol: PLUGIN_HOST_PROTOCOL, id: "b6", method: "bot.turn.poll", turnId: "pturn_1" },
+      { ...baseCtx, grantedCapabilities: ["bot.bridge"] },
+    );
+    expect(polled?.ok).toBe(true);
+    expect((polled?.result as { status: string; tools: unknown[] }).status).toBe("complete");
+
+    const foreignPoll = await handlePluginHostMessage(
+      { protocol: PLUGIN_HOST_PROTOCOL, id: "b7", method: "bot.turn.poll", turnId: "pturn_other" },
+      { ...baseCtx, grantedCapabilities: ["bot.bridge"] },
+    );
+    expect(foreignPoll).toEqual({ protocol: PLUGIN_HOST_PROTOCOL, id: "b7", ok: false, error: "bot_turn_not_found" });
+
+    const cancelled = await handlePluginHostMessage(
+      { protocol: PLUGIN_HOST_PROTOCOL, id: "b8", method: "bot.turn.cancel", turnId: "pturn_1" },
+      { ...baseCtx, grantedCapabilities: ["bot.bridge"] },
+    );
+    expect(cancelled).toEqual({ protocol: PLUGIN_HOST_PROTOCOL, id: "b8", ok: true, result: true });
+
+    // Strict turn-scoping: extractBotTurnSnapshot must never leak prior history or subsequent user turns
+    const history: Message[] = [
+      { id: "m_old_u", conversationId: "conv_arcade", authorId: "u1", authorType: "user", blocks: [{ type: "text", text: "secret earlier prompt" }], status: "complete", version: 1, createdAt: 100 },
+      { id: "m_old_b", conversationId: "conv_arcade", authorId: "bot_1", authorType: "bot", blocks: [{ type: "text", text: "secret earlier answer" }], status: "complete", version: 1, createdAt: 101 },
+      { id: "m_turn_u", conversationId: "conv_arcade", authorId: "u1", authorType: "user", clientMsgId: "plugin_msg_1", blocks: [{ type: "text", text: "unpack wofj.zip" }], status: "complete", version: 1, createdAt: 200 },
+      {
+        id: "m_turn_b",
+        conversationId: "conv_arcade",
+        authorId: "bot_1",
+        authorType: "bot",
+        replyTo: "m_turn_u",
+        blocks: [
+          { type: "run", phase: "tool", elapsedMs: 1200, tools: [{ id: "t1", name: "run_command", status: "done", detail: "unzip -l wofj.zip" }], todos: [{ text: "Analyze 68k RAM", done: true }] },
+          { type: "text", text: "Decoded wofj.zip strategy JSON" },
+        ],
+        status: "complete",
+        version: 2,
+        createdAt: 205,
+      },
+      { id: "m_next_u", conversationId: "conv_arcade", authorId: "u1", authorType: "user", blocks: [{ type: "text", text: "private next message" }], status: "complete", version: 1, createdAt: 300 },
+      { id: "m_next_b", conversationId: "conv_arcade", authorId: "bot_1", authorType: "bot", blocks: [{ type: "text", text: "private next bot answer" }], status: "complete", version: 1, createdAt: 301 },
+    ];
+    const snap = extractBotTurnSnapshot(
+      { turnId: "pturn_1", conversationId: "conv_arcade", clientMsgId: "plugin_msg_1", botId: "bot_1", userId: "u1" },
+      history,
+      new Map([["bot_1", "Antigravity"]]),
+    );
+    expect(snap.status).toBe("complete");
+    expect(snap.botName).toBe("Antigravity");
+    expect(snap.text).toBe("Decoded wofj.zip strategy JSON");
+    expect(snap.text).not.toContain("secret earlier");
+    expect(snap.text).not.toContain("private next");
+    expect(snap.tools).toEqual([{ name: "run_command", status: "done", detail: "unzip -l wofj.zip" }]);
+    expect(snap.todos).toEqual([{ text: "Analyze 68k RAM", done: true }]);
+  });
+
+  it("drops fallback markup before the scripted guest is parsed", () => {
+    const out = wrapSandboxedDocument("<template><noscript>fallback-only</noscript></template><p>kept</p>", []);
+    expect(out).not.toContain("fallback-only");
+    expect(out).toContain("<p>kept</p>");
   });
 
   it("injects host CSP and WebRTC-disabling bootstrap into real <head> before any plugin script", () => {

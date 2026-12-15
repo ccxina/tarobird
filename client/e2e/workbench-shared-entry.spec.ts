@@ -8,6 +8,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
 import { openSettings, closeSettings } from "./fixtures/settings.js";
+import { createFromStartPage } from "./fixtures/side-panel.js";
 
 // Source App + real signed Hub sockets by default. The final unified build can
 // run the same journey using WORKBENCH_SHARED_CLIENT_DIST without a local build.
@@ -25,10 +26,10 @@ async function fixture(){
 async function connect(page:Page,hub:HubServer,title:string){
  await page.goto(appUrl??hub.url);if(appUrl)await page.getByRole("textbox",{name:"Hub 地址",exact:true}).fill(hub.url);
  await preparePairing(page,hub);await page.getByRole("button",{name:"配对此设备",exact:true}).click();await hub.auth.approve(await page.getByLabel("配对码",{exact:true}).innerText(),"local-owner");await page.getByLabel("配对码",{exact:true}).waitFor({state:"hidden"});
- await waitForClientOnline(page);await showDisconnectedBots(page);await selectConversation(page,title);await page.getByRole("button",{name:"工作台",exact:true}).click();await expect(panel(page)).toBeVisible();
+ await waitForClientOnline(page);await showDisconnectedBots(page);await selectConversation(page,title);await page.getByRole("button",{name:"侧边栏",exact:true}).click();await expect(panel(page)).toBeVisible();
 }
 async function localDesignCount(page:Page){return page.evaluate(async()=>{let count=0;for(const entry of await indexedDB.databases()){const db=await new Promise<IDBDatabase>((resolve,reject)=>{const req=indexedDB.open(entry.name!);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});try{if(db.objectStoreNames.contains("workbenchDesign"))count+=await new Promise<number>((resolve,reject)=>{const req=db.transaction("workbenchDesign").objectStore("workbenchDesign").count();req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}finally{db.close();}}return count;});}
-async function openList(page:Page,en=false){await panel(page,en).getByRole("button",{name:en?"New content":"新建内容",exact:true}).click();const item=panel(page,en).getByRole("menu").getByRole("button",{name:listName(en),exact:true});await expect(item).toBeVisible();await item.click();return page.getByRole("region",{name:listName(en),exact:true});}
+async function openList(page:Page,en=false){const start=panel(page,en).locator(".side-panel-start");await expect(start).toBeVisible();await start.getByRole("button",{name:en?"Import":"导入",exact:true}).click();const item=start.getByRole("menu").getByRole("button",{name:listName(en),exact:true});await expect(item).toBeVisible();await item.click();return page.getByRole("region",{name:listName(en),exact:true});}
 
 test("empty Workbench opens shared designs in Chinese and English without creating a local document",async({page,browser},info)=>{
  test.setTimeout(240000);const f=await fixture(),context=await browser.newContext({viewport:{width:1360,height:900},serviceWorkers:"block"}),other=await context.newPage();const errors:string[]=[];for(const p of [page,other])p.on("pageerror",e=>{errors.push(e.message);console.log("SHARED_ENTRY_PAGEERROR",e.stack);});
@@ -39,7 +40,7 @@ test("empty Workbench opens shared designs in Chinese and English without creati
   const chinese=await openList(other);await expect(chinese).toBeInViewport();await expect(chinese).toContainText("这个对话里暂时没有共享给你的设计。");expect(await localDesignCount(other)).toBe(0);await chinese.getByRole("button",{name:"关闭",exact:true}).click();await expect(chinese).toHaveCount(0);
   await openSettings(other,"general");await other.locator("#language").selectOption("en");await closeSettings(other,true);
   const english=await openList(other,true);await expect(english).toBeInViewport();await expect(english).toContainText("Nothing in this conversation is shared with you yet.");await english.getByRole("button",{name:"Close",exact:true}).click();
-  await connect(page,f.hub,f.conversation.title);await panel(page).getByRole("button",{name:"新建内容",exact:true}).click();await panel(page).getByRole("menu").getByRole("button",{name:"演示文稿",exact:true}).click();
+  await connect(page,f.hub,f.conversation.title);await createFromStartPage(page,"演示文稿");
   await expect(page.frameLocator(".workbench-design-frame:visible").getByRole("button",{name:"Comments",exact:true})).toBeVisible({timeout:45000});
   // Fixture-only access to the retained sharing component; the product entry is hidden.
   await expect(panel(page).getByRole("button",{name:"共享",exact:true})).toHaveCount(0);
@@ -56,5 +57,5 @@ test("empty Workbench opens shared designs in Chinese and English without creati
 
 test("a Host without design sharing does not expose the shared-design menu entry",async({page})=>{
  test.setTimeout(90000);await page.routeWebSocket("**/ws",socket=>{const upstream=socket.connectToServer();upstream.onMessage(message=>{if(typeof message==="string"){const frame=JSON.parse(message);if(frame.type==="ready"){frame.serverCapabilities=frame.serverCapabilities.filter((cap:string)=>cap!=="workbench.design.share.v1");socket.send(JSON.stringify(frame));return;}}socket.send(message);});});
- const f=await fixture();try{await connect(page,f.hub,f.conversation.title);await panel(page).getByRole("button",{name:"新建内容",exact:true}).click();await expect(panel(page).getByRole("menu").getByRole("button",{name:listName(),exact:true})).toHaveCount(0);expect(await localDesignCount(page)).toBe(0);}finally{await page.close({runBeforeUnload:false});await f.close();}
+ const f=await fixture();try{await connect(page,f.hub,f.conversation.title);const start=panel(page).locator(".side-panel-start");await start.getByRole("button",{name:"导入",exact:true}).click();await expect(start.getByRole("menu").getByRole("button",{name:listName(),exact:true})).toHaveCount(0);expect(await localDesignCount(page)).toBe(0);}finally{await page.close({runBeforeUnload:false});await f.close();}
 });

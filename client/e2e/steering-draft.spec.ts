@@ -41,8 +41,8 @@ for (const phone of [false, true]) for (const delayedMethod of ['GET', 'POST']) 
       await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await waitForClientOnline(page); await selectConversation(page, chat.title);
       const text = page.getByRole('textbox', { name: '消息', exact: true });
       await text.fill('开始原任务'); await page.getByRole('button', { name: '发送消息', exact: true }).click();
-      await expect(page.getByText('等待引导中的任务', { exact: true })).toBeVisible();
-      await page.getByRole('radio', { name: /^(补充当前|补充)$/ }).check();
+      await expect.poll(() => calls.length, { timeout: 15_000 }).toBe(1);
+      await expect(page.getByRole('radio', { name: /^(补充当前|补充)$/ })).toBeChecked({ timeout: 15_000 });
       let intercepted = false;
       const gate = new Promise<void>(resolve => { releaseReceipt = resolve; });
       await page.route(`**/api/conversations/${chat.id}/steer**`, async route => {

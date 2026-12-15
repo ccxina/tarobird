@@ -7,14 +7,14 @@ import type { WorkbenchBroker } from "../../src/hub/workbench.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
 import { workbenchContentTargets } from "./fixtures/workbench-targets.js";
+import { createFromStartPage, openStartImport } from "./fixtures/side-panel.js";
 
 const panel = (page: Page) => page.getByRole("complementary", { name: "工作台", exact: true });
 const note = (page: Page) => panel(page).getByRole("textbox", { name: "笔记内容", exact: true });
 const save = (page: Page) => panel(page).getByRole("button", { name: "保存到主机", exact: true });
 
 async function hostList(page: Page) {
-  await panel(page).getByRole("button", { name: "新建内容", exact: true }).click();
-  await panel(page).getByRole("button", { name: "从主机打开", exact: true }).click();
+  await openStartImport(page, "从主机打开");
   return page.getByRole("dialog", { name: "从主机打开", exact: true });
 }
 
@@ -30,7 +30,7 @@ test("two paired App profiles continue editing Host notes and whiteboards with t
     const chat = await hub.store.createConversation("owner", ["fixture"], "Workbench continuity fixture", "workbench-copy");
     const enter = async (page: Page) => {
       await waitForClientOnline(page); await showDisconnectedBots(page); await selectConversation(page, chat.title);
-      await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(panel(page)).toBeVisible();
+      await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(panel(page)).toBeVisible();
     };
     const pair = async (page: Page) => {
       await page.goto(hub.url); await preparePairing(page, hub);
@@ -78,8 +78,7 @@ test("two paired App profiles continue editing Host notes and whiteboards with t
     await noteTabs(a).first().click();
     await expect(note(a)).toHaveValue("# Private newer draft\n");
 
-    await panel(a).getByRole("button", { name: "新建内容", exact: true }).click();
-    await panel(a).getByRole("button", { name: "新建白板", exact: true }).click();
+    await createFromStartPage(a, "白板");
     await panel(a).locator('.workbench-pane:visible input[type="file"]').setInputFiles({ name: "Fixture board.excalidraw", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(boardFile)) });
     await expect(panel(a).getByRole("tab", { name: "Fixture board", exact: true })).toBeVisible();
     const firstBoard = await put(a);

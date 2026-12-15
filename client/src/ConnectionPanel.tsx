@@ -6,6 +6,7 @@ import type { HubConnection } from "./connection.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { LocalConnectionSettings } from "./LocalConnectionSettings.js";
 import { RoutesEditor } from "./RoutesEditor.js";
+import { HostWakeSettings } from "./HostWakeSettings.js";
 import { LocalRelaySettings } from "./LocalRelaySettings.js";
 import { LocalCloudflareSettings } from "./LocalCloudflareSettings.js";
 import { RuntimeHostContext } from "./RuntimeHost.js";
@@ -30,10 +31,11 @@ export function ConnectionPanel({ connection, close, returnFocus, backLabel, ope
   const [dirty, setDirty] = useState(false), [busy, setBusy] = useState(false);
   const [relayDirty, setRelayDirty] = useState(false), [relayBusy, setRelayBusy] = useState(false);
   const [cfDirty, setCfDirty] = useState(false), [cfBusy, setCfBusy] = useState(false);
+  const [wakeDirty, setWakeDirty] = useState(false), [wakeBusy, setWakeBusy] = useState(false);
   const [discard, setDiscard] = useState(false), [configureLocal, setConfigureLocal] = useState(false);
   const [discarding, setDiscarding] = useState(false);
   const [localBusy, setLocalBusy] = useState(false);
-  const anyBusy = busy || relayBusy || cfBusy || localBusy, anyDirty = dirty || relayDirty || cfDirty;
+  const anyBusy = busy || relayBusy || cfBusy || localBusy || wakeBusy, anyDirty = dirty || relayDirty || cfDirty || wakeDirty;
   const requestClose = () => { if (anyBusy) return; if (anyDirty) setDiscard(true); else close(); };
   useBackAction(dialog, requestClose);
   useSettingsPageViewport(body);
@@ -58,6 +60,7 @@ export function ConnectionPanel({ connection, close, returnFocus, backLabel, ope
         <MonitorCog size={20} aria-hidden="true"/><span><strong>{t("屏幕控制设置")}</strong><small>{t("允许远程屏幕、设备授权和查看屏幕")}</small></span><ChevronRight size={17} aria-hidden="true"/>
       </button></div>}
       <RoutesEditor connection={connection} identityPending={!local.resolved} retryIdentity={local.failed ? local.retry : undefined} localHost={local.localHost} localBusy={relayBusy || cfBusy} configureLocal={() => setConfigureLocal(true)} dirtyChange={setDirty} busyChange={setBusy}/>
+      {!local.localHost && local.resolved && connection.identity.hubPublicKey && <HostWakeSettings key={`wake:${connection.identity.hubPublicKey}`} hubPublicKey={connection.identity.hubPublicKey} dirtyChange={setWakeDirty} busyChange={setWakeBusy}/>}
       {local.localHost && <LocalRelaySettings key={connection.identity.hubPublicKey} connection={connection} dirtyChange={setRelayDirty} busyChange={setRelayBusy}/>}
       {local.localHost && <LocalCloudflareSettings key={`cf:${connection.identity.hubPublicKey}`} connection={connection} dirtyChange={setCfDirty} busyChange={setCfBusy}/>}
     </div>

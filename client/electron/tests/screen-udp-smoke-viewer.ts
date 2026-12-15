@@ -4,7 +4,7 @@ import type { ScreenRtcSignaling } from '../../src/screen-rtc-receiver.js';
 import { SCREEN_RTC_SEQUENCE_START } from '../../../src/client-protocol/screen-rtc.js';
 import type { ScreenJoin } from '../../../src/client-protocol/remote-screen.js';
 
-const state = { value: undefined as ViewerState | undefined, tcpAcks: 0, udpAcks: 0, closed: 0, lastTcpAt: 0, lastUdpAt: 0, ready: false, rtcFrames: 0, closeCode: "", attached: 0,
+const state = { delayStamps: false, value: undefined as ViewerState | undefined, tcpAcks: 0, udpAcks: 0, closed: 0, lastTcpAt: 0, lastUdpAt: 0, ready: false, rtcFrames: 0, closeCode: "", attached: 0,
   udpReady: 0, tcpGeneration: 0, controlRequests: 0, lastInputFrame: 0, firstTcpAt: 0, firstUdpAt: 0, fallbackAt: 0, lossAt: 0 };
 const canvas = document.querySelector('canvas')!;
 const video = document.querySelector('video')!;
@@ -54,7 +54,9 @@ const transport: ScreenViewerTransport = session => {
           if (state.lossAt) state.fallbackAt ||= performance.now();
         }
       }
-      receive(event);
+      if (state.delayStamps && event?.type === 'rtc-frame') {
+        setTimeout(() => { if (!closed) receive(event); }, 120);
+      } else receive(event);
     };
     connection.onclose = event => { if (!closed) { state.closed++; state.closeCode = String(event.reason || event.code); } };
     return connection;

@@ -9,7 +9,7 @@ async function open(page: Page, fixture: Awaited<ReturnType<typeof sendChoiceFix
   await page.goto(fixture.hub.url); await preparePairing(page, fixture.hub); await page.getByRole('button', { name: '配对此设备', exact: true }).click();
   await fixture.hub.auth.approve(await page.getByLabel('配对码', { exact: true }).innerText(), 'local-owner');
   await page.getByLabel('配对码', { exact: true }).waitFor({ state: 'hidden' });
-  await expect(phone ? mobileHome(page) : page.locator('.connection-pill.online')).toBeVisible();
+  await expect(phone ? mobileHome(page) : page.locator('.connection-pill.online')).toBeAttached();
   if (phone) await enterMobileChat(page, fixture.chats[0]!.title);
   else await page.locator('.conversation-row').filter({ hasText: fixture.chats[0]!.title }).click();
   const input = page.getByRole('textbox', { name: '消息', exact: true });
@@ -117,7 +117,7 @@ test('chosen queue stays safe as the current turn ends; unsupported CLI keeps ex
     await expect(page.getByRole('radio', { name: /^(补充当前|补充)$/ })).toBeChecked();
     // Older CLI: no native selector, no misrepresented native controls.
     f.options.native = false;
-    await page.reload(); await expect(page.locator('.connection-pill.online')).toBeVisible();
+    await page.reload(); await expect(page.locator('.connection-pill.online')).toBeAttached();
     await expect(page.locator('.claude-send-choice')).toHaveCount(0);
     await input.fill('保持原有旧版发送'); await page.getByRole('button', { name: '更多聊天操作', exact: true }).click();
     await expect(page.getByRole('button', { name: '作为下一轮发送', exact: true })).toBeVisible();

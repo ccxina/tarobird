@@ -4,15 +4,24 @@
 .remote-screen-panel:fullscreen{display:flex;position:fixed!important;inset:0!important;width:100%!important;height:100%!important;max-width:none!important;min-width:0!important;margin:0!important;background:var(--bg);border:0;animation:none!important;transform:none!important}
 .screen-chrome{position:relative;z-index:3;flex:none;background:var(--bg);border-bottom:1px solid var(--border)}
 .screen-heading{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;min-height:44px;padding:5px 8px;box-sizing:border-box}
-.screen-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
-.screen-title strong{display:flex;align-items:center;gap:5px;flex:none;font-size:13px;font-weight:550;white-space:nowrap}
-.screen-title small{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px}
+.screen-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1;overflow:hidden}
+.screen-title strong{display:flex;align-items:center;gap:5px;flex:0 1 auto;min-width:0;overflow:hidden;font-size:13px;font-weight:550;white-space:nowrap}
+.screen-title strong svg{flex:none}
+.screen-title small{flex:0 1 auto;min-width:0;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px}
 .screen-window-actions{display:flex;align-items:center;flex:none;gap:2px}
 .screen-window-actions .icon-button{width:28px;height:28px;min-width:28px;min-height:28px;padding:4px}
 .screen-toolbar{order:2;display:flex;align-items:center;flex-wrap:wrap;flex:1 0 100%;gap:4px;min-width:0}
 .screen-toolbar select{max-width:110px;min-width:0}.screen-toolbar select[aria-label]{text-overflow:ellipsis}
 .screen-toolbar button{white-space:nowrap}.screen-disconnect{display:grid;place-items:center;min-width:30px}
+.screen-audio-toggle{display:inline-flex;align-items:center;gap:4px}
+.screen-audio-toggle.screen-audio-on{border-color:color-mix(in srgb,var(--mono-mark,var(--accent)) 45%,var(--border));background:color-mix(in srgb,var(--mono-mark,var(--accent)) 14%,var(--surface))}
+.screen-audio-unavailable{opacity:.48}
+.screen-audio-popover-section{padding:0 10px 8px;border-bottom:1px solid var(--border);margin-bottom:6px}
+.screen-audio-popover-section .screen-touch-help{font-size:11.5px;line-height:1.5;color:var(--muted)}
+.screen-audio-popover-section .screen-touch-help+.screen-touch-help{margin-top:4px}
 .screen-state{font-size:11px;color:var(--muted);padding:0 10px 5px;margin:0;line-height:1.4;overflow-wrap:anywhere}
+.screen-last-auto-stop{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 6px;font-size:11px;color:var(--muted);padding:0 10px 6px;margin:0;line-height:1.4;min-width:0;overflow-wrap:anywhere}
+.screen-last-auto-stop-code{font-family:var(--font-mono,ui-monospace,monospace);font-size:10.5px;padding:1px 5px;border-radius:4px;border:1px solid var(--border);background:var(--surface);color:var(--text);max-width:100%;overflow-wrap:anywhere;box-sizing:border-box}
 .screen-stage{position:relative;flex:1;min-height:80px;display:flex;flex-direction:column;overflow:hidden}
 .screen-viewport{flex:1;min-height:0;overflow:auto;background:#151515;position:relative;overscroll-behavior:contain}
 .screen-fit{container-type:size;display:flex;justify-content:center;align-items:center}
@@ -29,27 +38,142 @@
 .remote-screen-panel button:disabled{opacity:.45}
 /* Retain the select chevron gutter across theme/panel stylesheet load order. */
 .remote-screen-panel select,.screen-settings select{padding-right:30px}
-.screen-tools-popover{position:absolute;right:8px;top:calc(100% + 5px);width:min(350px,calc(100% - 16px));max-height:calc(100dvh - 150px);overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:9px;box-shadow:0 6px 24px #0002;padding:8px;box-sizing:border-box}
+/* Size each select to its chosen option so the transport chip fits on the same row. */
+.remote-screen-panel:not(.screen-mobile) .screen-toolbar select{field-sizing:content;padding:5px 22px 5px 6px}
+.remote-screen-panel button.screen-transport-trigger{display:inline-flex;align-items:center;gap:4px;max-width:104px;min-width:0;padding:4px 7px;font-size:11.5px;font-weight:550;line-height:1.3;border:1px solid var(--border);border-radius:999px;background-color:var(--surface);color:var(--text);white-space:nowrap}
+.remote-screen-panel button.screen-transport-trigger[data-transport-state="udp_connected"]{border-color:color-mix(in srgb,var(--blue,#3370ff) 36%,var(--border));background-color:color-mix(in srgb,var(--blue,#3370ff) 9%,var(--surface));color:color-mix(in srgb,var(--blue,#3370ff) 78%,var(--text))}
+.remote-screen-panel button.screen-transport-trigger:hover:not(:disabled),.remote-screen-panel button.screen-transport-trigger[aria-expanded="true"]{background-color:var(--hover);border-color:color-mix(in srgb,var(--mono-mark,var(--accent,var(--blue))) 48%,var(--border))}
+.screen-transport-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--muted)}
+[data-transport-state="udp_connected"] .screen-transport-dot{background:var(--green,#22a06b)}
+[data-transport-state="udp_connecting"] .screen-transport-dot{background:var(--orange,#d4800b);animation:screen-transport-pulse 1.4s ease-in-out infinite}
+[data-transport-state="udp_failed"] .screen-transport-dot{background:var(--red,#f54a45)}
+[data-transport-state="udp_unavailable"] .screen-transport-dot{background:var(--orange,#d4800b)}
+[data-transport-state="tcp_active"] .screen-transport-dot,[data-transport-state="tcp_forced"] .screen-transport-dot{background:color-mix(in srgb,var(--blue,#3370ff) 70%,var(--muted))}
+@keyframes screen-transport-pulse{0%,100%{opacity:.4}50%{opacity:1}}
+@media (prefers-reduced-motion:reduce){[data-transport-state="udp_connecting"] .screen-transport-dot{animation:none}}
+.screen-transport-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+/* A narrow desktop panel shows the short label so the chip stays on the toolbar row. */
+.remote-screen-panel:not(.screen-mobile) .screen-transport-label:has(+.screen-transport-label-compact){display:none}
+.screen-transport-chevron{flex:none;color:var(--muted);transition:transform .14s ease}
+.screen-transport-trigger[aria-expanded="true"] .screen-transport-chevron{transform:rotate(180deg)}
+.screen-transport-popover{position:absolute;right:12px;left:auto;top:calc(100% + 6px);z-index:6;width:min(368px,calc(100% - 16px));max-height:calc(100dvh - 140px);overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.16),0 2px 6px rgba(0,0,0,.06);padding:12px;box-sizing:border-box}
+:root[data-theme=dark] .screen-transport-popover{box-shadow:0 14px 36px rgba(0,0,0,.48)}
+@media(prefers-color-scheme:dark){:root[data-theme=system] .screen-transport-popover{box-shadow:0 14px 36px rgba(0,0,0,.48)}}
+.screen-fullscreen:not(.screen-mobile) .screen-transport-popover{top:calc(100% + 18px);left:50%;transform:translateX(-50%);width:min(360px,calc(100vw - 32px))}
+.screen-transport-inline{padding-bottom:10px;margin-bottom:8px;border-bottom:1px solid var(--border)}
+.screen-transport-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 8px;padding-bottom:8px;border-bottom:1px solid var(--border);font-size:12.5px}
+.screen-transport-title{display:inline-flex;align-items:center;gap:5px;font-weight:600;color:var(--text);white-space:nowrap}
+.screen-transport-title svg{flex:none;color:var(--blue,#3370ff)}
+.screen-transport-live-pill{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:550;line-height:1.4;background:var(--surface);color:var(--muted);border:1px solid var(--border);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.screen-transport-live-pill[data-transport-state="udp_connected"]{color:var(--green,#1f8854);border-color:color-mix(in srgb,var(--green,#22a06b) 35%,var(--border));background:color-mix(in srgb,var(--green,#22a06b) 11%,var(--surface))}
+.screen-transport-live-pill[data-transport-state="udp_connecting"]{color:var(--orange,#c27006);border-color:color-mix(in srgb,var(--orange,#d4800b) 38%,var(--border));background:color-mix(in srgb,var(--orange,#d4800b) 10%,var(--surface))}
+.screen-transport-live-pill[data-transport-state="udp_failed"],.screen-transport-live-pill[data-transport-state="udp_unavailable"]{color:var(--red,#e03e39);border-color:color-mix(in srgb,var(--red,#f54a45) 35%,var(--border));background:color-mix(in srgb,var(--red,#f54a45) 9%,var(--surface))}
+.screen-transport-path-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:8px 2px 6px;font-size:11.5px;line-height:1.4}
+.screen-transport-path-text{color:var(--muted);min-width:0;overflow-wrap:anywhere}
+.screen-transport-status-tag{flex:none;font-weight:600;white-space:nowrap}
+.screen-transport-status-tag.is-ok{color:var(--green,#1f8854)}
+.screen-transport-status-tag.is-warn{color:var(--orange,#c27006)}
+.screen-transport-status-tag.is-muted{color:var(--muted);font-weight:500}
+.screen-transport-options{display:flex;flex-direction:column;gap:6px;margin-top:2px}
+.remote-screen-panel button.screen-transport-option{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background-color:var(--surface);color:var(--text);text-align:left;white-space:normal}
+.remote-screen-panel button.screen-transport-option:hover:not(:disabled){background-color:var(--hover);border-color:color-mix(in srgb,var(--mono-mark,var(--accent,var(--blue))) 38%,var(--border))}
+.remote-screen-panel button.screen-transport-option[data-selected="true"]{background-color:color-mix(in srgb,var(--blue,#3370ff) 9%,var(--surface));border-color:color-mix(in srgb,var(--blue,#3370ff) 44%,var(--border))}
+.remote-screen-panel button.screen-transport-option:disabled{opacity:.55;cursor:not-allowed}
+.screen-transport-check{width:16px;height:18px;display:grid;place-items:center;flex:none;color:var(--blue,#3370ff)}
+.screen-transport-option-body{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.screen-transport-option-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12.5px;line-height:1.35}
+.screen-transport-option-title strong{font-weight:600}
+.screen-transport-tag{font-size:10.5px;line-height:1.3;padding:1px 5px;border-radius:4px;background:var(--bg);border:1px solid var(--border);color:var(--muted)}
+.screen-transport-option-body small{display:block;font-size:11px;line-height:1.4;color:var(--muted);overflow-wrap:anywhere}
+.screen-transport-host-warning{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;padding:7px 9px;border-radius:8px;border:1px solid color-mix(in srgb,var(--orange,#d4800b) 38%,var(--border));background:color-mix(in srgb,var(--orange,#d4800b) 10%,var(--surface));font-size:11.5px;line-height:1.4;color:color-mix(in srgb,var(--orange,#a15b04) 72%,var(--text))}
+.screen-transport-host-warning>span{min-width:0;flex:1;overflow-wrap:anywhere}
+.remote-screen-panel button.screen-transport-settings-btn{flex:none;padding:4px 8px;font-size:11px;font-weight:550;border-color:color-mix(in srgb,var(--orange,#d4800b) 45%,var(--border));background:var(--bg);color:color-mix(in srgb,var(--orange,#a15b04) 75%,var(--text))}
+.screen-transport-inline-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
+.remote-screen-panel button.screen-transport-action{padding:4px 9px;font-size:11.5px}
+.screen-transport-footer{margin-top:9px;padding-top:8px;border-top:1px solid var(--border)}
+.screen-transport-help{display:flex;align-items:flex-start;gap:5px;margin:0;font-size:11px;line-height:1.45;color:var(--muted);overflow-wrap:anywhere}
+.screen-transport-help svg{flex:none;margin-top:2px;color:var(--green,#1f8854)}
+.screen-transport-help.is-handover-safe{color:color-mix(in srgb,var(--green,#1f8854) 76%,var(--text))}
+.screen-transport-notice{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 10px;margin:0 10px 6px;padding:6px 9px;border-radius:7px;border:1px solid color-mix(in srgb,var(--orange,#d4800b) 35%,var(--border));background:color-mix(in srgb,var(--orange,#d4800b) 9%,var(--surface));font-size:11.5px;line-height:1.45;color:var(--text)}
+.screen-transport-notice[data-transport-state="udp_failed"]{border-color:color-mix(in srgb,var(--red,#f54a45) 35%,var(--border));background:color-mix(in srgb,var(--red,#f54a45) 8%,var(--surface))}
+.screen-transport-notice>span{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+.screen-transport-notice-actions{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+.remote-screen-panel .screen-transport-notice-actions button{padding:3px 8px;font-size:11.5px}
+.screen-transport-sheet-backdrop{position:fixed;inset:0;z-index:11;background:rgba(0,0,0,.32)}
+.screen-transport-sheet{position:fixed;left:0;right:0;bottom:0;z-index:12;max-height:min(62dvh,470px);overflow-y:auto;overscroll-behavior:contain;border-radius:18px 18px 0 0;border-top:1px solid var(--border);background:var(--bg);box-shadow:0 -10px 32px rgba(0,0,0,.22);padding:8px 14px calc(12px + var(--app-safe-bottom,0px));box-sizing:border-box}
+.screen-transport-sheet-handle{width:36px;height:4px;border-radius:999px;background:color-mix(in srgb,var(--muted) 42%,transparent);margin:0 auto 10px}
+.screen-tools-popover{position:absolute;right:8px;top:calc(100% + 5px);width:min(350px,calc(100% - 16px));max-height:calc(100dvh - 150px);overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.14),0 1px 4px rgba(0,0,0,.06);padding:6px;box-sizing:border-box}
+/* More menu: menu-row rhythm, a status card on top, switches and chevron disclosures. */
+.screen-tools-popover p{margin:0}
+.screen-tools-popover .screen-display{min-height:34px;padding:0 8px;border-radius:7px;font-size:12.5px;color:var(--text)}
+.screen-tools-popover>.screen-touch-help{padding:4px 8px;font-size:11.5px;line-height:1.5;color:var(--muted)}
+.screen-tools-status{padding:9px 10px;margin-bottom:6px;border-radius:8px;background:var(--surface)}
+.screen-tools-popover .screen-tools-status .screen-display{min-height:0;padding:0}
+.screen-tools-status strong{font-weight:600}
+.screen-tools-status .screen-touch-help{margin-top:3px;font-size:11.5px;line-height:1.5;color:var(--muted)}
+.screen-tools-status button{margin-top:8px}
+.screen-tools-popover summary{display:flex;align-items:center;gap:6px;list-style:none;cursor:pointer}
+.screen-tools-popover summary::-webkit-details-marker{display:none}
+.screen-tools-popover summary::after{content:"";flex:none;width:5px;height:5px;margin-top:-2px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg);opacity:.5;transition:transform .15s}
+.screen-tools-popover details[open]>summary::after{margin-top:2px;transform:rotate(-135deg)}
+.remote-screen-panel .screen-tools-popover>button:not(.icon-button),.remote-screen-panel .screen-tools-popover .screen-bottom>button:not(.icon-button){display:flex;justify-content:flex-start;width:100%;min-height:34px;padding:0 8px;border:0;border-radius:7px;background:transparent;font-size:12.5px;color:var(--text)}
+.remote-screen-panel .screen-tools-popover>button:not(.icon-button):hover:not(:disabled),.remote-screen-panel .screen-tools-popover .screen-bottom>button:not(.icon-button):hover:not(:disabled),.screen-tools-popover .screen-shortcuts summary:hover,.screen-tools-popover .screen-metrics-toggle:hover{background:var(--hover)}
+.remote-screen-panel .screen-tools-popover .screen-display select{max-width:190px;padding:4px 28px 4px 9px;border-radius:7px;font-size:12px}
 .screen-display{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}.screen-display select{min-width:0;max-width:240px}.screen-state button{margin-left:8px}
-.screen-shortcuts{display:flex;flex-wrap:wrap;gap:6px;padding:4px 0}.screen-shortcuts select{max-width:100%}
-.screen-shortcuts details{font-size:12px}.screen-shortcuts summary{cursor:pointer;padding:5px 0}
-.screen-shortcuts details>div{display:flex;flex-wrap:wrap;gap:5px;padding:6px 0}
-.screen-bottom{display:flex;align-items:center;gap:8px;padding:6px 0}
-.screen-bottom span{font-size:10px;color:var(--muted);line-height:1.5}
+.screen-shortcuts{display:block;padding:0}.screen-shortcuts select{max-width:100%}
+.screen-shortcuts details{font-size:12.5px}.screen-shortcuts summary{justify-content:space-between;min-height:34px;padding:0 8px;border-radius:7px;color:var(--text)}
+.screen-shortcuts details>div{display:flex;flex-wrap:wrap;gap:6px;padding:4px 8px 8px}
+.screen-bottom{display:flex;flex-direction:column;align-items:stretch;padding:0}
+.screen-bottom span{padding:0 8px 6px;font-size:11px;color:var(--muted);line-height:1.5}
 .screen-text{padding-top:6px;border-top:1px solid var(--border)}
 .screen-text textarea{box-sizing:border-box;width:100%;min-height:70px}.screen-text p{font-size:11px;color:var(--muted)}
 @container (min-width:680px){
+ .remote-screen-panel:not(.screen-mobile) .screen-toolbar select{padding:5px 30px 5px 8px}
+ .remote-screen-panel:not(.screen-mobile) button.screen-transport-trigger{max-width:146px;gap:5px;padding:4px 9px}
+ .remote-screen-panel:not(.screen-mobile) .screen-transport-label:has(+.screen-transport-label-compact){display:inline}
+ .remote-screen-panel:not(.screen-mobile) .screen-transport-label-compact{display:none}
+}
+@container (min-width:920px){
  .screen-heading{flex-wrap:nowrap;min-height:42px}
  .screen-toolbar{order:0;flex:0 1 auto;flex-wrap:nowrap}
- .screen-title{max-width:230px}.screen-window-actions{margin-left:auto}
+ .screen-title{flex:1 1 120px;max-width:230px}.screen-window-actions{margin-left:auto}
 }
-/* Fullscreen keeps the canvas edge-to-edge; hidden controls cannot take input. */
-.screen-fullscreen .screen-chrome{position:absolute;top:8px;left:8px;right:8px;border:1px solid var(--border);border-radius:8px;box-shadow:0 3px 16px #0003;transition:opacity .15s,transform .15s}
-.screen-fullscreen .screen-chrome-hidden{opacity:0;transform:translateY(calc(-100% - 10px));pointer-events:none}
+/* Fullscreen keeps the canvas edge-to-edge; desktop renders a compact centered
+   floating island and narrow top-center trigger so both top corners stay clear. */
+.screen-fullscreen:not(.screen-mobile) .screen-chrome{position:absolute;top:8px;left:16px;right:16px;margin-inline:auto;transform:translateY(0);width:fit-content;max-width:min(680px,calc(100% - 32px));border:1px solid color-mix(in srgb,var(--border) 92%,transparent);border-radius:14px;background:color-mix(in srgb,var(--bg) 93%,transparent);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 8px 28px rgba(0,0,0,.2),0 1px 3px rgba(0,0,0,.1);transition:opacity .16s ease,transform .16s ease}
+:root[data-theme=dark] .screen-fullscreen:not(.screen-mobile) .screen-chrome{box-shadow:0 10px 32px rgba(0,0,0,.48),0 0 0 1px rgba(255,255,255,.05) inset}
+@media(prefers-color-scheme:dark){:root[data-theme=system] .screen-fullscreen:not(.screen-mobile) .screen-chrome{box-shadow:0 10px 32px rgba(0,0,0,.48),0 0 0 1px rgba(255,255,255,.05) inset}}
+.screen-fullscreen:not(.screen-mobile) .screen-chrome-hidden{opacity:0;transform:translateY(calc(-100% - 26px));pointer-events:none}
+.screen-fullscreen:not(.screen-mobile) .screen-heading{flex-wrap:nowrap;min-height:38px;padding:5px 10px;gap:6px 8px}
+.screen-fullscreen:not(.screen-mobile) .screen-title{flex:0 1 auto;max-width:170px;gap:6px}
+.screen-fullscreen:not(.screen-mobile) .screen-island-host{font-size:12.5px;font-weight:550;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:110px}
+.screen-fullscreen:not(.screen-mobile) .screen-island-badge{display:inline-flex;align-items:center;gap:4px;flex:none;padding:1px 6px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:10.5px;font-weight:550;line-height:1.4;white-space:nowrap}
+.screen-fullscreen:not(.screen-mobile) .screen-island-badge::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--green,#34a853);flex:none}
+.screen-fullscreen:not(.screen-mobile) .screen-island-badge[data-controlling]{border-color:color-mix(in srgb,var(--mono-mark,var(--accent,var(--blue))) 42%,var(--border));background:color-mix(in srgb,var(--mono-mark,var(--accent,var(--blue))) 13%,var(--surface));color:var(--text)}
+.screen-fullscreen:not(.screen-mobile) .screen-island-badge[data-controlling]::before{background:var(--mono-mark,var(--accent,var(--blue)))}
+.screen-fullscreen:not(.screen-mobile) .screen-toolbar{order:0;flex:0 0 auto;flex-wrap:nowrap;gap:4px}
+.screen-fullscreen:not(.screen-mobile) .screen-toolbar select{max-width:108px;padding:4px 24px 4px 7px;font-size:12px}
+.screen-fullscreen:not(.screen-mobile) .screen-toolbar button{padding:4px 8px;font-size:12px}
+.screen-fullscreen:not(.screen-mobile) .screen-window-actions{margin-left:0;flex:0 0 auto;gap:2px}
+.screen-fullscreen:not(.screen-mobile) .screen-window-actions .icon-button{width:26px;height:26px;min-width:26px;min-height:26px;padding:3px;border-radius:7px}
+.screen-fullscreen:not(.screen-mobile) .screen-state{width:0;min-width:100%;box-sizing:border-box;padding:3px 12px 5px;border-top:1px solid color-mix(in srgb,var(--border) 60%,transparent);text-align:center;font-size:11px;line-height:1.35}
+.screen-fullscreen:not(.screen-mobile) .screen-tools-popover{top:calc(100% + 18px);right:0;width:min(350px,calc(100vw - 32px));z-index:5}
+@container (max-width:679px){
+ .screen-fullscreen:not(.screen-mobile) .screen-heading{flex-wrap:wrap}
+ .screen-fullscreen:not(.screen-mobile) .screen-toolbar{flex-wrap:wrap}
+}
 .screen-fullscreen .screen-stage{min-height:0;width:100%;height:100%}
 .screen-fullscreen .screen-viewport{min-height:0;width:100%;height:100%}
 .screen-fullscreen .screen-metrics-overlay{top:auto;bottom:18px;left:12px}
-.remote-screen-panel .screen-reveal{position:absolute;z-index:4;top:0;left:50%;transform:translateX(-50%);border-top:0;border-radius:0 0 6px 6px;padding:3px 16px;background:var(--bg);opacity:.8}
+.screen-fullscreen-hover-zone{position:absolute;z-index:4;top:0;left:0;right:0;margin-inline:auto;width:min(120px,calc(100% - 240px));min-width:96px;height:2px;display:flex;justify-content:center;align-items:flex-start;overflow:visible;background:transparent}
+.screen-fullscreen:not(.screen-mobile) button.screen-reveal{display:inline-flex;align-items:center;justify-content:center;width:52px;height:18px;padding:0;border:1px solid color-mix(in srgb,var(--border) 88%,transparent);border-top:0;border-radius:0 0 9px 9px;background:color-mix(in srgb,var(--bg) 84%,transparent);color:var(--muted);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:0 2px 10px rgba(0,0,0,.18);opacity:.78;cursor:pointer;transition:opacity .15s ease,background-color .15s ease,color .15s ease,height .15s ease}
+.screen-fullscreen:not(.screen-mobile) button.screen-reveal:hover,.screen-fullscreen:not(.screen-mobile) button.screen-reveal:focus-visible{opacity:1;height:21px;background:color-mix(in srgb,var(--bg) 96%,transparent);color:var(--text)}
+.screen-fullscreen:not(.screen-mobile) button.screen-reveal:focus-visible{outline:2px solid var(--focus,var(--accent));outline-offset:1px}
+.screen-fullscreen:not(.screen-mobile) button.screen-reveal-collapse{position:absolute;top:100%;left:0;right:0;margin-inline:auto;width:44px;height:15px;border-radius:0 0 8px 8px;opacity:.84;box-shadow:0 3px 10px rgba(0,0,0,.16)}
+.screen-fullscreen:not(.screen-mobile) button.screen-reveal-collapse:hover,.screen-fullscreen:not(.screen-mobile) button.screen-reveal-collapse:focus-visible{opacity:1;height:17px}
+:root[data-theme=dark] .screen-fullscreen:not(.screen-mobile) button.screen-reveal{box-shadow:0 3px 12px rgba(0,0,0,.45)}
+@media(prefers-color-scheme:dark){:root[data-theme=system] .screen-fullscreen:not(.screen-mobile) button.screen-reveal{box-shadow:0 3px 12px rgba(0,0,0,.45)}}
+@media (prefers-reduced-motion:reduce){.screen-fullscreen:not(.screen-mobile) .screen-chrome,.screen-fullscreen:not(.screen-mobile) button.screen-reveal,.screen-fullscreen:not(.screen-mobile) button.screen-reveal-collapse{transition:none}}
 .screen-connection-dialog{width:min(1100px,calc(100vw - 40px));max-width:calc(100vw - 40px);height:min(760px,calc(100dvh - 40px));padding:0}
 .screen-connection-dialog>.remote-screen-panel{position:relative;display:flex;flex-direction:column;width:100%;height:100%;max-width:none;flex:1;border:0;--side-panel-width:100%}
 .screen-connection-dialog .screen-stage,.screen-connection-dialog .screen-viewport{flex:1;min-height:0}
@@ -95,15 +219,20 @@
 .screen-mobile .screen-metrics-overlay{top:8px;left:8px;font-size:10.5px;padding:6px 8px;min-width:185px}
 .screen-metrics-toggle{cursor:pointer}
 .screen-metrics-toggle input[type="checkbox"]{accent-color:var(--mono-mark,var(--accent));flex:none}
-.screen-udp-boost{margin-top:14px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
-.screen-udp-boost-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px}
-.screen-udp-boost .screen-enable{color:var(--text);font-weight:550;font-size:13px}
-.screen-udp-boost .screen-settings-intro{margin:0}
+/* Desktop switch, matching the phone one; resets the theme check mark drawn on ::before. */
+.remote-screen-panel:not(.screen-mobile) .screen-metrics-toggle input[type="checkbox"]{appearance:none;-webkit-appearance:none;position:relative;display:block;width:30px;height:18px;min-height:0;margin:0;padding:0;border:1px solid var(--border-strong,var(--border));border-radius:999px;background:var(--surface-alt,var(--surface));cursor:pointer;transition:background-color .15s,border-color .15s}
+.remote-screen-panel:not(.screen-mobile) .screen-metrics-toggle input[type="checkbox"]::before{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--muted);-webkit-mask:none;mask:none;transform:none;transition:transform .15s,background-color .15s}
+.remote-screen-panel:not(.screen-mobile) .screen-metrics-toggle input[type="checkbox"]:checked{background:var(--mono-mark,var(--accent));border-color:var(--mono-mark,var(--accent))}
+.remote-screen-panel:not(.screen-mobile) .screen-metrics-toggle input[type="checkbox"]:checked::before{background:var(--on-primary,#fff);transform:translateX(12px)}
+.screen-udp-boost,.screen-audio-settings{margin-top:14px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
+.screen-udp-boost-row,.screen-audio-settings-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.screen-udp-boost .screen-enable,.screen-audio-settings .screen-enable{color:var(--text);font-weight:550;font-size:13px}
+.screen-udp-boost .screen-settings-intro,.screen-audio-settings .screen-settings-intro{margin:0}
 .screen-udp-detail{font-size:11.5px;color:var(--muted);line-height:1.45;margin:6px 0 0;font-family:var(--font-mono,ui-monospace,monospace);overflow-wrap:anywhere}
-.screen-udp-status{font-size:11.5px;color:var(--muted);white-space:nowrap}
-.screen-udp-status[data-state="connected"]{color:var(--accent);font-weight:550}
-.screen-udp-status[data-state="fallback_tcp"]{color:var(--text)}
-.screen-udp-status[data-state="unsupported"]{color:var(--muted)}
+.screen-udp-status,.screen-audio-status{font-size:11.5px;color:var(--muted);white-space:nowrap}
+.screen-udp-status[data-state="connected"],.screen-audio-status[data-state="connected"]{color:var(--accent);font-weight:550}
+.screen-udp-status[data-state="fallback_tcp"],.screen-audio-status[data-state="fallback_tcp"]{color:var(--text)}
+.screen-udp-status[data-state="unsupported"],.screen-audio-status[data-state="unsupported"]{color:var(--muted)}
 
 /* Native mobile viewing owns the available window, independently of chat width.
    Safe insets use the shared tokens: env() on iOS (Capacitor injects no
@@ -114,9 +243,16 @@
 .screen-mobile .screen-heading{flex-wrap:wrap;gap:4px 8px;padding:4px 8px}
 .screen-mobile .screen-title{flex:1;display:block;max-width:none}.screen-mobile .screen-title small{display:block;max-width:100%;font-size:12px}
 .screen-mobile .screen-toolbar{order:2;flex:1 0 100%;gap:8px}.screen-mobile .screen-window-actions{margin-left:0}
+.screen-drag-toggle{display:inline-flex;align-items:center;justify-content:center;gap:5px}
+.remote-screen-panel .screen-drag-toggle[data-active]{background-color:var(--screen-active-bg);border-color:var(--screen-active-bg);color:var(--screen-active-ink);font-weight:600}
 .screen-mobile button,.screen-mobile .screen-window-actions .icon-button,.screen-mobile select{min-width:44px;min-height:44px;font-size:13px}
+.screen-mobile button.screen-transport-trigger{min-width:44px;min-height:44px;max-width:146px;padding:0 11px;font-size:12.5px}
+.screen-mobile button.screen-transport-option{min-height:44px;min-width:44px;padding:10px 11px}
+.screen-mobile button.screen-transport-settings-btn,.screen-mobile button.screen-transport-action,.screen-mobile .screen-transport-notice button{min-height:44px;min-width:44px;padding:6px 12px;font-size:12.5px}
 .screen-mobile .screen-window-actions .icon-button{width:44px;height:44px;padding:10px}
 .screen-mobile .screen-state{font-size:12px;padding:0 10px 7px}
+.screen-mobile .screen-last-auto-stop{font-size:12px;padding:0 10px 7px}
+.screen-mobile.screen-landscape .screen-last-auto-stop{padding:6px 0}
 .screen-mobile .screen-stage{min-height:0;overflow:hidden}
 .screen-mobile .screen-viewport{min-height:0;overflow:hidden;touch-action:none;contain:layout paint}
 .screen-mobile .screen-viewport .screen-surface{position:absolute;left:50%;top:50%;max-width:none;max-height:none;transform-origin:center}
@@ -125,7 +261,7 @@
 .screen-mobile .screen-display{gap:8px;flex-wrap:wrap}.screen-mobile .screen-display select{max-width:100%}
 .screen-mobile .screen-metrics-toggle{min-height:44px;flex-wrap:nowrap}
 .screen-mobile .screen-metrics-toggle input[type="checkbox"]{appearance:none;-webkit-appearance:none;position:relative;display:grid;place-items:center;width:44px;height:44px;min-width:44px;min-height:44px;margin:0 -4px 0 0;padding:0;border:0;background:transparent;cursor:pointer;flex:none}
-.screen-mobile .screen-metrics-toggle input[type="checkbox"]::before{content:"";width:38px;height:22px;border-radius:999px;border:1px solid var(--border);background:var(--surface);box-sizing:border-box;transition:background .15s,border-color .15s}
+.screen-mobile .screen-metrics-toggle input[type="checkbox"]::before{content:"";width:38px;height:22px;border-radius:999px;border:1px solid var(--border);background:var(--surface);box-sizing:border-box;transition:background .15s,border-color .15s;-webkit-mask:none;mask:none;transform:none}
 .screen-mobile .screen-metrics-toggle input[type="checkbox"]::after{content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:var(--muted);transform:translateX(-8px);transition:transform .15s,background .15s}
 .screen-mobile .screen-metrics-toggle input[type="checkbox"]:checked::before{background:var(--mono-mark,var(--accent));border-color:var(--mono-mark,var(--accent))}
 .screen-mobile .screen-metrics-toggle input[type="checkbox"]:checked::after{background:var(--on-primary,#fff);transform:translateX(8px)}
@@ -144,11 +280,11 @@
    with --on-primary ink. Light monochrome deepens the pale mark, as the App's
    mono controls do, so white ink keeps 4.5:1 and the fill 3:1 on the white
    rail; dark themes use the mark as is under dark ink. */
-.screen-mobile.screen-landscape{--screen-active-bg:var(--mono-mark,var(--accent));--screen-active-ink:var(--on-primary)}
-:root[data-palette=mono]:not([data-theme=dark]) .screen-mobile.screen-landscape{--screen-active-bg:color-mix(in srgb,var(--mono-mark,var(--accent)) 70%,#171717)}
-@media(prefers-color-scheme:dark){:root[data-palette=mono][data-theme=system] .screen-mobile.screen-landscape{--screen-active-bg:var(--mono-mark,var(--accent))}}
+.screen-mobile{--screen-active-bg:var(--mono-mark,var(--accent));--screen-active-ink:var(--on-primary)}
+:root[data-palette=mono]:not([data-theme=dark]) .screen-mobile{--screen-active-bg:color-mix(in srgb,var(--mono-mark,var(--accent)) 70%,#171717)}
+@media(prefers-color-scheme:dark){:root[data-palette=mono][data-theme=system] .screen-mobile{--screen-active-bg:var(--mono-mark,var(--accent))}}
 /* Monochrome without an accent: a deep grey instead of the black action fill. */
-:root[data-palette=mono]:is([data-mono-accent=none],:not([data-mono-accent])) .screen-mobile.screen-landscape{--screen-active-bg:color-mix(in srgb,var(--primary-bg) 72%,var(--bg))}
+:root[data-palette=mono]:is([data-mono-accent=none],:not([data-mono-accent])) .screen-mobile{--screen-active-bg:color-mix(in srgb,var(--primary-bg) 72%,var(--bg))}
 .screen-landscape .screen-chrome{display:contents}
 .screen-mobile.screen-landscape .screen-stage{grid-column:1;grid-row:1/4;min-width:0}
 .screen-mobile.screen-landscape .screen-viewport{width:100%;height:100%;min-width:0}
@@ -158,6 +294,7 @@
 .screen-rail-group.screen-rail-session{margin-top:auto;padding-top:16px;gap:14px}
 .screen-mobile.screen-landscape .screen-rail .icon-button{display:grid;place-items:center;width:44px;height:44px;padding:0;border:1px solid transparent;border-radius:10px;background:transparent;color:var(--text)}
 .screen-mobile.screen-landscape .screen-rail .icon-button[aria-expanded=true]{background:var(--surface);border-color:var(--border)}
+.screen-mobile.screen-landscape .screen-rail .icon-button[aria-pressed=true]{background:var(--screen-active-bg);border-color:var(--screen-active-bg);color:var(--screen-active-ink)}
 .screen-mobile.screen-landscape .screen-rail .screen-rail-labeled{display:flex;flex-direction:column;align-items:center;gap:3px;width:54px;min-width:44px;min-height:44px;padding:0;border:0;border-radius:10px;background:transparent;color:var(--text);font-size:10px}
 .screen-rail-icon{display:grid;place-items:center;width:44px;height:44px;box-sizing:border-box;border:1px solid transparent;border-radius:10px}
 .screen-rail-control .screen-rail-icon{background:var(--surface);border-color:var(--border)}
@@ -166,9 +303,10 @@
 .screen-rail-control .screen-rail-label{color:var(--text)}.screen-rail-control[data-active] .screen-rail-label{font-weight:600}
 /* Above a system keyboard about 190 pt remain, too few for five 44 pt
    targets: keep what typing needs (keyboard, disconnect, control) without
-   captions. Close and More return with the keyboard's dismissal; an open
-   More sheet keeps its toggle. The rail still scrolls if even that is short. */
-html[data-keyboard-open="true"] .screen-mobile.screen-landscape :is(.screen-rail-close,.screen-rail-more[aria-expanded=false],.screen-rail-label){display:none}
+   captions. Close, More, and inactive Drag return with the keyboard's dismissal;
+   an open More sheet or active Drag mode keeps its toggle. The rail still
+   scrolls if even that is short. */
+html[data-keyboard-open="true"] .screen-mobile.screen-landscape :is(.screen-rail-close,.screen-rail-more[aria-expanded=false],.screen-rail-drag[aria-pressed=false],.screen-rail-audio,.screen-rail-label){display:none}
 html[data-keyboard-open="true"] .screen-mobile.screen-landscape .screen-rail{padding:4px 0}
 html[data-keyboard-open="true"] .screen-mobile.screen-landscape .screen-rail-group.screen-rail-session{padding-top:8px;gap:8px}
 /* Status label: one line, out of the way of touches on the picture. */
@@ -202,3 +340,21 @@ html[data-keyboard-open="true"] .screen-mobile.screen-landscape .screen-rail-gro
 /* "More" becomes a full-height side sheet against the rail. */
 .screen-mobile.screen-landscape .screen-tools-popover{position:absolute;z-index:4;top:var(--app-safe-top);bottom:var(--app-safe-bottom);right:calc(var(--app-safe-right) + 56px);left:auto;width:min(340px,60%);max-height:none;padding:8px 12px;border:0;border-left:1px solid var(--border);border-radius:0;box-shadow:-8px 0 24px #0002;overflow-y:auto}
 .screen-mobile.screen-landscape .screen-shortcuts summary{min-height:44px;box-sizing:border-box;line-height:34px}
+.screen-shortcut-setting{padding:0 0 6px;border-bottom:1px solid var(--border);margin-bottom:6px}
+.screen-shortcut-mapping{font-size:11.5px}
+.screen-shortcut-mapping summary{cursor:pointer;color:var(--muted);padding:2px 8px 4px}.screen-shortcut-mapping summary:hover{color:var(--text)}
+.screen-shortcut-mapping .screen-touch-help{margin:0 8px 6px;font-size:11px;line-height:1.5;color:var(--muted)}
+.screen-shortcut-mapping ul{list-style:none;margin:2px 8px 6px;padding:0;display:grid;gap:4px}
+.screen-shortcut-mapping li{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text)}
+.screen-shortcut-mapping kbd{padding:1px 5px;border:1px solid var(--border);border-radius:4px;background:var(--surface);font-family:var(--font-mono,ui-monospace,monospace);font-size:10.5px}
+.screen-shortcut-permission{margin-top:6px;padding:7px 9px;border-radius:6px;background:var(--surface);border:1px solid var(--border)}
+.screen-shortcut-permission-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.screen-shortcut-hint{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:4;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;width:min(620px,calc(100% - 28px));padding:10px 14px;border-radius:10px;background:rgba(18,21,26,.92);color:#f2f5f8;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px);box-shadow:0 8px 28px rgba(0,0,0,.4);font-size:12px;line-height:1.5;box-sizing:border-box}
+.screen-shortcut-hint-body{min-width:0;flex:1}
+.screen-shortcut-hint-body strong{display:block;font-size:12.5px;font-weight:600;color:#fff}
+.screen-shortcut-hint-body p{margin:4px 0 0;color:rgba(242,245,248,.82);font-size:11.5px;overflow-wrap:anywhere}
+.screen-shortcut-hint-map{font-family:var(--font-mono,ui-monospace,monospace);color:#fff!important}
+.screen-shortcut-hint-permission{margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.14)}
+.screen-shortcut-hint-actions{display:flex;flex-direction:column;gap:6px;flex:none}
+.remote-screen-panel .screen-shortcut-hint button{background:rgba(255,255,255,.12);color:#fff;border-color:rgba(255,255,255,.22);white-space:nowrap}
+.remote-screen-panel .screen-shortcut-hint button:hover:not(:disabled){background:rgba(255,255,255,.2)}

@@ -76,7 +76,7 @@ describe("shared engine command rules", () => {
     await withCommandInstance({ engine: "codex" }, async (send) => {
       expect((await send("/model")).join("\n")).toBe([
         "Current model: default", "Choose a model with /model <name>:",
-        "/model gpt-6-astra", "/model gpt-6.2-sol", "/model gpt-6.2-astra", "/model gpt-6.1-terra",
+        "/model gpt-6-astra", "/model gpt-6.3-astra", "/model gpt-6.2-sol", "/model gpt-6.2-astra", "/model gpt-6.1-terra",
         "/model gpt-6.1-sol", "/model gpt-6-sol", "/model gpt-6-luna",
         "/model gpt-5.6-sol", "/model gpt-5.6-terra", "/model gpt-5.6-luna", "/model gpt-5.5", "/model off",
         "Astra/Sol/Terra support max and ultra; Luna supports max but not ultra.",
@@ -90,7 +90,7 @@ describe("shared engine command rules", () => {
     });
   });
 
-  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"])("sets max and ultra for %s through slash commands", async model => {
+  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.3-astra"])("sets max and ultra for %s through slash commands", async model => {
     await withCommandInstance({ engine: "codex", codexServiceTier: "fast" }, async (send, stateDir) => {
       await send(`/model ${model}`);
       await send("/effort max");
@@ -101,6 +101,32 @@ describe("shared engine command rules", () => {
       await send("/model gpt-6-luna");
       await send("/model gpt-6.2-fixture-sol");
       expect(await readConfig(stateDir)).toEqual(saved);
+    });
+  });
+
+  it("sets persistent only on GPT-6.3-Astra and keeps it when switching would drop it", async () => {
+    await withCommandInstance({ engine: "codex" }, async (send, stateDir) => {
+      await send("/model gpt-6-astra");
+      expect((await send("/effort persistent")).join("\n")).toContain("persistent");
+      expect(await readConfig(stateDir)).not.toHaveProperty("effort", "persistent");
+      await send("/model gpt-6.3-astra");
+      await send("/effort persistent");
+      const saved = await readConfig(stateDir);
+      expect(saved).toMatchObject({ model: "gpt-6.3-astra", effort: "persistent" });
+      await send("/model gpt-6-astra");
+      await send("/model gpt-6.2-fixture-sol");
+      await send("/model off");
+      expect(await readConfig(stateDir)).toEqual(saved);
+      await send("/effort ultra");
+      expect(await readConfig(stateDir)).toMatchObject({ model: "gpt-6.3-astra", effort: "ultra" });
+    });
+  });
+
+  it.each(["claude", "kimi", "antigravity"] as const)("refuses /effort persistent on %s", async engine => {
+    await withCommandInstance({ engine }, async (send, stateDir) => {
+      const before = await readConfig(stateDir);
+      await send("/effort persistent");
+      expect(await readConfig(stateDir)).toEqual(before);
     });
   });
 

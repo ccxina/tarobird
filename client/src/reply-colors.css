@@ -1,0 +1,79 @@
+/* Reading preferences belong to this device. Keep the same markup and metrics
+   across choices, including code copied from a live or restored reply. */
+:root[data-reply-colors=simple] {
+  --rc-web:#165ec0; --rc-file:var(--rc-web); --rc-inline:var(--text);
+  --rc-keyword:#993c81; --rc-string:#087055; --rc-number:#a34018; --rc-title:#295db6;
+  --rc-web-dark:#85baff; --rc-file-dark:var(--rc-web-dark); --rc-inline-dark:var(--text);
+  --rc-keyword-dark:#e3a0e0; --rc-string-dark:#94deb6; --rc-number-dark:#ffb16e; --rc-title-dark:#97bcff;
+}
+:root[data-reply-colors=sunrise] {
+  --rc-web:#146978; --rc-file:#435c7f; --rc-inline:#a4461a; --rc-keyword:#8a5364;
+  --rc-file-bg:#dfe7f5; --rc-inline-bg:#ffe3cc;
+  --rc-web-dark:#8bdae1; --rc-file-dark:#b3cdef; --rc-inline-dark:#ffb28c; --rc-keyword-dark:#efb1c7;
+  --rc-file-bg-dark:#31363e; --rc-inline-bg-dark:#3b3332;
+}
+:root[data-reply-colors=peach] {
+  --rc-web:#176397; --rc-file:#7654a1; --rc-inline:#a44928; --rc-keyword:#9c4677;
+  --rc-file-bg:#f0e6fc; --rc-inline-bg:#ffe7dc;
+  --rc-web-dark:#90cbff; --rc-file-dark:#d2b7ff; --rc-inline-dark:#ffb594; --rc-keyword-dark:#ffaccd;
+  --rc-file-bg-dark:#353440; --rc-inline-bg-dark:#3b3333;
+}
+:root[data-reply-colors=luminous] {
+  --rc-web:#2941c2; --rc-file:#4d671e; --rc-inline:#aa390f; --rc-keyword:#9d386d;
+  --rc-file-bg:#e6f2cc; --rc-inline-bg:#ffdecd;
+  --rc-web-dark:#9dacff; --rc-file-dark:#b9d980; --rc-inline-dark:#ff9a6f; --rc-keyword-dark:#ffa5d0;
+  --rc-file-bg-dark:#323830; --rc-inline-bg-dark:#3b302e;
+}
+/* Resolve the system choice in CSS, including OS changes while the App is open. */
+:root[data-theme=dark] {
+  --rc-web:var(--rc-web-dark); --rc-file:var(--rc-file-dark); --rc-inline:var(--rc-inline-dark);
+  --rc-keyword:var(--rc-keyword-dark); --rc-string:var(--rc-string-dark);
+  --rc-number:var(--rc-number-dark); --rc-title:var(--rc-title-dark);
+  --rc-file-bg:var(--rc-file-bg-dark); --rc-inline-bg:var(--rc-inline-bg-dark);
+}
+@media (prefers-color-scheme:dark) {
+  :root[data-theme=system] {
+    --rc-web:var(--rc-web-dark); --rc-file:var(--rc-file-dark); --rc-inline:var(--rc-inline-dark);
+    --rc-keyword:var(--rc-keyword-dark); --rc-string:var(--rc-string-dark);
+    --rc-number:var(--rc-number-dark); --rc-title:var(--rc-title-dark);
+    --rc-file-bg:var(--rc-file-bg-dark); --rc-inline-bg:var(--rc-inline-bg-dark);
+  }
+}
+
+.settings-group > .settings-row.reply-colors-row {border-bottom:0}
+.reply-colors-sample {
+  display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 14px;
+  padding-bottom:12px; border-bottom:1px solid var(--border); font-size:1rem; line-height:1.5;
+  color:var(--text); overflow-wrap:anywhere;
+}
+.reply-colors-sample :is(.reply-sample-file,.reply-sample-code) {
+  font: .86em/1.6 var(--font-mono); border-radius:var(--radius-xs); padding:1px 4px;
+}
+
+/* Plain uses the surrounding text ink. Links remain identifiable by underline.
+   File labels are passive and never acquire click handlers or URLs. */
+:root[data-reply-colors] .markdown.reply-prose a:not([class]),
+.reply-sample-link {
+  color:var(--rc-web,currentColor);
+  text-decoration:underline; text-underline-offset:3px;
+  text-decoration-color:color-mix(in srgb,currentColor 60%,transparent);
+}
+:root[data-reply-colors] .markdown.reply-prose a:not([class]):hover {text-decoration-color:currentColor}
+:root[data-reply-colors] .markdown.reply-prose :not(pre) > code,
+.reply-sample-code {
+  color:var(--rc-inline,currentColor); background-color:var(--rc-inline-bg,var(--surface));
+}
+:root[data-reply-colors] .markdown.reply-prose :not(pre) > code.reply-file,
+:root[data-reply-colors] .markdown.reply-prose span.reply-file,
+.reply-sample-file {
+  color:var(--rc-file,currentColor); background-color:var(--rc-file-bg,var(--surface));
+}
+:root[data-reply-colors] .markdown.reply-prose :is(a:not([class]),span.reply-file) code {color:inherit; background-color:transparent}
+:root[data-reply-colors] .markdown.reply-prose pre :is(.hljs-keyword,.hljs-selector-tag,.hljs-type,.hljs-built_in) {color:var(--rc-keyword,currentColor)}
+:root[data-reply-colors] .markdown.reply-prose pre :is(.hljs-string,.hljs-attr) {color:var(--rc-string,var(--rc-file,currentColor))}
+:root[data-reply-colors] .markdown.reply-prose pre :is(.hljs-title,.hljs-function) {color:var(--rc-title,var(--rc-web,currentColor))}
+:root[data-reply-colors] .markdown.reply-prose pre :is(.hljs-number,.hljs-literal) {color:var(--rc-number,var(--rc-inline,currentColor))}
+:root[data-reply-colors=plain] .markdown.reply-prose pre [class^=hljs-] {color:inherit}
+:root[data-reply-colors] .markdown.reply-prose blockquote {
+  border-left-color:color-mix(in srgb,var(--rc-web,var(--border-strong)) 41%,var(--bg));
+}

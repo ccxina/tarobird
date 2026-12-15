@@ -35,6 +35,16 @@ describe("explicit App steering", () => {
     expect(f.bridge.handleAuthorizedMessage).not.toHaveBeenCalled();
     expect(f.runtime.chatQueue.pendingCount(f.key)).toBe(0);
   });
+  it("deduplicates a queue attempt without pinning the original send ID to an earlier rejection", async () => {
+    const f = fixture(), request = await f.request();
+    f.bridge.steerActiveTurn.mockResolvedValueOnce(false);
+    const send = (queueAttemptId: string) => f.run("steer", { ...request, queueAttemptId });
+    expect(await send("first")).toMatchObject({ outcome: "rejected" });
+    expect(await send("first")).toMatchObject({ outcome: "rejected" });
+    expect(await send("second")).toMatchObject({ outcome: "accepted" });
+    expect(await send("second")).toMatchObject({ outcome: "accepted" });
+    expect(f.bridge.steerActiveTurn).toHaveBeenCalledTimes(2);
+  });
   it("truthfully rejects unsupported, idle, changed run and changed binding", async () => {
     const f = fixture(), request = await f.request();
     f.bridge.supportsSteering.mockReturnValue(false);

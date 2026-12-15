@@ -352,13 +352,17 @@ try {
       await events();
       const seen = await bot({ action: 'observe', scope: A, tab: 'e1' });
       await bot({ action: 'click', scope: A, tab: 'e1', ref: element(seen, item => item.name === 'Login popup').ref });
-      const opened = await wait(event => event.kind === 'popup' && event.state === 'opened');
-      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(window => window !== globalThis.__acceptance.window)?.close());
-      const closed = await wait(event => event.kind === 'popup' && event.state === 'closed');
+      const popupOpened = await wait(event => event.kind === 'opened' && event.opener === 'e1');
+      let popupId = null;
+      for (let i = 0; i < 30 && !popupId; i++) { popupId = await contentsOf('/popup'); if (!popupId) await delay(100); }
+      const windowCount = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length);
+      expect(popupOpened.length && popupId !== null && windowCount === 1, 'popup opens as a managed tab without a second BrowserWindow', { popupOpened, popupId, windowCount });
+      await inPage(popupId, 'setTimeout(() => window.close(), 0); 1');
+      const popupClosed = await wait(event => event.kind === 'closed' && event.tab === popupOpened[0].tab && event.reason === 'page');
       await bot({ action: 'click', scope: A, tab: 'e1', ref: element(seen, item => item.name === 'New tab link').ref });
-      const tab = await wait(event => event.kind === 'opened');
-      expect(opened.length && closed.length && tab.length, 'events', { opened, closed, tab });
-      return { popupOpened: opened[0], popupClosed: closed[0], opened: tab[0] };
+      const tab = await wait(event => event.kind === 'opened' && event.tab !== popupOpened[0].tab);
+      expect(popupOpened.length && popupClosed.length && tab.length, 'events', { popupOpened, popupClosed, tab });
+      return { popupOpened: popupOpened[0], popupClosed: popupClosed[0], opened: tab[0] };
     });
     await check('tab-request: a new-tab request over the live limit is refused with an event, not silently dropped', async () => {
       await app.evaluate(() => { const browser = [...globalThis.__acceptance.owners.values()][0].services.browser; browser.limits = { ...browser.limits, liveTabs: 2 }; });
@@ -800,22 +804,41 @@ try {
       expect(tabs.some(tab => tab.tab === opened.tab && tab.opener === 'a1'), 'list', tabs);
       const other = await invoke({ action: 'list', scope: B });
       expect(other.tabs.length === 0, 'tab leaked into other scope', other);
+      const openerId = await contentsOf('/form');
+      await inPage(openerId, 'window.__popupMessage = null; window.addEventListener("message", event => { window.__popupMessage = event.data; }, { once: true }); 1');
       await bot({ action: 'click', scope: A, tab: 'a1', ref: element(snapshotRefs, item => item.name === 'Login popup').ref });
+      let popupOpened;
+      for (let i = 0; i < 30 && !popupOpened; i++) {
+        popupOpened = (await peek()).find(event => event.kind === 'opened' && event.tab !== opened.tab && event.opener === 'a1');
+        if (!popupOpened) await delay(100);
+      }
+      expect(popupOpened?.opener === 'a1', 'popup opened event', popupOpened);
+      const listWithPopup = (await invoke({ action: 'list', scope: A })).tabs;
+      expect(listWithPopup.some(tab => tab.tab === popupOpened.tab && tab.opener === 'a1'), 'popup in managed tab list', listWithPopup);
+      expect((await invoke({ action: 'list', scope: B })).tabs.length === 0, 'popup leaked into other scope');
       let popup;
       for (let i = 0; i < 30 && !popup; i++) {
         popup = await app.evaluate(({ BrowserWindow, webContents }) => {
-          const opener = webContents.getAllWebContents().find(item => item.getURL().endsWith('/form'));
-          const child = BrowserWindow.getAllWindows().find(window => window !== globalThis.__acceptance.window && window.webContents.getURL().includes('/popup'));
-          if (!child) return null;
-          const last = child.webContents.getLastWebPreferences();
-          return { sameSession: child.webContents.session === opener.session, preload: last.preload ?? null, sandbox: last.sandbox, nodeIntegration: last.nodeIntegration, parent: child.getParentWindow() === globalThis.__acceptance.window, id: child.webContents.id };
+          const opener = webContents.getAllWebContents().find(item => !item.isDestroyed() && item.getURL().endsWith('/form'));
+          const child = webContents.getAllWebContents().find(item => !item.isDestroyed() && item.getURL().includes('/popup'));
+          if (!child || !opener) return null;
+          const last = child.getLastWebPreferences();
+          return { sameSession: child.session === opener.session, preload: last.preload ?? null, sandbox: last.sandbox, nodeIntegration: last.nodeIntegration, singleWindow: BrowserWindow.getAllWindows().length === 1, id: child.id };
         });
         if (!popup) await delay(100);
       }
-      expect(popup?.sameSession && popup.preload === null && popup.sandbox && !popup.nodeIntegration && popup.parent, 'popup', popup);
+      expect(popup?.sameSession && popup.preload === null && popup.sandbox && !popup.nodeIntegration && popup.singleWindow, 'popup', popup);
       const opener = await inPage(popup.id, '!!window.opener && typeof window.opener.postMessage === "function"');
       expect(opener === true, 'popup lost opener semantics', opener);
-      return { newTab: opened.tab, popup };
+      await inPage(popup.id, 'window.opener.postMessage("oauth-complete", "*"); setTimeout(() => window.close(), 0); 1');
+      let popupClosed, received = null;
+      for (let i = 0; i < 30 && (!popupClosed || received !== 'oauth-complete'); i++) {
+        popupClosed ??= (await peek()).find(event => event.kind === 'closed' && event.tab === popupOpened.tab && event.reason === 'page');
+        if (received !== 'oauth-complete') received = await inPage(openerId, 'window.__popupMessage');
+        if (!popupClosed || received !== 'oauth-complete') await delay(100);
+      }
+      expect(received === 'oauth-complete' && !!popupClosed, 'popup postMessage and window.close lifecycle', { received, popupClosed });
+      return { newTab: opened.tab, popup: { ...popup, tab: popupOpened.tab, closedReason: popupClosed.reason } };
     });
     await check('download is attributed to the tab, reported without path and completes', async () => {
       const target = path.join(root, 'downloads'); await mkdir(target, { recursive: true });

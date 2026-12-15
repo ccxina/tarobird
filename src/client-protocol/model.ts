@@ -3,6 +3,7 @@ import { conversationSettingScopeSchema, effortValueSchema } from "./effort.js";
 
 export const CONVERSATION_MODEL_CAPABILITY = "conversations.model.v1";
 
+export const DEEPSEEK_SETTINGS_CAPABILITY = "bot.deepseek-settings.v1";
 export const MODEL_REFRESH_CAPABILITY = "bot.model-refresh.v1";
 
 export const CODEX_PICKER_CATALOG_CAPABILITY = "codex.picker-catalog.v2";
@@ -18,7 +19,7 @@ export const modelChoiceSchema = z.object({ id: z.string(), label: z.string().op
   provider: z.string().optional(), modelId: z.string().optional(), efforts: z.array(effortValueSchema) }).strict();
 export const modelSettingsSchema = z.object({
   scope: z.literal("bot"), revision: z.string().regex(/^[a-f0-9]{64}$/),
-  engine: z.enum(["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp", "custom-acp"]),
+  engine: z.enum(["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp", "opencode", "custom-acp"]),
   model: z.string(), effort: effortValueSchema, choices: z.array(modelChoiceSchema),
   customEfforts: z.array(effortValueSchema), activeTurns: z.number().int().nonnegative(),
   catalogStatus: z.enum(["ready", "no-models", "unavailable"]).optional(),

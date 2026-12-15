@@ -2,6 +2,11 @@ name: Signed macOS desktop update
 on:
   workflow_dispatch:
     inputs:
+      arch:
+        description: Target macOS architecture
+        type: choice
+        options: [arm64, x64]
+        default: arm64
       publish_update:
         description: Upload the verified build using the selected release stage
         type: boolean
@@ -22,6 +27,7 @@ jobs:
     env:
       TAROBOT_SOURCE_COMMIT: ${{ github.sha }}
       TAROBOT_APPLE_TEAM_ID: ${{ vars.TAROBOT_APPLE_TEAM_ID }}
+      MACOS_ARCH: ${{ inputs.arch || 'arm64' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -51,10 +57,10 @@ jobs:
           TAROBOT_GITHUB_CLIENT_ID: ${{ vars.TAROBOT_GITHUB_CLIENT_ID }}
           TAROBOT_UPDATE_PUBLIC_KEY: ${{ vars.TAROBOT_UPDATE_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: node --input-type=module -e 'import {macosBuildPlan} from "./client/scripts/macos-build-plan.mjs"; macosBuildPlan();'
+        run: node --input-type=module -e 'import {macosBuildPlan} from "./client/scripts/macos-build-plan.mjs"; macosBuildPlan({ arch: process.env.MACOS_ARCH });'
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-pc-windows-msvc
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: client/src-tauri -> target
@@ -76,8 +82,9 @@ jobs:
           TAROBOT_UPDATE_PUBLIC_KEY: ${{ vars.TAROBOT_UPDATE_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run desktop:macos --prefix client
+        run: npm run desktop:macos --prefix client -- --arch "$MACOS_ARCH"
       - name: Packaged host acceptance
+        if: env.MACOS_ARCH == 'arm64'
         run: client/src-tauri/host/node scripts/verify-desktop-host.mjs client/src-tauri/host
       - name: Pack matching standalone CLI from the same source
         env:
@@ -107,17 +114,17 @@ jobs:
           TAROBOT_UPDATE_PUBLIC_KEY: ${{ vars.TAROBOT_UPDATE_PUBLIC_KEY }}
           APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          codesign --verify --deep --strict "$TAROBOT_DESKTOP_OUTPUT/package.noindex/packages/TaroBird-darwin-arm64/TaroBird.app"
-          node --input-type=module -e 'import {verifyDesktopUpdateArtifact} from "./client/scripts/desktop-update-manifest.mjs"; await verifyDesktopUpdateArtifact({platform:"macos",installer:process.env.TAROBOT_DESKTOP_OUTPUT+"/artifacts.noindex/TaroBird.app.tar.gz",publicKey:process.env.TAROBOT_UPDATE_PUBLIC_KEY,version:process.env.APP_VERSION});'
+          codesign --verify --deep --strict "$TAROBOT_DESKTOP_OUTPUT/package.noindex/packages/TaroBird-darwin-${MACOS_ARCH}/TaroBird.app"
+          node --input-type=module -e 'import {verifyDesktopUpdateArtifact} from "./client/scripts/desktop-update-manifest.mjs"; import {releaseArtifactNames} from "./scripts/release-artifact-names.mjs"; const arch=process.env.MACOS_ARCH; const names=releaseArtifactNames(process.env.APP_VERSION,{macosArch:arch}); await verifyDesktopUpdateArtifact({platform:"macos",arch,installer:process.env.TAROBOT_DESKTOP_OUTPUT+"/artifacts.noindex/"+names.macosUpdate,publicKey:process.env.TAROBOT_UPDATE_PUBLIC_KEY,version:process.env.APP_VERSION});'
       - uses: actions/upload-artifact@v4
         with:
-          name: TaroBird-macos-arm64-signed-update
+          name: TaroBird-macos-${{ inputs.arch || 'arm64' }}-signed-update
           path: |
             ${{ runner.temp }}/tarobot-electron-output.noindex/artifacts.noindex/*.app.tar.gz*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: TaroBird-macos-arm64-bootstrap-and-cli
+          name: TaroBird-macos-${{ inputs.arch || 'arm64' }}-bootstrap-and-cli
           path: test-results/macos-extra/*
           if-no-files-found: error
       - name: Retire this runner's signing credentials
@@ -138,21 +145,23 @@ jobs:
           node-version: 24
       - uses: actions/download-artifact@v4
         with:
-          name: TaroBird-macos-arm64-signed-update
+          name: TaroBird-macos-${{ inputs.arch || 'arm64' }}-signed-update
           path: test-results/macos-signed
       - uses: actions/download-artifact@v4
         with:
-          name: TaroBird-macos-arm64-bootstrap-and-cli
+          name: TaroBird-macos-${{ inputs.arch || 'arm64' }}-bootstrap-and-cli
           path: test-results/macos-extra
       - name: Publish and read back complete signed assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAROBOT_UPDATE_PUBLIC_KEY: ${{ vars.TAROBOT_UPDATE_PUBLIC_KEY }}
           APP_VERSION: ${{ needs.macos.outputs.version }}
+          MACOS_ARCH: ${{ inputs.arch || 'arm64' }}
           RELEASE_STAGE: ${{ inputs.release_stage || 'draft' }}
         run: |
           files=(test-results/macos-extra/*)
           test "${#files[@]}" = 2
           args=()
           for file in "${files[@]}"; do args+=(--file "$file"); done
-          node client/scripts/publish-macos-update.mjs --installer test-results/macos-signed/TaroBird.app.tar.gz --repository "$GITHUB_REPOSITORY" --version "$APP_VERSION" --commit "$GITHUB_SHA" --stage "$RELEASE_STAGE" --output test-results/private-macos-update-bundle "${args[@]}"
+          archive=$(node --input-type=module -e 'import {releaseArtifactNames} from "./scripts/release-artifact-names.mjs"; console.log(releaseArtifactNames(process.env.APP_VERSION,{macosArch:process.env.MACOS_ARCH}).macosUpdate);')
+          node client/scripts/publish-macos-update.mjs --arch "$MACOS_ARCH" --installer "test-results/macos-signed/$archive" --repository "$GITHUB_REPOSITORY" --version "$APP_VERSION" --commit "$GITHUB_SHA" --stage "$RELEASE_STAGE" --output test-results/private-macos-update-bundle "${args[@]}"

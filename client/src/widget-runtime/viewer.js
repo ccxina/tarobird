@@ -1,3 +1,4 @@
+import { MAX_ELEMENTS, MAX_OTHER_MESSAGE, MAX_RENDER_MESSAGE, unpackSnapshot } from './snapshot.js';
 import DOMPurify from 'dompurify';
 // Trusted DOM renderer. Authored scripts exist only inside the dedicated Worker.
 const {html,theme:initialTheme,workerSource,key,restore}=window.widgetConfiguration;delete window.widgetConfiguration;
@@ -125,7 +126,7 @@ const mirrored=new WeakMap(),customized=new WeakSet();
 // are bounded and call overflow instead of patching an oversized document.
 function render(value,overflow,ack=Infinity){
  const template=createElement('template');template.innerHTML=sanitize(value);
- if(overflow&&template.content.querySelectorAll('*').length>2048){overflow();return}
+ if(overflow&&template.content.querySelectorAll('*').length>MAX_ELEMENTS){overflow();return}
  neutralizeForms(template.content);
  for(const element of template.content.querySelectorAll('[href],[src],[xlink\\:href],[poster]')){
   for(const attr of ['href','src','xlink:href','poster']){const value=element.getAttribute(attr);if(value&&(attr==='poster'||!value.startsWith('#')&&!/^data:image\/(?:png|gif|jpeg|webp);base64,/i.test(value))&&!httpsResource(element,attr,value))element.removeAttribute(attr)}
@@ -256,7 +257,8 @@ const queueControls=(entries,ack)=>{
  if(!renderFrame)renderFrame=requestAnimationFrame(flush);
 };
 if(worker){worker.onmessage=event=>{
- releaseWorkerUrl();if(failed)return;let data;try{if(typeof event.data!=='string'||event.data.length>262144){stop('limit');return}data=JSON.parse(event.data)}catch{stop('limit');return}if(!data||typeof data!=='object')return;
+ releaseWorkerUrl();if(failed)return;let data;try{if(typeof event.data!=='string'||event.data.length>MAX_RENDER_MESSAGE){stop('limit');return}data=JSON.parse(event.data)}catch{stop('limit');return}if(!data||typeof data!=='object')return;
+ if(data.type!=='render'&&event.data.length>MAX_OTHER_MESSAGE){stop('limit');return}
  if(data.type==='state-flushed'&&retiring&&data.id===flushId){
   let valid=data.state===undefined;
   if(typeof data.state==='string'&&data.state.length<=16384)try{JSON.parse(data.state);valid=true}catch{/* Reject malformed state. */}
@@ -270,10 +272,11 @@ if(worker){worker.onmessage=event=>{
  if(data.type==='render'||data.type==='controls'){
   const now=performance.now();if(now-windowAt>1000){windowAt=now;updates=0}if(++updates>30){stop('limit');return}
   if(data.type==='render'){
-   // 128K authored characters plus up to 32 annotation characters per element.
-   const overflow=snapshots++?()=>stop('limit'):unsupported;if(typeof data.html!=='string'||data.html.length>128*1024+32*2048){overflow();return}
+   const overflow=snapshots++?()=>stop('limit'):unsupported;
+   const markup=unpackSnapshot(data.html);
+   if(markup===undefined){overflow();return}
    if(typeof data.bodyId==='string'&&/^\d{1,8}$/.test(data.bodyId))bodyId=data.bodyId;
-   pendingHtml=data.html;pendingHtmlAck=Number.isFinite(data.ack)?data.ack:0;pendingAttributes={body:data.body,root:data.root};pendingOverflow=overflow;
+   pendingHtml=markup;pendingHtmlAck=Number.isFinite(data.ack)?data.ack:0;pendingAttributes={body:data.body,root:data.root};pendingOverflow=overflow;
   }
   queueControls(data.controls,data.ack);
  }else if(data.type==='error'){send('tarobot-widget-error',{persistent:data.persistent===true,...(typeof data.detail==='string'?{detail:data.detail.slice(0,500)}:{})});if(data.persistent)stop('error')}

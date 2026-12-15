@@ -44,7 +44,7 @@ test("pair, render a real streamed reply, use offline outbox, search and revoke"
     await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
     const code = await page.getByLabel("配对码", { exact: true }).innerText(); await hub.auth.approve(code, "local-owner");
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-    await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+    await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
     await clickAppAction(page, "新建对话", page.getByRole("button", { name: "新建对话", exact: true }).last());
     await page.getByPlaceholder("为这段对话起个名字").fill("产品设计讨论");
     await page.getByRole("dialog").getByRole("checkbox").check(); await page.getByRole("button", { name: "创建对话", exact: true }).click();
@@ -65,7 +65,7 @@ test("pair, render a real streamed reply, use offline outbox, search and revoke"
     await expect(page.locator(".markdown table")).toBeVisible();
     await expect(page.locator(".katex").first()).toBeVisible();
     await expect(page.locator(".markdown code .hljs-keyword").first()).toHaveText("const");
-    networkOnline = true; await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible({ timeout: 20_000 }); await expect(page.getByText("等待发送", { exact: true })).toHaveCount(0, { timeout: 20_000 });
+    networkOnline = true; await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached({ timeout: 20_000 }); await expect(page.getByText("等待发送", { exact: true })).toHaveCount(0, { timeout: 20_000 });
     const conversation = (await hub.store.conversations("owner"))[0]!; const messages = (await hub.store.snapshot("owner", conversation.id)).messages.filter((m) => m.authorType === "user");
     expect(messages).toHaveLength(4); expect(messages.slice(1).map((m) => m.blocks[0]?.type === "text" ? m.blocks[0].text : "")).toEqual(["离线消息一", "离线消息二", "离线消息三"]);
     await page.getByRole("textbox", { name: "查找会话或搜索消息" }).fill("离线消息二"); await page.getByRole("textbox", { name: "查找会话或搜索消息" }).press("Enter"); await expect(page.getByRole("heading", { name: "搜索结果 · 1" })).toBeVisible();

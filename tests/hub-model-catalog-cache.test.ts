@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MODEL_CATALOG_FRESH_MS, MODEL_CATALOG_RETRY_MS, MODEL_CATALOG_STALE_MS, ModelCatalogCache } from "../src/hub/model-catalog-cache.js";
+import { MODEL_CATALOG_FRESH_MS, MODEL_CATALOG_RETRY_MS, MODEL_CATALOG_STALE_MS, ModelCatalogCache, engineStateFiles } from "../src/hub/model-catalog-cache.js";
 import type { ModelCatalogOptions, ModelCatalogRead } from "../src/runtime/model-catalog.js";
 
 let root: string, env: NodeJS.ProcessEnv, clock: number;
@@ -245,8 +245,8 @@ it("shares a successful short probe with opted-in callers without rerunning disc
   expect(calls).toHaveLength(1);
 });
 
-it("upgrades a joined or freshly cached short timeout once and shares the long probe", async () => {
-  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock, "win32");
+it.each(["darwin", "win32", "linux"] as const)("upgrades a short timeout once on %s and shares the long probe", async platform => {
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock, platform);
   const passive = cache.get("deepseek", env, "dsh", root);
   const guard = Promise.withResolvers<void>();
   const joined = cache.get("deepseek", env, "dsh", root, {
@@ -259,8 +259,12 @@ it("upgrades a joined or freshly cached short timeout once and shares the long p
   await settle();
   expect(calls).toHaveLength(2);
   expect(calls[1]!.options.interactiveDeepSeek).toBe(true);
+  const create = cache.get("deepseek", env, "dsh", root, { validateDeepSeekCreation: true, interactiveDeepSeek: true });
   calls[1]!.resolve({ ...answer("web/model"), status: "ready" });
   await expect(later).resolves.toMatchObject({ status: "ready" });
+  const creation = await create;
+  expect(creation.status).toBe("ready");
+  await expect(cache.isCurrentDeepSeekCreation(creation, env, "dsh", root)).resolves.toBe(true);
   guard.resolve();
   await expect(joined).resolves.toMatchObject({ status: "ready" });
   expect(calls).toHaveLength(2);
@@ -286,3 +290,48 @@ it.each(["provider_failure", "authorization", "changed configuration", "long tim
     expect(calls).toHaveLength(1);
   },
 );
+
+it("tracks OpenCode auth.json under XDG_DATA_HOME and Windows LOCALAPPDATA for immediate cache invalidation", async () => {
+  const xdgData = path.join(root, "xdg-data");
+  const localAppData = path.join(root, "AppData", "Local");
+  const xdgEnv = { ...env, XDG_DATA_HOME: xdgData };
+  expect(engineStateFiles("opencode", xdgEnv, root, "web", undefined, "linux")).toContain(
+    path.join(xdgData, "opencode", "auth.json"),
+  );
+  const winEnv = { ...env, LOCALAPPDATA: localAppData };
+  expect(engineStateFiles("opencode", winEnv, root, "web", undefined, "win32")).toContain(
+    path.join(localAppData, "opencode", "auth.json"),
+  );
+  // Windows default fallback without explicit LOCALAPPDATA also includes AppData/Local/opencode/auth.json.
+  expect(engineStateFiles("opencode", env, root, "web", undefined, "win32")).toContain(
+    path.join(root, "AppData", "Local", "opencode", "auth.json"),
+  );
+
+  // Cache invalidates immediately when XDG_DATA_HOME/opencode/auth.json is written.
+  const { calls, read } = reader(), cache = new ModelCatalogCache({}, read, () => clock, "linux");
+  const first = cache.get("opencode", xdgEnv, "opencode", root);
+  await settle();
+  calls[0]!.resolve(answer("openai/gpt-5.4"));
+  await first;
+  await mkdir(path.join(xdgData, "opencode"), { recursive: true });
+  await writeFile(path.join(xdgData, "opencode", "auth.json"), "{\"fixture\":1}");
+  const afterXdg = cache.get("opencode", xdgEnv, "opencode", root);
+  await settle();
+  expect(calls).toHaveLength(2);
+  calls[1]!.resolve(answer("anthropic/claude-opus-4-6"));
+  expect((await afterXdg).choices[1]!.id).toBe("anthropic/claude-opus-4-6");
+
+  // Cache invalidates immediately when LOCALAPPDATA/opencode/auth.json is written on Windows.
+  const winCache = new ModelCatalogCache({}, read, () => clock, "win32");
+  const winFirst = winCache.get("opencode", winEnv, "opencode", root);
+  await settle();
+  calls[2]!.resolve(answer("openai/gpt-5.4"));
+  await winFirst;
+  await mkdir(path.join(localAppData, "opencode"), { recursive: true });
+  await writeFile(path.join(localAppData, "opencode", "auth.json"), "{\"fixture\":2}");
+  const afterWin = winCache.get("opencode", winEnv, "opencode", root);
+  await settle();
+  expect(calls).toHaveLength(4);
+  calls[3]!.resolve(answer("anthropic/claude-sonnet-4-6"));
+  expect((await afterWin).choices[1]!.id).toBe("anthropic/claude-sonnet-4-6");
+});

@@ -228,3 +228,36 @@ it("delivers local project work through the legacy member binding only to worker
     expect(packet![7]).not.toHaveProperty("projectAssignments");
   } finally { inbound.mockRestore(); }
 }, 30_000);
+
+it("real Gateways exchange peer questions before submitting either project result for review", async () => {
+  const room = await hub.store.createConversation("owner", [...ids], "Exchange", "project-exchange", { type: "group" });
+  const reviews: string[] = [];
+  engines.set("alpha", async input => {
+    if (input.text.includes("Review the submitted work")) {
+      reviews.push(input.text);
+      return { text: "Accepted." };
+    }
+    return { text: "[task] @Beta Exchange values.\n[task] @Gamma Exchange values." };
+  });
+  for (const [id, peer, value] of [["beta", "Gamma", "7+5=12"], ["gamma", "Beta", "5+6=11"]] as const) {
+    engines.set(id, async input => {
+      if (input.text.includes("Your peer question has settled.")) return { text: `Completed exchange with ${peer}.` };
+      if (input.text.includes("asked you a question with [ask]")) return { text: value };
+      return { text: `[ask] @${peer} What value did you get?` };
+    });
+  }
+  await hub.store.sendMessage("owner", { conversationId: room.id, clientMsgId: "exchange", text: "Exchange values and review.", mentions: ["alpha"], attachments: [] });
+  await until(async () => reviews.length === 2 && channels.every(channel => !channel.isBusy()));
+  for (const [id, expected] of [["beta", "5+6=11"], ["gamma", "7+5=12"]]) {
+    const turns = calls.get(id)!;
+    expect(turns).toHaveLength(3);
+    const initial = turns.find(turn => turn.text.includes("Complete this task.") && !turn.text.includes("Your peer question has settled."))!;
+    const returned = turns.find(turn => turn.text.includes("Your peer question has settled."))!;
+    expect(returned.conversationKey).toBe(initial.conversationKey);
+    expect(returned.text).toContain(expected);
+    expect(returned.turnInstructions).toContain("Plain mentions in a task do not dispatch work");
+    expect(returned.turnInstructions).not.toContain("Writing @Name of a group member");
+  }
+  expect(reviews.every(text => text.includes("Completed exchange with"))).toBe(true);
+  expect(await hub.store.db.get("SELECT COUNT(*) AS n FROM deliveries WHERE status='pending'")).toEqual({ n: 0 });
+}, 30_000);

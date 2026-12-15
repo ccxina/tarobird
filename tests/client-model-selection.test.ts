@@ -70,3 +70,8 @@ describe("model and effort selection", () => {
     expect(modelOptions("antigravity", [{ id: "future", efforts: ["", "turbo"] }])[0]?.efforts).toEqual([""]);
   });
 });
+
+it("keeps Codex persistent as a selectable effort after ultra", () => {
+  const [option] = modelOptions("codex", [{ id: "gpt-6.3-astra", efforts: ["", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "future-mode"] }]);
+  expect(option?.efforts).toEqual(["", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+});

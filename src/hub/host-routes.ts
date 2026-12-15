@@ -4,10 +4,17 @@ import { isIP, isIPv4 } from "node:net";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { hostRoutesViewSchema, type HostRouteNotice, type HostRoutesView } from "../client-protocol/host-routes.js";
+import {
+  hostRouteSelfCheckViewSchema,
+  hostRoutesViewSchema,
+  type HostRouteNotice,
+  type HostRouteSelfCheckView,
+  type HostRoutesView,
+} from "../client-protocol/host-routes.js";
 import { isLoopbackOrUnspecified } from "../client-protocol/loopback-address.js";
 import { networkCanonical, sharedRoutesSchema } from "../client-protocol/private-network.js";
 import { isDirectRoute, isRelayRoute, MAX_VPS_ROUTES, routeSchema, type Route } from "../client-protocol/routes.js";
+import { DEFAULT_ROUTE_SELF_CHECK_TIMEOUT_MS, selfCheckNetworkRoute } from "./desktop-network.js";
 import { isTailscaleAddress } from "./network.js";
 import { readHubConfig } from "./config.js";
 import { configuredRelays } from "../relay/tunnels.js";
@@ -152,7 +159,15 @@ export function sharedRouteReplacement(shared: readonly Route[], record: HostRou
   return sharedRoutesSchema.parse(shared.map(route => route === direct ? { ...direct, url: entry.route.url } : route));
 }
 
-export type HostRoutesOptions = { store: HubStore; network: PrivateNetwork; publicKey: string; stateDir: string; listeners: () => ManagedListener[]; now?: () => number };
+export type HostRoutesOptions = {
+  store: HubStore;
+  network: PrivateNetwork;
+  publicKey: string;
+  stateDir: string;
+  listeners: () => ManagedListener[];
+  now?: () => number;
+  selfCheckRoute?: typeof selfCheckNetworkRoute;
+};
 /** Host-owned route publication for its own owner devices (C3) and its own
  * signed descriptor (B7). Runs only after listener maintenance releases the
  * desktop mutex; performs DB work only and never a network exchange. */
@@ -271,5 +286,45 @@ export class HostRoutes {
     return hostRoutesViewSchema.parse({ v: 1, hostPublicKey: this.options.publicKey, routes,
       local: { lan: { enabled: enabled.lan, listening: listening("lan") }, tailscale: { enabled: enabled.tailscale, listening: listening("tailscale") } },
       notices, observedAt: this.observedAt });
+  }
+  /** Bounded, non-destructive TLS self-check of this host's own published direct
+   * HTTPS routes (Tailscale and LAN). Never dials caller-invented URLs; only
+   * probes routes present in `view()` with a literal IP or private CA. */
+  async selfCheck(
+    validate?: () => Promise<unknown>,
+    options: { timeoutMs?: number; url?: string } = {},
+  ): Promise<HostRouteSelfCheckView> {
+    const view = await this.view(validate);
+    const seen = new Set<string>();
+    const targets = view.routes
+      .map(entry => entry.route)
+      .filter((route): route is Route & { name: "Direct" | "Tailscale" } => {
+        if (route.name !== "Direct" && route.name !== "Tailscale") return false;
+        if (options.url && route.url !== options.url) return false;
+        if (seen.has(route.url)) return false;
+        try {
+          const parsed = new URL(route.url);
+          if (parsed.protocol !== "https:" || isLoopbackOrUnspecified(parsed.hostname)) return false;
+          const bare = parsed.hostname.replace(/^\[|\]$/g, "");
+          if (isIP(bare) === 0 && !route.certificateAuthority) return false;
+        } catch { return false; }
+        seen.add(route.url);
+        return true;
+      });
+    const probe = this.options.selfCheckRoute ?? selfCheckNetworkRoute;
+    const timeoutMs = Math.min(Math.max(options.timeoutMs ?? DEFAULT_ROUTE_SELF_CHECK_TIMEOUT_MS, 200), 5_000);
+    const results = await Promise.all(targets.map(route => probe({
+      url: route.url,
+      name: route.name,
+      certificateAuthority: route.certificateAuthority,
+      publicKey: this.options.publicKey,
+      timeoutMs,
+    })));
+    return hostRouteSelfCheckViewSchema.parse({
+      v: 1,
+      hostPublicKey: this.options.publicKey,
+      checkedAt: this.now(),
+      results,
+    });
   }
 }

@@ -325,8 +325,8 @@ describe("inbound attachment size limit (compatibility Feishu profile)", () => {
     const zh = renderCoreUserFacingError(thrown, "prepare", "zh");
     expect(zh).toContain("音频");
     expect(zh).toContain("127 MB");
-    expect(zh).toContain("超过飞书机器人可下载的上限");
-    expect(zh).not.toContain("准备飞书消息时失败");
+    expect(zh).toContain("超过可接收的附件上限");
+    expect(zh).not.toContain("准备这条消息时失败");
 
     const en = renderCoreUserFacingError(thrown, "prepare", "en");
     expect(en).toContain("127 MB");
@@ -394,7 +394,7 @@ describe("inbound attachment size limit (compatibility Feishu profile)", () => {
 
       expect((thrown as Error).message).toContain("Lark attachment download failed");
       expect(classifyFailure(thrown)).toBe("file-workflow");
-      expect(renderCoreUserFacingError(thrown, "prepare", "zh")).not.toContain("准备飞书消息时失败");
+      expect(renderCoreUserFacingError(thrown, "prepare", "zh")).not.toContain("准备这条消息时失败");
     } finally {
       await removeTempRoot(root);
     }

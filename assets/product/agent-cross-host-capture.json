@@ -1,21 +1,21 @@
 {
-  "clientVersion": "1.8.0",
-  "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
+  "clientVersion": "1.10.0",
+  "sourceRevision": "f6e49f62ff214760b8336b2a770b9f7e62501db5",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-BLj2BQIV.js",
-    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
-    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+    "file": "assets/index-DnyN24TW.js",
+    "sha256": "f0abf6b963e61c1042b2ebafada7d90cf630690f51718263a086f4aabff70733",
+    "indexSha256": "8a424f4e5332d659efb95f3c9f0ec993bdde015b9493339b21fdafbff49ebbf3"
   },
-  "captured": "2026-12-06T23:16:01.857Z",
+  "captured": "2026-12-13T09:15:04.754Z",
   "source": "Built shared desktop client paired to the disposable \"Studio Mac\" Hub. A second disposable Hub, \"Build PC\", is registered as its cross-host group peer through the test-fixture peer registration the App’s e2e tests use (loopback, no private-network routing), and grants Studio Mac’s groups access to two of its Bots. The group uses parallel replies; the question is typed and sent in the real composer and delivered to both Hosts by the Hubs. Bot replies are published through each Hub’s store; Build PC’s replies return through its real group-mail reply forwarding. No model runs.",
   "animations": [
     {
       "file": "agent-cross-host-demo-en.gif",
       "frames": 60,
-      "duration": 11.692,
-      "bytes": 388202,
-      "sha256": "d20c68448b09c74665077603752dc929bba275102a79fab6aac12ded8d0ebc04",
+      "duration": 11.886,
+      "bytes": 455938,
+      "sha256": "3e68b4a51c03c6870019e72e9d72624ac01952144efabc9a3d6b16758d1b7726",
       "locale": "en",
       "viewport": {
         "width": 1180,
@@ -60,22 +60,27 @@
           "buttons": [
             {
               "label": "Bots",
-              "width": 47.484375,
+              "width": 34.796875,
               "fits": true
             },
             {
               "label": "Chats",
-              "width": 56.4375,
+              "width": 43.75,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 56.4375,
+              "width": 43.734375,
               "fits": true
             },
             {
               "label": "Overview",
-              "width": 74.640625,
+              "width": 61.953125,
+              "fits": true
+            },
+            {
+              "label": "Recent",
+              "width": 48.765625,
               "fits": true
             }
           ]
@@ -97,10 +102,10 @@
     },
     {
       "file": "agent-cross-host-demo-zh.gif",
-      "frames": 56,
-      "duration": 11.03,
-      "bytes": 372807,
-      "sha256": "4d651355b67cdbfb1584fb1a28339a003266c494b6367a52b29e86c906402967",
+      "frames": 57,
+      "duration": 11.015,
+      "bytes": 302527,
+      "sha256": "6d4bb9f3bcc12be64ed6c8d441a9c835870cd6b5d0e62b4a3765d9d0e356d77b",
       "locale": "zh",
       "viewport": {
         "width": 1180,
@@ -145,22 +150,27 @@
           "buttons": [
             {
               "label": "按 Bot",
-              "width": 61.171875,
+              "width": 50.6875,
               "fits": true
             },
             {
               "label": "按对话",
-              "width": 62.46875,
+              "width": 51.96875,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 60.890625,
+              "width": 50.40625,
               "fits": true
             },
             {
               "label": "全览",
-              "width": 50.46875,
+              "width": 39.96875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 39.96875,
               "fits": true
             }
           ]
@@ -183,9 +193,9 @@
     {
       "file": "agent-cross-host-demo-ja.gif",
       "frames": 57,
-      "duration": 11.178,
-      "bytes": 457136,
-      "sha256": "39f447f8dc0ba532a79dca4f7c976f03ae3579b66d24cb59a8547f4c5dcac732",
+      "duration": 11.285,
+      "bytes": 457887,
+      "sha256": "a135663a7b0986e622d5b5d0524a045f1a9685cf91fd98307fb2a431149406a5",
       "locale": "ja",
       "viewport": {
         "width": 1180,
@@ -230,22 +240,27 @@
           "buttons": [
             {
               "label": "Bot 別",
-              "width": 55.171875,
+              "width": 45.875,
               "fits": true
             },
             {
               "label": "チャット別",
-              "width": 80.46875,
+              "width": 71.171875,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 54.890625,
+              "width": 45.609375,
               "fits": true
             },
             {
               "label": "全体",
-              "width": 44.46875,
+              "width": 35.171875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 35.171875,
               "fits": true
             }
           ]

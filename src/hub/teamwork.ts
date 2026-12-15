@@ -1,8 +1,11 @@
-import { registerTeamworkParticipant } from "./teamwork-stop.js";
+import type { TeamworkParticipantRequest } from "../client-protocol/teamwork-participant.js";
+import { networkCanonical } from "../client-protocol/private-network.js";
+import { registerTeamworkParticipant, sealTeamworkPlan } from "./teamwork-stop.js";
 import { createHash } from "node:crypto";
 import {
   settleStoppedTeamworkRun,
   teamworkClaimRetrySchema,
+  teamworkContinuation,
   teamworkCreateSchema,
   teamworkDeleteSchema,
   teamworkDetailSchema,
@@ -44,7 +47,68 @@ type RunRow = {
   retry_claim_id: string | null;
 };
 
+// A saved edit may keep node IDs while replacing a Bot. Remember which retained
+// runs predate the last routing change, without changing legacy run JSON.
+const editedRoutesKey = (workflowId: string) => "teamwork:edited-routes:" + workflowId;
+function routesChanged(before: TeamworkWorkflow, after: Pick<TeamworkWorkflow, "nodes" | "edges">): boolean {
+  const prior = new Map(before.nodes.map(node => [node.id, node]));
+  if (prior.size !== after.nodes.length || JSON.stringify(before.edges) !== JSON.stringify(after.edges)) return true;
+  return after.nodes.some(node => {
+    const old = prior.get(node.id);
+    // A Bot node receives its initial conversation binding during execution.
+    return !old || old.kind !== node.kind || old.hostPublicKey !== node.hostPublicKey || old.botId !== node.botId
+      || (old.conversationId !== node.conversationId && !(old.kind === "bot" && !old.conversationId));
+  });
+}
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+// A 1.9.0 reader rejects the entire detail if even a historical node has
+// an unknown approval field. Project only at the HTTP boundary, never in storage.
+function legacyTextPause(run: TeamworkRun): TeamworkRun {
+  const states = { ...run.nodeStates };
+  for (const [id, state] of Object.entries(states)) {
+    if (state.pendingApproval?.kind !== "text_reply") continue;
+    const { kind: _kind, ...pendingApproval } = state.pendingApproval;
+    states[id] = { ...state, pendingApproval };
+  }
+  return { ...run, nodeStates: states };
+}
+
+export function teamworkWorkflowForReader(workflow: TeamworkWorkflow, textReply: boolean): TeamworkWorkflow {
+  if (textReply || !workflow.latestRun) return workflow;
+  return { ...workflow, latestRun: legacyTextPause(workflow.latestRun) };
+}
+
+/** List-only projection for the phone tab. Never persist this or return it for a detail read. */
+export function teamworkWorkflowSummary(workflow: TeamworkWorkflow): TeamworkWorkflow {
+  const run = workflow.latestRun;
+  return {
+    ...workflow, description: "", draftGoal: undefined, edges: [],
+    nodes: workflow.nodes.map(node => ({ ...node, role: "", conversationTitle: "" })),
+    latestRun: run && {
+      ...run, goal: "", resolvedQuestions: [], error: undefined, cancellation: undefined,
+      nodeStates: Object.fromEntries(Object.entries(run.nodeStates).map(([id, state]) => [
+        id, {
+          status: state.status, startedAt: state.startedAt, finishedAt: state.finishedAt, roundsCompleted: state.roundsCompleted,
+          pendingApproval: state.pendingApproval && { messageId: state.pendingApproval.messageId, kind: state.pendingApproval.kind },
+        },
+      ])),
+      edgeStates: Object.fromEntries(Object.entries(run.edgeStates).map(([id, edge]) => [
+        id, { status: edge.status, transfers: edge.transfers },
+      ])),
+    },
+  };
+}
+
+export function teamworkDetailForReader(detail: TeamworkDetail, textReply: boolean): TeamworkDetail {
+  if (textReply) return detail;
+  return { workflow: teamworkWorkflowForReader(detail.workflow, false), runs: detail.runs.map(legacyTextPause) };
+}
+
+// Hidden execution copies must not appear as user-created workflows.
+export function executionWorkflowId(localKey: string, originKey: string, workflowId: string) {
+  return localKey === originKey ? workflowId : `twx_${digest([originKey, workflowId])}`;
+}
 
 /** Owner-scoped durable persistence for Team work visual cross-host workflows and run audit records. */
 export class HubTeamworkWorkflows {
@@ -56,7 +120,7 @@ export class HubTeamworkWorkflows {
       await validate?.();
       await this.store.requireOwner(userId);
       const rows = await this.db.all<WorkflowRow>(
-        "SELECT * FROM teamwork_workflows WHERE owner_id=? ORDER BY updated_at DESC, created_at DESC, id",
+        "SELECT * FROM teamwork_workflows WHERE owner_id=? AND id NOT GLOB 'twx_*' ORDER BY updated_at DESC, created_at DESC, id",
         [userId],
       );
       return Promise.all(rows.map(row => this.toWorkflow(row)));
@@ -93,7 +157,7 @@ export class HubTeamworkWorkflows {
       );
       if (existing) return this.toWorkflow(existing);
       const count = await this.db.get<{ count: number }>(
-        "SELECT COUNT(*) AS count FROM teamwork_workflows WHERE owner_id=?",
+        "SELECT COUNT(*) AS count FROM teamwork_workflows WHERE owner_id=? AND id NOT GLOB 'twx_*'",
         [userId],
       );
       if ((count?.count ?? 0) >= WORKFLOW_LIMIT) throw new HubError("teamwork_limit", 409);
@@ -121,6 +185,12 @@ export class HubTeamworkWorkflows {
       await this.store.requireOwner(userId);
       const row = await this.findRow(userId, id);
       if (row.revision !== input.revision) throw new HubError("teamwork_conflict", 409);
+      if (routesChanged(this.workflowFromRow(row), input.config)) {
+        const runs = await this.db.all<{ id: string }>(
+          "SELECT id FROM teamwork_runs WHERE owner_id=? AND workflow_id=?", [userId, id]);
+        if (runs.length) await this.db.run("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+          [editedRoutesKey(id), JSON.stringify(runs.map(run => run.id))]);
+      }
       const next: WorkflowRow = {
         ...row,
         revision: newId("rev"),
@@ -167,27 +237,44 @@ export class HubTeamworkWorkflows {
       const row = await this.findRow(userId, id);
       if (row.revision !== input.revision) throw new HubError("teamwork_conflict", 409);
       await this.requireNoActiveRun(userId, id);
+      await this.db.run("DELETE FROM meta WHERE key=?", [editedRoutesKey(id)]);
       await this.db.run("DELETE FROM teamwork_runs WHERE workflow_id=? AND owner_id=?", [id, userId]);
       await this.db.run("DELETE FROM teamwork_workflows WHERE id=? AND owner_id=?", [id, userId]);
       return { ok: true as const };
     });
   }
 
-  admitRun(userId: string, workflowId: string, raw: unknown, validate?: TransactionGuard):
+  admitRun(userId: string, workflowId: string, raw: unknown, validate?: TransactionGuard, participant?: TeamworkParticipantRequest):
     Promise<{ run: TeamworkRun; workflow?: TeamworkWorkflow }> {
     const input = teamworkStartRunSchema.parse(raw ?? {});
-    const runId = input.requestId
+    const runId = participant ? participant.runId : input.requestId
       ? `twr_${digest([userId, workflowId, input.requestId]).slice(0, 28)}`
       : newId("twr");
     return this.db.transaction(async () => {
       await validate?.();
       await this.store.requireOwner(userId);
-      const row = await this.findRow(userId, workflowId);
       const existing = await this.findRun(userId, workflowId, runId);
       if (existing) {
         if (existing.goal !== input.goal) throw new HubError("teamwork_request_conflict", 409);
         return { run: existing };
       }
+      if (participant) {
+        if (!this.localKey || executionWorkflowId(this.localKey, participant.originKey, participant.workflowId) !== workflowId)
+          throw new HubError("teamwork_run_mismatch", 409);
+        if (await this.db.get("SELECT 1 FROM teamwork_runs WHERE id=?", [runId])) throw new HubError("teamwork_run_mismatch", 409);
+        await this.requireNoActiveRun(userId, workflowId);
+        if (participant.originKey !== this.localKey) {
+          const now = Date.now();
+          await this.db.run(
+            `INSERT INTO teamwork_workflows(id,owner_id,revision,config_json,created_at,updated_at) VALUES(?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,config_json=excluded.config_json,updated_at=excluded.updated_at
+             WHERE owner_id=excluded.owner_id`,
+            [workflowId, userId, participant.revision, JSON.stringify(participant.config), now, now]);
+        }
+      }
+      const row = await this.findRow(userId, workflowId);
+      if (participant && networkCanonical(JSON.parse(row.config_json)) !== networkCanonical(participant.config))
+        throw new HubError("teamwork_conflict", 409);
       if (input.revision && row.revision !== input.revision) throw new HubError("teamwork_conflict", 409);
       const workflow = this.workflowFromRow(row);
       if (teamworkUnboundedCycles(workflow).length) throw new HubError("teamwork_unbounded_cycle", 400);
@@ -207,6 +294,11 @@ export class HubTeamworkWorkflows {
         resolvedQuestions: [],
       };
       await this.writeRun(userId, run, true);
+      if (participant && this.localKey) {
+        for (const key of new Set(workflow.nodes.map(node => node.hostPublicKey))) {
+          if (key !== this.localKey) await registerTeamworkParticipant(this.db, { sourceKey: this.localKey, scopeId: runId }, key, runId);
+        }
+      }
       return { run, workflow };
     });
   }
@@ -223,7 +315,13 @@ export class HubTeamworkWorkflows {
       const node = run.nodeStates[input.nodeId];
       const workflow = this.workflowFromRow(row);
       if (teamworkUnboundedCycles(workflow).length) throw new HubError("teamwork_unbounded_cycle", 400);
-      if (run.status !== "failed" || run.snapshotSequence !== input.expectedSequence || node?.status !== "failed" ||
+      if (node?.error === "node_host_disconnected") {
+        const changed = await this.db.get<{ value: string }>("SELECT value FROM meta WHERE key=?", [editedRoutesKey(workflowId)]);
+        if (changed && JSON.parse(changed.value).includes(run.id)) throw new HubError("teamwork_conflict", 409);
+      }
+      const retryable = node?.error === "node_host_disconnected"
+        ? teamworkContinuation(workflow, run, input.nodeId) === "continue" : node?.status === "failed";
+      if (run.status !== "failed" || run.snapshotSequence !== input.expectedSequence || !retryable ||
         !workflow.nodes.some(value => value.id === input.nodeId)) throw new HubError("teamwork_retry_conflict", 409);
       await this.requireNoActiveRun(userId, workflowId);
       const claimed: TeamworkRun = {
@@ -270,7 +368,7 @@ export class HubTeamworkWorkflows {
     });
   }
 
-  saveRun(userId: string, workflowId: string, raw: unknown, validate?: TransactionGuard): Promise<TeamworkRun> {
+  saveRun(userId: string, workflowId: string, raw: unknown, validate?: TransactionGuard, checkpoint?: string): Promise<TeamworkRun> {
     const { run, retryClaimId } = teamworkSaveRunSchema.parse(raw);
     if (run.workflowId !== workflowId) throw new HubError("teamwork_run_mismatch", 400);
     return this.db.transaction(async () => {
@@ -286,6 +384,7 @@ export class HubTeamworkWorkflows {
       }
       if (existing) {
         const previous = teamworkRunSchema.parse(JSON.parse(existing.run_json));
+        if (existing.headless && run.id.startsWith("twp_") && !checkpoint && !existing.retry_claim_id) return previous;
         if ((existing.retry_claim_id ?? undefined) !== retryClaimId) return previous;
         // The claim record owns the attempt identity, including old clients
         // whose snapshots do not carry it.
@@ -310,6 +409,21 @@ export class HubTeamworkWorkflows {
         await this.requireNoActiveRun(userId, workflowId, run.id);
       }
       await this.writeRun(userId, run, false, active ? retryClaimId : undefined);
+      if (checkpoint) {
+        if (!active && this.localKey) {
+          // The terminal snapshot may become visible just before shutdown. Retire
+          // local authority and remember every peer acknowledgement still owed
+          // in this same commit, without retaining the graph or any step output.
+          await this.db.run(`INSERT OR IGNORE INTO teamwork_pending_seals(run_id,target_key)
+            SELECT p.run_id,t.target_key FROM teamwork_plans p JOIN teamwork_participants t
+              ON t.source_key=p.coordinator AND t.scope_id=p.run_id AND t.target_scope=p.run_id
+            WHERE p.run_id=? AND p.coordinator=? AND p.sealed=0`, [run.id, this.localKey]);
+          await sealTeamworkPlan(this.db, { sourceKey: this.localKey, scopeId: run.id });
+        } else {
+          await this.db.run("UPDATE teamwork_plans SET checkpoint=?, touched=? WHERE run_id=? AND sealed=0",
+            [checkpoint, Date.now(), run.id]);
+        }
+      }
       return run;
     });
   }
@@ -330,27 +444,56 @@ export class HubTeamworkWorkflows {
       for (const row of rows) {
         // Legacy Hub IDs used a 28- or 32-digit hex suffix; legacy App IDs used 20.
         if (row.headless === null && !/^twr_(?:[a-f0-9]{28}|[a-f0-9]{32})$/.test(row.id)) continue;
-        const run = teamworkRunSchema.parse(JSON.parse(row.run_json));
-        const finishedAt = Date.now();
-        const error = "teamwork_hub_interrupted";
-        run.status = "failed";
-        run.finishedAt = finishedAt;
-        run.error = error;
-        for (const node of Object.values(run.nodeStates)) {
-          if (node.status !== "running" && node.status !== "queued") continue;
-          node.status = "failed";
-          node.finishedAt = finishedAt;
-          node.error = error;
-          delete node.pendingApproval;
-        }
-        for (const edge of Object.values(run.edgeStates)) {
-          if (edge.status !== "running") continue;
-          edge.status = "failed";
-          edge.error = error;
-        }
-        await this.writeRun(row.owner_id, run, true);
+        // Prepared runs restore their graph and immutable step receipts after listeners start.
+        if (this.localKey && row.headless && row.id.startsWith("twp_") && await this.db.get(
+          "SELECT 1 FROM teamwork_plans WHERE run_id=? AND sealed=0 AND coordinator=? AND owner_id=?",
+          [row.id, this.localKey, row.owner_id])) continue;
+        await this.interruptRow(row);
       }
     });
+  }
+
+  /** Never let one unreadable plan prevent unrelated work or the Host from starting. */
+  interruptParticipant(runId: string): Promise<boolean> {
+    return this.db.transaction(async () => {
+      const row = await this.db.get<RunRow>(
+        "SELECT * FROM teamwork_runs WHERE id=? AND status='running' AND headless=1 AND retry_claim_id IS NULL", [runId]);
+      if (!row || !this.localKey || !row.id.startsWith("twp_")) return false;
+      await this.interruptRow(row);
+      await sealTeamworkPlan(this.db, { sourceKey: this.localKey, scopeId: runId });
+      return true;
+    });
+  }
+
+  private async interruptRow(row: RunRow) {
+    let run: TeamworkRun;
+    try {
+      run = teamworkRunSchema.parse(JSON.parse(row.run_json));
+      if (run.id !== row.id || run.workflowId !== row.workflow_id) throw new Error("teamwork_run_mismatch");
+    } catch {
+      // Preserve the indexed identity. Never dispatch from a malformed snapshot.
+      run = { id: row.id, workflowId: row.workflow_id, goal: "", triggerMode: "manual", questionPolicy: "pause_branch",
+        status: "failed", startedAt: row.started_at, nodeStates: {}, edgeStates: {}, resolvedQuestions: [] };
+    }
+    run.snapshotSequence = (run.snapshotSequence ?? 0) + 1;
+    const finishedAt = Date.now();
+    const error = "teamwork_hub_interrupted";
+    run.status = "failed";
+    run.finishedAt = finishedAt;
+    run.error = error;
+    for (const node of Object.values(run.nodeStates)) {
+      if (!["running", "queued", "disconnected", "blocked"].includes(node.status)) continue;
+      node.status = "failed";
+      node.finishedAt = finishedAt;
+      node.error = error;
+      delete node.pendingApproval;
+    }
+    for (const edge of Object.values(run.edgeStates)) {
+      if (edge.status !== "running" && edge.status !== "disconnected") continue;
+      edge.status = "failed";
+      edge.error = error;
+    }
+    await this.writeRun(row.owner_id, run, true);
   }
 
   private async writeRun(userId: string, run: TeamworkRun, headless = false, retryClaimId?: string): Promise<void> {

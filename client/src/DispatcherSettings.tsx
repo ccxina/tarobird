@@ -14,7 +14,7 @@ import { HubHttpError } from "./http-error.js";
 import { t, useLocale } from "./i18n.js";
 import "./dispatch.css";
 
-export const ENGINE_NAMES: Record<string, string> = { codex: "Codex", claude: "Claude", kimi: "Kimi", deepseek: "DeepSeek", antigravity: "Antigravity", pi: "Pi", omp: "oh-my-pi" };
+export const ENGINE_NAMES: Record<string, string> = { codex: "Codex", claude: "Claude", kimi: "Kimi", deepseek: "DeepSeek", antigravity: "Antigravity", pi: "Pi", omp: "oh-my-pi", opencode: "OpenCode" };
 type Engine = NonNullable<DispatcherSettings["allowedEngines"]>[number];
 /** Engine CLIs installed on the Host, from its Bot catalog. */
 export const installedEngines = (catalog?: BotCatalog): Engine[] => (catalog?.engines ?? []).filter(engine => engine.available).map(engine => engine.id).filter((id): id is Engine => (DISPATCH_ENGINES as readonly string[]).includes(id));
@@ -119,7 +119,7 @@ function DispatcherDialog({ connection, bot, online, close, returnFocus }: { con
     void load();
     if (online) void loadNodes();
   }, [load, loadNodes, online]);
-  useEffect(() => { let alive = true; setCatalogFailed(false); void connection.http<BotCatalog>("/api/bots/catalog").then(value => { if (alive) setCatalog(value); }, () => { if (alive) setCatalogFailed(true); }); return () => { alive = false; }; }, [connection, catalogAttempt]);
+  useEffect(() => { let alive = true; setCatalogFailed(false); void connection.http<BotCatalog>("/api/bots/catalog?includeOpenCode=1").then(value => { if (alive) setCatalog(value); }, () => { if (alive) setCatalogFailed(true); }); return () => { alive = false; }; }, [connection, catalogAttempt]);
   useEffect(() => { if (online) void loadNodes(); }, [online, loadNodes]);
   useEffect(() => { if (online && saved) void loadNodes(); }, [online, saved, data?.revision, loadNodes]);
   const engines = useMemo(() => installedEngines(catalog), [catalog]);

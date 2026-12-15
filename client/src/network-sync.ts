@@ -8,6 +8,7 @@ import { hubFetch, usesPinnedTransport } from "./transport.js";
 import { browserPeerRetryDelay, isBrowserPeerRouteFailure } from "./browser-peer-routes.js";
 import { rememberRouteTrust } from "./route-trust.js";
 import { orderedRoutes, type Route } from "../../src/client-protocol/routes.js";
+import { wireDevicePlatform } from "../../src/client-protocol/device-platform.js";
 import { HOST_ROUTES_PATH, hostRoutesOf, hostRoutesViewSchema } from "../../src/client-protocol/host-routes.js";
 import type { HubConnection, RouteSyncSource } from "./connection.js";
 import type { ConnectedHost } from "./host-connections.js";
@@ -303,7 +304,7 @@ export class NetworkSync {
     if (!bound) {
       const result = await source.networkCommand({ operation: "attest", device: {
         id: candidate.identity.deviceId, host: host.publicKey, publicKey: candidate.identity.publicKey,
-        name: candidate.identity.name, platform: candidate.identity.platform ?? "web",
+        name: candidate.identity.name, platform: wireDevicePlatform(candidate.identity.platform),
       } });
       if (!current() || !result.membership) return;
       authorization = verifyNetworkMembership(result.membership, host.publicKey);

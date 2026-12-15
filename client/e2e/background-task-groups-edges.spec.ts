@@ -40,7 +40,7 @@ async function setup(page: Page, tasksRoute?: (url: string, input?: { taskId?: s
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
   if (page.viewportSize()!.width <= 760) { await expect(mobileHome(page)).toBeVisible(); await enterMobileChat(page, chat.title); }
-  else { await expect(page.locator(".connection-pill.online")).toBeVisible(); await page.locator(".conversation-row").filter({ hasText: chat.title }).click(); }
+  else { await expect(page.locator(".connection-pill.online")).toBeAttached(); await page.locator(".conversation-row").filter({ hasText: chat.title }).click(); }
   const cleanup = async () => { await page.close(); await gateway.disconnect(); await hub.close(); await rm(root, { recursive: true, force: true }); };
   return { hub, gateway, chat, emitters, cleanup };
 }

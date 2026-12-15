@@ -6,6 +6,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { PERSONAL_BROWSER_SCOPE } from "../shared/personal-browser.mjs";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
+import { openWebPageFromStart } from "./fixtures/side-panel.js";
 
 test.use({ serviceWorkers: "block" });
 async function fixture(page: Page, personal = false) {
@@ -53,8 +54,8 @@ async function fixture(page: Page, personal = false) {
     }});
   });
   if (personal) { await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click(); await page.locator(".adhd-toolbar .adhd-browser-entry").click(); }
-  else { await page.getByRole("button", { name: "工作台", exact: true }).click(); await page.getByRole("complementary", { name: "工作台", exact: true }).getByRole("button", { name: "网页", exact: true }).click(); }
-  const pane = page.getByRole("tabpanel", { name: "扩展测试网页", exact: true }); await expect(pane).toBeVisible();
+  else await openWebPageFromStart(page);
+  const pane = page.getByRole("tabpanel", { name: "扩展测试网页", exact: true }); await expect(pane).toBeVisible({ timeout: 10_000 });
   const open = async () => { await pane.getByRole("button", { name: "网页工具与下载", exact: true }).click(); await page.getByRole("menu", { name: "网页工具", exact: true }).getByRole("button", { name: "扩展程序", exact: true }).click(); return page.getByRole("dialog", { name: "扩展程序", exact: true }); };
   return { pane, open, conversation, close: async () => { await page.close(); await hub.close(); await rm(directory, { recursive: true, force: true }); } };
 }
@@ -84,7 +85,7 @@ test("store installation keeps compatibility off, explains restrictions, and con
     await dialog.getByLabel("Chrome 应用商店链接或扩展 ID").fill(url); await dialog.getByRole("button",{name:"从应用商店添加",exact:true}).click();
     await expect(dialog.getByText("Example blocker",{exact:true})).toBeVisible(); await expect(dialog.getByRole("checkbox",{name:"扩展兼容模式",exact:true})).not.toBeChecked();
     await dialog.getByText("权限与兼容性",{exact:true}).click(); await expect(dialog.getByText("需先授权此浏览器",{exact:true})).toBeVisible(); await expect(dialog.getByText("已验证 Chrome 应用商店签名。",{exact:true})).toBeVisible();
-    const calls=await page.evaluate(()=>(window as any).extensionsFixture.calls); expect(calls.filter((c:any)=>c.args?.action==='install')[0].args).toEqual({action:"install",source:"store",store:url,english:false});expect(calls.some((c:any)=>c.args?.action==='compat_set')).toBe(false);
+    const calls=await page.evaluate(()=>(window as any).extensionsFixture.calls); expect(calls.filter((c:any)=>c.args?.action==='install')[0].args).toEqual({action:"install",source:"store",store:url,english:false,locale:"zh"});expect(calls.some((c:any)=>c.args?.action==='compat_set')).toBe(false);
     await dialog.getByLabel("运行位置").selectOption("all"); await expect(dialog.getByLabel("运行位置")).toHaveValue("personal");
     await dialog.getByRole("button",{name:"移除 Example blocker",exact:true}).click(); await dialog.getByRole("button",{name:"取消",exact:true}).click();await expect(dialog.getByText("Example blocker",{exact:true})).toBeVisible();
     await page.screenshot({path:info.outputPath("extension-review.png")});

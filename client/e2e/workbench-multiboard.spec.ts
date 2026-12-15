@@ -63,7 +63,7 @@ test("2/3/4 independent whiteboards with image mixtures save, switch and release
     const cdp = await context.newCDPSession(page), broker = (hub as unknown as { workbench: WorkbenchBroker }).workbench, actor = { userId: "owner", conversationId: conversation.id, validate: async () => undefined };
     const command = async (request: WorkbenchRequest) => { const result = await broker.request(actor, request); operations.push({ request, receipt: result }); return result; };
     inputs.push(await inputSample(page, "chat-only")); resources.push(await resourceSample(page, cdp, "chat-only"));
-    await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect.poll(async () => (await workbenchContentTargets(broker, actor)).length).toBe(1);
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect.poll(async () => (await workbenchContentTargets(broker, actor)).length).toBe(1);
     await panel(page).getByRole("button", { name: "展开到主区", exact: true }).click();
     const png = Buffer.from(await page.evaluate(() => {
       const canvas = document.createElement("canvas"); canvas.width = 512; canvas.height = 320; const drawing = canvas.getContext("2d")!;
@@ -106,7 +106,7 @@ test("2/3/4 independent whiteboards with image mixtures save, switch and release
     const beforeRelease = await storedBoards(page), hashes = Object.fromEntries(beforeRelease.map(value => [value.id, { scene: digest(value.scene.elements), files: digest(value.files), revision: value.revision }]));
     await panel(page).getByRole("button", { name: "返回聊天", exact: true }).click(); await expect(page.locator(".workbench-canvas")).toHaveCount(0); await expect.poll(async () => (await locks(page)).length).toBe(0);
     inputs.push(await inputSample(page, "workbench-released")); resources.push(await resourceSample(page, cdp, "workbench-released"));
-    await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(page.locator(".workbench-canvas")).toHaveCount(3);
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(page.locator(".workbench-canvas")).toHaveCount(3);
     for (const value of boards) { await panel(page).getByRole("tab", { name: value.title, exact: true }).click(); await expect(board(page, value.id).locator(".workbench-canvas-status")).toHaveText("已保存在本机"); }
     const afterDocuments = await storedBoards(page), afterReopen = Object.fromEntries(afterDocuments.map(value => [value.id, { scene: digest(value.scene.elements), files: digest(value.files), revision: value.revision }]));
     evidence = { passed: false, source: "real isolated Hub + production React build, fixture Bot, Chromium", imageFixture: { bytes: png.length, sha256: createHash("sha256").update(png).digest("hex"), width: 512, height: 320, boardsWithImages: 2 }, boardCount: 4, dirtyAtClose, hashes, afterReopen, beforeDocuments: beforeRelease, afterDocuments, savedAfterClose };

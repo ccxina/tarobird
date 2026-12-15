@@ -10,12 +10,15 @@ export function validProductionLaunch(argv, packaged, platform = process.platfor
     }
   }
   return args.every(arg => {
-    if (typeof arg !== 'string' || arg.length > 2048 || arg.includes('\0')) return false;
+    if (typeof arg !== 'string' || arg.length > 8192 || arg.includes('\0')) return false;
     if (platform === 'darwin' && /^-psn_\d+_\d+$/.test(arg)) return true;
     try {
       const url = new URL(arg);
-      return url.protocol === 'tarocub:' && ['conversation', 'notification'].includes(url.hostname)
-        && !url.username && !url.password && !url.port;
+      // Phase 1: tarobird:// and pairing links are registered on Linux only.
+      if (!(platform === 'linux' ? ['tarocub:', 'tarobird:'] : ['tarocub:']).includes(url.protocol)) return false;
+      if (!(platform === 'linux' ? ['conversation', 'notification', 'pair'] : ['conversation', 'notification']).includes(url.hostname)) return false;
+      if (url.hostname !== 'pair' && arg.length > 2048) return false;
+      return !url.username && !url.password && !url.port;
     } catch { return false; }
   });
 }

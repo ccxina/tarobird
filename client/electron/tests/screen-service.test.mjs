@@ -21,17 +21,18 @@ function sockets() {
   }
   return { FakeSocket, all, find: suffix => all.filter(s => s.url.endsWith(suffix)) };
 }
-async function lab(t, { startCapture, updating = () => false, attachTimeoutMs, cursor, rtc } = {}) {
+async function lab(t, { startCapture, updating = () => false, attachTimeoutMs, cursor, rtc, wall, monotonic, log } = {}) {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'screen-service-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
   let hooks;
-  const ws = sockets(), capture = { starts: [], stops: [] };
+  const ws = sockets(), capture = { starts: [], stops: [] }, logs = [];
   const display = { id: 1, bounds: { x: 0, y: 0, width: 1280, height: 720 }, scaleFactor: 1, rotation: 0, label: 'Display' };
   const electron = { screen: Object.assign(new EventEmitter(), { getAllDisplays: () => [display] }), powerMonitor: new EventEmitter(),
     systemPreferences: { getMediaAccessStatus: () => 'granted', isTrustedAccessibilityClient: () => true }, shell: {} };
   const addon = { ...(cursor ? { screenCursorShape: () => cursor.shape } : {}), screenSession: () => ({ available: true, onConsole: true, locked: false, unique: '00000000-0000-0000-0000-000000000001' }), screenDisplayUuid: () => 'display',
-    screenMouse() {}, screenReleaseAll: () => 0, screenMonitorStop() {}, screenMonitorPoll: () => ({ alive: false, foreign: 0, interrupted: 0 }) };
+    screenMouse() {}, screenCursor: () => ({ x: 0, y: 0 }), screenReleaseAll: () => 0, screenMonitorStop() {}, screenMonitorPoll: () => ({ alive: false, foreign: 0, interrupted: 0 }) };
   const service = new ScreenService({ electron, addon, stateDir, platform: 'darwin', WebSocketClass: ws.FakeSocket, isUpdating: () => updating(), ...(attachTimeoutMs ? { attachTimeoutMs } : {}),
+    ...(wall ? { wall } : {}), ...(monotonic ? { monotonic } : {}), log: line => { logs.push(line); log?.(line); },
     hostControl: { ticket: async () => ({ ticket: 'T'.repeat(43), instancePort: 1234, ...(cursor ? { capabilities: ['screen-quality-v1', 'screen-cursor-v1'] } : {}) }) },
     captureHost: callbacks => (hooks = callbacks, { start: async s => { capture.starts.push(s.sessionId); return startCapture?.(s); }, stop: id => capture.stops.push(id),
       ...(rtc ? { rtc } : {}),
@@ -39,12 +40,12 @@ async function lab(t, { startCapture, updating = () => false, attachTimeoutMs, c
   t.after(() => service.dispose());
   await service.start(); await tick();
   const [control] = ws.find('/screen/v1/target');
-  control.open(); control.receive({ type: 'registered', epoch: 'desktop_epoch', serverTime: Date.now() });
+  control.open(); control.receive({ type: 'registered', epoch: 'desktop_epoch', serverTime: wall ? wall() : Date.now() });
   const session = { id: 'screen_1', desktopId: service.desktopId, deviceId: 'viewer', deviceName: 'Viewer', generation: 'generation_1',
-    display: service.status().desktop.displays[0], controlAllowed: true, state: 'connecting', createdAt: Date.now() };
+    display: service.status().desktop.displays[0], controlAllowed: true, state: 'connecting', createdAt: wall ? wall() : Date.now() };
   control.receive({ type: 'start', session, mediaTicket: 'M'.repeat(43), streamGeneration: 1, codecs: ['h264'], ...(cursor ? { localCursor: true } : {}) });
   const [media] = ws.find('/screen/v1/target-media');
-  return { service, control, media, capture, session, addon, hooks: () => hooks };
+  return { service, control, media, capture, session, addon, logs, hooks: () => hooks };
 }
 
 test('a late `attached` for a session that already ended never starts capture', async t => {
@@ -111,8 +112,8 @@ async function leased(t, poll, options) {
   f.addon.screenMonitorStart = () => {}; f.addon.screenMonitorPoll = poll;
   f.media.open(); f.media.receive({ type: 'attached', sessionId: f.session.id }); await tick();
   if (options?.cursor) f.hooks().onMessage({ type: 'started', sessionId: f.session.id, canSeparateCursor: true });
-  const captureMs = Date.now();
-  f.hooks().onMessage({ type: 'frame', sessionId: f.session.id, sequence: 1, streamGeneration: 1, captureMs, geometryRevision: 1, bytes: new Uint8Array([1]) });
+  const captureMs = options?.wall ? options.wall() : Date.now();
+  f.hooks().onMessage({ type: 'frame', sessionId: f.session.id, sequence: 1, streamGeneration: 1, captureMs, captureAgeMs: 0, geometryRevision: 1, bytes: new Uint8Array([1]) });
   f.control.receive({ type: 'ack', sessionId: f.session.id, frameSequence: 1, streamGeneration: 1 });
   f.control.receive({ type: 'lease', sessionId: f.session.id, generation: f.session.generation, leaseId: 'L'.repeat(43), expiresAt: captureMs + 5000, frameSequence: 1, streamGeneration: 1 });
   return f;
@@ -541,4 +542,108 @@ test('a target-side RTC failure closes only its own capture sender before TCP re
   fail(active);
   control.receive({ type: 'rtc-close', sessionId: session.id, nonce: active });
   assert.deepEqual(commands.filter(c => c.type === 'rtc-close').map(c => c.nonce), [probe, active]);
+});
+
+test('cursor drift or app cursor snap without foreign HID input never misfires screen_local_takeover; real foreign input does and logs structured source', async t => {
+  let cursor = { x: 640, y: 360 }, foreign = 0;
+  const f = await leased(t, () => ({ alive: true, failed: false, foreign, interrupted: 0 }));
+  f.addon.screenCursor = () => cursor;
+  await settled(f.control);
+  const leaseId = 'L'.repeat(43);
+  const captureMs = f.control.sent.find(m => m.type === 'frame-confirmed').captureMs;
+  f.control.receive({ type: 'input', sessionId: f.session.id, desktopId: f.service.desktopId, generation: f.session.generation,
+    displayId: f.session.display.id, displayRevision: 1, leaseId, sequence: 1, frameSequence: 1, expiresAt: captureMs + 2000,
+    event: { kind: 'move', x: 0.5, y: 0.5 } });
+  // Simulate injection lag, pointer acceleration, and an app snapping the cursor far away while foreign=0.
+  cursor = { x: 665, y: 360 };
+  await new Promise(r => setTimeout(r, 400));
+  cursor = { x: 50, y: 50 };
+  await new Promise(r => setTimeout(r, 400));
+  assert.ok(f.service.input.lease, 'healthy HID monitor with foreign=0 must not misfire local takeover on cursor drift/warp');
+  assert.equal(f.control.sent.some(m => m.type === 'stop'), false);
+
+  // Real physical HID input reported by the monitor immediately triggers local takeover.
+  foreign = 1;
+  assert.ok(await waitFor(() => !f.service.input.lease, 1500));
+  assert.ok(f.control.sent.some(m => m.type === 'stop' && m.reason === 'screen_local_takeover'));
+  assert.ok(f.logs.includes('screen_lease_released:screen_local_takeover:source=monitor_foreign'));
+});
+
+test('wall-clock NTP jump >1s does not drop an active lease in ScreenService; a missing capture heartbeat still releases', async t => {
+  let wallMs = 1_800_000_000_000, monoMs = 10_000;
+  const f = await leased(t, () => ({ alive: true, failed: false, foreign: 0, interrupted: 0 }), { wall: () => wallMs, monotonic: () => monoMs });
+  await settled(f.control);
+  const leaseId = 'L'.repeat(43);
+  const frameCaptureMs = f.control.sent.find(m => m.type === 'frame-confirmed').captureMs;
+
+  // Jump wall clock forward by +10 s (NTP sync) while monotonic advances only 500 ms.
+  wallMs += 10_000; monoMs += 500;
+  f.hooks().onMessage({ type: 'captured', sessionId: f.session.id, captureMs: wallMs, captureAgeMs: 0 });
+  // Wait for at least one 1 s health tick to run.
+  await new Promise(r => setTimeout(r, 1150));
+  assert.ok(f.service.input.lease, 'wall-clock jump must not invalidate an active lease');
+  assert.equal(f.control.sent.some(m => m.type === 'lease-denied'), false);
+  assert.ok(f.logs.includes('screen_clock_adjusted'));
+  // Active input on the existing lease is still accepted after the wall-clock jump.
+  f.control.receive({ type: 'input', sessionId: f.session.id, desktopId: f.service.desktopId, generation: f.session.generation,
+    displayId: f.session.display.id, displayRevision: 1, leaseId, sequence: 1, frameSequence: 1, expiresAt: frameCaptureMs + 2000,
+    event: { kind: 'move', x: 0.4, y: 0.4 } });
+  assert.ok(f.service.input.lease);
+
+  // No captured heartbeat for > 2.5 s monotonic (track ended or stayed muted, or
+  // keepalive withheld by a stalled encoder or transport) still releases.
+  monoMs += 3_000;
+  await new Promise(r => setTimeout(r, 1150));
+  assert.equal(f.service.input.lease, undefined, 'missing capture heartbeat still releases lease');
+  assert.ok(f.control.sent.some(m => m.type === 'lease-denied' && m.reason === 'screen_frame_stale'));
+  assert.ok(f.logs.includes('screen_lease_released:screen_frame_stale:source=capture_stale'));
+});
+
+test('a forward wall-clock jump past 30 s (a sleep the suspend event missed) invalidates the lease', async t => {
+  let wallMs = 1_800_000_000_000, monoMs = 10_000;
+  const f = await leased(t, () => ({ alive: true, failed: false, foreign: 0, interrupted: 0 }), { wall: () => wallMs, monotonic: () => monoMs });
+  await settled(f.control);
+  assert.ok(f.service.input.lease);
+  // Monotonic time pauses in sleep on macOS; only the wall clock moves on.
+  wallMs += 40_000; monoMs += 500;
+  await new Promise(r => setTimeout(r, 1150));
+  assert.equal(f.service.input.lease, undefined, 'missed sleep invalidates the lease');
+  assert.ok(f.control.sent.some(m => m.type === 'lease-denied' && m.reason === 'screen_lease_invalid'));
+  assert.ok(f.logs.includes('screen_lease_released:screen_lease_invalid:source=wall_clock_jump'));
+  assert.equal(f.service.status().sessions.length, 1, 'the viewing session stays');
+});
+
+test('static screen keepalive heartbeats keep ScreenService lease alive over >10s simulated time', async t => {
+  let wallMs = 1_800_000_000_000, monoMs = 50_000;
+  const f = await leased(t, () => ({ alive: true, failed: false, foreign: 0, interrupted: 0 }), { wall: () => wallMs, monotonic: () => monoMs });
+  await settled(f.control);
+  const leaseId = 'L'.repeat(43);
+
+  // Simulate 12 seconds of static screen with keepalive frames every 750 ms and lease renewals every 2.25 s.
+  let seq = 1;
+  for (let elapsed = 0; elapsed < 12_000; elapsed += 750) {
+    wallMs += 750; monoMs += 750;
+    seq++;
+    f.hooks().onMessage({ type: 'captured', sessionId: f.session.id, captureMs: wallMs, captureAgeMs: 0 });
+    f.hooks().onMessage({ type: 'frame', sessionId: f.session.id, sequence: seq, streamGeneration: 1, captureMs: wallMs, captureAgeMs: 0, geometryRevision: 1, bytes: new Uint8Array([1]) });
+    f.control.receive({ type: 'ack', sessionId: f.session.id, frameSequence: seq, streamGeneration: 1 });
+    if (elapsed % 2250 === 0) {
+      f.control.receive({ type: 'lease', sessionId: f.session.id, generation: f.session.generation, leaseId, expiresAt: wallMs + 6000, frameSequence: seq, streamGeneration: 1 });
+    }
+  }
+  await new Promise(r => setTimeout(r, 1150));
+  assert.ok(f.service.input.lease, 'control lease stays alive across >10s static screen with keepalive frames');
+  assert.equal(f.control.sent.some(m => m.type === 'lease-denied'), false);
+});
+
+test('powerMonitor suspend releases control but keeps the viewing session; resume ends nothing', async t => {
+  const f = await leased(t, () => ({ alive: true, failed: false, foreign: 0, interrupted: 0 }));
+  await settled(f.control);
+  assert.ok(f.service.input.lease);
+  f.service.electron.powerMonitor.emit('suspend');
+  assert.equal(f.service.input.lease, undefined, 'suspend releases active control lease');
+  assert.ok(f.logs.includes('screen_lease_released:screen_lease_invalid:source=suspend'));
+  f.service.electron.powerMonitor.emit('resume');
+  assert.equal(f.service.status().sessions.length, 1, 'suspend/resume never tear down the viewing session');
+  assert.equal(f.control.sent.some(m => m.type === 'stop'), false, 'the Host is not told to stop the session');
 });

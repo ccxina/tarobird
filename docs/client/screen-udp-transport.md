@@ -11,6 +11,17 @@ and keeps it on TCP. To use UDP again, turn the checkbox on and reopen screen
 viewing to start a new session. The existing screen grant, device membership,
 capture permission and control lease apply on every route.
 
+On TCP, an adaptive stream that can still step down in resolution reserves
+up to half its burst budget for the keyframe that starts the next size.
+The reserve uses the last keyframe size. When the remaining delta budget
+falls below a quarter of the burst, quantizer-mode encoders can use the
+existing three-point QP margin for motion immediately. At the smallest
+supported size, a recent oversized delta and low burst credit can raise
+the next delta's QP by three or six, within the profile ceiling. Text may
+soften briefly. Keyframes keep their normal QP. The output gate still charges
+the actual size of every packet. Starting a TCP stream, including after
+UDP failure, starts a new size-change cooldown to match the Hub.
+
 The viewer starts with TCP while it attempts LAN, Tailscale, UDP hole punching
 through the configured VPS STUN endpoint, and paired VPS UDP forwarding in
 that order. The Hub accepts offers only for an active screen session. It
@@ -24,12 +35,48 @@ The viewer switches after painting a video frame matched to the target's RTP
 timestamp, with UDP confirmed by the selected ICE pair. A receipt for that
 frame goes through the existing control connection. The target confirms its
 original capture time and geometry before a control lease can use the frame.
-On viewers with a hardware-composited `<video>` overlay, WebRTC renders directly
-without per-frame 2D `<canvas>` copies and captures a single snapshot onto the
-`<canvas>` right before retiring UDP so fallback produces zero black frames.
+On viewers with a hardware-composited `<video>` overlay, WebRTC normally
+renders directly. If the first picture arrives before route statistics, the
+viewer keeps its dimensions and RTP timestamp until positive verification.
+Only a matching stamp for the latest picture can start playback. An invalid
+route discards the waiting picture.
+
+Once playback is confirmed, the UDP picture may outrun its control message
+by several refreshes. For each active attempt the viewer remembers up to
+64 recent paint times keyed by exact RTP timestamp. A late match for an
+earlier picture is eligible for 500 ms. The sequence must advance and the
+picture must have been drawn successfully. A dropped frame cannot authorize
+input. Latency uses the time of that paint. This history never starts
+playback or promotes a probe. The generator preserves the capture
+track clock across OS frames and canvas keepalives. A persistent backwards jump in the
+sender's H.264 RTP clock retires that attempt without assigning new
+capture times to unverified pictures.
+
+After confirmation, a sustained gap between decoded and displayed frames
+can activate [refresh pacing](remote-screen-hd-pacing.md) on viewers that
+supply exact per-frame RTP timestamps. That path draws onto the canvas and
+keeps the latest drawing during fallback. When retiring direct playback,
+the viewer takes a best-effort snapshot onto the canvas before detaching
+the video.
+After the first UDP picture the viewer watches for a video-only stall.
+If the target keeps reporting new encoded frames for three seconds without
+a single new paint, the viewer returns to TCP and schedules the usual UDP
+retry. A gap longer than 1.5 seconds between new stamps starts the check
+over. A paint clears it. This lets an idle screen stay on UDP and handles
+video loss even when ICE and the input channel remain healthy.
+
 If UDP stalls after a frame stamp was forwarded, the Hub requests a fresh TCP
 keyframe even if the UDP frame was never confirmed. Control then requires a
-fresh confirmed frame of the new generation. The HUD classifies the selected
+fresh confirmed frame of the new generation. In Auto the viewer also returns
+to TCP by itself when UDP is clearly slower (`client/src/screen-transport-gate.ts`):
+in a 5 s window holding at least 30 stamped UDP frames, each half of the
+window must have a median capture-to-display latency above the larger of
+150 ms and this session's TCP median plus 100 ms. The viewer then holds UDP
+off for 60 s, the next time 180 s, after that 600 s, shows "UDP was slower.
+Using TCP." and tries UDP again when the hold ends. Choosing UDP bypasses the
+gate; any change of the choice starts it over. A still screen never trips it,
+and neither does a session whose control would end with the transport change
+(a pending Start, or an older Host without control hand-over). The HUD classifies the selected
 ICE pair when the browser exposes sufficient evidence and shows the target's
 reported WebRTC `encoderImplementation` and active input channel (`UDP DataChannel`
 or `TCP`) when negotiated. The Hub can confirm UDP playback without observing the
@@ -47,7 +94,23 @@ without altering the signed wire SDP, and attests encoded frame timestamps via
 exact `meta.timestamp` (VP8) or a sound 90 kHz RTP clock interval proof
 `[cMin, cMax]` (hardware H.264) so delayed pre-reset or stale frames can never
 pass freshness or generation checks. The viewer sets `playoutDelayHint = 0` and
-`jitterBufferTarget = 0` when supported, and optionally opens a
+`jitterBufferTarget = 0` when supported. Those two only lower the minimum
+delay, so since [Issue #747](https://github.com/cloveric/tarobird/issues/747)
+the desktop App also forces one WebRTC field trial before Electron is ready
+(`client/electron/screen-rtc-trials.mjs`): its screen sender marks every frame
+with a playout delay of 0, so a viewer shows a frame when it arrives instead
+of after the jitter buffer. On a LAN route the sender also pins its bandwidth
+estimate at five times the encoder ceiling, so the pacer does not queue an
+encoder overshoot. It gives that pin up for the rest of the session, back to
+the adaptive estimate, when the receiver's reports show the link cannot carry
+it (sustained loss, retransmission or round-trip time). The sender also checks
+its own byte counters every 125 ms during motion while pinned. Idle screens
+return to the regular one-second stats cadence. It releases the pin early
+when retransmissions alone reach the encoder bitrate ceiling and account
+for at least half of all bytes sent in each of two consecutive intervals.
+Other routes always use the adaptive estimate.
+Measurements and limits are in
+[remote-screen-udp-lan-latency.md](remote-screen-udp-lan-latency.md). The viewer optionally opens a
 DTLS-authenticated `"screen-input"` ordered DataChannel (strictly gated by
 `screenRtcInput=1`, pinned to one single input transport per control lease so
 key/button releases never reorder across UDP and TCP, settling held keys via

@@ -18,13 +18,14 @@ import { RuntimeHostContext } from "./RuntimeHost.js";
 import { DEFAULT_MONO_ACCENT, monoAccents, colorPalettes } from "./palettes.js";
 import { ExpressivePreview } from "./ExpressivePreview.js";
 import { FontSizeSlider } from "./FontSizeSlider.js";
+import { normalizeReplyColors, replyColorOptions } from "./reply-colors.js";
 import { LayoutDensityPicker } from "./LayoutDensityPicker.js";
 import { useBackAction } from "./back-navigation.js";
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { AudioLines, Bell, Database, FolderOpen, Check, ChevronLeft, ChevronRight, Globe, Info, Keyboard, Link, Monitor, MonitorCog, Plus, Puzzle, QrCode, ScanLine, Settings2, ShieldCheck, Gauge, X } from "lucide-react";
 import { KeyboardShortcutsSettings } from "./KeyboardShortcutsSettings.js";
 import { PluginsView } from "./PluginsPanel.js";
-import { getPluginRegistry, resolvePluginScopeId } from "./plugin-registry.js";
+import { DEVICE_PLUGIN_SCOPE, getPluginRegistry } from "./plugin-registry.js";
 import { ConnectionPanel } from "./ConnectionPanel.js";
 import { ScreenControlPanel } from "./ScreenControlPanel.js";
 import { hasScreenViewer } from "./mobile-screen-viewer-transport.js";
@@ -478,7 +479,7 @@ export function PreferencesPanel({ connection, preferences, update, close, forge
         {!phone && <section hidden={section !== "shortcuts"} aria-label={t("快捷键")}><h3>{t("快捷键")}</h3><KeyboardShortcutsSettings active={section === "shortcuts" && !overview}/></section>}
         {quotaPage && <section hidden={section !== "quota"} aria-label={t("模型额度")}><h3>{t("模型额度")}</h3><EngineQuota key={connection.identity.hubPublicKey} connection={connection} active={section === "quota" && (!phone || !overview)}/></section>}
         <section hidden={section !== "workbench"} aria-label={t("工作台文件")}><h3>{t("工作台文件")}</h3><WorkbenchLibrary connection={connection} active={section === "workbench" && (!phone || !overview)} onBusy={setLibraryBusy} onOpened={close} openLocalFile={openWorkbenchFile}/></section>
-        <section hidden={section !== "plugins"} aria-label={t("插件市场")}><h3>{t("插件市场")}</h3><PluginsView platform={phone ? "phone" : "desktop"} registry={(() => { const scope = resolvePluginScopeId(connection.identity.hubPublicKey, state.user?.id, connection.identity.deviceId); return scope ? getPluginRegistry(scope) : null; })()} connection={connection} backActionRef={pluginsBackRef} onOpenContribution={onOpenPluginContribution ? (pluginId, contributionId, kind, title) => { close(); onOpenPluginContribution(pluginId, contributionId, kind, title); } : undefined}/></section>
+        <section hidden={section !== "plugins"} aria-label={t("插件市场")}><h3>{t("插件市场")}</h3><PluginsView platform={phone ? "phone" : "desktop"} registry={getPluginRegistry(DEVICE_PLUGIN_SCOPE)} connection={connection} backActionRef={pluginsBackRef} onOpenContribution={onOpenPluginContribution ? (pluginId, contributionId, kind, title) => { close(); onOpenPluginContribution(pluginId, contributionId, kind, title); } : undefined}/></section>
         <section hidden={section !== "backups"} aria-label={t("数据与备份")}><h3>{t("数据与备份")}</h3><BackupSettings key={connection.identity.hubPublicKey} connection={connection} active={section === "backups" && (!phone || !overview)} onDirty={setBackupDirty} onBusy={setBackupBusy}/></section>
         <section hidden={section !== "voice"} aria-label={t("语音转写")}><h3>{t("语音转写")}</h3><VoiceSettings key={connection.identity.hubPublicKey} connection={connection} active={section === "voice" && (!phone || !overview)} onDirty={setVoiceDirty} onBusy={setVoiceBusy}/></section>
         <section hidden={section !== "botMessages"} aria-label={t("Bot 消息授权")}>
@@ -538,6 +539,17 @@ export function PreferencesPanel({ connection, preferences, update, close, forge
             {preferences.palette === "cli" ? <div className="settings-row"><span>{t("主题")}</span><span>{t("深色")}</span></div> : <div className="settings-row"><label htmlFor="theme">{t("主题")}</label><select id="theme" value={preferences.theme} onChange={(e) => update({ ...preferences, theme: e.target.value as Preferences["theme"] })}><option value="system">{t("跟随系统")}</option><option value="light">{t("浅色")}</option><option value="dark">{t("深色")}</option></select></div>}
             <FontSizeSlider value={preferences.fontSize} onChange={fontSize => update({ ...preferences, fontSize })}/>
             <div className="settings-font-preview" aria-hidden="true"><b>Aa</b><span>{t("当前字号下的示例文字")}</span></div>
+            <div className="settings-row reply-colors-row">
+              <label htmlFor="reply-colors">{t("回复配色")}</label>
+              <select id="reply-colors" value={preferences.replyColors} onChange={event => update({ ...preferences, replyColors: normalizeReplyColors(event.currentTarget.value) })}>
+                {replyColorOptions.map(option => <option key={option.id} value={option.id}>{t(option.label)}</option>)}
+              </select>
+            </div>
+            <div className="reply-colors-sample" aria-hidden="true">
+              <span className="reply-sample-link">{t("使用指南")}</span>
+              <span className="reply-sample-file">README.md</span>
+              <span className="reply-sample-code">git status</span>
+            </div>
             <div className="settings-row"><span id="model-brand-setting">{t("显示模型图标")}</span><button type="button" className="model-brand-toggle" role="switch" aria-labelledby="model-brand-setting" aria-checked={preferences.showModelIcons !== false} onClick={() => update({ ...preferences, showModelIcons: preferences.showModelIcons === false })}><span className="model-brand-toggle-track" aria-hidden="true"/></button></div>
             <div className="settings-row"><span id="animated-avatars-setting">{t("动态头像")}</span><button type="button" className="model-brand-toggle" role="switch" aria-labelledby="animated-avatars-setting" aria-describedby="animated-avatars-note" aria-checked={preferences.animatedAvatars !== false} onClick={() => update({ ...preferences, animatedAvatars: preferences.animatedAvatars === false })}><span className="model-brand-toggle-track" aria-hidden="true"/></button></div>
           </div>

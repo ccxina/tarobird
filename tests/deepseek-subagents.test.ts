@@ -553,7 +553,13 @@ describe("DeepSeek Harness subagents (#74)", () => {
       version: 3, childId: errChildId, childCreatedAt: Date.now(), mode: "continuable", label: "Diag worker", name: "diag",
     }, 3);
     await gateway.emitEvent(errChildId, "turn/start", { turn: 1 }, 1);
-    await gateway.emitEvent(errChildId, "turn/end", { turn: 1, reason: { kind: "error", error: { message: "Provider 500" } } }, 2);
+    await gateway.emitEvent(errChildId, "turn/end", { turn: 1, reason: { kind: "error", error: {
+      message: "Tool call \"write\": Tool arguments must be a JSON object\n\nReceived arguments:\n[\"synthetic private argument\"]",
+      code: "INVALID_TOOL_ARGUMENTS",
+    } } }, 2);
+    expect((await adapter.listTasks(rootId)).tasks.find(task => task.label === "Diag worker")?.progress).toBe(
+      "DeepSeek Harness received invalid tool arguments from the model",
+    );
     await gateway.emitHost({ type: "host/session-removed", sessionId: errChildId });
     await gateway.emitEvent(rootId, "user/message", {
       content: [

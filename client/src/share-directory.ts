@@ -21,7 +21,9 @@ export function shareDirectory(previous: HostDirectory | undefined, next: HostDi
   if (!previous) return next;
   const conversations = share(previous.conversations, next.conversations), activity = share(previous.activity, next.activity);
   const globalPins = share(previous.globalPins, next.globalPins);
+  const trayAuthors = share(previous.trayAuthors, next.trayAuthors);
   const pins = share(previous.pins, next.pins), bots = share(previous.bots, next.bots);
   return conversations === previous.conversations && activity === previous.activity && pins === previous.pins && bots === previous.bots && globalPins === previous.globalPins
-    ? previous : { conversations, activity, pins, globalPins, bots };
+    && next.traySession === previous.traySession && trayAuthors === previous.trayAuthors
+    ? previous : { conversations, activity, pins, globalPins, bots, traySession: next.traySession, trayAuthors };
 }

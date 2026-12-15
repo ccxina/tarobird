@@ -508,6 +508,48 @@ describe("app-server per-turn stderr diagnostics", () => {
 });
 
 describe("app-server inactivity detector counts unlisted notifications", () => {
+  it("settles a final error without a completion and only interrupts the affected turn", async () => {
+    const { child, spawnFn } = createSpawnHarness();
+    const adapter = new CodexAppServerAdapter("codex", process.cwd(), spawnFn);
+    const promise = adapter.sendUserMessage("telegram-12345", { text: "Check", files: [] });
+    await driveTurnStart(child);
+    child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[2]!).id, result: { turn: { id: "current", items: [], status: "inProgress" } } }) + "\n");
+    await new Promise(resolve => setImmediate(resolve));
+    vi.useFakeTimers();
+    try {
+      const error = () => child.stdout.emitData(JSON.stringify({ method: "error", params: { threadId: "thread-123", turnId: "current", willRetry: false, error: { message: "Final failure" } } }) + "\n");
+      const rejected = expect(promise).rejects.toThrow("Final failure");
+      error();
+      await vi.advanceTimersByTimeAsync(9_000);
+      error();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await rejected;
+      expect(parsedStdinLines(child).filter(line => line.method === "turn/interrupt").map(line => line.params))
+        .toEqual([{ threadId: "thread-123", turnId: "current" }]);
+    } finally { vi.useRealTimers(); adapter.destroy(); }
+  });
+
+  it("does not count a transport error or another turn's progress as activity", async () => {
+    const { child, spawnFn } = createSpawnHarness();
+    const adapter = new CodexAppServerAdapter("codex", process.cwd(), spawnFn);
+    const promise = adapter.sendUserMessage("telegram-12345", { text: "Check", files: [] });
+    await driveTurnStart(child);
+    const emit = (method: string, params: object) => child.stdout.emitData(JSON.stringify({ method, params: { threadId: "thread-123", turnId: "current", ...params } }) + "\n");
+    child.stdout.emitData(JSON.stringify({ id: JSON.parse(child.stdin.lines[2]!).id, result: { turn: { id: "current", items: [], status: "inProgress" } } }) + "\n");
+    await new Promise(resolve => setImmediate(resolve));
+    emit("item/commandExecution/outputDelta", { delta: "progress" });
+    const pending = (adapter as unknown as { pendingTurns: Map<string, { inactivityTimeout: unknown }> }).pendingTurns.get("thread-123")!;
+    const timer = pending.inactivityTimeout;
+    emit("error", { willRetry: true, error: { message: "Reconnecting" } });
+    emit("turn/started", { turnId: "other", turn: { id: "other" } });
+    expect(pending.inactivityTimeout).toBe(timer);
+    emit("error", { willRetry: false, error: { message: "Temporary" } });
+    emit("item/commandExecution/outputDelta", { delta: "recovered" });
+    expect(pending).toHaveProperty("terminalErrorTimer", undefined);
+    emit("turn/completed", { turn: { id: "current", status: "completed", items: [{ type: "agentMessage", text: "ok" }] } });
+    await expect(promise).resolves.toMatchObject({ text: "ok" });
+  });
+
   it("treats any thread-scoped notification as turn activity", async () => {
     const { child, spawnFn } = createSpawnHarness();
     const adapter = new CodexAppServerAdapter("codex", process.cwd(), spawnFn);

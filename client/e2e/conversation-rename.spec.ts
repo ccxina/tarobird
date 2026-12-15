@@ -19,7 +19,7 @@ async function pair(page: Page, hub: HubServer, name = "测试主机", add = fal
   await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await showDisconnectedBots(page);
-  await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+  await expect(workspace(page).locator(".connection-pill.online")).toBeAttached();
 }
 async function seed(hub: HubServer) {
   await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','测试助手','fixture')");

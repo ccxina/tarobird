@@ -9,6 +9,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { mobileHome, openWorkspacePage } from "./fixtures/mobile.js";
 import { openSettings } from "./fixtures/settings.js";
+import { openStartPage } from "./fixtures/side-panel.js";
 
 async function switchPluginTestLocale(page: Page, locale: "zh" | "ja") {
   if (locale === "ja") await openSettings(page, "general");
@@ -39,7 +40,7 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
 
       // Open Marketplace and verify no fabricated community.focus-timer exists, and third-party category stays clean
       await openWorkspacePage(page, "插件市场");
-      const modal = page.locator("dialog.plugins-modal-dialog[open]");
+      const modal = page.locator(".settings-content > section:not([hidden]):has(> .plugins-view)");
       await expect(modal).toBeVisible();
       await expect(modal.locator('[data-plugin-id="community.focus-timer"]')).toHaveCount(0);
 
@@ -92,7 +93,7 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
       await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
       await expect(page.getByRole("heading", { name: "插件验收对话", level: 1 })).toBeVisible();
       await openWorkspacePage(page, "插件市场");
-      const modal = page.locator("dialog.plugins-modal-dialog[open]");
+      const modal = page.locator(".settings-content > section:not([hidden]):has(> .plugins-view)");
       await modal.getByRole("tab", { name: "开发者" }).click();
       await modal.getByRole("checkbox", { name: "启用开发者模式" }).check();
       await expect(modal.getByRole("button", { name: "从本地文件夹加载插件" })).toBeDisabled();
@@ -106,7 +107,7 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
     }
   });
 
-  test("desktop active chat: header trigger geometry, Light mode under OS dark, Workspace toggle, and disable cleanup", async ({ page }) => {
+  test("desktop active chat: start-page tile opens a plugin tab, Light mode under OS dark, Workspace toggle, and disable cleanup", async ({ page }) => {
     await page.emulateMedia({ colorScheme: "dark" });
     await page.setViewportSize({ width: 1280, height: 800 });
     const root = await mkdtemp(path.join(os.tmpdir(), "plugins-desktop-"));
@@ -127,9 +128,9 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
       // Explicit Light mode while OS colorScheme is dark
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
 
-      // Install Quick Scratchpad from the marketplace (footer 工作台 menu) and verify the header panel trigger geometry (no 32px icon-button clipping)
+      // Install Quick Scratchpad from the marketplace (footer 工作台 menu)
       await openWorkspacePage(page, "插件市场");
-      const modal = page.locator("dialog.plugins-modal-dialog[open]");
+      const modal = page.locator(".settings-content > section:not([hidden]):has(> .plugins-view)");
       await expect(modal).toBeVisible();
       const scratchCard = modal.locator('[data-plugin-id="tarobird.quick-scratchpad"]').first();
       await scratchCard.getByRole("button", { name: "安装" }).click();
@@ -138,23 +139,13 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
       await page.keyboard.press("Escape");
       await expect(modal).toHaveCount(0);
 
-      // The first installed side-panel plugin is pinned by default: an icon-only header button named after it.
-      const trigger = page.locator(".conversation-header .plugin-panel-trigger").first();
-      await expect(trigger).toBeVisible();
-      // Icon-only, like the other header icons; the name is in aria-label and title.
-      const triggerBox = await trigger.boundingBox();
-      expect(triggerBox!.width).toBeLessThanOrEqual(34);
-      expect(triggerBox!.height).toBeLessThanOrEqual(34);
-      await expect(trigger).toHaveText("");
-      await expect(trigger).toHaveAttribute("aria-label", "速记面板");
-      await expect(trigger).toHaveAttribute("title", "速记面板");
-      await expect(trigger.locator("span")).toHaveCount(0);
-
-      // Open Quick Scratchpad side panel
-      await trigger.click();
+      // Installed side-panel plugins are tiles on the side panel's start page; opening one adds its tab.
+      const start = await openStartPage(page);
+      await start.getByRole("button", { name: "速记面板", exact: true }).click();
       const sidePanel = page.locator("aside.conversation-side-panel.plugin-side-panel");
       await expect(sidePanel).toBeVisible();
-      await expect(trigger).toHaveAttribute("aria-expanded", "true");
+      const pluginTab = sidePanel.getByRole("tab", { name: "速记面板", exact: true });
+      await expect(pluginTab).toHaveAttribute("aria-selected", "true");
 
       // Verify guest iframe loaded in Light mode despite OS colorScheme: dark
       await expect.poll(async () => {
@@ -167,9 +158,9 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
         })).catch(() => null);
       }, { timeout: 10000 }).toEqual({ copy: "复制", innerHeading: false, theme: "light" });
 
-      // The panel header is the conversation header's height, so their bottom borders line up;
-      // the plugin's name is shown once, by the App header, not again inside the plugin.
-      const headerBottoms = await page.evaluate(() => [".conversation-header", ".plugin-side-panel-header"]
+      // The tab row is the conversation header's height, so their bottom borders line up;
+      // the plugin's name is shown once, by its tab, not again inside the plugin.
+      const headerBottoms = await page.evaluate(() => [".conversation-header", ".plugin-side-panel .side-panel-tabrow"]
         .map(selector => Math.round(document.querySelector(selector)!.getBoundingClientRect().bottom)));
       expect(headerBottoms[1]).toBe(headerBottoms[0]);
 
@@ -185,23 +176,20 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
       const wsButton = page.getByRole("button", { name: "会话工作区", exact: true });
       await wsButton.click();
       await expect(wsButton).toHaveAttribute("aria-expanded", "true");
-      await expect(sidePanel).toHaveCount(0);
+      await expect(sidePanel).toBeHidden();
+      await expect(sidePanel.locator(".plugin-sandbox-frame")).toHaveCount(1);
       await wsButton.click();
       await expect(wsButton).toHaveAttribute("aria-expanded", "false");
       await expect(sidePanel).toBeVisible();
 
-      // The side panel narrows the conversation header and hides the pin.
-      // The plugin stays reachable in the menu, and the sidebar has its own close action.
-      await expect(trigger).toBeHidden();
-      const pluginsMenu = page.locator(".conversation-header .plugin-menu-trigger");
-      await expect(pluginsMenu).toBeVisible();
-      await pluginsMenu.click();
-      await expect(page.getByRole("group", { name: "插件", exact: true }).getByRole("button", { name: "速记面板", exact: true })).toBeVisible();
-      await page.keyboard.press("Escape");
-      await sidePanel.getByRole("button", { name: "关闭侧边面板", exact: true }).click();
-      await expect(sidePanel).toHaveCount(0);
+      // Closing the panel keeps the plugin's tab; the 侧边栏 button brings the panel back and the tab reopens it.
+      await sidePanel.getByRole("button", { name: "返回聊天", exact: true }).click();
+      await expect(sidePanel).toBeHidden();
+      await expect(sidePanel.locator(".plugin-sandbox-frame")).toHaveCount(1);
       await switchPluginTestLocale(page, "ja");
-      await trigger.click();
+      await page.locator(".conversation-header .side-panel-trigger").click();
+      await page.locator(".side-panel-extra-tab").filter({ visible: true }).first().click();
+      await expect(sidePanel).toBeVisible();
       const japaneseCopy = scratchpad.getByRole("button", { name: "コピー", exact: true });
       await expect(japaneseCopy).toBeVisible();
       await expect(scratchpad.locator("#pad")).toHaveValue("验收用速记");
@@ -522,7 +510,7 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
 
       // Install Infinite Canvas on demand from Hub artifacts and open it in Workbench
       await openWorkspacePage(page, "插件市场");
-      const modal = page.locator("dialog.plugins-modal-dialog[open]");
+      const modal = page.locator(".settings-content > section:not([hidden]):has(> .plugins-view)");
       await expect(modal).toBeVisible();
       const canvasCard = modal.locator('[data-plugin-id="tarobird.infinite-canvas"]').first();
       await canvasCard.getByRole("button", { name: "下载并安装" }).click();
@@ -614,7 +602,7 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
       await expect(page.getByRole("heading", { name: "第三方画布节点联调", level: 1 })).toBeVisible();
 
       if (shotDirectory) {
-        await page.getByRole("button", { name: "工作台", exact: true }).click();
+        await page.getByRole("button", { name: "侧边栏", exact: true }).click();
         const toInstall = page.locator('.workbench-start [data-workbench-plugin-download="tarobird.infinite-canvas"]');
         await expect(toInstall).toBeVisible();
         await shot("01-workbench-entry-uninstalled.png");
@@ -622,7 +610,7 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
       } else {
         await openWorkspacePage(page, "插件市场");
       }
-      const marketplace = page.locator("dialog.plugins-modal-dialog[open]");
+      const marketplace = page.locator(".settings-content > section:not([hidden]):has(> .plugins-view) , dialog.plugins-modal-dialog[open]");
       const card = marketplace.locator('[data-plugin-id="tarobird.infinite-canvas"]').first();
       if (!shotDirectory) await card.getByRole("button", { name: "下载并安装" }).click();
       const consent = marketplace.locator(".plugin-consent-box");
@@ -741,21 +729,7 @@ test.describe("Plugin System E2E Regressions (#101)", () => {
 
 });
 
-/** The device's saved pins, read from the host registry like other "save, then reload" journeys do. */
-async function savedPluginPins(page: Page): Promise<string[] | null> {
-  return page.evaluate(async () => {
-    const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open("tarocub-hosts-v1"); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
-    try {
-      return await new Promise<string[] | null>((resolve, reject) => { const request = db.transaction("meta").objectStore("meta").get("preferences"); request.onsuccess = () => {
-        const preferences = request.result ? JSON.parse(request.result) : {};
-        const [scopePins] = Object.values(preferences.pinnedPluginsByScope ?? {}) as string[][];
-        resolve(scopePins ?? preferences.pinnedPlugins ?? null);
-      }; request.onerror = () => reject(request.error); });
-    } finally { db.close(); }
-  });
-}
-
-test("desktop header: Puzzle opens the market or lists enabled plugins and preserves pins", async ({ page }) => {
+test("desktop side panel start page: 添加 opens the market and lists installed, enabled side-panel plugins", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const root = await mkdtemp(path.join(os.tmpdir(), "plugins-menu-"));
   const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist"), pluginArtifactsDir: path.resolve("../dist/plugins") });
@@ -770,27 +744,23 @@ test("desktop header: Puzzle opens the market or lists enabled plugins and prese
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
     await expect(page.getByRole("heading", { name: "插件菜单对话", level: 1 })).toBeVisible();
     const header = page.locator(".conversation-header");
-    const marketButton = header.getByRole("button", { name: "打开插件市场", exact: true });
-    const menuButton = header.getByRole("button", { name: "插件", exact: true });
-    const menu = header.getByRole("group", { name: "插件", exact: true });
+    await expect(header.getByRole("button", { name: "打开插件市场", exact: true })).toHaveCount(0);
+    await expect(header.locator(".plugin-menu-trigger, .plugin-panel-trigger")).toHaveCount(0);
     const modal = page.getByRole("dialog", { name: "插件市场", exact: true });
     const closeMarket = modal.getByRole("button", { name: "关闭插件页", exact: true });
+    const start = await openStartPage(page);
+    const tile = start.getByRole("button", { name: "速记面板", exact: true });
+    const add = start.getByRole("button", { name: "添加插件", exact: true });
+    await expect(tile).toHaveCount(0);
 
-    await expect(marketButton).toBeVisible();
-    await expect(marketButton).toHaveAttribute("aria-haspopup", "dialog");
-    await expect(marketButton).not.toHaveAttribute("aria-expanded");
-    await marketButton.press("Enter");
+    await add.click();
     await expect(modal).toBeVisible();
-    await expect(closeMarket).toBeFocused();
-    await expect(menu).toHaveCount(0);
     await expect(modal.getByRole("button", { name: "从文件安装", exact: true })).toBeEnabled();
     await page.keyboard.press("Escape");
     await expect(modal).toHaveCount(0);
-    await expect(marketButton).toBeFocused();
 
-    await marketButton.click();
+    await start.getByRole("button", { name: "插件市场 ›", exact: true }).click();
     await expect(modal).toBeVisible();
-
     const scratchCard = modal.locator('[data-plugin-id="tarobird.quick-scratchpad"]').first();
     await scratchCard.getByRole("button", { name: "安装" }).click();
     await modal.locator(".plugin-consent-box").getByRole("button", { name: "确认并安装" }).click();
@@ -798,81 +768,41 @@ test("desktop header: Puzzle opens the market or lists enabled plugins and prese
     await page.keyboard.press("Escape");
     await expect(modal).toHaveCount(0);
 
-    const pinned = header.locator(".plugin-panel-trigger.is-pinned");
-    await expect(pinned).toHaveCount(1);
-    await expect(menuButton).toBeFocused();
-    await expect(menuButton).not.toHaveAttribute("aria-haspopup");
-    await expect(menuButton).toHaveAttribute("aria-expanded", "false");
-    await menuButton.press("Space");
-    await expect(menuButton).toHaveAttribute("aria-expanded", "true");
-    await expect(menu.getByRole("button", { name: "速记面板", exact: true })).toBeFocused();
-    await page.keyboard.press("Escape");
-    await expect(menu).toHaveCount(0);
-    await expect(menuButton).toBeFocused();
-    await menuButton.click();
-    await expect(menu).toContainText("已装插件");
-    await expect(menu).toContainText("速记面板");
-    const pin = menu.getByRole("button", { name: "取消固定「速记面板」", exact: true });
-    await expect(pin).toHaveAttribute("aria-pressed", "true");
-    await expect(pin).toHaveText("已固定");
-    await pin.click();
-    await expect(pinned).toHaveCount(0);
-    await expect.poll(() => savedPluginPins(page)).toEqual([]);
-
-    // The unpinned choice survives a reload; the plugin is still one click away in the menu.
+    // Installed: a tile on the start page that opens the plugin as a tab, also after a reload.
+    await expect(tile).toBeVisible();
     await page.reload(); await expect(page.locator(".connection-pill.online")).toHaveCount(1);
-    await expect(pinned).toHaveCount(0);
-    await menuButton.click();
-    await menu.getByRole("button", { name: "速记面板", exact: true }).click();
+    await (await openStartPage(page)).getByRole("button", { name: "速记面板", exact: true }).click();
     const sidePanel = page.locator("aside.conversation-side-panel.plugin-side-panel");
     await expect(sidePanel).toBeVisible();
-    await menuButton.click();
-    await menu.getByRole("button", { name: "固定「速记面板」到顶栏", exact: true }).click();
-    await expect(pinned).toHaveCount(1);
-    await expect.poll(() => savedPluginPins(page)).toEqual(["tarobird.quick-scratchpad:scratchpad"]);
-    await page.keyboard.press("Escape");
-    await page.reload(); await expect(page.locator(".connection-pill.online")).toHaveCount(1);
-    await expect(pinned).toHaveCount(1);
+    await expect(sidePanel.getByRole("tab", { name: "速记面板", exact: true })).toHaveAttribute("aria-selected", "true");
 
-    // The market is the last item.
-    await menuButton.click();
-    await page.keyboard.press("End");
-    await expect(menu.getByRole("button", { name: "插件市场…", exact: true })).toBeFocused();
-    await page.keyboard.press("Enter");
-    await expect(modal).toBeVisible();
-    await expect(menu).toHaveCount(0);
-    await closeMarket.click();
-    await expect(menuButton).toBeFocused();
-
-    await menuButton.click();
-    await menu.getByRole("button", { name: "插件市场…", exact: true }).click();
+    // Disabled: the tile and the open tab go away; enabled again: the tile is back.
+    await sidePanel.getByRole("button", { name: "新标签页", exact: true }).click();
+    await start.getByRole("button", { name: "插件市场 ›", exact: true }).click();
     const scratchDetails = scratchCard.getByRole("button", { name: "查看插件详情：速记面板", exact: true });
     const detailActions = modal.locator(".plugin-detail-actions");
     await scratchDetails.click();
     await detailActions.getByRole("button", { name: "停用", exact: true }).click();
     await expect(detailActions.getByRole("button", { name: "启用", exact: true })).toBeVisible();
     await closeMarket.click();
-    await expect(marketButton).toBeFocused();
-    await marketButton.press("Space");
-    await expect(modal).toBeVisible();
-    await expect(menu).toHaveCount(0);
-
+    await expect(tile).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "速记面板", exact: true })).toHaveCount(0);
+    await add.click();
     await scratchDetails.click();
     await detailActions.getByRole("button", { name: "启用", exact: true }).click();
     await expect(detailActions.getByRole("button", { name: "停用", exact: true })).toBeVisible();
     await closeMarket.click();
-    await menuButton.click();
-    await expect(menu.getByRole("button", { name: "速记面板", exact: true })).toBeVisible();
-    await menu.getByRole("button", { name: "插件市场…", exact: true }).click();
+    await expect(tile).toBeVisible();
+
+    // Uninstalled: gone from the start page.
+    await add.click();
     await scratchDetails.click();
     await detailActions.getByRole("button", { name: "卸载", exact: true }).click();
     await modal.getByRole("button", { name: "卸载并删除数据", exact: true }).click();
     await expect(detailActions.getByRole("button", { name: "安装", exact: true })).toBeVisible();
     await closeMarket.click();
-    await expect(marketButton).toBeFocused();
-    await marketButton.click();
-    await expect(modal).toBeVisible();
-    await expect(menu).toHaveCount(0);
+    await expect(tile).toHaveCount(0);
+    await expect(add).toBeVisible();
   } finally {
     await page.close();
     await hub.close();
@@ -895,7 +825,7 @@ test("plugin cards offer uninstall with the same confirm as the detail page", as
     await expect(page.getByRole("heading", { name: "卡片卸载对话", level: 1 })).toBeVisible();
 
     const modal = page.getByRole("dialog", { name: "插件市场", exact: true });
-    await page.locator(".conversation-header").getByRole("button", { name: "打开插件市场", exact: true }).click();
+    await (await openStartPage(page)).getByRole("button", { name: "添加插件", exact: true }).click();
     await expect(modal).toBeVisible();
     const install = async (card: ReturnType<typeof modal.locator>) => {
       await card.getByRole("button", { name: "安装", exact: true }).click();
@@ -969,7 +899,7 @@ test("Issue #101 acceptance: Official vs Third-party sections, card size/capabil
 
     // 1. Desktop Chinese: separate Official & Third-party sections, size & capabilities on cards
     await openWorkspacePage(page, "插件市场");
-    const modal = page.locator("dialog.plugins-modal-dialog[open]");
+    const modal = page.locator(".settings-content > section:not([hidden]):has(> .plugins-view)");
     await expect(modal).toBeVisible();
     const officialSection = modal.locator('section[data-plugin-section="official"]');
     const thirdPartySection = modal.locator('section[data-plugin-section="third-party"]');
@@ -1036,8 +966,8 @@ test("Issue #101 acceptance: Official vs Third-party sections, card size/capabil
     await canvasCard.getByRole("button", { name: "下载并安装", exact: true }).click();
     await consent.getByRole("button", { name: "确认并安装", exact: true }).click();
     await expect(canvasCard.getByRole("button", { name: "打开", exact: true })).toBeVisible();
-    await modal.getByRole("button", { name: "关闭插件页", exact: true }).click();
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     const wbCanvas = page.locator('.workbench-start [data-workbench-plugin="tarobird.infinite-canvas"]');
     await expect(wbCanvas).toBeVisible();
 
@@ -1045,7 +975,7 @@ test("Issue #101 acceptance: Official vs Third-party sections, card size/capabil
     await modal.locator('section[data-plugin-section="official"] [data-plugin-id="tarobird.infinite-canvas"] .plugin-card-open-link').click();
     await modal.locator(".plugin-detail-actions").getByRole("button", { name: "停用", exact: true }).click();
     await expect(modal.locator(".plugin-detail-actions").getByRole("button", { name: "启用", exact: true })).toBeVisible();
-    await modal.getByRole("button", { name: "关闭插件页", exact: true }).click();
+    await page.getByRole("button", { name: "关闭设置", exact: true }).click();
     await expect(wbCanvas).toHaveCount(0);
 
     await openWorkspacePage(page, "插件市场");
@@ -1055,7 +985,7 @@ test("Issue #101 acceptance: Official vs Third-party sections, card size/capabil
     await modal.locator(".plugin-detail-actions").getByRole("button", { name: "卸载", exact: true }).click();
     await modal.getByRole("button", { name: "卸载并删除数据", exact: true }).click();
     await expect(modal.locator(".plugin-detail-actions").getByRole("button", { name: "下载并安装", exact: true })).toBeVisible();
-    await modal.getByRole("button", { name: "关闭插件页", exact: true }).click();
+    await page.getByRole("button", { name: "关闭设置", exact: true }).click();
 
     // 5. Desktop English: verify Official vs Third-party sections & capabilities in English
     await openSettings(page, "general");
@@ -1073,7 +1003,7 @@ test("Issue #101 acceptance: Official vs Third-party sections, card size/capabil
       await expect(modal.locator('section[data-plugin-section="official"] [data-plugin-id="tarobird.infinite-canvas"]')).toBeVisible();
     }
     await searchBox.fill("");
-    await modal.getByRole("button", { name: "Close plugins", exact: true }).click();
+    await page.getByRole("button", { name: "Close settings", exact: true }).click();
 
     // 6. Phone 390x844 (zh & en): desktop-only Infinite Canvas hidden; Official & Third-party sections clean
     await phonePage.goto(hub.url);

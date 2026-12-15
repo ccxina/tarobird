@@ -8,7 +8,7 @@ type Fixture = {
   activate(host?: string, message?: string, conversation?: string): void; silentNewClick(): void; emit(): void; deepLink(url?: string): void; accept(value: boolean): void;
   hold(command: string): void; fail(command: string, count: number): void; release(command: string): void;
   permissions(permission: string, request: string): void; enable(): Promise<void>; notify(host?: string): Promise<void>; clear(): Promise<void>; clearAll(): Promise<void>;
-  setNoticePreferences(value: { enabled?: boolean; showPreview?: boolean; replyCompleted?: boolean }): void; notifyCurrent(): Promise<void>;
+  setNoticePreferences(value: { enabled?: boolean; showPreview?: boolean; replyCompleted?: boolean; mutedBots?: string[] }): void; notifyCurrent(): Promise<void>;
   permissionError(error: string, locale: "zh" | "en"): void;
   requestPermissionError(error: string): void; mountSettings(locale: "zh" | "en"): void;
   snapshot(): { targets: { hostId: string; messageId: string }[]; commands: { hostId: string; messageId: string }[]; errors: string[]; calls: { command: string; args?: any }[]; pending: any; result: string; lastError: string; observers: number };
@@ -307,7 +307,7 @@ test("real HostApp reports a failed connection once and consumes its unusable cl
 });
 
 for (const gate of ["desktop_notifications_supported", "desktop_notification_context", "desktop_notification_show"]) {
-  for (const change of ["hide", "disable", "filter"] as const) test(`current notification choice ${change} wins while ${gate} is pending`, async ({ page }) => {
+  for (const change of ["hide", "disable", "filter", "mute-bot"] as const) test(`current notification choice ${change} wins while ${gate} is pending`, async ({ page }) => {
     await page.evaluate(gate => {
       const f = window.desktopNotificationFixture; f.hold(gate);
       if (gate === "desktop_notification_show") void f.notify();
@@ -317,7 +317,7 @@ for (const gate of ["desktop_notifications_supported", "desktop_notification_con
     if (gate === "desktop_notification_show") await page.evaluate(() => { void window.desktopNotificationFixture.notifyCurrent(); });
     await page.evaluate(({ gate, change }) => {
       const f = window.desktopNotificationFixture;
-      f.setNoticePreferences(change === "hide" ? { showPreview: false } : change === "disable" ? { enabled: false } : { replyCompleted: false });
+      f.setNoticePreferences(change === "hide" ? { showPreview: false } : change === "disable" ? { enabled: false } : change === "mute-bot" ? { mutedBots: ["bot"] } : { replyCompleted: false });
       f.release(gate);
     }, { gate, change });
     await expect.poll(async () => (await snapshot(page)).result).toBe("settled");

@@ -4,6 +4,7 @@ import { effortValueSchema } from "./effort.js";
 import type { QuotaConstraint, QuotaDirectory, QuotaPool, QuotaScope } from "./engine-quota.js";
 import type { HostBalanceResources } from "./host-balance-resources.js";
 import { deepSeekDefaultUnavailable } from "./model.js";
+import { isValidOpenCodeModelId } from "../codex/opencode-models.js";
 import type { PermissionChoice } from "../state/permission-options.js";
 
 export const hostBalancePreferenceSchema = z.enum(["normal", "prefer", "less_often", "manual_only"]);
@@ -266,7 +267,7 @@ export function resolveCatalogBotDefaults(
 
   const trimmed = requestedModel?.trim() ?? "";
   const model = trimmed || entry.defaultModel || "";
-  const maxModelLength = engine === "pi" || engine === "deepseek" ? 512 : 128;
+  const maxModelLength = engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek" ? 512 : 128;
   if (model.length > maxModelLength) {
     return { ok: false, reason: "engine_unavailable" };
   }
@@ -282,6 +283,13 @@ export function resolveCatalogBotDefaults(
       }
     }
   } else if (engine === "pi" && model) {
+    if (entry.catalogStatus === "ready" && !entry.models.some((item) => item.id === model)) {
+      return { ok: false, reason: "engine_unavailable" };
+    }
+  } else if (engine === "opencode" && model) {
+    if (!isValidOpenCodeModelId(model)) {
+      return { ok: false, reason: "engine_unavailable" };
+    }
     if (entry.catalogStatus === "ready" && !entry.models.some((item) => item.id === model)) {
       return { ok: false, reason: "engine_unavailable" };
     }

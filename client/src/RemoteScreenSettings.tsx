@@ -26,7 +26,7 @@ export function RemoteScreenSettings({ connection, local, open, openBlocked, bus
   useLocale();
   const state = useSyncExternalStore(notify => connection.subscribe(notify), () => connection.state);
   const desktopApp = isElectron(), viewerApp = hasScreenViewer();
-  const localDesktop = local && desktopApp, localMac = localDesktop && window.tarobotDesktop?.platform === "darwin", localWindows = localDesktop && window.tarobotDesktop?.platform === "win32";
+  const localDesktop = local && desktopApp, localMac = localDesktop && window.tarobotDesktop?.platform === "darwin", localWindows = localDesktop && window.tarobotDesktop?.platform === "win32", localLinux = localDesktop && window.tarobotDesktop?.platform === "linux";
   const [snapshot, setSnapshot] = useState<{ connection: HubConnection; status?: ScreenStatus; native?: LocalScreenStatus; error?: string; nativeError?: string }>();
   const [busy, setBusy] = useState(false), [actionError, setActionError] = useState("");
   const [permissionRequest, setPermissionRequest] = useState<{ kind: "capture" | "accessibility" | "input-monitoring"; opened: boolean }>();
@@ -36,12 +36,13 @@ export function RemoteScreenSettings({ connection, local, open, openBlocked, bus
   const devicePermissions = useRef<HTMLDetailsElement>(null);
   const current = snapshot?.connection === connection ? snapshot : undefined;
   const status = current?.status, native = localDesktop ? current?.native : undefined;
-  // This computer's system cannot be a target at all. Reinstalling does not
-  // help, and the switch and grants would suggest that it does.
-  const targetUnsupported = native?.supported === false && native.reason === "screen_platform_unsupported";
-  // What the sentences call the controlled computer: a Windows one has no Mac
-  // permissions to point at. A remote Host without a desktop does not say.
-  const target = status?.desktop?.platform ?? (localWindows ? "windows" : localMac ? "macos" : "unknown");
+  // This computer's system or display session cannot be a target at all.
+  // Reinstalling does not help, and the switch and grants would suggest that it does.
+  const waylandUnsupported = native?.supported === false && native.reason === "screen_linux_wayland_unsupported";
+  const targetUnsupported = native?.supported === false && (native.reason === "screen_platform_unsupported" || waylandUnsupported);
+  // What the sentences call the controlled computer: Windows and Linux have no
+  // Mac permissions to point at. A remote Host without a desktop does not say.
+  const target = status?.desktop?.platform ?? (localWindows ? "windows" : localLinux ? "linux" : localMac ? "macos" : "unknown");
   useEffect(() => {
     if (!viewerApp) return;
     const scope = {}; lifetime.current = scope;
@@ -79,7 +80,16 @@ export function RemoteScreenSettings({ connection, local, open, openBlocked, bus
     finally { if (lifetime.current === scope) { operation.current = false; setBusy(false); busyChange?.(false); refresh.current(); } }
   };
   const udpBoostAvailable = Boolean(state.screenUdpBoostAvailable);
-  const save = (policy: ScreenPolicy) => run(() => connection.screenConfigure({ operation: "screen.configure", expectedRevision: policy.revision, enabled: policy.enabled, grants: policy.grants, ...(udpBoostAvailable && policy.udpBoost !== undefined ? { udpBoost: policy.udpBoost } : {}), requestId: crypto.randomUUID() }));
+  const audioAvailable = Boolean(state.screenAudioAvailable);
+  const save = (policy: ScreenPolicy) => run(() => connection.screenConfigure({
+    operation: "screen.configure",
+    expectedRevision: policy.revision,
+    enabled: policy.enabled,
+    grants: policy.grants,
+    ...(udpBoostAvailable && policy.udpBoost !== undefined ? { udpBoost: policy.udpBoost } : {}),
+    ...(audioAvailable && policy.allowAudio !== undefined ? { allowAudio: policy.allowAudio } : {}),
+    requestId: crypto.randomUUID(),
+  }));
   const permission = (kind: "capture" | "accessibility" | "input-monitoring") => run(async () => {
     if (!localMac || !status?.canManage) return;
     const scope = lifetime.current;
@@ -94,21 +104,26 @@ export function RemoteScreenSettings({ connection, local, open, openBlocked, bus
   const permissions = native?.permissions ?? (native?.desktop ? { capture: native.desktop.capture, accessibility: native.desktop.accessibility, inputMonitoring: !!native.inputMonitoring } : undefined);
   const requestedPermissionGranted = permissionRequest?.kind === "capture" ? permissions?.capture === "granted"
     : permissionRequest?.kind === "accessibility" ? permissions?.accessibility : permissionRequest?.kind === "input-monitoring" ? permissions?.inputMonitoring : false;
-  const blocked = targetUnsupported ? t("这台电脑的系统暂时不能被远程查看或控制。从这台电脑查看其他电脑不受影响。")
+  const blocked = targetUnsupported
+    ? (waylandUnsupported
+      ? t("Linux Wayland 暂未支持（当前仅支持 X11；后续 Wayland 仅支持查看，不支持远程控制）。从这台电脑查看其他电脑不受影响。")
+      : localLinux
+        ? t("当前 Linux 会话暂不支持远程屏幕主机（当前仅支持 X11；后续 Wayland 仅支持查看）。从这台电脑查看其他电脑不受影响。")
+        : t("这台电脑的系统暂时不能被远程查看或控制。从这台电脑查看其他电脑不受影响。"))
     : openBlocked || (state.status !== "online" ? t("主机暂时离线，请恢复连接后重试。")
     : !state.screenAvailable ? t("此主机需要更新后才能使用远程屏幕。")
     : !status ? current?.error ? t("无法读取屏幕状态，请刷新重试。") : t("正在读取屏幕状态，请稍候或刷新。")
     : !status.enabled ? screenError("screen_disabled", target)
     : status.permission === "none" ? t("此设备尚未获得查看授权。")
     // A remote Host without a registered desktop does not say which system it runs.
-    : !status.desktop ? !local ? t("屏幕服务尚未注册。请在目标电脑上打开 TaroBird 并检查。") : localWindows ? t("屏幕服务尚未注册，请在这台电脑检查或重试屏幕服务。") : t("屏幕服务尚未注册，请在目标 Mac 检查或重试屏幕服务。")
+    : !status.desktop ? !local ? t("屏幕服务尚未注册。请在目标电脑上打开 TaroBird 并检查。") : (localWindows || localLinux) ? t("屏幕服务尚未注册，请在这台电脑检查或重试屏幕服务。") : t("屏幕服务尚未注册，请在目标 Mac 检查或重试屏幕服务。")
     : status.desktop.locked ? screenError("screen_locked", target)
     : status.desktop.capture !== "granted" ? screenError("screen_capture_denied", target)
     : !status.desktop.displays.length ? screenError("screen_display_unavailable", target) : !open ? t("此入口暂时无法打开屏幕，请重新打开连接设置。") : "");
   const error = actionError || current?.error || current?.nativeError;
   const nativePhase = native?.phase === "starting" ? t("正在启动") : native?.phase === "connecting" ? t("正在连接主机")
     : native?.phase === "registered" ? t("已注册") : native?.phase === "retrying" ? t("等待重试") : native?.phase === "failed" ? t("启动失败") : undefined;
-  const serviceState = targetUnsupported ? t("暂不支持") : native && !native.supported ? t("不可用")
+  const serviceState = targetUnsupported ? (waylandUnsupported ? t("Wayland 暂不支持") : localLinux ? t("Linux 暂不支持") : t("暂不支持")) : native && !native.supported ? t("不可用")
     : nativePhase && native?.phase !== "registered" ? nativePhase
     : !status ? current?.error ? t("未知") : t("正在读取…")
     : status.desktop ? t("已注册") : native?.registered ? t("等待主机确认")
@@ -147,13 +162,19 @@ export function RemoteScreenSettings({ connection, local, open, openBlocked, bus
       </div>}
     </div>
     {error && <p className="screen-notice" role="alert">{screenError(error, target)}</p>}
-    {localDesktop && native && !targetUnsupported && <div className="screen-service-recovery">
-      {native.phase === "retrying" && Number.isFinite(native.retryAt) && <p role="status">{t("自动重试时间：{0}", new Date(native.retryAt!).toLocaleTimeString())}</p>}
-      {native.error && native.error !== error && <p className="screen-notice" role="status">{screenError(native.error, target)}</p>}
-      {!native.supported && error !== "screen_native_unavailable" && native.error !== "screen_native_unavailable" && <p className="screen-notice" role="alert">{screenError("screen_native_unavailable")}</p>}
-      {native.supported && !native.registered && <button disabled={busy || native.phase === "starting" || native.phase === "connecting" || native.error === "screen_service_updating"} onClick={() => void run(() => invoke("screen_service_retry", {}))}>{t("重试屏幕服务")}</button>}
-    </div>}
-    {!!status?.sessions.length && <div className="screen-active-sessions"><h4>{t("当前共享")}</h4>{status.sessions.map(session => <div className="screen-setting-row" key={session.id}><span>{session.deviceName}<small>{session.display.name} · {session.state === "controlling" ? t("正在控制") : t("查看中")}</small></span><button disabled={busy} onClick={() => void run(() => connection.screenStop(session.id))}>{t("断开")}</button></div>)}</div>}
+    {localDesktop && native && !targetUnsupported && (() => {
+      const nativeReason = !native.supported ? (native.reason || "screen_native_unavailable") : undefined;
+      return <div className="screen-service-recovery">
+        {native.phase === "retrying" && Number.isFinite(native.retryAt) && <p role="status">{t("自动重试时间：{0}", new Date(native.retryAt!).toLocaleTimeString())}</p>}
+        {native.error && native.error !== error && <p className="screen-notice" role="status">{screenError(native.error, target)}</p>}
+        {nativeReason && error !== nativeReason && native.error !== nativeReason && <p className="screen-notice" role="alert">{screenError(nativeReason, target)}</p>}
+        {native.supported && !native.registered && <button disabled={busy || native.phase === "starting" || native.phase === "connecting" || native.error === "screen_service_updating"} onClick={() => void run(() => invoke("screen_service_retry", {}))}>{t("重试屏幕服务")}</button>}
+      </div>;
+    })()}
+    {!!status?.sessions.length && <div className="screen-active-sessions"><h4>{t("当前共享")}</h4>{status.sessions.map(session => {
+      const audioSharing = status.audioStatus?.activeSessionIds?.includes(session.id) === true;
+      return <div className="screen-setting-row" key={session.id}><span>{session.deviceName}<small>{session.display.name} · {session.state === "controlling" ? t("正在控制") : t("查看中")}{audioSharing ? ` · ${t("声音共享中")}` : ""}</small></span><button disabled={busy} onClick={() => void run(() => connection.screenStop(session.id))}>{t("断开")}</button></div>;
+    })}</div>}
     {!targetUnsupported && status?.canManage && status.policy && (() => {
       const udpBoostEnabled = udpBoostAvailable && Boolean(status.policy.udpBoost);
       const udpState = !udpBoostAvailable
@@ -210,6 +231,48 @@ export function RemoteScreenSettings({ connection, local, open, openBlocked, bus
         {udpBoostEnabled && status.udpStatus?.relaySelection === "auto" && <p className="screen-udp-detail">{t("已自动选择同一主机的备用 UDP 中继。")}</p>}
         {udpBoostEnabled && status.udpStatus?.relaySelection === "explicit" && <p className="screen-udp-detail">{t("正在使用管理员指定的备用 UDP 中继。")}</p>}
       </div>
+      {(() => {
+        const allowAudioEnabled = audioAvailable && Boolean(status.policy.allowAudio);
+        const targetAudioSupported = !status.desktop || !status.audioStatus || status.audioStatus.targetSupported;
+        const activeAudioCount = status.audioStatus?.activeSessionIds?.length ?? 0;
+        const audioState = !audioAvailable || !targetAudioSupported
+          ? "unsupported"
+          : activeAudioCount > 0
+            ? "connected"
+            : allowAudioEnabled
+              ? "idle"
+              : "disabled";
+        return <div className="screen-audio-settings">
+          <div className="screen-audio-settings-row">
+            <label className="screen-enable">
+              <input type="checkbox" checked={allowAudioEnabled} disabled={busy || !audioAvailable} onChange={event => { if (audioAvailable) void save({ ...status.policy!, allowAudio: event.target.checked }); }}/>
+              <span>{t("允许共享声音")}</span>
+            </label>
+            <span className="screen-audio-status" data-state={audioState}>
+              {!audioAvailable
+                ? t("需更新主机")
+                : !targetAudioSupported
+                  ? t("本机暂不支持")
+                  : activeAudioCount > 0
+                    ? t("声音共享中")
+                    : allowAudioEnabled
+                      ? t("已允许")
+                      : t("未开启")}
+            </span>
+          </div>
+          <p className="screen-settings-intro">
+            {!audioAvailable
+              ? t("此主机需要更新后才能共享声音。")
+              : !targetAudioSupported
+                ? t("当前系统或桌面端版本暂不支持系统声音采集。")
+                : allowAudioEnabled
+                  ? (!udpBoostEnabled
+                    ? t("已允许共享声音，但声音仅在 UDP 下可用；请同时开启上方的 UDP 加速。")
+                    : t("查看端可在屏幕工具栏自行开启或关闭声音；未开启时不会采集或发送任何声音。"))
+                  : t("默认关闭以保护隐私。开启后，已授权的查看端可在 UDP 连接下选择收听这台电脑的系统声音。")}
+          </p>
+        </div>;
+      })()}
       {localMac && <div className="screen-system-permissions">
         <h4>{t("本机系统权限")}</h4>
         <div className="screen-permissions">
@@ -237,6 +300,12 @@ export function RemoteScreenSettings({ connection, local, open, openBlocked, bus
           : !permissions.accessibility ? native.error === "screen_stale_record_invalid" ? screenError("screen_stale_record_invalid", "windows") : t("上一次远程控制按下的按键还没有全部松开，暂时不能被控制；回到桌面后会自动完成。")
           : t("这台电脑可以被查看和控制。Windows 不需要另外授予系统权限。")}</p>
       </div>}
+      {localLinux && native?.supported && permissions && <div className="screen-local-state">
+        <h4>{t("本机状态")}</h4>
+        <p className="screen-settings-intro" role="status">{permissions.capture !== "granted" ? t("当前 X11 会话已锁定或切换到了其他会话，暂时不能被查看或控制。")
+          : !permissions.accessibility ? native.error === "screen_stale_record_invalid" ? screenError("screen_stale_record_invalid", "linux") : t("上一次远程控制按下的按键还没有全部松开，暂时不能被控制；回到桌面后会自动完成。")
+          : t("这台电脑（Linux X11）可以被查看和控制，不需要另外授予系统权限。")}</p>
+      </div>}
       <details className="screen-device-permissions" ref={devicePermissions}>
         <summary>{t("设备授权")}</summary>
         <p>{t("配对和总开关不会自动授权设备。")}</p>
@@ -245,7 +314,9 @@ export function RemoteScreenSettings({ connection, local, open, openBlocked, bus
     </>; })()}
     {!targetUnsupported && <details className="screen-permission-explanation"><summary>{t("权限说明")}</summary><p>{localWindows
       ? t("Windows 不需要另外授予系统权限。锁屏和安全提示出现时共享会停止；以管理员身份运行的窗口能看到，但不能被远程控制。配对和总开关不会自动授权设备。")
-      : t("查看只需屏幕录制权限；远程控制还需辅助功能与输入监控。配对和总开关不会自动授权设备。")}</p></details>}
+      : localLinux
+        ? t("Linux X11 不需要另外授予系统权限；通过 logind / ScreenSaver 检测到锁屏或切换会话时共享会停止，本机移动鼠标或按键会立即接管（不经 logind / D-Bus 的独立锁屏工具可能无法触发自动停止；多屏若缺少 X11 显示器标识将仅限单屏）。当前仅支持 X11，后续 Wayland 仅支持查看。配对和总开关不会自动授权设备。")
+        : t("查看只需屏幕录制权限；远程控制还需辅助功能与输入监控。配对和总开关不会自动授权设备。")}</p></details>}
 
   </section>;
 }

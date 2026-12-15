@@ -21,7 +21,8 @@ import { withChannelProfile } from "./platform-profile.js";
 import { clearRestartLoopState, isRestartLoopTripped, recordUncleanBootAndCheck } from "../runtime/restart-loop-guard.js";
 import { appendServiceLifecycleEventSync, monitorServiceCrashes } from "../runtime/service-lifecycle-log.js";
 import { appendAuditEventBestEffort } from "../runtime/audit-events.js";
-import { cancelDrainRequestSchema, drainCommitSchema, drainStatusRequestSchema, restartRequestSchema, shutdownRequestSchema, type DrainBlocker } from "./control.js";
+import { cancelDrainRequestSchema, drainCommitSchema, drainStatusRequestSchema, manualRestartRequestSchema, restartRequestSchema, shutdownRequestSchema, type DrainBlocker, type ManualRestartReceipt, type ManualRestartRequest } from "./control.js";
+import type { RestartBlocker } from "../client-protocol/bot-restart.js";
 import { gatewayActiveWorkCount, gatewayDrainBlockers } from "./activity.js";
 import { createIdleWatch } from "./idle-watch.js";
 import { migrateManagedLegacyAntigravityRuntime } from "./antigravity-runtime-migration.js";
@@ -45,6 +46,9 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
   let lock: Awaited<ReturnType<typeof acquireInstanceLock>> | undefined;
   let resolveStop: () => void = () => {}; const stopped = new Promise<void>((resolve) => { resolveStop = resolve; }); let restarting = false;
   let restartReceipts = 0, draining = false, restartRequested = false;
+  let manualRestartId: string | undefined, cancelledRestartId: string | undefined;
+  let manualCancellation: Promise<ManualRestartReceipt["phase"]> | undefined;
+  let retiring = false;
   let stopRequested = false, startupComplete = false, channelStop: Promise<void> | undefined;
   let cliNotReadyNotice: Promise<void> | undefined;
   const notifyWorkerCliNotReady = (engine: InstanceEngine): Promise<void> => {
@@ -67,48 +71,116 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
   };
   let drainId: string | undefined, drainCommitted = false, isIdle = () => false;
   let drainBlockers = (): DrainBlocker[] => [{ botId, type: "worker", count: 1 }];
-  // Only a requested restart or a committed drain waits for the worker to go quiet.
-  const idleWatch = createIdleWatch(() => (draining ? drainCommitted : restartRequested) && isIdle(), () => resolveStop());
+  let restartBlockers: (() => RestartBlocker[]) | undefined;
+  let checkCliBeforeResume = () => true;
+  let admissionRevision = 0;
+  const hasRestart = () => restartRequested || manualRestartId !== undefined;
+  const admissionPaused = () => retiring || draining || hasRestart();
+  const pauseAdmission = () => {
+    admissionRevision++;
+    scheduler?.pauseAdmission();
+    channel?.pauseQueueAdmission?.();
+  };
+  // Claim retirement before yielding to teardown. A cancellation arriving after
+  // this point must never reopen admission on a process that is already exiting.
+  const idleWatch = createIdleWatch(
+    () => (draining ? drainCommitted : restartRequested || (!!manualRestartId && !manualCancellation)) && isIdle(),
+    () => { retiring = true; idleWatch.stop(); resolveStop(); },
+  );
+  const sendReceipt = (receipt: object, holdIdle = false) => {
+    if (!process.send) return;
+    if (holdIdle) restartReceipts++;
+    const finish = () => { if (holdIdle) restartReceipts--; };
+    try { process.send(receipt, finish); } catch { finish(); }
+  };
+  const manualPhase = (generation: string): ManualRestartReceipt["phase"] => {
+    if (retiring) return "retiring";
+    if (draining) return "draining";
+    if (restartRequested) return "required";
+    if (manualRestartId) return manualRestartId === generation ? "waiting" : "unavailable";
+    return cancelledRestartId === generation ? "cancelled" : "absent";
+  };
+  const cancelManualRestart = async (generation: string): Promise<ManualRestartReceipt["phase"]> => {
+    if (!checkCliBeforeResume()) return manualPhase(generation);
+    const revision = admissionRevision;
+    try { await scheduler?.resumeAdmission(); }
+    catch {
+      pauseAdmission();
+      return "unavailable";
+    }
+    const phase = manualPhase(generation);
+    if (phase !== "waiting") return phase;
+    if (revision !== admissionRevision) return "unavailable";
+    manualRestartId = undefined;
+    cancelledRestartId = generation;
+    restarting = false;
+    idleWatch.want(false);
+    channel?.resumeQueueAdmission?.();
+    return "cancelled";
+  };
+  const handleManualRestart = ({ type, generation, requestId }: ManualRestartRequest) => {
+    const reply = (phase: ManualRestartReceipt["phase"]) => {
+      const blockers = phase === "waiting" || phase === "required" || phase === "draining" ? restartBlockers?.() : undefined;
+      sendReceipt({ type: "restart.manual.result", generation, requestId, pid: process.pid, phase, ...(blockers ? { blockers } : {}) },
+        type === "restart.manual.start");
+    };
+    const phase = manualPhase(generation);
+    if (type === "restart.manual.start" && phase === "absent") {
+      manualRestartId = generation;
+      restarting = true;
+      pauseAdmission();
+      idleWatch.want(true);
+      reply("waiting");
+    } else if (type === "restart.manual.cancel" && phase === "waiting") {
+      manualCancellation ??= cancelManualRestart(generation).finally(() => { manualCancellation = undefined; });
+      void manualCancellation.then(reply);
+    } else {
+      reply(phase);
+    }
+  };
   const stop = () => {
     // A dead parent must not leave its retiring worker reconnecting to a new
     // Hub and accepting input while cron/Bus cleanup is still in progress.
     stopRequested = true;
+    retiring = true;
+    pauseAdmission();
+    idleWatch.stop();
     if (channel && !channelStop) { channelStop = channel.disconnect(); void channelStop.catch(() => undefined); }
     resolveStop();
-  }; const message = (value: unknown) => {
+  };
+  const message = (value: unknown) => {
     if (shutdownRequestSchema.safeParse(value).success) { stop(); return; }
+    const manual = manualRestartRequestSchema.safeParse(value);
+    if (manual.success) { handleManualRestart(manual.data); return; }
     const cancel = cancelDrainRequestSchema.safeParse(value);
     if (cancel.success) {
-      draining = false; drainId = undefined; drainCommitted = false; restarting = restartRequested;
-      idleWatch.want(restartRequested);
+      draining = false; drainId = undefined; drainCommitted = false; restarting = retiring || hasRestart();
+      idleWatch.want(hasRestart());
       restartReceipts++;
-      const resume = restartRequested ? Promise.resolve(true) : Promise.resolve(scheduler?.resumeAdmission()).then(() => { channel?.resumeQueueAdmission?.(); return true; }, error => { console.error(error instanceof Error ? error.message : "cron_resume_failed"); return false; });
+      const resume = retiring || hasRestart() ? Promise.resolve(true) : Promise.resolve(scheduler?.resumeAdmission()).then(() => {
+        if (!admissionPaused()) channel?.resumeQueueAdmission?.();
+        return true;
+      }, error => { console.error(error instanceof Error ? error.message : "cron_resume_failed"); return false; });
       void resume.then(ok => {
-        if (cancel.data.requestId && process.send) {
-          try { process.send({ type: "drain.cancelled", requestId: cancel.data.requestId, pid: process.pid, ok }, () => { restartReceipts--; }); }
-          catch { restartReceipts--; }
-        } else restartReceipts--;
+        if (cancel.data.requestId) sendReceipt({ type: "drain.cancelled", requestId: cancel.data.requestId, pid: process.pid, ok }, true);
+        restartReceipts--;
       });
       return;
     }
     const status = drainStatusRequestSchema.safeParse(value);
-    if (status.success) { process.send?.({ type: "drain.status.result", requestId: status.data.requestId, drainId: status.data.drainId, pid: process.pid, idle: draining && status.data.drainId === drainId && isIdle(), blockers: drainBlockers().slice(0, 128) }); return; }
+    if (status.success) { sendReceipt({ type: "drain.status.result", requestId: status.data.requestId, drainId: status.data.drainId, pid: process.pid, idle: draining && status.data.drainId === drainId && isIdle(), blockers: drainBlockers().slice(0, 128) }); return; }
     const commit = drainCommitSchema.safeParse(value);
     if (commit.success) { if (draining && commit.data.drainId === drainId) drainCommitted = true; return; }
     const request = restartRequestSchema.safeParse(value); if (!request.success) return;
     restarting = true;
     if (request.data.type === "drain.whenIdle") { draining = true; drainId = request.data.requestId; drainCommitted = false; }
     else restartRequested = true;
-    scheduler?.pauseAdmission();
-    channel?.pauseQueueAdmission?.();
+    pauseAdmission();
     idleWatch.want(true);
-    if (request.data.requestId && process.send) {
-      restartReceipts++;
-      try { process.send({ type: "restart.queued", requestId: request.data.requestId, pid: process.pid }, () => { restartReceipts--; }); }
-      catch { restartReceipts--; }
-    }
+    if (request.data.requestId) sendReceipt({ type: "restart.queued", requestId: request.data.requestId, pid: process.pid }, true);
   };
   process.once("SIGINT", stop); process.once("SIGTERM", stop); process.once("disconnect", stop); process.on("message", message);
+  sendReceipt({ type: "restart.manual.capable", pid: process.pid });
   let channel: Awaited<ReturnType<typeof attachGateway>> | undefined; let scheduler: CronScheduler | undefined; let alive: ReturnType<typeof setInterval> | undefined;
   let bus: Awaited<ReturnType<typeof startGatewayBus>>; let workerBridge: CoreBridgeLike | undefined;
   try {
@@ -212,15 +284,16 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
           return checkCliReadyLive();
         };
         const assertCliReadyForChildSpawn = (): boolean => {
-          if (draining || restartRequested) return false;
+          if (admissionPaused()) return false;
           return requireCliReady ? checkCliReadyLive() : true;
         };
+        checkCliBeforeResume = () => !requireCliReady || checkCliReadyLive();
         // Gateway warnings are static codes, never transport payloads or secrets.
-        channel = await attachGateway({ stateDir, botId, recoverDeliveries: !loop.tripped, url: values["hub-url"], secret: await readGatewaySecret(path.join(stateDir, "gateway.key")), bridge, runtime, engine: config.engine, model: config.model, effort: config.effort, requireMentionInGroup: true, isQueueAdmissionPaused: () => draining || restartRequested || !ensureCliReadyAtAdmission(), assertCliReadyForChildSpawn, confirmEngineInputCommitted: () => { cliAdmissionReadyConfirmed = true; }, getActiveWorkCount: () => gatewayActiveWorkCount(runtime, bus?.activeCount() ?? 0), onWarning: code => console.warn(`[${new Date().toISOString()}] ${code}`) });
+        channel = await attachGateway({ stateDir, botId, recoverDeliveries: !loop.tripped, url: values["hub-url"], secret: await readGatewaySecret(path.join(stateDir, "gateway.key")), bridge, runtime, engine: config.engine, model: config.model, effort: config.effort, requireMentionInGroup: true, isQueueAdmissionPaused: () => admissionPaused() || !ensureCliReadyAtAdmission(), assertCliReadyForChildSpawn, confirmEngineInputCommitted: () => { cliAdmissionReadyConfirmed = true; }, getActiveWorkCount: () => gatewayActiveWorkCount(runtime, bus?.activeCount() ?? 0), onWarning: code => console.warn(`[${new Date().toISOString()}] ${code}`) });
         if (stopRequested || cliNotReadyNotice) break startup;
         const store = new CronStore(stateDir, { defaultTimezone: config.timezone });
         scheduler = new CronScheduler({ store, stateDir, instanceName: botId, executorManagesAdmission: true, executor: (job, signal, lifecycle) => channel!.runCron!(job, signal, lifecycle), onJobFailure: async (job, detail) => { await channel!.inConversation(job.larkChatId ?? "", () => sendCoreCronFailureNotification(channel!, job, detail)); } });
-        if (draining || restartRequested) { scheduler.pauseAdmission(); channel.pauseQueueAdmission?.(); }
+        if (admissionPaused()) pauseAdmission();
         await scheduler.start(); runtime.cronRuntime = { store, scheduler };
         if (stopRequested) break startup;
         bus = await startGatewayBus(stateDir, botId, bridge);
@@ -238,6 +311,14 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
           return reasons;
         };
         isIdle = () => drainBlockers().length === 0;
+        restartBlockers = () => {
+          const counts = new Map<RestartBlocker["type"], number>();
+          for (const blocker of drainBlockers()) {
+            const type = blocker.type === "worker" ? "native_work" : blocker.type;
+            counts.set(type, (counts.get(type) ?? 0) + blocker.count);
+          }
+          return [...counts].map(([type, count]) => ({ type, count }));
+        };
         idleWatch.arm();
         // The poll this replaced also kept the process alive while every other handle was unreferenced
         // (a reconnect wait, for instance). One timer that practically never fires does that without waking it.
@@ -245,6 +326,7 @@ export async function runGatewayWorker(argv: string[]): Promise<void> {
         await stopped;
       }
     } finally {
+      retiring = true;
       idleWatch.stop(); if (alive) clearInterval(alive);
       try { await scheduler?.stop(); } finally {
         try { await bus?.stop(); } finally {

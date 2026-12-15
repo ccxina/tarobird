@@ -113,7 +113,7 @@ export class HubConversationHistory {
     });
   }
   private async queued(conversationId: string): Promise<boolean> {
-    return !!await this.store.db.get(`SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.conversation_id=? AND d.status='pending'
+    return !!await this.store.db.get(`SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.conversation_id=? AND d.status IN ('pending','steering')
       UNION ALL SELECT 1 FROM action_deliveries WHERE conversation_id=? AND status='pending'
       UNION ALL SELECT 1 FROM messages m JOIN json_each(m.blocks_json) b WHERE m.conversation_id=?
         AND json_extract(b.value,'$.type')='steering' AND json_extract(b.value,'$.mode')='message'

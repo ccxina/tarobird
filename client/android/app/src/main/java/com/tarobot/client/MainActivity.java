@@ -28,6 +28,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(HubTransportPlugin.class);
         registerPlugin(DeviceIdentityPlugin.class);
         registerPlugin(CloudAccountPlugin.class);
+        registerPlugin(HostWakePlugin.class);
         CloudStoreRegistration.register(this);
         super.onCreate(savedInstanceState);
         // Bridge has already captured intentUri and dispatched onNewIntent for cold launch.

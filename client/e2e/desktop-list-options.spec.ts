@@ -27,7 +27,7 @@ for (const locale of ['zh', 'en']) test(`folder context menus own the correct ho
       await preparePairing(page, hub); await page.getByRole('button', { name: '配对此设备', exact: true }).click();
       await hub.auth.approve(await page.getByLabel('配对码', { exact: true }).innerText(), 'local-owner');
       await page.getByLabel('配对码', { exact: true }).waitFor({ state: 'hidden' });
-      await expect(page.locator('.host-workspace:not([hidden]) .connection-pill.online')).toBeVisible();
+      await expect(page.locator('.host-workspace:not([hidden]) .connection-pill.online')).toBeAttached();
     }
     await page.evaluate(async locale => {
       const db = await new Promise<IDBDatabase>((resolve, reject) => { const r = indexedDB.open('tarocub-hosts-v1'); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });

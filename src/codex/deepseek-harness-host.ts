@@ -4,6 +4,7 @@ import {
   chmod,
   lstat,
   mkdir,
+  readdir,
   readFile,
   readlink,
   realpath,
@@ -107,11 +108,20 @@ export interface DeepSeekHarnessSearchMcp {
 }
 
 const WEB_ARGS = ["web", "--no-open", "--host", "127.0.0.1", "--port", "0"];
-const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
+const DEFAULT_STARTUP_TIMEOUT_MS = 45_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000;
 const DEFAULT_RESTART_DELAY_MS = 500;
 const MAX_RESTART_DELAY_MS = 30_000;
 const MAX_DIAGNOSTIC_CHARS = 4_096;
+
+export class DeepSeekHarnessStartupTimeoutError extends Error {
+  readonly timeoutMs: number;
+  constructor(timeoutMs: number, detail = "") {
+    super(`DeepSeek Harness startup timed out after ${timeoutMs}ms${detail ? `: ${detail}` : ""}`);
+    this.name = "DeepSeekHarnessStartupTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
 
 export function createDeepSeekHarnessProtocolOptions(
   onDiagnostic?: (message: string) => void,
@@ -461,13 +471,14 @@ const SEARCH_MCP_PROTOCOL = 1;
 // GUI, overriding even fresh App instructions. Keep this in the private home;
 // the user's standalone DSH GUI and the actual channel's policy stay intact.
 // Cordis replaces the whole config, so retain URL readiness output explicitly.
+// Both current profiles configure trustedHosts on the separate connection row.
+// Leave that row intact, including any request limits the owner configured.
 const HEADLESS_SURFACE_PATCH = `
 - id: web-runtime
   config:
     openBrowser: false
     printUrl: true
     surfaceContext: false
-    trustedHosts: []
 `;
 
 const PERMISSION_PATCH = `
@@ -561,6 +572,11 @@ export async function prepareDeepSeekHarnessHome(
   } else {
     await copyOptionalFile(path.join(sharedHome, credentials), path.join(home, credentials));
   }
+  // Carry only MCP connector definitions (never other storages/ caches) one-way
+  // into the Bot's private home, preserving Bot-created connections across
+  // restarts and web/desktop source switches. Failures stay silent so connector
+  // secrets or headers can never leak into logs or diagnostics.
+  await syncSharedMcpConnectorConnections({ sharedHome, home, stateDir }).catch(() => {});
 
   const agentsPath = path.join(home, "AGENTS.md");
   if (options.instructionsPath) {
@@ -780,6 +796,240 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const MCP_CONNECTOR_UNIT = "mcp_connector";
+const MCP_CONNECTOR_REL = path.join("storages", MCP_CONNECTOR_UNIT + ".json");
+const SHARED_MCP_KEYS_FILE = ".tarobot-shared-mcp-keys.json";
+const LAST_MCP_HOME_FILE = "dsh-mcp-last-home.json";
+
+type McpConnectorUnit = { name: typeof MCP_CONNECTOR_UNIT; version: number };
+type ParsedMcpConnectorDocument =
+  | { kind: "missing" }
+  | { kind: "invalid" }
+  | { kind: "valid"; doc: Record<string, unknown>; connections: Record<string, unknown>; isSymlink: boolean; unit?: McpConnectorUnit; version?: number };
+
+function isMcpConnectorVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+async function readMcpConnectorDocument(filePath: string): Promise<ParsedMcpConnectorDocument> {
+  let isSymlink = false;
+  try {
+    const info = await lstat(filePath);
+    isSymlink = info.isSymbolicLink();
+    if (!isSymlink && !info.isFile()) return { kind: "invalid" };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
+    return { kind: "invalid" };
+  }
+  try {
+    const raw = await readFile(filePath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return { kind: "invalid" };
+    const header = parsed.unit;
+    let unit: McpConnectorUnit | undefined;
+    if (header !== undefined) {
+      if (!isRecord(header) || header.name !== MCP_CONNECTOR_UNIT || !isMcpConnectorVersion(header.version)) return { kind: "invalid" };
+      unit = { name: MCP_CONNECTOR_UNIT, version: header.version };
+    }
+    const tables = parsed.tables;
+    if ((unit || tables !== undefined) && !isRecord(tables)) return { kind: "invalid" };
+    const connections = isRecord(tables) ? tables.connections : undefined;
+    if (connections !== undefined && !isRecord(connections)) return { kind: "invalid" };
+    return {
+      kind: "valid",
+      doc: parsed,
+      connections: isRecord(connections) ? connections : {},
+      isSymlink,
+      unit,
+      version: unit?.version ?? (isMcpConnectorVersion(parsed.version) ? parsed.version : undefined),
+    };
+  } catch {
+    return { kind: "invalid" };
+  }
+}
+
+async function readTrackedSharedMcpKeys(homeDir: string): Promise<string[]> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path.join(homeDir, SHARED_MCP_KEYS_FILE), "utf8"));
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.filter((item): item is string => typeof item === "string"))].sort();
+  } catch {
+    return [];
+  }
+}
+
+async function writeTrackedSharedMcpKeys(homeDir: string, keys: readonly string[]): Promise<void> {
+  const file = path.join(homeDir, SHARED_MCP_KEYS_FILE);
+  if (keys.length === 0) {
+    await removeIfExists(file);
+    return;
+  }
+  await removeIfExists(file);
+  await writeFileAtomically(file, `${JSON.stringify(keys)}\n`, 0o600);
+}
+
+async function readLastMcpHomeName(stateDir: string): Promise<string | undefined> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path.join(stateDir, LAST_MCP_HOME_FILE), "utf8"));
+    if (!isRecord(parsed) || typeof parsed.homeName !== "string") return undefined;
+    const name = parsed.homeName;
+    if (!name || path.basename(name) !== name || name === "." || name === "..") return undefined;
+    return name;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeLastMcpHomeName(stateDir: string, homeName: string): Promise<void> {
+  const file = path.join(stateDir, LAST_MCP_HOME_FILE);
+  await removeIfExists(file);
+  await writeFileAtomically(file, `${JSON.stringify({ homeName })}\n`, 0o600);
+}
+
+async function legacyPrivateHomeNames(stateDir: string, currentHomeName: string): Promise<string[]> {
+  const entries = await readdir(stateDir, { withFileTypes: true }).catch(() => []);
+  return entries
+    .filter((entry) => entry.isDirectory() && entry.name !== currentHomeName
+      && (entry.name === "dsh-home" || /^dsh-desktop-home-[0-9a-f]{16}$/.test(entry.name)))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+async function syncSharedMcpConnectorConnections(input: {
+  sharedHome: string;
+  home: string;
+  stateDir: string;
+}): Promise<void> {
+  const sharedFile = path.join(input.sharedHome, MCP_CONNECTOR_REL);
+  const targetFile = path.join(input.home, MCP_CONNECTOR_REL);
+  const shared = await readMcpConnectorDocument(sharedFile);
+  if (shared.kind === "invalid") return;
+  const target = await readMcpConnectorDocument(targetFile);
+  if (target.kind === "invalid") return;
+  const targetVersion = target.kind === "valid" ? target.version : undefined;
+  const sharedVersion = shared.kind === "valid" ? shared.version : undefined;
+  if (targetVersion !== undefined && sharedVersion !== undefined && targetVersion !== sharedVersion) return;
+  let version = targetVersion ?? sharedVersion;
+  let unit = (target.kind === "valid" ? target.unit : undefined) ?? (shared.kind === "valid" ? shared.unit : undefined);
+
+  const prevSharedKeys = await readTrackedSharedMcpKeys(input.home);
+  const prevSharedSet = new Set(prevSharedKeys);
+  const sharedConnections = shared.kind === "valid" ? shared.connections : {};
+  const nextSharedKeys = Object.keys(sharedConnections).sort();
+
+  // When switching between web and desktop private homes, carry over any
+  // Bot-owned connections (keys not sourced from the previous shared home).
+  // Once `lastHomeName` is recorded, switching homes treats `lastHomeName` as
+  // authoritative for Bot-owned connections so deletions and edits made in the
+  // previously active home are never resurrected or reverted by a stale copy
+  // left behind in the other home. Without a marker this is a one-time legacy
+  // migration from an older release: symlinked files (manual shared links) are
+  // skipped, keys present in the current shared home are tracked as shared so
+  // later Desktop/Web deletions propagate, and remaining non-shared keys in
+  // other legacy homes are carried conservatively (we cannot inspect the other
+  // source's shared directory to distinguish manual copies from Bot-created keys).
+  const currentHomeName = path.basename(input.home);
+  const lastHomeName = await readLastMcpHomeName(input.stateDir);
+  const switchedTrackedHome = Boolean(lastHomeName && lastHomeName !== currentHomeName);
+  const previousHomeNames = lastHomeName
+    ? (lastHomeName !== currentHomeName ? [lastHomeName] : [])
+    : await legacyPrivateHomeNames(input.stateDir, currentHomeName);
+  const carriedBotConnections: Record<string, unknown> = {};
+  let switchedAuthoritative = false;
+  for (const previousHomeName of previousHomeNames) {
+    const previousHome = path.join(input.stateDir, previousHomeName);
+    const previousDoc = await readMcpConnectorDocument(path.join(previousHome, MCP_CONNECTOR_REL));
+    if (previousDoc.kind === "invalid") continue;
+    if (previousDoc.kind === "valid" && previousDoc.version !== undefined && version !== undefined && previousDoc.version !== version) {
+      // Keep the last active home and both versions intact on a tracked switch.
+      if (switchedTrackedHome) return;
+      continue;
+    }
+    if (switchedTrackedHome) switchedAuthoritative = true;
+    if (previousDoc.kind !== "valid") continue;
+    // A legacy symlinked mcp_connector.json points at a shared file rather than
+    // Bot-owned connections; never carry its entries as Bot-owned.
+    if (!lastHomeName && previousDoc.isSymlink) continue;
+    const previousHomeShared = new Set(await readTrackedSharedMcpKeys(previousHome));
+    for (const [key, value] of Object.entries(previousDoc.connections)) {
+      if (!previousHomeShared.has(key) && !Object.hasOwn(sharedConnections, key) && !Object.hasOwn(carriedBotConnections, key)) {
+        carriedBotConnections[key] = value;
+        // A Bot's native file can be the only source of a header on a switch.
+        unit ??= previousDoc.unit;
+        version ??= previousDoc.version;
+      }
+    }
+  }
+
+  const projectedHeader = unit ? { unit } : version === undefined ? {} : { version };
+  let nextDoc: Record<string, unknown> | undefined;
+  let needsWrite = false;
+
+  if (target.kind === "missing") {
+    if (shared.kind === "valid" || Object.keys(carriedBotConnections).length > 0) {
+      // Project the storage header and connections so DSH can open the private file
+      // without inheriting the source's global state or unrelated tables.
+      const merged: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(carriedBotConnections)) {
+        merged[key] = structuredClone(value);
+      }
+      for (const [key, value] of Object.entries(sharedConnections)) {
+        merged[key] = structuredClone(value);
+      }
+      nextDoc = {
+        ...projectedHeader,
+        tables: { connections: merged },
+      };
+      needsWrite = true;
+    }
+  } else {
+    const merged: Record<string, unknown> = {};
+    if (switchedAuthoritative) {
+      // Switching back from another tracked home: the previously active home's
+      // non-shared entries are authoritative (carries additions, edits, and deletions).
+      for (const [key, value] of Object.entries(carriedBotConnections)) {
+        merged[key] = structuredClone(value);
+      }
+    } else {
+      for (const [key, value] of Object.entries(target.connections)) {
+        if (prevSharedSet.has(key) && !Object.hasOwn(sharedConnections, key)) {
+          continue;
+        }
+        merged[key] = structuredClone(value);
+      }
+      for (const [key, value] of Object.entries(carriedBotConnections)) {
+        if (!Object.hasOwn(merged, key) && !Object.hasOwn(sharedConnections, key)) {
+          merged[key] = structuredClone(value);
+        }
+      }
+    }
+    for (const [key, value] of Object.entries(sharedConnections)) {
+      merged[key] = structuredClone(value);
+    }
+    // A legacy link may point at shared storage. Preserve extra fields only in a private file.
+    const candidateDoc: Record<string, unknown> = target.isSymlink ? { ...projectedHeader } : structuredClone(target.doc);
+    if (!target.unit && unit) candidateDoc.unit = unit;
+    const candidateTables = isRecord(candidateDoc.tables) ? { ...candidateDoc.tables } : {};
+    candidateTables.connections = merged;
+    candidateDoc.tables = candidateTables;
+    if (target.isSymlink || JSON.stringify(candidateDoc) !== JSON.stringify(target.doc)) {
+      nextDoc = candidateDoc;
+      needsWrite = true;
+    }
+  }
+
+  if (needsWrite && nextDoc) {
+    await ensureRealPrivateDirectory(path.join(input.home, "storages"));
+    await writeFileAtomically(targetFile, `${JSON.stringify(nextDoc, null, 2)}\n`, 0o600);
+  }
+  if (JSON.stringify(nextSharedKeys) !== JSON.stringify(prevSharedKeys)) {
+    await writeTrackedSharedMcpKeys(input.home, nextSharedKeys);
+  }
+  if (lastHomeName !== currentHomeName) {
+    await writeLastMcpHomeName(input.stateDir, currentHomeName);
+  }
+}
+
 function isEmptyPatchDocument(contents: string): boolean {
   const meaningfulLines = contents
     .split(/\r?\n/)
@@ -972,9 +1222,7 @@ export async function waitForStartupUrl(
     };
     const timer = setTimeout(() => {
       const detail = cleanDiagnostic(diagnostics);
-      finish(new Error(
-        `DeepSeek Harness startup timed out after ${timeoutMs}ms${detail ? `: ${detail}` : ""}`,
-      ));
+      finish(new DeepSeekHarnessStartupTimeoutError(timeoutMs, detail));
     }, timeoutMs);
     timer.unref?.();
 

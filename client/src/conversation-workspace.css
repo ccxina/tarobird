@@ -103,12 +103,11 @@
 }
 
 .workspace-rail-header {
-  height: 64px;
-  flex: 0 0 64px;
+  height: var(--conversation-bar-height, 64px);
+  flex: 0 0 var(--conversation-bar-height, 64px);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 4px;
   padding: 0 14px 0 16px;
   border-bottom: 1px solid var(--border);
 }
@@ -135,14 +134,8 @@
   flex-shrink: 0;
 }
 
-.workspace-rail-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
+.workspace-rail-header > .icon-button {
   flex-shrink: 0;
-}
-
-.workspace-rail-actions .icon-button {
   width: 28px;
   height: 28px;
   min-height: 28px;
@@ -1537,32 +1530,21 @@
   color: var(--red);
 }
 
-/* Desktop conversation header (owner-approved mockups 25a-c, option C3): 工作台 · 文件 · 工作区 share one icon-only
-   slider, the open panel is the raised white cell, and counts sit as corner badges. Plugins and tools follow in their
-   own groups. Every glyph is 18px with 18px between glyphs; dividers are 14px from the glyphs on both sides (from the
-   slider's grey edge on its side). Names stay in aria-label and title. */
+/* Desktop conversation header (owner-approved mockups, 2026-12-12): 查看屏幕 · 工作区 · 侧边栏 · ⋯ as plain 18px
+   icons. 工作区 keeps its count as a corner badge; names stay in aria-label and title. */
 .header-actions { display: flex; align-items: center; flex: none; gap: 0; }
-.header-action-group, .header-panel-slider { display: inline-flex; align-items: center; gap: 4px; }
+.header-action-group { display: inline-flex; align-items: center; gap: 4px; }
 .header-actions .icon-button { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border-radius: var(--radius); }
 .header-actions button > svg { flex: none; }
 .header-actions .connection-pill { margin: 0; }
 .header-actions .connection-pill > svg { width: 18px; height: 18px; }
-.header-divider { flex: none; width: 1px; height: 18px; margin: 0 7px; background: var(--border); }
-.header-panel-slider + .header-divider { margin-left: 14px; }
-.header-panel-slider { padding: 3px; border-radius: 10px; background: var(--surface); }
-.header-actions .header-panel-slider > button {
-  position: relative; flex: none; width: 32px; min-width: 32px; height: 28px; padding: 0; justify-content: center;
-  border: 0; border-radius: 7px; background: transparent; box-shadow: none; color: var(--muted);
-}
-.header-actions .header-panel-slider > button > svg { width: 18px; height: 18px; flex: none; }
-.header-actions .header-panel-slider > button:hover:not(:disabled) { background: color-mix(in srgb, var(--bg) 55%, transparent); color: var(--text); }
-.header-actions .header-panel-slider > button[aria-expanded="true"],
-.header-actions .header-panel-slider > button[aria-expanded="true"]:hover:not(:disabled) {
-  background: var(--bg); color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / 8%), 0 0 0 1px var(--border);
-}
-.header-panel-slider .workspace-rail-trigger-label { display: none; }
-.header-panel-slider .workspace-rail-trigger-badge { position: absolute; top: 0; right: -1px; min-width: 14px; height: 14px; padding: 0 3px; font-size: 9.5px; }
-.header-plugin-group .plugin-panel-trigger > svg, .header-plugin-group .plugin-menu-trigger > svg { width: 18px; height: 18px; }
+.header-actions .header-action-group > .workspace-rail-trigger { width: 32px; min-width: 32px; height: 32px; padding: 0; border-radius: var(--radius); }
+.header-actions .header-action-group > .workspace-rail-trigger > svg { width: 18px; height: 18px; }
+.header-actions .header-action-group > .workspace-rail-trigger > .workspace-rail-trigger-label { display: none; }
+.header-actions .header-action-group > .workspace-rail-trigger > .workspace-rail-trigger-badge { position: absolute; top: 0; right: -2px; min-width: 14px; height: 14px; padding: 0 3px; font-size: 9.5px; }
+/* The connection pill only takes header space while the Host is connecting or offline; route and latency stay
+   in Settings > Connection. It stays mounted so the status element does not jump in and out of the DOM. */
+.header-actions .header-action-group > .connection-pill.online { display: none; }
 
 .conversation-main:has(> .conversation-header > .header-actions) { container: conversation-header-main / inline-size; }
 .app-shell.has-side-panel > .conversation-main:has(> .conversation-header > .header-actions) { container-name: side-main conversation-header-main; }
@@ -1570,8 +1552,8 @@
 @container conversation-header-main (max-width: 620px) {
   .conversation-header:has(> .header-actions) {
     height: auto;
-    min-height: max(64px, calc(var(--header-content-height, 64px) + var(--app-safe-top, 0px)));
-    padding-block: calc(var(--app-safe-top, 0px) + 6px) 6px;
+    min-height: max(var(--conversation-bar-height, 64px), calc(var(--header-content-height, var(--conversation-bar-height, 64px)) + var(--app-safe-top, 0px)));
+    padding-block: calc(var(--app-safe-top, 0px) + var(--conversation-bar-inset, 6px)) var(--conversation-bar-inset, 6px);
     flex-shrink: 0;
     flex-wrap: wrap;
     row-gap: 4px;
@@ -1579,6 +1561,4 @@
   .conversation-header:has(> .header-actions) > .header-title { min-width: min(100px, 100%); }
   .header-actions { max-width: 100%; margin-inline-start: auto; flex-wrap: wrap; justify-content: flex-end; gap: 4px 10px; }
   .header-action-group { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
-  /* Installed plugins stay reachable through the menu when the pins won't fit. */
-  .header-divider, .header-plugin-group > .plugin-panel-trigger { display: none; }
 }

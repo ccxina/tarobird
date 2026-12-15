@@ -31,6 +31,14 @@ tarobot groups assign --to Writer --text "Draft the release note" --context-mess
 
 A Bot without shell tools can send a separate line for each assignment in its reply, for example `[task] @Writer Draft the release note` or `[任务] @Writer 起草更新说明`. These lines dispatch when the reply finishes. The worker submits plain text. The reviewer replies with `[revise] Add the Windows result` (or `[返工]` plus instructions) to return the work to the same worker. An ordinary final review closes the task. Progress stays in the group without starting a review. A progress-only result can be submitted later when the original user next addresses that member in the room, using the reference shown in the task. That prompted follow-up uses the ordinary room session.
 
+### Asking a peer during a task
+
+While working, reviewing or revising, a Bot can ask for missing information. Start a new line with `[ask] @Name` or `[提问] @Name` and end the turn after the question. For example, `[ask] @Reviewer Which version did you check?` sends the question to Reviewer. Mentioning Reviewer in a submission has no such effect. A progress report starting with `[progress]` stays in the room without waking another Bot.
+
+The room shows who is waiting for whom. **Items** shows each question separately, including whether it is queued, delivered, answered or failed. The task stays open until all the questions from that turn settle. The answers return together to the same task and stage. The worker can then submit its result, or the reviewer can give a verdict.
+
+The Host tracks new explicit questions across restarts. After 15 minutes without an answer or an explicit progress report, the asker receives a timeout. This deadline applies only to the wait. It does not stop the peer's work. The Host retries the wake signal once for an unclaimed local question, using the same delivery. Remote deliveries use the existing recovery mechanism. A late reply remains in the room and cannot restart the task. Stopping the asker or the entire room prevents the automatic return.
+
 Each updated Bot can run two project task turns at once, in addition to its ordinary conversation. Extra tasks wait for a slot. Work and review for the same task still run in order. Task sessions inherit the selected member workspace, so two tasks editing the same file still need to coordinate. The command `tarobot groups handoffs CONVERSATION` identifies the task and each work, review or revision step.
 
 Paired Hosts use their existing group membership and grants. An older peer can receive the work through its ordinary group-mail session and may queue it behind another turn. Update the Bot worker as well as its Host to enable separate task sessions. On an uncertain command result, retry with the same request ID to retrieve the original assignment.

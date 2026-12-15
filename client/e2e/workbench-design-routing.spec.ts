@@ -32,7 +32,7 @@ async function fixture(page: Page) {
   const pages = [page];
   async function open(p: Page, conversation: typeof a) {
     await waitForClientOnline(p); await showDisconnectedBots(p); await selectConversation(p, conversation.title);
-    if (!await panel(p).isVisible()) await p.getByRole('button', {name:'工作台',exact:true}).click();
+    if (!await panel(p).isVisible()) await p.getByRole('button', {name:'侧边栏',exact:true}).click();
     await expect(panel(p)).toBeVisible();
     await expect.poll(async () => (await workbenchContentTargets(broker, actor(conversation.id))).filter(w => w.visible).length).toBeGreaterThan(0);
   }

@@ -9,7 +9,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
 export type BrowserScope = { host: string; user: string; conversation: string };
-export type BrowserTabState = { zoomFactor?: number; devicePreview?: BrowserDevicePreview; tab: string; url?: string; title?: string; loading?: boolean; canGoBack?: boolean; canGoForward?: boolean; navigation?: number; sleeping?: boolean; takeover?: boolean; activity?: string; fullscreen?: boolean; popup?: boolean; requestedUrl?: string; notice?: string; error?: string };
+export type BrowserTabState = { zoomFactor?: number; devicePreview?: BrowserDevicePreview; tab: string; opener?: string; url?: string; title?: string; loading?: boolean; canGoBack?: boolean; canGoForward?: boolean; navigation?: number; sleeping?: boolean; takeover?: boolean; activity?: string; fullscreen?: boolean; popup?: boolean; requestedUrl?: string; notice?: string; error?: string };
 export type BrowserReceipt = { status: "ok" | "failed" | "cancelled" | "unknown" | "paused" | "needs_user"; action?: string; window?: string; tab?: string; error?: string; url?: string; title?: string; navigation?: number; image?: { mime: string; data: string; width: number; height: number }; [key: string]: unknown };
 export type BrowserEvent = { kind: string; tab?: string; scope?: BrowserScope; [key: string]: unknown };
 export class BrowserDispatchRejected extends Error {}
@@ -32,6 +32,18 @@ export function browserPayload(input: unknown): { action: string; fields: Record
   const { action: _action, ...fields } = raw;
   return { action, fields };
 }
+/** The side panel start field is URL-only. Do not fall back to a search engine. */
+export function sidePanelUrl(input: string): string | undefined {
+  const text = input.trim();
+  if (!text || /[\s\\]/.test(text)) return;
+  const explicit = /^https?:\/\//i.test(text);
+  if (!explicit && !/^(?:localhost|\[[\da-f:]+\]|[^/:?#@]+\.[^/:?#@]+)(?::\d+)?(?:[/?#]|$)/i.test(text)) return;
+  try {
+    const url = new URL(explicit ? text : "https://" + text);
+    if (url.hostname && !url.username && !url.password) return url.href;
+  } catch { /* Show the inline validation message. */ }
+}
+
 export function browserAddress(value: string, searchEngine: BrowserSearchEngine = "google"): string {
   const trimmed = value.trim();
   if (!trimmed) return "about:blank";

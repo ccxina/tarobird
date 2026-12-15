@@ -23,8 +23,13 @@ export function hubEngineQuotas(options: {
   proofStore?: Map<string, HubQuotaProofEntry>;
   /** Opt-in flag for clients that accept `"omp"` in `quotaEngineSchema`; 1.6.0 clients validate a closed 6-engine enum. */
   includeOmp?: boolean;
+  /** Opt-in flag for clients that accept `"opencode"` in `quotaEngineSchema`. */
+  includeOpenCode?: boolean;
 }) {
-  const allowedEngine = (engine: string) => (engine !== "omp" || options.includeOmp === true) && quotaEngineSchema.safeParse(engine).success;
+  const allowedEngine = (engine: string) =>
+    (engine !== "omp" || options.includeOmp === true)
+    && (engine !== "opencode" || options.includeOpenCode === true)
+    && quotaEngineSchema.safeParse(engine).success;
   const list = async () => (await options.bots()).filter(bot => !bot.deletedAt && bot.role !== "worker" && allowedEngine(bot.engine));
   const origins = new WeakMap<QuotaScope, object>();
   const fallback = (bot: Bot, reason: "offline" | "host_upgrade_required" | "timeout" | "invalid_response"): QuotaScope => {

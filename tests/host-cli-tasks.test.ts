@@ -7,7 +7,12 @@ describe("headless native task controls", () => {
   it("lists live native tasks through the same conversation API", async () => {
     const request = mockRequest(async () => ({ supported: true, tasks: [] }));
     await runTasksCommand({ request }, "list", "chat", { bot: "bot" });
-    expect(request).toHaveBeenCalledExactlyOnceWith("/api/conversations/chat/tasks?botId=bot&swarmTasks=1");
+    expect(request).toHaveBeenCalledExactlyOnceWith("/api/conversations/chat/tasks?botId=bot&swarmTasks=1&taskDetails=1");
+  });
+  it("fetches read-only detail for one opaque task handle", async () => {
+    const request = mockRequest(async () => ({ supported: true, detail: null }));
+    expect(await runTasksCommand({ request }, "detail", "chat", { bot: "bot", task: "agysub_123456" })).toEqual({ supported: true, detail: null });
+    expect(request).toHaveBeenCalledExactlyOnceWith("/api/conversations/chat/tasks/agysub_123456?botId=bot");
   });
   it("stops exactly one handle and returns its native receipt", async () => {
     const request = mockRequest(async () => ({ outcome: "accepted" })), receipts: string[] = [];

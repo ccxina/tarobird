@@ -406,9 +406,10 @@ it("preserves viewing across a longer stall, releases held input, never replays 
   expect(rig.viewer.state.controlling).toBe(false);
 }, 20_000);
 
-it("UDP relay path: background UDP never hijacks TCP control, brief UDP stall survives, and UDP-to-TCP fallback preserves viewing with 1-click resume", async () => {
+it("UDP relay path: TCP control upgrades cleanly to UDP without dropping control, static screen stays on UDP, and real transport failure falls back to TCP keeping control", async () => {
   installViewerGlobals();
   const activeVideos: any[] = [];
+  const activePeers: any[] = [];
   const prevDoc = (globalThis as any).document;
   const prevVideo = (globalThis as any).HTMLVideoElement;
   const prevStream = (globalThis as any).MediaStream;
@@ -416,6 +417,7 @@ it("UDP relay path: background UDP never hijacks TCP control, brief UDP stall su
   const prevPc = (globalThis as any).RTCPeerConnection;
   let offerDelayMs = 500;
   let relayAddr = "127.0.0.1", relayPort = 0;
+  let dtlsState = "connected";
 
   class FakeVideo {
     muted = false; playsInline = false; autoplay = false; style: Record<string, string> = {}; srcObject: any = null;
@@ -441,17 +443,19 @@ it("UDP relay path: background UDP never hijacks TCP control, brief UDP stall su
   (globalThis as any).RTCPeerConnection = class FakePC extends EventTarget {
     connectionState = "new"; iceConnectionState = "new"; iceGatheringState = "new"; localDescription: any = null;
     ontrack?: (ev: any) => void; onicecandidate?: (ev: any) => void; onicegatheringstatechange?: () => void;
+    onconnectionstatechange?: () => void; oniceconnectionstatechange?: () => void;
+    constructor() { super(); activePeers.push(this); }
     addTransceiver() { return { setCodecPreferences() {} }; }
     async createOffer() { return { type: "offer", sdp: `v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\na=fingerprint:sha-256 ${"AA:".repeat(31)}AA\r\na=candidate:1 1 udp 16777215 ${relayAddr} ${relayPort} typ relay raddr 0.0.0.0 rport 0\r\n` }; }
     async setLocalDescription(d: any) {
       this.localDescription = d;
       setTimeout(() => { this.iceGatheringState = "complete"; this.onicecandidate?.({ candidate: null }); this.onicegatheringstatechange?.(); this.dispatchEvent(new Event("icegatheringstatechange")); }, offerDelayMs);
     }
-    async setRemoteDescription() { this.connectionState = "connected"; this.iceConnectionState = "connected"; this.ontrack?.({ track: { kind: "video" } }); }
+    async setRemoteDescription() { this.connectionState = "connected"; this.iceConnectionState = "connected"; this.ontrack?.({ track: { kind: "video", readyState: "live", muted: false } }); }
     async getStats() {
       return new Map<string, any>([
         ["inbound", { type: "inbound-rtp", kind: "video", transportId: "t1", codecId: "c1", bytesReceived: 50000, framesDropped: 0 }],
-        ["t1", { type: "transport", dtlsState: "connected", selectedCandidatePairId: "p1" }],
+        ["t1", { type: "transport", dtlsState, selectedCandidatePairId: "p1" }],
         ["p1", { type: "candidate-pair", localCandidateId: "lc", remoteCandidateId: "rc" }],
         ["lc", { type: "local-candidate", candidateType: "relay", protocol: "udp", address: relayAddr, port: relayPort }],
         ["rc", { type: "remote-candidate", candidateType: "relay", protocol: "udp", address: relayAddr, port: relayPort }],
@@ -564,12 +568,16 @@ it("UDP relay path: background UDP never hijacks TCP control, brief UDP stall su
   await service.start();
   await wait(() => service.status().registered);
 
-  const join = await hub.remoteScreen.open(remote.session, { desktopId: service.desktopId, displayId: "display", displayRevision: 1, requestId: randomUUID(), codecs: ["vp8"] }, { rtc: true, rtcRelayFirst: true, relayId: "relay1", route: "tcp_vps_relay" });
-  // Step 1 keeps its first UDP attempt in flight past the viewer's Start wait budget.
-  let holdOfferMs = 6000;
+  const join = await hub.remoteScreen.open(remote.session, { desktopId: service.desktopId, displayId: "display", displayRevision: 1, requestId: randomUUID(), codecs: ["vp8"] }, { rtc: true, rtcHandover: true, rtcRelayFirst: true, relayId: "relay1", route: "tcp_vps_relay" });
+  // Step 1 gates the first UDP offer until after TCP control is already active.
+  let releaseFirstOffer: (() => void) | undefined;
+  let holdFirstOffer = true;
   const rtcSignaling = {
     request: async (req: Record<string, unknown>) => {
-      if (req.type === "offer" && holdOfferMs) await new Promise(r => setTimeout(r, holdOfferMs));
+      if (req.type === "offer" && holdFirstOffer) {
+        holdFirstOffer = false;
+        await new Promise<void>(r => { releaseFirstOffer = r; });
+      }
       const res = await hub.remoteScreen.rtcRequest(remote.session, req) as any;
       if (req.type === "prepare" && res?.ice?.address && res?.ice?.port) { relayAddr = res.ice.address; relayPort = res.ice.port; }
       return res;
@@ -604,44 +612,48 @@ it("UDP relay path: background UDP never hijacks TCP control, brief UDP stall su
   }, 80);
   cleanups.push(() => clearInterval(pump));
 
-  // 1. A UDP attempt still negotiating after the Start wait budget (SCREEN_CONTROL_UPGRADE_WAIT_MS, counted from the attempt's start)
-  //    is cancelled by the click instead of later dropping the TCP lease: TCP control at once, and it stays.
+  // 1. A Start click past the wait budget takes TCP control immediately without cancelling the in-flight UDP attempt;
+  //    when the offer completes, TCP -> UDP upgrades seamlessly WITHOUT dropping control.
   await wait(() => viewer.state.fresh && viewer.state.rtcProgress === "trying");
   await new Promise(r => setTimeout(r, SCREEN_CONTROL_UPGRADE_WAIT_MS + 100));
   expect(viewer.state.rtcProgress).toBe("trying");
   await wait(() => viewer.state.fresh);
   viewer.control();
   await wait(() => viewer.state.controlling);
-  await new Promise(r => setTimeout(r, 800));
-  expect(viewer.state.controlling).toBe(true);
   expect(viewer.state.metrics?.udpConnected).toBe(false);
 
-  // 2. Explicit release returns to view-only and a new UDP attempt starts. Clicking Start while that attempt is still negotiating
-  //    no longer cancels it: the click is held, UDP connects, and the one lease is taken on the UDP picture -> survive 1.5 s brief UDP stall.
-  viewer.release();
-  holdOfferMs = 0; offerDelayMs = 300;
-  await wait(() => viewer.state.fresh && viewer.state.rtcProgress === "trying", 5000);
-  viewer.control();
-  expect(viewer.state).toMatchObject({ pending: true, controlling: false });
-  expect(viewer.state.metrics?.udpConnected).toBe(false);
-  await wait(() => viewer.state.controlling, 4000);
-  await wait(() => viewer.state.metrics?.udpConnected === true, 2000);
+  // Release the held UDP offer mid-lease: upgrades to UDP while keeping control active!
+  releaseFirstOffer?.();
+  await wait(() => viewer.state.metrics?.udpConnected === true && viewer.state.fresh, 5000);
+  expect(viewer.state.controlling).toBe(true);
+
+  // 2. Brief 1.5 s frame gap during control keeps both control and UDP alive.
   rtcStalled = true;
   await new Promise(r => setTimeout(r, 1500));
   rtcStalled = false;
-  await new Promise(r => setTimeout(r, 400));
+  await new Promise(r => setTimeout(r, 300));
   expect(viewer.state.controlling).toBe(true);
   expect(viewer.state.metrics?.udpConnected).toBe(true);
 
-  // 3. Sustained 2.6 s UDP stall falls back to TCP keeping viewing alive, surfaces pause reason, never auto-resumes, and resumes on TCP in one click.
-  rtcStalled = true;
-  await wait(() => !viewer.state.controlling && !viewer.state.metrics?.udpConnected && viewer.state.fresh, 5000);
-  rtcStalled = false;
-  expect(viewer.state.state).toBe("viewing");
-  expect(["screen_transport_fallback", "screen_frame_or_lease_expired", "screen_frame_stale"]).toContain(viewer.state.reason);
-  viewer.control();
-  await wait(() => viewer.state.controlling, 4000);
+  // 3. A genuine UDP transport failure (DTLS failed) falls back to TCP WITHOUT dropping control,
+  //    and input continues immediately over TCP with zero extra Start clicks.
+  dtlsState = "failed";
+  const peer = activePeers.at(-1);
+  if (peer) { peer.connectionState = "failed"; peer.onconnectionstatechange?.(); }
+  await wait(() => !viewer.state.metrics?.udpConnected && viewer.state.fresh, 5000);
+  dtlsState = "connected";
+  expect(viewer.state.controlling).toBe(true);
+  expect(viewer.state.state).toBe("controlling");
   expect(viewer.input({ kind: "key", code: "KeyB", down: true })).toBe(true);
   expect(viewer.input({ kind: "key", code: "KeyB", down: false })).toBe(true);
   await wait(() => posted.filter(p => p === "key").length >= 2);
-}, 25_000);
+
+  // 4. Release control, wait for timer-driven UDP recovery, then hold a 3.0 s static desktop
+  //    (zero new frames while DTLS/ICE remain connected): UDP stays alive without falling back!
+  viewer.release();
+  await wait(() => viewer.state.metrics?.udpConnected === true && viewer.state.fresh, 8000);
+  rtcStalled = true;
+  await new Promise(r => setTimeout(r, 3000));
+  expect(viewer.state.metrics?.udpConnected).toBe(true);
+  rtcStalled = false;
+}, 30_000);

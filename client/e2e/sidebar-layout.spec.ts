@@ -272,8 +272,59 @@ async function pair(page: Page, hub: HubServer, name: string, add = false) {
   await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect(workspace(page).locator('.connection-pill.online')).toBeVisible();
+  await expect(workspace(page).locator('.connection-pill.online')).toBeAttached();
 }
+
+test('source icons follow each authenticated Host even with identical names', async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'sidebar-source-'));
+  const a = await HubServer.start({ stateDir: path.join(root, 'a'), clientDir: path.resolve('dist') });
+  const b = await HubServer.start({ stateDir: path.join(root, 'b'), origins: [a.url] });
+  try {
+    let system: string | undefined = 'win32';
+    for (const hub of [a, b]) {
+      await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online) VALUES('bot','助手','fixture',1)");
+      await hub.store.createConversation('owner', ['bot'], hub === a ? '设计任务' : '测试任务', 'chat');
+      await page.routeWebSocket(hub.url.replace('http', 'ws') + '/ws', ws => {
+        ws.connectToServer().onMessage(data => {
+          if (typeof data !== 'string') return ws.send(data);
+          const frame = JSON.parse(data);
+          if (frame.type !== 'ready') return ws.send(data);
+          ws.send(JSON.stringify({ ...frame, hostPlatform: hub === a ? 'darwin' : system }));
+        });
+      });
+    }
+    await pair(page, a, '工作站');
+    await mode(page, '按对话').click();
+    await pair(page, b, '工作站', true);
+    const row = (title: string) => sidebar(page).locator('.conversation-row').filter({ hasText: title });
+    const badge = (title: string) => sidebar(page).locator('.conversation-folder').filter({ hasText: title }).locator('.folder-heading .host-source-badge');
+    const first = badge('设计任务');
+    const second = badge('测试任务');
+    await expect(first).toHaveAttribute('aria-description', 'macOS');
+    await expect(second).toHaveAttribute('aria-description', 'Windows');
+    await expect(first.locator('svg path')).toHaveCSS('fill', 'rgb(89, 99, 115)');
+    await expect(second.locator('svg path')).toHaveCSS('fill', 'rgb(50, 135, 216)');
+    await row('测试任务').click();
+    await expect(workspace(page).locator('.conversation-header .host-source-badge')).toHaveAttribute('aria-description', 'Windows');
+    system = 'linux';
+    await page.reload();
+    await expect(second).toHaveAttribute('aria-description', 'Linux');
+    await expect(second.locator('svg')).toHaveCSS('width', '12px');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openMobileHome(page);
+    const home = workspace(page).locator('.mobile-home');
+    for (const os of ['macOS', 'Linux']) await expect(home.locator(`.host-source-badge[aria-description="${os}"]`).first()).toBeVisible();
+    await page.setViewportSize({ width: 1360, height: 900 });
+    for (system of ['future-system', undefined]) {
+      await page.reload();
+      await expect(first).toHaveAttribute('aria-description', 'macOS');
+      await expect(second.locator('.lucide-monitor')).toBeVisible();
+      await row('测试任务').click();
+      await expect(workspace(page).locator('.connection-pill.online')).toBeAttached();
+      await expect(workspace(page).locator('.conversation-header .host-source-badge .lucide-monitor')).toBeVisible();
+    }
+  } finally { await page.close(); await a.close(); await b.close(); await rm(root, { recursive: true, force: true }); }
+});
 
 test('phone host grouping defaults off, labels each branch once and retains host-scoped drafts across reload and desktop layout', async ({ page }, info) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'phone-host-grouping-'));
@@ -645,7 +696,7 @@ test('desktop defaults to Bots; flat inbox shares phone ordering and keeps selec
       if (size === 'wide') { await resize.focus(); await page.keyboard.press('End'); }
       await expect(directRow.locator('.inbox-row-bot')).toBeVisible();
       const geometry = await directRow.evaluate(row => {
-        const title = row.querySelector('strong')!, bot = row.querySelector('.inbox-row-bot')!, icon = row.querySelector('.bot-brand-icon')!;
+        const title = row.querySelector('strong')!, bot = row.querySelector('.inbox-row-bot')!, icon = row.querySelector('.inbox-row-meta .bot-brand-icon')!;
         const text = document.createRange(); text.selectNodeContents(title);
         const a = text.getBoundingClientRect(), b = bot.getBoundingClientRect(), c = icon.getBoundingClientRect();
         return { gap: b.left - Math.min(a.right, title.getBoundingClientRect().right), sameLine: Math.abs((a.top + a.bottom - b.top - b.bottom) / 2), iconWidth: c.width, contained: c.right <= row.getBoundingClientRect().right };
@@ -656,6 +707,12 @@ test('desktop defaults to Bots; flat inbox shares phone ordering and keeps selec
       expect(geometry.iconWidth).toBe(12);
       expect(geometry.contained).toBe(true);
     }
+    await expect(directRow.locator('.inbox-row-bot .bot-brand-icon')).toHaveCount(0);
+    await expect(directRow.locator('.inbox-row-bot .bot-name')).toHaveAttribute('aria-label', '研究助手，当前配置模型：claude-opus-5-5');
+    await expect(directRow.locator('.inbox-row-model')).toHaveAttribute('title', '当前配置模型：claude-opus-5-5');
+    await expect(directRow.locator('.inbox-row-model .bot-brand-icon')).toHaveCSS('background-color', 'rgb(217, 119, 87)');
+    await expect(groupRow.locator('.bot-brand-icon')).toHaveCount(0);
+    await expect(sidebar(page).locator(`[data-conversation-id="${old.id}"] .bot-brand-icon`)).toHaveCount(0);
     await resize.dblclick();
     await page.screenshot({ path: info.outputPath('desktop-conversation-layout.png') });
 
@@ -667,6 +724,7 @@ test('desktop defaults to Bots; flat inbox shares phone ordering and keeps selec
     await page.keyboard.press('Escape');
     await mode(page, '按 Bot').click();
     await expect(sidebar(page).locator('.bot-tree')).toHaveCount(2);
+    await expect(sidebar(page).locator('.bot-tree[data-bot-id="beta"] .bot-name .bot-brand-icon')).toBeVisible();
     await expect(composer).toHaveValue('切换排列时保留草稿');
     await sidebar(page).locator(`[data-conversation-id="${topic.id}"]`).click();
     await mode(page, '按对话').click();
@@ -693,7 +751,93 @@ test('desktop defaults to Bots; flat inbox shares phone ordering and keeps selec
     await workspace(page).getByRole('button', { name: '打开会话列表', exact: true }).click();
     await expect(workspace(page).locator('.mobile-home')).toBeVisible();
     await expect(workspace(page).locator('.mh-row')).toHaveCount(3);
+    await expect(workspace(page).locator(`.mh-row[data-conversation-id="${direct.id}"] .bot-name .bot-brand-icon`)).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('desktop conversation marks align before the time while previews keep their space', async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'sidebar-model-column-'));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve('dist') });
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,online,engine,model) VALUES('beta','研究助手','fixture',1,'claude','claude-opus-5-5')");
+    const { now, stamps } = await page.evaluate(() => ({
+      now: new Date(2026, 11, 14, 21).getTime(),
+      stamps: [
+        new Date(2026, 11, 14, 20, 46).getTime(), new Date(2026, 11, 12, 12).getTime(),
+        new Date(2026, 11, 5, 12).getTime(), new Date(2025, 11, 12, 12).getTime(),
+      ],
+    }));
+    const cases = [
+      { title: '今天', time: '20:46' },
+      { title: '周末复盘', time: '周六' },
+      { title: '月初对话', time: '12/5' },
+      { title: '跨年后继续跟进的项目与调研进展记录', time: '2025/12/12' },
+    ];
+    const chats = [];
+    const previewText = '这条消息预览在窄侧栏仍应显示，并且不能被尾部模型标记占用一整列';
+    for (const [index, fixture] of cases.entries()) {
+      const chat = await hub.store.createConversation('owner', ['beta'], fixture.title, `brand-column-${index}`);
+      const message = await hub.store.publishBotMessage('beta', { conversationId: chat.id, blocks: [{ type: 'text', text: previewText }], status: 'complete' });
+      const at = stamps[index]!;
+      await hub.store.db.run("UPDATE messages SET created_at=? WHERE id=?", [at, message.id]);
+      await hub.store.db.run("UPDATE events SET at=?, payload_json=json_set(payload_json,'$.createdAt',?) WHERE conversation_id=? AND json_extract(payload_json,'$.id')=? AND kind LIKE 'message.%'", [at, at, chat.id, message.id]);
+      chats.push(chat);
+    }
+    await pair(page, hub, '示例主机');
+    await page.clock.setFixedTime(now);
+    await mode(page, '按对话').click();
+    const rows = chats.map(chat => sidebar(page).locator(`[data-conversation-id="${chat.id}"]`));
+    for (const [index, row] of rows.entries()) {
+      await expect(row.locator('.inbox-row-meta time')).toHaveText(cases[index]!.time);
+      await expect(row.locator('.inbox-row-meta .bot-brand-icon')).toBeVisible();
+      await expect(row.locator('.row-text small')).toHaveText(previewText);
+    }
+    const ancient = rows[3]!;
+    await ancient.click({ button: 'right' });
+    await page.getByRole('menu', { name: '对话操作', exact: true }).getByRole('menuitem', { name: '分组置顶', exact: true }).click();
+    await expect(ancient.getByLabel('已分组置顶', { exact: true })).toBeVisible();
+
+    const geometry = () => Promise.all(rows.map(row => row.evaluate(element => {
+      const box = (selector: string) => element.querySelector(selector)!.getBoundingClientRect();
+      const time = element.querySelector('time')!, range = document.createRange();
+      range.selectNodeContents(time);
+      const printedTime = range.getBoundingClientRect();
+      const mark = box('.inbox-row-model .bot-brand-icon'), title = box('.inbox-row-title>strong');
+      const pin = element.querySelector('.inbox-row-title>.lucide-pin')?.getBoundingClientRect();
+      const preview = box('.row-text small'), badge = element.querySelector('.unread-badge')?.getBoundingClientRect();
+      return {
+        titleRight: Math.max(title.right, pin?.right ?? 0),
+        rowRight: element.getBoundingClientRect().right,
+        markLeft: mark.left, markRight: mark.right, markWidth: mark.width,
+        timeLeft: printedTime.left, timeRight: printedTime.right,
+        timeCenter: (printedTime.top + printedTime.bottom) / 2, markCenter: (mark.top + mark.bottom) / 2,
+        previewRight: preview.right, previewWidth: preview.width, badgeLeft: badge?.left,
+      };
+    })));
+    const visible = await geometry();
+    for (const row of visible) {
+      expect(row.markWidth).toBe(12);
+      expect(row.markLeft - row.titleRight).toBeGreaterThanOrEqual(5);
+      expect(row.timeLeft - row.markRight).toBeGreaterThanOrEqual(5);
+      expect(row.timeRight).toBeCloseTo(visible[0]!.timeRight, 0);
+      expect(row.rowRight - row.timeRight).toBeLessThanOrEqual(10);
+      expect(Math.abs(row.timeCenter - row.markCenter)).toBeLessThan(2);
+      expect(row.previewRight).toBeGreaterThan(row.markLeft);
+      if (row.badgeLeft !== undefined) expect(row.previewRight).toBeLessThanOrEqual(row.badgeLeft);
+    }
+    for (const row of visible.slice(1, 3)) expect(row.markLeft).toBeCloseTo(visible[0]!.markLeft, 0);
+
+    await page.evaluate(() => { document.documentElement.dataset.modelIcons = 'hidden'; });
+    const hidden = await geometry();
+    for (const [index, row] of rows.entries()) {
+      await expect(row.locator('.inbox-row-meta .bot-brand-icon')).toBeHidden();
+      await expect(row.locator('.inbox-row-meta time')).toHaveText(cases[index]!.time);
+      const preview = (await row.locator('.row-text small').boundingBox())!;
+      expect(preview.width - visible[index]!.previewWidth).toBeLessThanOrEqual(12);
+      const { titleRight, timeLeft } = hidden[index]!;
+      expect(timeLeft - titleRight).toBeGreaterThanOrEqual(5);
+    }
   } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -830,7 +974,10 @@ const inboxGeometry = (page: Page, scope = sidebar(page)) => scope.locator('.con
   const painted = (selector: string) => { const node = row.querySelector<HTMLElement>(selector); if (!clip || !node?.getClientRects().length) return 0; const rect = node.getBoundingClientRect(); return Math.max(0, Math.min(rect.right, clip.right) - Math.max(rect.left, clip.left)); };
   const label = row.querySelector<HTMLElement>('.inbox-row-bot .bot-name-label'), badge = row.querySelector('.host-source-badge')?.getBoundingClientRect();
   const pin = row.querySelector('.inbox-row-title>.lucide-pin')?.getBoundingClientRect();
-  return { title: text, visible, truncated, label: painted('.inbox-row-bot .bot-name-label'), labelFull: label?.scrollWidth ?? 0, icon: painted('.inbox-row-bot .bot-brand-icon'),
+  const mark = row.querySelector('.inbox-row-meta .bot-brand-icon')?.getBoundingClientRect();
+  const rowBox = row.getBoundingClientRect();
+  const markWidth = mark ? Math.max(0, Math.min(mark.right, rowBox.right) - Math.max(mark.left, rowBox.left)) : 0;
+  return { title: text, visible, truncated, label: painted('.inbox-row-bot .bot-name-label'), labelFull: label?.scrollWidth ?? 0, icon: Math.max(painted('.inbox-row-bot .bot-brand-icon'), markWidth),
     gap: clip && clip.width ? clip.left - box.right : undefined, line: { top: line.top, bottom: line.bottom, right: line.right },
     badge: badge && { top: badge.top, right: badge.right }, pin: pin && { right: pin.right, width: pin.width },
     overflow: row.scrollWidth > row.clientWidth + 1 || row.querySelector('.inbox-row-title')!.scrollWidth > row.querySelector('.inbox-row-title')!.clientWidth + 1 };

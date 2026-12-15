@@ -29,6 +29,11 @@ final class HubTransport implements AutoCloseable {
     private static final int BODY_LIMIT = 8 * 1024 * 1024, READ_BYTES = 256 * 1024, CREDITS = 8;
     // The Windows Host can mirror its DSH profile before the 30-second CLI lookup.
     static boolean waitsForDeepSeekCatalog(String method, HttpUrl url) {
+        if ("1".equals(url.queryParameter("interactiveDeepseek"))) {
+            String path = url.encodedPath();
+            if (("GET".equals(method) || "PUT".equals(method)) && path.matches("/api/bots/[A-Za-z0-9_-]+/(model|effort)")) return true;
+            if ("PUT".equals(method) && path.matches("/api/conversations/[A-Za-z0-9_-]+/(model|effort)")) return true;
+        }
         if (!"1".equals(url.queryParameter("includeCatalogFailureReason"))) return false;
         return ("GET".equals(method) && "/api/bots/catalog".equals(url.encodedPath()) && !"1".equals(url.queryParameter("deferDeepseek")))
             || ("POST".equals(method) && "/api/bots".equals(url.encodedPath()));

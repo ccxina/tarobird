@@ -173,15 +173,15 @@ try {
         await page.goto(first.url);
         await page.getByLabel(anyReadmeLabel('主机名称')).fill(firstName);
         await prepareReadmePairing(page, first); await pairReadmeDevice(page, first);
-        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
         await page.getByRole('button', { name: /^(?:工作台：|Workspace:|ワークスペース：)/ }).filter({ visible: true }).click();
         await page.getByRole('button', { name: anyReadmeLabel('连接另一台主机') }).click();
         await page.getByLabel(anyReadmeLabel('主机名称')).fill(secondName);
         await page.getByLabel(anyReadmeLabel('Hub 地址')).fill(second.url);
         await prepareReadmePairing(page, second); await pairReadmeDevice(page, second);
-        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
         await readmePreferences(page, locale, 'conversations'); await page.reload();
-        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+        await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
         // Start from the first Host's first conversation in the ordinary conversation list.
         await page.locator(`.sidebar [data-conversation-id="${c[roles.plan].conversation.id}"]`).filter({ visible: true }).first().click();
         await page.getByRole('heading', { name: titles[roles.plan], exact: true, level: 1 }).waitFor();

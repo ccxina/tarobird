@@ -59,7 +59,14 @@ test('cleanup is explicit trash after publication and deferral does not claim pu
     assert.equal(cmd,'python3'); args=argv; return JSON.stringify({mode:'apply',blocked:true,trashed:0});
   }});
   assert.ok(args.includes('--apply'));assert.ok(args.includes('--keep-version'));
+  assert.equal(args[args.indexOf('--keep-arch') + 1], 'arm64');
   assert.equal(receipt.blocked,true);
+  let x64Args;
+  finalizeMacosArtifacts({version:'1.2.3',outputDir:'/private/result',arch:'x64'}, {platform:'darwin',run:(cmd,argv)=>{
+    assert.equal(cmd,'python3'); x64Args=argv; return JSON.stringify({mode:'apply',blocked:false,trashed:0});
+  }});
+  assert.equal(x64Args[x64Args.indexOf('--keep-arch') + 1], 'x64');
+  assert.equal(finalizeMacosArtifacts({version:'1.2.3',outputDir:'/private/result',arch:'universal'},{platform:'darwin',run:()=>{throw Error('must not run');}}).status,'deferred');
   assert.equal(finalizeMacosArtifacts({version:'1.2.3',outputDir:'/private/result'},{platform:'darwin',run:()=>{throw Error('busy');}}).status,'deferred');
 });
 test('the publisher hook also scans an Electron output root after the default task roots', () => {

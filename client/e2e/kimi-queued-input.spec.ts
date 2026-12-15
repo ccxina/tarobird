@@ -35,7 +35,7 @@ async function openChat(browser: Browser, hub: HubServer, phone: boolean, englis
   await page.getByRole("button", { name: text.pair, exact: true }).click();
   await hub.auth.approve(await page.getByLabel(text.code, { exact: true }).innerText(), "local-owner");
   await page.getByLabel(text.code, { exact: true }).waitFor({ state: "hidden" });
-  await expect(phone ? mobileHome(page) : page.locator(".connection-pill.online")).toBeVisible();
+  await expect(phone ? mobileHome(page) : page.locator(".connection-pill.online")).toBeAttached();
   if (phone) await enterMobileChat(page, title); else await page.locator(".conversation-row").filter({ hasText: title }).click();
   return { context, page };
 }

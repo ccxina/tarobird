@@ -32,7 +32,7 @@ export function useWorkbench(connection: HubConnection, conversationId: string, 
       instances.current.clear(); owners.current = new Map();
     };
   }, [connection]);
-  const ensure = useCallback(async () => {
+  const ensure = useCallback(async (startPage?: boolean) => {
     if (!conversationId || !userId || connection.isReadOnly) throw new Error("workbench_identity_unavailable");
     const key = JSON.stringify([connection.identity.hubPublicKey, userId, conversationId]);
     let pending = owners.current.get(key);
@@ -50,6 +50,7 @@ export function useWorkbench(connection: HubConnection, conversationId: string, 
     }
     const value = await pending;
     if (!alive.current || current.current.connection !== connection || current.current.userId !== userId) { value.dispose(); throw new Error("workbench_scope_changed"); }
+    if (startPage !== undefined) value.setStartPage(startPage);
     if (current.current.conversationId === conversationId) setController(value);
     return value;
   }, [connection, conversationId, userId]);

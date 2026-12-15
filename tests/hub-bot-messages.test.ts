@@ -1049,6 +1049,7 @@ describe("required attachments in headless Teamwork", () => {
 
   it.each([
     ["local", 16],
+    ["local", 64],
     ["remote", 9],
     ["remote", 50],
   ] as const)("delivers all files to a %s recipient with %i required attachments", async (destination, count) => {
@@ -1118,9 +1119,9 @@ describe("required attachments in headless Teamwork", () => {
       vi.spyOn(b.attachments, "putChunk").mockRejectedValueOnce(new Error("fixture chunk rejected"));
     }
     await runWith(nodes, async current => {
-      const inputCount = scenario === "local limit" ? 17 : scenario === "signed limit" ? 51 : hasRemoteReply ? 0 : 2;
+      const inputCount = scenario === "local limit" ? 65 : scenario === "signed limit" ? 51 : hasRemoteReply ? 0 : 2;
       await reply(a, entry.id, "source", inputCount, scenario === "missing local blob");
-      if (remoteReply) await reply(b, remoteReply, "target", scenario === "remote reply exceeds local limit" ? 17 : 1);
+      if (remoteReply) await reply(b, remoteReply, "target", scenario === "remote reply exceeds local limit" ? 65 : 1);
       await expect.poll(async () =>
         !!await findInput(recipient.hub, recipient.id) || (await current())?.nodeStates.review?.status === "failed",
       ).toBe(true);

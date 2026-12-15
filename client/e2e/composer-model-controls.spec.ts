@@ -189,6 +189,43 @@ test("quick menus clamp to small windows, support keyboard and reset incompatibl
   } finally {await f.dispose();}
 });
 
+test("the composer effort menu offers persistent after ultra on GPT-6.3-Astra only", async ({page}, info) => {
+  const f=await fixture(page, {engine:"codex",model:"gpt-6.3-astra",effort:"ultra"});
+  try {
+    await selectConversation(page,f.direct.title);
+    const model=controls(page).getByRole("button",{name:/^此对话模型：/});
+    const effort=controls(page).getByRole("button",{name:/^此对话思考强度：/});
+    await effort.click();
+    const levels=page.getByRole("group",{name:"此对话思考强度",exact:true});
+    await expect(levels.getByRole("button")).toHaveText(["使用 Bot 默认ultra","low","medium","high","xhigh","max","ultra","persistent"]);
+    await page.keyboard.press("End");await expect(levels.getByRole("button",{name:"persistent",exact:true})).toBeFocused();
+    await page.mouse.move(0, 0);
+    await levels.screenshot({path:info.outputPath("composer-effort-persistent-desktop.png"),animations:"disabled"});
+    await page.keyboard.press("Enter");await expect(levels).toHaveCount(0);await expect(effort).toHaveText("persistent");
+    await expect.poll(async()=>(await f.hub.store.conversation("owner", f.direct.id)).effortOverrides).toMatchObject({alpha:"persistent"});
+    const composer=page.locator(".host-workspace:not([hidden]) .composer");
+    await expect.poll(()=>effort.locator("span").first().evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await composer.screenshot({path:info.outputPath("composer-persistent-desktop.png"),animations:"disabled"});
+    await model.click();
+    const menu=page.getByRole("group",{name:"此对话模型",exact:true});
+    await expect(menu.getByRole("button",{name:/^gpt-6\.3-astra\b/})).toBeVisible();
+    await page.keyboard.press("Escape");
+    // Phone: the same per-conversation levels live under the chat actions.
+    await page.setViewportSize({width:390,height:844});
+    await page.getByRole("button",{name:"更多聊天操作",exact:true}).click();
+    const actions=page.getByRole("dialog",{name:"聊天操作",exact:true});
+    await expect(actions.getByRole("button",{name:"此对话思考强度",exact:true})).toContainText("persistent");
+    await actions.getByRole("button",{name:"此对话思考强度",exact:true}).click();
+    const phoneLevels=page.getByRole("dialog",{name:"此对话思考强度",exact:true});
+    await expect(phoneLevels.getByRole("button",{name:"persistent",exact:true})).toBeVisible();
+    await expect(phoneLevels.getByRole("button",{name:"ultra",exact:true})).toBeVisible();
+    await page.mouse.move(0, 0);
+    await phoneLevels.screenshot({path:info.outputPath("conversation-effort-persistent-phone.png"),animations:"disabled"});
+    expect(await f.config("alpha")).toMatchObject({model:"gpt-6.3-astra",effort:"ultra"});
+    expect(f.calls()).toBe(0);
+  } finally {await f.dispose();}
+});
+
 test("quick settings hold saves, block uncertain retries, and recover on reload", async ({page}) => {
   const f=await fixture(page);
   try {

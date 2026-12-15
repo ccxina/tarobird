@@ -23,10 +23,11 @@ import { runTicketsCommand } from "../src/host-cli/tickets.js";
 import { BOT_PASSPORT_TTL_MS, type BotPassport } from "../src/client-protocol/bot-messages.js";
 import { networkCanonical, type NetworkManifest } from "../src/client-protocol/private-network.js";
 import {
-  REMOTE_DISPATCH_TARGET_BOT, crossHostDispatchGrantCommandSchema, defaultDispatcherSettings, dispatchNodesResponseSchema,
-  remoteDispatchRunRequestSchema,
-  type DispatchEngine, type DispatchNodeTarget, type DispatchTicket,
+  DISPATCH_ENGINES, ENGINE_HEALTH_STATES, REMOTE_DISPATCH_TARGET_BOT, crossHostDispatchGrantCommandSchema, defaultDispatcherSettings,
+  dispatchNodeTargetSchema, dispatchNodesResponseSchema, dispatchWireRoute, hostLoadReportSchema, remoteDispatchRunRequestSchema,
+  type DispatchEngine, type DispatchNodeTarget, type DispatchTicket, type HostLoadReport,
 } from "../src/client-protocol/dispatch.js";
+import { z } from "zod";
 
 const owner = { kind: "owner" as const, userId: "owner" };
 const ENGINES: readonly DispatchEngine[] = ["codex", "claude", "kimi", "deepseek", "antigravity"];
@@ -1410,6 +1411,109 @@ it("keeps the quota warning visible on preferred nodes and uses them only as spl
   const fallback = planSplitBatches(input, [preferred], defaultDispatcherSettings(), "warn-only");
   expect(fallback.batches.length).toBeGreaterThan(0);
   expect(fallback.batches.every(batch => batch.hostId === preferred.hostId && batch.reason === "quota_warning")).toBe(true);
+});
+
+it("marks an OpenCode-only Host eligible in Dispatcher Nodes overview", async () => {
+  a.dispatch.workers = {
+    ...a.dispatch.workers!,
+    catalog: async () => ({
+      engines: [
+        ...ENGINES.map(id => ({ id, available: false, models: [{ id: "", efforts: [""] }], defaultModel: "", defaultEffort: "" })),
+        { id: "opencode" as const, available: true, models: [{ id: "openai/gpt-5.4", efforts: [""] }], defaultModel: "openai/gpt-5.4", defaultEffort: "" },
+      ],
+    }),
+  };
+  const nodes = dispatchNodesResponseSchema.parse(await a.dispatch.nodes(owner, "d"));
+  const local = nodes.nodes.find(node => node.hostId === macId);
+  expect(local).toBeDefined();
+  expect(local?.eligible).toBe(true);
+  expect(local?.ineligibleReason).toBeUndefined();
+});
+
+// Frozen copy of the Host load report schema from releases before OpenCode (closed 5-engine enum).
+const legacyEngine = z.enum(["codex", "claude", "kimi", "deepseek", "antigravity"]);
+const legacyHostLoadReportSchema = z.object({
+  hostId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
+  hostName: z.string().max(128),
+  online: z.boolean(),
+  authorized: z.boolean().optional(),
+  cpuCount: z.number().int().positive().optional(),
+  cpuLoadRatio: z.number().min(0).max(100).optional(),
+  freeMemoryRatio: z.number().min(0).max(1).optional(),
+  activeTurns: z.number().int().nonnegative(),
+  activeTickets: z.number().int().nonnegative(),
+  engines: z.array(z.object({
+    engine: legacyEngine,
+    installed: z.boolean(),
+    available: z.boolean(),
+    health: z.object({
+      engine: legacyEngine, state: z.enum(ENGINE_HEALTH_STATES), until: z.number().int().optional(), reason: z.string().max(256).optional(), updatedAt: z.number().int(),
+    }).strict().optional(),
+    quotaState: z.enum(["ok", "warning", "blocked", "unknown"]).optional(),
+    quotaSummary: z.string().max(160).optional(),
+    models: z.array(z.object({ id: z.string(), label: z.string().optional(), efforts: z.array(z.string()) })),
+    defaultModel: z.string(),
+    defaultEffort: z.string(),
+  }).strict()),
+  observedAt: z.number().int(),
+  error: z.string().max(128).optional(),
+}).strict();
+const legacyDispatchNodesResponseSchema = dispatchNodesResponseSchema.extend({
+  nodes: z.array(dispatchNodeTargetSchema.extend({ load: legacyHostLoadReportSchema })),
+});
+
+it("reports OpenCode only to dispatch peers and Apps that opt in, so older Hubs and Apps keep parsing", async () => {
+  await authorizeStudioFromMac();
+  const withOpenCode = (available: boolean) => async () => ({
+    engines: [
+      ...ENGINES.map(id => ({ id, available: id !== "antigravity", models: [{ id: "", efforts: [""] }], defaultModel: "", defaultEffort: "" })),
+      { id: "opencode" as const, available, models: [{ id: "openai/gpt-5.4", efforts: [""] }], defaultModel: "openai/gpt-5.4", defaultEffort: "" },
+    ],
+  });
+  a.dispatch.workers = { ...a.dispatch.workers!, catalog: withOpenCode(true) };
+  const bWorkers = (b.dispatch as unknown as { workers: { catalog: () => Promise<unknown> } }).workers;
+  bWorkers.catalog = withOpenCode(true);
+  const studioCtx = (b as unknown as { remoteDispatchCtx: RemoteDispatchContext }).remoteDispatchCtx;
+  const source = { hostId: macId, hostName: "macmini", botId: "d", botName: "Chancellor", requestId: "probe_compat", hops: 1 };
+  const probe = async (data: Record<string, unknown>) => hostLoadReportSchema.parse(await handleRemoteDispatchRequest(
+    studioCtx, a.auth.publicKey, source, REMOTE_DISPATCH_TARGET_BOT, "/api/bot-messages/dispatch/probe", data,
+  ));
+  const engineIds = (report: HostLoadReport) => report.engines.map(item => item.engine);
+
+  // An older Hub sends an empty probe body: the reply must pass its closed-enum schema.
+  const legacyProbe = await probe({});
+  expect(legacyHostLoadReportSchema.safeParse(legacyProbe).success).toBe(true);
+  expect(engineIds(legacyProbe)).not.toContain("opencode");
+  // A Hub that opts in sees an installed OpenCode, and this Hub opts in over the signed TLS probe.
+  expect((await probe({ acceptEngines: [...DISPATCH_ENGINES] })).engines.find(item => item.engine === "opencode")).toMatchObject({ installed: true });
+  const studioNode = (await a.dispatch.nodes(owner, "d")).nodes.find(node => node.hostId === studioId)!;
+  expect(engineIds(studioNode.load)).toContain("opencode");
+  // Opting in never advertises an OpenCode that is not installed.
+  bWorkers.catalog = withOpenCode(false);
+  expect(engineIds(await probe({ acceptEngines: [...DISPATCH_ENGINES] }))).not.toContain("opencode");
+  bWorkers.catalog = withOpenCode(true);
+
+  // The new parser skips engines it does not know instead of rejecting the whole report.
+  const future = { ...legacyProbe, engines: [...legacyProbe.engines, { ...legacyProbe.engines[0]!, engine: "future-engine" }] };
+  expect(engineIds(hostLoadReportSchema.parse(future))).toEqual(engineIds(legacyProbe));
+
+  // dispatch-nodes: an older App (no acceptEngines) gets only engines it can parse; the new App opts in.
+  const close = await startHubControl(aDir,
+    { running: true, pid: process.pid, url: a.url, instanceUrl: a.instanceUrl, publicKey: a.auth.publicKey },
+    () => {}, { enrollController: value => a.enrollLocalController(value) });
+  const client = await LocalHostClient.connect(aDir, { enroll: true });
+  try {
+    const legacyNodes = legacyDispatchNodesResponseSchema.safeParse(await client.request("/api/bots/d/dispatch-nodes"));
+    expect(legacyNodes.success).toBe(true);
+    expect(legacyNodes.data?.nodes.map(node => node.hostId)).toEqual(expect.arrayContaining([macId, studioId]));
+    const modern = dispatchNodesResponseSchema.parse(await client.request(dispatchWireRoute("/api/bots/d/dispatch-nodes", true)));
+    for (const hostId of [macId, studioId]) {
+      expect(engineIds(modern.nodes.find(node => node.hostId === hostId)!.load)).toContain("opencode");
+    }
+  } finally {
+    client.close();
+    await close();
+  }
 });
 
 it("preserves the unsafe remote worker 409 across signed Host transport and keeps recovery details local", async () => {

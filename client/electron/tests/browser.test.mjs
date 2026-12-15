@@ -95,59 +95,412 @@ test('Google sign-in matches only the secure Google Accounts origin', () => {
   }
 });
 
-test('direct Google opens stay out of Electron and require a real user choice', async () => {
-  for (const accepted of [false, true]) {
-    const f = fixture({ dialogs: [accepted ? 1 : 0] }), opened = [];
-    f.electron.shell.openExternal = async url => opened.push(url);
-    const url = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=public-example';
-    const result = await f.call({ action: 'open', tab: 'google', url, source: 'user' });
-    assert.equal(result.status, 'needs_user');
-    assert.equal(result.evidence.externalOpened, accepted);
-    assert.equal(result.evidence.committed, false);
-    assert.deepEqual(opened, accepted ? [url] : []);
-    assert.ok(f.children.every(view => !isGoogleSignInURL(view.webContents.getURL())));
-    f.browser.dispose();
+test('user-driven Google sign-in opens, navigates, redirects and opens OAuth popups in managed tabs', async () => {
+  const f = fixture(), openedExternal = [];
+  f.electron.shell.openExternal = async url => openedExternal.push(url);
+  const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=public-example';
+  const direct = await f.call({ action: 'open', tab: 'google', url: authUrl, source: 'user' });
+  assert.equal(direct.status, 'ok');
+  assert.equal(direct.evidence.committed, true);
+  assert.equal(f.children[0].webContents.getURL(), authUrl);
+  assert.deepEqual(openedExternal, []);
+
+  await f.call({ action: 'open', tab: 't1', url: 'https://example.org', source: 'user' });
+  const contents = f.children[1].webContents;
+  const signinUrl = 'https://accounts.google.com/v3/signin/identifier';
+  const nav = await f.call({ action: 'navigate', tab: 't1', url: signinUrl, source: 'user' });
+  assert.equal(nav.status, 'ok');
+  assert.equal(contents.getURL(), signinUrl);
+
+  for (const isMainFrame of [true, false]) {
+    const event = { url: signinUrl, isMainFrame, preventDefault() { this.prevented = true; } };
+    contents.emit('will-redirect', event);
+    assert.equal(event.prevented, undefined);
   }
+
+  const popup = contents.openHandler({ url: authUrl, disposition: 'new-window', features: 'width=500,height=600' });
+  assert.equal(popup.action, 'allow');
+  assert.equal(popup.outlivesOpener, true);
+  assert.equal(popup.overrideBrowserWindowOptions.webPreferences.preload, undefined);
+  assert.equal(popup.overrideBrowserWindowOptions.webPreferences.session, contents.session);
+  const childContents = new Contents({ session: contents.session });
+  const created = popup.createWindow({ webContents: childContents, webPreferences: popup.overrideBrowserWindowOptions.webPreferences });
+  assert.equal(created, childContents);
+  const openedEvent = f.events.find(event => event.kind === 'opened' && event.opener === 't1');
+  assert.ok(openedEvent, 'OAuth popup opens as a managed tab with opener metadata');
+  assert.equal(openedEvent.url, authUrl);
+  assert.equal(openedEvent.control, 'user');
+  const listed = await f.call({ action: 'list' });
+  const childTab = listed.tabs.find(tab => tab.tab === openedEvent.tab);
+  assert.equal(childTab?.opener, 't1');
+  assert.equal(childTab?.control, 'user');
+  // When the OAuth popup closes itself via window.close(), the tab closes and emits a closed event.
+  childContents.close();
+  assert.ok(f.events.some(event => event.kind === 'closed' && event.tab === openedEvent.tab));
+  assert.deepEqual(openedExternal, []);
+  f.browser.dispose();
 });
 
-test('Google navigation, popup and redirect handoffs never create an embedded login', async () => {
-  for (const route of ['navigate', 'popup', 'redirect', 'frame']) {
-    const f = fixture({ dialogs: [1] }), opened = [];
-    f.electron.shell.openExternal = async url => opened.push(url);
-    await f.call({ action: 'open', tab: 't1', url: 'https://example.org', source: 'user' });
-    const contents = f.children[0].webContents, url = 'https://accounts.google.com/v3/signin/identifier';
-    if (route === 'navigate') {
-      const receipt = await f.call({ action: 'navigate', tab: 't1', url, source: 'user' });
-      assert.equal(receipt.status, 'needs_user');
-    } else if (route === 'popup') {
-      assert.deepEqual(contents.openHandler({ url, disposition: 'new-window' }), { action: 'deny' });
+test('Bot-driven Google sign-in open, navigation, redirect, popup and page actions pause for the user', async () => {
+  const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=public-example';
+  const signinUrl = 'https://accounts.google.com/v3/signin/identifier';
+
+  // 1. Direct Bot open to Google sign-in pauses before creating any live view, never evicts, and keeps the URL intact.
+  const f1 = fixture();
+  f1.browser.limits = { ...f1.browser.limits, liveTabs: 1 };
+  await f1.call({ action: 'open', tab: 'existing', url: 'https://example.org', requestId: 'keep-existing' });
+  const opened = await f1.call({ action: 'open', tab: 'bot-g', url: authUrl, requestId: 'open-google' });
+  assert.equal(opened.status, 'needs_user');
+  assert.equal(opened.error, 'google_sign_in_requires_user');
+  assert.equal(opened.evidence.committed, false);
+  assert.equal(opened.control, 'user');
+  assert.equal(opened.state, 'sleeping');
+  assert.equal(opened.url, authUrl);
+  assert.equal(f1.children.length, 1, 'no blank WebContentsView allocated for blocked Bot open');
+  assert.equal(f1.browser.stats().live, 1);
+  const f1List = (await f1.call({ action: 'list' })).tabs;
+  assert.equal(f1List.find(tab => tab.tab === 'existing')?.state, 'live', 'existing live tab is not evicted');
+  assert.equal(f1List.find(tab => tab.tab === 'bot-g')?.url, authUrl);
+  assert.equal(f1List.find(tab => tab.tab === 'bot-g')?.state, 'sleeping');
+  f1.browser.dispose();
+
+  // 1b. Bot wake on an existing sleeping Google sign-in tab preserves its saved URL without creating a blank view.
+  const f1b = fixture();
+  await f1b.call({ action: 'open', tab: 'restored-g', url: signinUrl, restore: true, source: 'user' });
+  const wokenByBot = await f1b.call({ action: 'wake', tab: 'restored-g', requestId: 'wake-google' });
+  assert.equal(wokenByBot.status, 'needs_user');
+  assert.equal(wokenByBot.error, 'google_sign_in_requires_user');
+  assert.equal(wokenByBot.control, 'user');
+  assert.equal(wokenByBot.state, 'sleeping');
+  assert.equal(wokenByBot.url, signinUrl);
+  assert.equal(f1b.children.length, 0, 'no blank view created on Bot wake');
+  assert.equal((await f1b.call({ action: 'list' })).tabs[0].url, signinUrl, 'sleeping Google sign-in URL preserved');
+  // User wake still loads the preserved Google sign-in URL cleanly.
+  const wokenByUser = await f1b.call({ action: 'wake', tab: 'restored-g', source: 'user' });
+  assert.equal(wokenByUser.status, 'ok');
+  assert.equal(f1b.children[0].webContents.getURL(), signinUrl);
+  f1b.browser.dispose();
+
+  // 2. Bot navigation to Google sign-in pauses and switches control to user.
+  const f2 = fixture();
+  await f2.call({ action: 'open', tab: 't1', url: 'https://example.org', requestId: 'o1' });
+  const nav = await f2.call({ action: 'navigate', tab: 't1', url: signinUrl, requestId: 'n1' });
+  assert.equal(nav.status, 'needs_user');
+  assert.equal(nav.error, 'google_sign_in_requires_user');
+  assert.equal(nav.control, 'user');
+  assert.equal(f2.children[0].webContents.getURL(), 'https://example.org/');
+  f2.browser.dispose();
+
+  // 3. Bot-driven redirect or popup during a Bot action is prevented and hands control to the user.
+  for (const route of ['redirect', 'popup']) {
+    const f3 = fixture();
+    await f3.call({ action: 'open', tab: 't1', url: 'https://example.org', requestId: 'o2' });
+    await f3.layout([{ tab: 't1', x: 0, y: 0, width: 400, height: 400 }]);
+    const contents = f3.children[0].webContents;
+    let release;
+    contents.page.observe = () => new Promise(resolve => { release = () => resolve({ scroll: { x: 0, y: 0 }, elements: [], text: '' }); });
+    const pending = f3.call({ action: 'observe', tab: 't1', requestId: `bot-${route}` });
+    await new Promise(resolve => setImmediate(resolve));
+    if (route === 'popup') {
+      assert.deepEqual(contents.openHandler({ url: authUrl, disposition: 'new-window', features: 'width=480,height=600' }), { action: 'deny' });
     } else {
-      const event = { url, isMainFrame: route !== 'frame', preventDefault() { this.prevented = true; } };
+      const event = { url: signinUrl, isMainFrame: true, preventDefault() { this.prevented = true; } };
       contents.emit('will-redirect', event);
       assert.equal(event.prevented, true);
     }
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(contents.getURL(), 'https://example.org/');
-    assert.equal(opened.length, route === 'frame' ? 0 : 1);
+    release();
+    const receipt = await pending;
+    assert.equal(receipt.status, 'needs_user');
+    assert.equal(receipt.error, 'google_sign_in_requires_user');
+    assert.equal(receipt.control, 'user');
+    f3.browser.dispose();
+  }
+
+  // 4. Bot cannot act on a tab that a user already navigated to Google sign-in.
+  const f4 = fixture();
+  await f4.call({ action: 'open', tab: 't1', url: signinUrl, source: 'user' });
+  await f4.layout([{ tab: 't1', x: 0, y: 0, width: 400, height: 400 }]);
+  const typed = await f4.call({ action: 'type', tab: 't1', ref: 'r1.0.1', text: 'example', requestId: 'type-1' });
+  assert.equal(typed.status, 'needs_user');
+  assert.equal(typed.error, 'google_sign_in_requires_user');
+  assert.equal(typed.control, 'user');
+  f4.browser.dispose();
+});
+
+test('accounts.google.com subframes during Bot browsing are prevented without takeover or aborting Bot actions', async () => {
+  const f = fixture();
+  await f.call({ action: 'open', tab: 'yt', url: 'https://www.youtube.com/watch?v=demo', requestId: 'open-yt' });
+  await f.layout([{ tab: 'yt', x: 0, y: 0, width: 600, height: 400 }]);
+  const contents = f.children[0].webContents;
+  let release;
+  contents.page.observe = () => new Promise(resolve => { release = () => resolve({ scroll: { x: 0, y: 0 }, elements: [], text: 'Video' }); });
+  const observing = f.call({ action: 'observe', tab: 'yt', requestId: 'obs-yt' });
+  await new Promise(resolve => setImmediate(resolve));
+  const rotate = { url: 'https://accounts.google.com/RotateCookiesPage?origin=https://www.youtube.com', isMainFrame: false, preventDefault() { this.prevented = true; } };
+  const oneTap = { url: 'https://accounts.google.com/gsi/iframe/select?client_id=demo', isMainFrame: false, preventDefault() { this.prevented = true; } };
+  contents.emit('will-frame-navigate', rotate);
+  contents.emit('will-redirect', oneTap);
+  assert.equal(rotate.prevented, true);
+  assert.equal(oneTap.prevented, true);
+  release();
+  const observed = await observing;
+  assert.equal(observed.status, 'ok');
+  assert.equal(observed.control, 'bot');
+  assert.equal(f.events.some(event => event.kind === 'control' && event.control === 'user'), false);
+  assert.equal(f.events.some(event => event.kind === 'blocked' && event.reason === 'google_sign_in_requires_user'), false);
+  // A Bot navigation that receives a background accounts.google.com subframe while loading still commits cleanly.
+  const origLoad = contents.loadURL.bind(contents);
+  contents.loadURL = async url => {
+    const sub = { url: 'https://accounts.google.com/gsi/button?client_id=demo', isMainFrame: false, preventDefault() { this.prevented = true; } };
+    contents.emit('will-frame-navigate', sub);
+    assert.equal(sub.prevented, true);
+    return origLoad(url);
+  };
+  const nav = await f.call({ action: 'navigate', tab: 'yt', url: 'https://www.youtube.com/results?search_query=test', requestId: 'nav-yt' });
+  assert.equal(nav.status, 'ok');
+  assert.equal(nav.control, 'bot');
+  f.browser.dispose();
+});
+
+test('a tab the Bot drove last treats later main-frame Google sign-in as Bot-initiated until trusted user input there', async () => {
+  const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=public-example';
+  let clock = Date.now();
+  const f = fixture({ options: { now: () => clock } });
+  await f.call({ action: 'open', tab: 't1', url: 'https://app.example/', requestId: 'open-1' });
+  await f.layout([{ tab: 't1', x: 0, y: 0, width: 600, height: 400 }]);
+  const contents = f.children[0].webContents;
+  contents.page.prepare = { x: 20, y: 20, target: { tag: 'button', name: 'Sign in with Google' } };
+  contents.page.settle = { delivered: true };
+  assert.equal((await f.call({ action: 'click', tab: 't1', ref: 'r1.0.1', requestId: 'click-1' })).status, 'ok');
+  // Well after the synthetic-input window (the page fetched its OAuth URL first).
+  clock += 60_000;
+  const late = { url: authUrl, isMainFrame: true, preventDefault() { this.prevented = true; } };
+  contents.emit('will-frame-navigate', late);
+  assert.equal(late.prevented, true);
+  assert.equal((await f.call({ action: 'list' })).tabs[0].control, 'user');
+  assert.ok(f.events.some(event => event.kind === 'blocked' && event.reason === 'google_sign_in_requires_user'));
+  // Background Google subframes (cookie rotation) still load outside a Bot step.
+  const rotate = { url: 'https://accounts.google.com/RotateCookiesPage?origin=https://www.youtube.com', isMainFrame: false, preventDefault() { this.prevented = true; } };
+  contents.emit('will-frame-navigate', rotate);
+  assert.equal(rotate.prevented, undefined);
+  // The person's own input in that tab makes the next sign-in theirs.
+  contents.emit('input-event', {}, { type: 'mouseDown' });
+  const own = { url: authUrl, isMainFrame: true, preventDefault() { this.prevented = true; } };
+  contents.emit('will-frame-navigate', own);
+  assert.equal(own.prevented, undefined);
+  f.browser.dispose();
+
+  // A page the Bot opened that redirects on its own, with no Bot step running.
+  const g = fixture();
+  await g.call({ action: 'open', tab: 't2', url: 'https://app.example/', requestId: 'open-2' });
+  const redirect = { url: authUrl, isMainFrame: true, preventDefault() { this.prevented = true; } };
+  g.children[0].webContents.emit('will-redirect', redirect);
+  assert.equal(redirect.prevented, true);
+  assert.equal((await g.call({ action: 'list' })).tabs[0].control, 'user');
+  // A person-opened tab keeps its in-tab Google sign-in.
+  await g.call({ action: 'open', tab: 't3', url: 'https://app.example/', source: 'user' });
+  const userRedirect = { url: authUrl, isMainFrame: true, preventDefault() { this.prevented = true; } };
+  g.children[1].webContents.emit('will-redirect', userRedirect);
+  assert.equal(userRedirect.prevented, undefined);
+  g.browser.dispose();
+});
+
+test('Bot click or pointClick landing in an accounts.google.com frame is refused and handed to the user', async () => {
+  for (const mode of ['pointClick', 'click']) {
+    const f = fixture();
+    await f.call({ action: 'open', tab: 't1', url: 'https://app.example/', requestId: 'open-1' });
+    await f.layout([{ tab: 't1', x: 0, y: 0, width: 600, height: 400 }]);
+    const contents = f.children[0].webContents;
+    // One Tap loads by itself, outside any Bot step, and is not blocked.
+    const oneTap = { url: 'https://accounts.google.com/gsi/iframe/select?client_id=demo', isMainFrame: false, preventDefault() { this.prevented = true; } };
+    contents.emit('will-frame-navigate', oneTap);
+    assert.equal(oneTap.prevented, undefined);
+    contents.page.observe = { scroll: { x: 0, y: 0 }, elements: [], text: '' };
+    contents.page.pointTarget = { scroll: { x: 0, y: 0 }, target: { tag: 'iframe', name: 'Sign in with Google Dialog' }, frame: true, frameOrigin: 'https://accounts.google.com' };
+    contents.page.prepare = { x: 20, y: 20, target: { tag: 'div', name: 'Sign in with Google Dialog' }, frameOrigin: 'https://accounts.google.com' };
+    contents.page.settle = { delivered: true };
+    const observed = await f.call({ action: 'observe', tab: 't1' });
+    const receipt = mode === 'pointClick'
+      ? await f.call({ action: 'click', tab: 't1', point: { x: 20, y: 20 }, snapshot: observed.snapshot, requestId: 'pc-1' })
+      : await f.call({ action: 'click', tab: 't1', ref: 'r1.0.1', requestId: 'c-1' });
+    assert.equal(receipt.status, 'needs_user', mode);
+    assert.equal(receipt.error, 'google_sign_in_requires_user', mode);
+    assert.equal(receipt.control, 'user', mode);
+    assert.equal(contents.inputs.length, 0, `${mode}: no input reaches the Google frame`);
+    assert.equal(contents.calls.at(-1).operation, 'settle', `${mode}: the page mark is released`);
     f.browser.dispose();
+  }
+  // Other cross-origin frames (e.g. an embedded player) still take Bot clicks.
+  const f = fixture();
+  await f.call({ action: 'open', tab: 't1', url: 'https://app.example/', requestId: 'open-1' });
+  await f.layout([{ tab: 't1', x: 0, y: 0, width: 600, height: 400 }]);
+  const contents = f.children[0].webContents;
+  contents.page.observe = { scroll: { x: 0, y: 0 }, elements: [], text: '' };
+  contents.page.pointTarget = { scroll: { x: 0, y: 0 }, target: { tag: 'iframe', name: 'Video' }, frame: true, frameOrigin: 'https://www.youtube.com' };
+  contents.page.settle = { delivered: true };
+  const observed = await f.call({ action: 'observe', tab: 't1' });
+  const receipt = await f.call({ action: 'click', tab: 't1', point: { x: 20, y: 20 }, snapshot: observed.snapshot, requestId: 'pc-2' });
+  assert.equal(receipt.status, 'ok');
+  assert.equal(receipt.control, 'bot');
+  assert.equal(contents.inputs.length, 3);
+  f.browser.dispose();
+});
+
+test('Bot click, pointClick and press triggering Google sign-in navigation, redirect or popup settle as needs_user', async () => {
+  const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=public-example';
+  const signinUrl = 'https://accounts.google.com/v3/signin/identifier';
+  for (const action of ['click', 'pointClick', 'press']) {
+    for (const trigger of ['will-frame-navigate', 'will-redirect', 'window-open']) {
+      const f = fixture();
+      await f.call({ action: 'open', tab: 't1', url: 'https://app.example/', requestId: 'open-1' });
+      await f.layout([{ tab: 't1', x: 0, y: 0, width: 600, height: 400 }]);
+      const contents = f.children[0].webContents;
+      contents.page.observe = { scroll: { x: 0, y: 0 }, elements: [], text: '' };
+      contents.page.prepare = { x: 20, y: 20, target: { tag: 'button', name: 'Continue with Google' } };
+      contents.page.pointTarget = { scroll: { x: 0, y: 0 }, target: { tag: 'button', name: 'Continue with Google' }, frame: 'main' };
+      contents.page.keyTarget = { target: { tag: 'button', name: 'Continue with Google' } };
+      contents.page.settle = { delivered: true };
+      const observed = action === 'pointClick' ? await f.call({ action: 'observe', tab: 't1' }) : null;
+      const origSend = contents.sendInputEvent.bind(contents);
+      let fired = false;
+      contents.sendInputEvent = event => {
+        origSend(event);
+        if (!fired && (event.type === 'mouseUp' || event.type === 'keyUp')) {
+          fired = true;
+          if (trigger === 'window-open') {
+            assert.deepEqual(contents.openHandler({ url: authUrl, disposition: 'new-window', features: 'width=500,height=600' }), { action: 'deny' });
+          } else {
+            const navEvent = { url: signinUrl, isMainFrame: true, preventDefault() { this.prevented = true; } };
+            contents.emit(trigger, navEvent);
+            assert.equal(navEvent.prevented, true);
+          }
+        }
+      };
+      const receipt = action === 'click'
+        ? await f.call({ action: 'click', tab: 't1', ref: 'r1.0.1', requestId: `${action}-${trigger}` })
+        : action === 'pointClick'
+          ? await f.call({ action: 'click', tab: 't1', point: { x: 20, y: 20 }, snapshot: observed.snapshot, requestId: `${action}-${trigger}` })
+          : await f.call({ action: 'press', tab: 't1', key: 'Enter', requestId: `${action}-${trigger}` });
+      assert.equal(receipt.status, 'needs_user', `${action}/${trigger}`);
+      assert.equal(receipt.error, 'google_sign_in_requires_user', `${action}/${trigger}`);
+      assert.equal(receipt.control, 'user', `${action}/${trigger}`);
+      assert.equal(receipt.evidence.delivered, true, `${action}/${trigger}`);
+      f.browser.dispose();
+    }
   }
 });
 
-test('a Google handoff cannot outlive navigation or a retired native document', async () => {
-  for (const retire of [false, true]) {
-    const f = fixture(), opened = [];
-    f.electron.shell.openExternal = async url => opened.push(url);
-    let answer;
-    f.electron.dialog.showMessageBox = () => new Promise(resolve => { answer = resolve; });
-    await f.call({ action: 'open', tab: 't1', url: 'https://example.org', source: 'user' });
-    const pending = f.call({ action: 'navigate', tab: 't1', url: 'https://accounts.google.com/', source: 'user' });
-    await new Promise(resolve => setImmediate(resolve));
-    if (retire) f.browser.dispose();
-    else await f.children[0].webContents.loadURL('https://example.org/next');
-    answer({ response: 1 }); await pending;
-    assert.deepEqual(opened, []);
-    if (!retire) f.browser.dispose();
+test('Bot-triggered OAuth popup via about:blank or intermediary redirect preserves bot attribution onto the child tab', async () => {
+  const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=public-example';
+  for (const mode of ['about-blank', 'intermediary-redirect']) {
+    const f = fixture();
+    await f.call({ action: 'open', tab: 't1', url: 'https://app.example/', requestId: 'open-1' });
+    await f.layout([{ tab: 't1', x: 0, y: 0, width: 600, height: 400 }]);
+    const contents = f.children[0].webContents;
+    contents.page.prepare = { x: 20, y: 20, target: { tag: 'button' } };
+    contents.page.settle = { delivered: true };
+    const origSend = contents.sendInputEvent.bind(contents);
+    let childContents;
+    contents.sendInputEvent = event => {
+      origSend(event);
+      if (event.type === 'mouseUp') {
+        const initialUrl = mode === 'about-blank' ? 'about:blank' : 'https://app.example/auth/google';
+        const opened = contents.openHandler({ url: initialUrl, disposition: 'new-window', features: 'width=500,height=600' });
+        assert.equal(opened.action, 'allow');
+        childContents = new Contents({ session: contents.session });
+        opened.createWindow({ webContents: childContents, webPreferences: opened.overrideBrowserWindowOptions.webPreferences });
+        const navEvent = { url: authUrl, isMainFrame: true, preventDefault() { this.prevented = true; } };
+        childContents.emit(mode === 'about-blank' ? 'will-frame-navigate' : 'will-redirect', navEvent);
+        assert.equal(navEvent.prevented, true, `${mode}: child Google sign-in navigation must be prevented`);
+      }
+    };
+    const receipt = await f.call({ action: 'click', tab: 't1', ref: 'r1.0.1', requestId: `click-${mode}` });
+    assert.equal(receipt.status, 'needs_user', mode);
+    assert.equal(receipt.error, 'google_sign_in_requires_user', mode);
+    assert.equal(receipt.control, 'user', mode);
+    const tabs = (await f.call({ action: 'list' })).tabs;
+    const childTab = tabs.find(tab => tab.opener === 't1');
+    assert.equal(childTab?.control, 'user', `${mode}: child tab hands control to user`);
+    assert.equal(tabs.find(tab => tab.tab === 't1')?.control, 'user', `${mode}: opener tab hands control to user`);
+    f.browser.dispose();
   }
+
+  // Real user input inside a Bot-opened child tab clears Bot attribution so user-driven Google sign-in works.
+  const fUser = fixture();
+  await fUser.call({ action: 'open', tab: 't1', url: 'https://app.example/', requestId: 'open-u' });
+  await fUser.layout([{ tab: 't1', x: 0, y: 0, width: 600, height: 400 }]);
+  const opener = fUser.children[0].webContents;
+  opener.page.prepare = { x: 20, y: 20, target: { tag: 'a' } };
+  opener.page.settle = { delivered: true };
+  let child;
+  const orig = opener.sendInputEvent.bind(opener);
+  opener.sendInputEvent = event => {
+    orig(event);
+    if (event.type === 'mouseUp') {
+      const opened = opener.openHandler({ url: 'https://docs.example/', disposition: 'foreground-tab', features: '' });
+      child = new Contents({ session: opener.session });
+      opened.createWindow({ webContents: child, webPreferences: opened.overrideBrowserWindowOptions.webPreferences });
+    }
+  };
+  assert.equal((await fUser.call({ action: 'click', tab: 't1', ref: 'r1.0.1', requestId: 'click-u' })).status, 'ok');
+  child.emit('input-event', {}, { type: 'mouseDown' });
+  const userNav = { url: authUrl, isMainFrame: true, preventDefault() { this.prevented = true; } };
+  child.emit('will-frame-navigate', userNav);
+  assert.equal(userNav.prevented, undefined, 'user input on child clears Bot attribution');
+  fUser.browser.dispose();
+});
+
+test('OAuth popups get bounded headroom above liveTabs and protect their opener from sleep and compat drain', async () => {
+  const { BROWSER_LIMITS } = await import('../browser-contract.mjs');
+  const f = fixture({ options: { limits: { ...BROWSER_LIMITS, liveTabs: 2 } } });
+  try {
+    await f.call({ action: 'open', tab: 'a', url: 'https://a.example/', source: 'user' });
+    await f.call({ action: 'open', tab: 'b', url: 'https://b.example/', source: 'user' });
+    const aContents = f.children[0].webContents;
+    // Regular foreground-tab window.open is still capped at liveTabs (2).
+    assert.deepEqual(aContents.openHandler({ url: 'https://a.example/tab', disposition: 'foreground-tab', features: '' }), { action: 'deny' });
+    assert.ok(f.events.some(event => event.kind === 'tab-request' && event.tab === 'a'));
+    // Sized OAuth popup succeeds via bounded popup headroom above liveTabs.
+    const popupRes = aContents.openHandler({ url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x', disposition: 'new-window', features: 'width=500,height=600' });
+    assert.equal(popupRes.action, 'allow');
+    const popupContents = new Contents({ session: aContents.session });
+    popupRes.createWindow({ webContents: popupContents, webPreferences: popupRes.overrideBrowserWindowOptions.webPreferences });
+    assert.equal(f.browser.stats().popups, 1);
+    // Opener `a` is hidden/unedited/bot-controlled, yet NOT sleepable while its popup child is live.
+    const listDuring = (await f.call({ action: 'list' })).tabs;
+    assert.equal(listDuring.find(tab => tab.tab === 'a')?.sleepable, false, 'opener is protected while popup is live');
+    const sleepOpener = await f.call({ action: 'sleep', tab: 'a', source: 'user' });
+    assert.equal(sleepOpener.status, 'failed');
+    assert.equal(sleepOpener.error, 'busy');
+    assert.ok(sleepOpener.detail.reasons.includes('popup'));
+    // Opening a new tab at the live limit cannot evict opener `a` (it sleeps `b` instead).
+    const cOpen = await f.call({ action: 'open', tab: 'c', url: 'https://c.example/', source: 'user' });
+    assert.equal(cOpen.status, 'ok');
+    const statesAfterC = Object.fromEntries((await f.call({ action: 'list' })).tabs.map(tab => [tab.tab, tab.state]));
+    assert.equal(statesAfterC.a, 'live', 'opener stayed live');
+    assert.equal(statesAfterC.b, 'sleeping', 'idle non-opener slept instead');
+    // drainForCompat refuses automatic drain while a popup child is live (tested with a non-Google bot-control popup).
+    popupContents.close();
+    assert.equal(f.browser.stats().popups, 0);
+    const nonGooglePopup = aContents.openHandler({ url: 'https://login.example/oauth', disposition: 'new-window', features: 'width=500,height=600' });
+    const ngContents = new Contents({ session: aContents.session });
+    nonGooglePopup.createWindow({ webContents: ngContents, webPreferences: nonGooglePopup.overrideBrowserWindowOptions.webPreferences });
+    const drained = await WorkbenchBrowser.drainForCompat(aContents.session, { interactive: false });
+    assert.deepEqual([drained.ok, drained.reason], [false, 'pages_busy']);
+    // Per-opener popup cap (4) denies the 5th popup with popup_limit.
+    const extraPopups = [ngContents];
+    for (let i = 0; i < 3; i++) {
+      const next = aContents.openHandler({ url: `https://login.example/p${i}`, disposition: 'new-window', features: 'width=400,height=400' });
+      assert.equal(next.action, 'allow');
+      const nextContents = new Contents({ session: aContents.session });
+      next.createWindow({ webContents: nextContents, webPreferences: next.overrideBrowserWindowOptions.webPreferences });
+      extraPopups.push(nextContents);
+    }
+    assert.deepEqual(aContents.openHandler({ url: 'https://login.example/p-overflow', disposition: 'new-window', features: 'width=400,height=400' }), { action: 'deny' });
+    assert.ok(f.events.some(event => event.kind === 'blocked' && event.reason === 'popup_limit'));
+    for (const p of extraPopups) p.close();
+    assert.equal((await f.call({ action: 'list' })).tabs.find(tab => tab.tab === 'a')?.sleepable, true, 'opener becomes sleepable once popups close');
+  } finally { f.browser.dispose(); }
 });
 
 test('desktop contract adds two browser commands and one event without changing the system-browser command', () => {
@@ -435,22 +788,29 @@ test('session policy routes permissions/downloads only for managed pages and blo
   assert.equal(elsewhere.error, 'download_not_found');
 });
 
-test('new-tab requests stay in the opener scope; popups keep opener semantics without App privileges', async () => {
+test('new-tab and popup requests stay in the opener scope as managed tabs without App privileges', async () => {
   const f = fixture();
   await f.call({ action: 'open', tab: 't1', url: 'https://example.org', requestId: 'o' });
   const contents = f.children[0].webContents;
   assert.deepEqual(contents.openHandler({ url: 'file:///etc/passwd', disposition: 'foreground-tab', features: '' }), { action: 'deny' });
   const popup = contents.openHandler({ url: 'https://login.example/auth', disposition: 'new-window', features: 'width=480,height=600' });
-  assert.equal(popup.action, 'allow'); assert.equal(popup.overrideBrowserWindowOptions.webPreferences.preload, undefined);
+  assert.equal(popup.action, 'allow');
+  assert.equal(popup.outlivesOpener, true);
+  assert.equal(popup.overrideBrowserWindowOptions.webPreferences.preload, undefined);
   assert.equal(popup.overrideBrowserWindowOptions.webPreferences.session, contents.session);
-  assert.equal(popup.overrideBrowserWindowOptions.width, 480);
+  const createdPopup = popup.createWindow({ webContents: new Contents({ session: contents.session }), webPreferences: {} });
+  assert.equal(createdPopup.session, contents.session);
   const tab = contents.openHandler({ url: 'https://example.org/next', disposition: 'foreground-tab', features: '' });
   const created = tab.createWindow({ webContents: new Contents({ session: contents.session }), webPreferences: {} });
-  const opened = f.events.find(event => event.kind === 'opened');
-  assert.equal(opened.opener, 't1'); assert.equal(created.session, contents.session); assert.deepEqual(opened.scope, scope);
+  const openedEvents = f.events.filter(event => event.kind === 'opened');
+  assert.equal(openedEvents.length, 2);
+  assert.equal(openedEvents[0].opener, 't1');
+  assert.equal(openedEvents[1].opener, 't1');
+  assert.equal(created.session, contents.session);
+  assert.deepEqual(openedEvents[1].scope, scope);
   assert.ok(f.events.filter(event => event.tab).every(event => JSON.stringify(event.scope) === JSON.stringify(scope)), 'every tab event names its scope');
   const list = await f.call({ action: 'list' });
-  assert.equal(list.tabs.length, 2);
+  assert.equal(list.tabs.length, 3);
 });
 
 test('DesktopServices keeps browser commands behind the migration gate and retires them with the document', async () => {
@@ -959,23 +1319,46 @@ test('personal profile is untouched by a Host removal and cleared by its explici
   } finally { f.browser.dispose(); }
 });
 
-test('popup-created tabs cannot evict another conversation or overbook pending page slots', async () => {
+test('popup-created tabs and spawned links cannot evict another conversation or overbook pending page slots', async () => {
   const { BROWSER_LIMITS } = await import('../browser-contract.mjs');
-  const f = fixture({options:{limits:{...BROWSER_LIMITS,liveTabs:3}}});
+  // 1. A managed popup tab requesting foreground-tab windows cannot evict another conversation or exceed liveTabs.
+  const f = fixture({ options: { limits: { ...BROWSER_LIMITS, liveTabs: 3 } } });
   try {
-    await f.call({action:'open',tab:'other-live',scope:other,url:'https://other.example/',source:'user'});
-    await f.call({action:'open',tab:'opener',url:'https://opener.example/',source:'user'});
-    const opener=f.children.find(view=>view.webContents.url==='https://opener.example/').webContents;
-    const popup=Object.assign(new EventEmitter(),{webContents:new Contents({session:opener.session}),show(){},showInactive(){},close(){this.emit('closed');}});
-    opener.emit('did-create-window',popup);
-    for(let i=0;i<12;i++)popup.webContents.openHandler({url:`https://opener.example/child-${i}`,disposition:'foreground-tab'});
-    await new Promise(resolve=>setTimeout(resolve,30));
-    assert.equal((await f.call({action:'list',scope:other})).tabs[0].state,'live');
-    const children=(await f.call({action:'list'})).tabs;
-    assert.equal(children.length,2,'one free slot is available; the rest need an explicit user decision');
-    assert.equal(f.events.filter(event=>event.kind==='sleep').length,0);
-    assert.ok(f.events.some(event=>event.kind==='tab-request'&&event.tab==='opener'));
+    await f.call({ action: 'open', tab: 'other-live', scope: other, url: 'https://other.example/', source: 'user' });
+    await f.call({ action: 'open', tab: 'opener', url: 'https://opener.example/', source: 'user' });
+    const opener = f.children.find(view => view.webContents.url === 'https://opener.example/').webContents;
+    const popup = opener.openHandler({ url: 'https://opener.example/popup', disposition: 'new-window', features: 'width=480,height=600' });
+    assert.equal(popup.action, 'allow');
+    const popupContents = new Contents({ session: opener.session });
+    popup.createWindow({ webContents: popupContents, webPreferences: popup.overrideBrowserWindowOptions.webPreferences });
+    for (let i = 0; i < 12; i++) {
+      assert.deepEqual(popupContents.openHandler({ url: `https://opener.example/child-${i}`, disposition: 'foreground-tab', features: '' }), { action: 'deny' });
+    }
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal((await f.call({ action: 'list', scope: other })).tabs[0].state, 'live');
+    assert.equal((await f.call({ action: 'list' })).tabs.length, 2, 'opener + popup only; foreground-tab overflow needs explicit user decision');
+    assert.equal(f.events.filter(event => event.kind === 'sleep').length, 0);
+    assert.ok(f.events.some(event => event.kind === 'tab-request'));
   } finally { f.browser.dispose(); }
+
+  // 2. Concurrent #spawn requests (context menu Open Link in New Tab) cannot overbook pending slots or evict another conversation.
+  const g = fixture({ options: { limits: { ...BROWSER_LIMITS, liveTabs: 3 } } });
+  const menuItems = [];
+  g.electron.Menu = { buildFromTemplate: items => ({ popup() { menuItems.push(items); } }) };
+  try {
+    await g.call({ action: 'open', tab: 'other-live', scope: other, url: 'https://other.example/', source: 'user' });
+    await g.call({ action: 'open', tab: 'opener', url: 'https://opener.example/', source: 'user' });
+    const opener = g.children.find(view => view.webContents.url === 'https://opener.example/').webContents;
+    for (let i = 0; i < 12; i++) {
+      opener.emit('context-menu', {}, { linkURL: `https://opener.example/child-${i}`, editFlags: {} });
+      menuItems.at(-1)[0].click();
+    }
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal((await g.call({ action: 'list', scope: other })).tabs[0].state, 'live');
+    assert.equal((await g.call({ action: 'list' })).tabs.length, 2, 'one free slot is available; the rest need an explicit user decision');
+    assert.equal(g.events.filter(event => event.kind === 'sleep').length, 0);
+    assert.ok(g.events.some(event => event.kind === 'tab-request' && event.tab === 'opener'));
+  } finally { g.browser.dispose(); }
 });
 
 test('a wake resumed after Host removal cannot restore its partition or attach extensions', async () => {

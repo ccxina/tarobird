@@ -2,6 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { preparePairing } from './fixtures/pairing-invite.js';
 import { selectConversation } from './fixtures/mobile.js';
 import { codexSendChoiceFixture } from './fixtures/codex-send-choice.js';
+import { messageAction } from './fixtures/message-actions.js';
 import { openSettings, closeSettings } from './fixtures/settings.js';
 
 test.use({ serviceWorkers: 'block' });
@@ -12,46 +13,61 @@ async function open(page: Page, f: Awaited<ReturnType<typeof codexSendChoiceFixt
   await page.getByLabel('配对码', { exact: true }).waitFor({ state: 'hidden' });
   await selectConversation(page, f.chats[0]!.title);
   const input = page.getByRole('textbox', { name: '消息', exact: true });
+  await expect(page.locator('.claude-send-choice')).toHaveCount(0);
   await input.fill('先核对方案'); await page.getByRole('button', { name: '发送消息', exact: true }).click();
   await expect.poll(() => f.turns.length).toBe(1);
   return input;
 }
 
-for (const phone of [false, true]) test(`${phone ? 'phone' : 'desktop'}: Codex defaults to queue and only an explicit supplement steers`, async ({ page }, info) => {
+for (const phone of [false, true]) test(`${phone ? 'phone' : 'desktop'}: Codex supplements the running task by default and can explicitly queue`, async ({ page }, info) => {
   await page.setViewportSize(phone ? { width: 390, height: 844 } : { width: 1360, height: 900 });
   const f = await codexSendChoiceFixture();
   try {
     const input = await open(page, f), send = page.getByRole('button', { name: '发送消息', exact: true });
     const next = page.getByRole('radio', { name: /^(排到下一轮|排队)$/ });
     const current = page.getByRole('radio', { name: /^(补充当前|补充)$/ });
-    await expect(next).toBeChecked();
-    await input.fill('这一轮结束后再整理摘要'); await send.click();
-    await expect(page.getByRole('button', { name: '管理待执行消息，共 1 条', exact: true })).toBeVisible();
-    expect(f.inputs).toEqual([]); expect(f.turns).toHaveLength(1);
-    await current.click(); await input.fill('先只看手机布局');
+    await expect(current).toBeChecked();
+    await input.fill('先只看手机布局');
     if (phone) await send.click(); else await input.press('Enter');
     await expect.poll(() => f.inputs).toEqual(['先只看手机布局']);
     await expect(input).toHaveValue(''); await expect(current).toBeChecked();
+    await expect(page.getByRole('button', { name: /管理待执行消息/ })).toHaveCount(0);
+    await next.check();
+    await input.fill('这一轮结束后再整理摘要'); await send.click();
     await expect(page.getByRole('button', { name: '管理待执行消息，共 1 条', exact: true })).toBeVisible();
+    await expect(next).toBeChecked();
+    expect(f.inputs).toEqual(['先只看手机布局']); expect(f.turns).toHaveLength(1);
     await input.fill('保留未发送的草稿');
     await page.screenshot({ path: info.outputPath('send-choice.png'), animations: 'disabled' });
     f.finish(); await expect.poll(() => f.turns.length).toBe(2);
-    await expect(next).toBeChecked({ timeout: 10_000 });
+    await expect(current).toBeChecked({ timeout: 10_000 });
+    expect(f.turns[1]).toContain('这一轮结束后再整理摘要');
     await expect(input).toHaveValue('保留未发送的草稿');
   } finally { await page.close(); await f.close(); }
 });
 
-test('selection stays in its conversation; attachments force queue and commands keep their route', async ({ page }) => {
+test('selection stays in its conversation; attachments and quotes force queue and commands keep their route', async ({ page }) => {
   const f = await codexSendChoiceFixture();
   try {
     const input = await open(page, f), current = page.getByRole('radio', { name: /^(补充当前|补充)$/ }), next = page.getByRole('radio', { name: /^(排到下一轮|排队)$/ });
-    await current.check(); await input.fill('保留这段草稿');
+    await next.check(); await input.fill('保留这段草稿');
     await selectConversation(page, f.chats[1]!.title); await expect(page.locator('.claude-send-choice')).toHaveCount(0);
-    await selectConversation(page, f.chats[0]!.title); await expect(current).toBeChecked(); await expect(input).toHaveValue('保留这段草稿');
+    await selectConversation(page, f.chats[0]!.title); await expect(next).toBeChecked(); await expect(input).toHaveValue('保留这段草稿');
+    await current.check();
     await page.locator('input.attachment-picker-input').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('next task attachment') });
     await expect(next).toBeChecked(); await expect(current).toBeDisabled();
     await page.getByRole('button', { name: '发送消息', exact: true }).click(); await expect(input).toHaveValue('');
     await expect(page.getByRole('button', { name: '管理待执行消息，共 1 条', exact: true })).toBeVisible();
+    expect(f.inputs).toEqual([]); await expect(current).toBeChecked();
+    const original = page.locator('article.message.user[data-message-id]').filter({ has: page.getByText('先核对方案', { exact: true }) });
+    const originalId = await original.getAttribute('data-message-id');
+    await messageAction(page, original, '引用回复');
+    await input.fill('引用原话交给下一轮');
+    await expect(next).toBeChecked(); await expect(current).toBeDisabled();
+    await page.getByRole('button', { name: '发送消息', exact: true }).click(); await expect(input).toHaveValue('');
+    await expect(page.getByRole('button', { name: '管理待执行消息，共 2 条', exact: true })).toBeVisible();
+    const { messages } = await f.hub.store.snapshot('owner', f.chats[0]!.id);
+    expect(messages.find(message => message.blocks.some(block => block.type === 'text' && block.text === '引用原话交给下一轮'))?.replyTo).toBe(originalId);
     expect(f.inputs).toEqual([]); await expect(current).toBeChecked();
     await input.fill('/help'); await expect(page.locator('.claude-send-choice')).toHaveCount(0);
     await page.getByRole('button', { name: '发送消息', exact: true }).click(); await expect(input).toHaveValue('');
@@ -63,17 +79,28 @@ test('uncertain supplement cannot become a duplicate queue message, including af
   const f = await codexSendChoiceFixture();
   try {
     const input = await open(page, f), send = page.getByRole('button', { name: '发送消息', exact: true });
-    await page.getByRole('radio', { name: /^(补充当前|补充)$/ }).check(); f.options.loseAdmission = true;
+    const current = page.locator('.claude-send-choice [data-mode=current]'), next = page.locator('.claude-send-choice [data-mode=next]');
+    await expect(current).toBeChecked(); f.options.loseAdmission = true;
     await input.fill('这条补充只发送一次'); await send.click();
     await expect(page.locator('.steering-receipt')).toContainText('待确认'); await expect(send).toBeEnabled();
-    await page.getByRole('radio', { name: /^(排到下一轮|排队)$/ }).check(); await send.click();
+    await next.check(); await expect(next).toBeChecked(); await send.click();
     await expect(page.locator('.error-banner')).toContainText('本次未重复排队');
+    await expect(input).toHaveValue('这条补充只发送一次');
+    await expect(page.getByRole('button', { name: /管理待执行消息/ })).toHaveCount(0);
     await page.reload(); await expect(input).toHaveValue('这条补充只发送一次');
+    await expect(current).toBeChecked();
     f.finish(); await expect(page.getByText('本轮已完成。', { exact: true })).toBeVisible();
+    // The finished reply can render before the composer receives idle status.
+    // Exercise ordinary sending after that status, so this checks queue recovery.
+    await expect(page.locator('.claude-send-choice')).toHaveCount(0, { timeout: 10_000 });
     await send.click(); await expect(page.locator('.error-banner')).toContainText('本次未重复排队');
     expect(f.inputs).toEqual(['这条补充只发送一次']); expect(f.turns).toHaveLength(1);
     await expect(page.getByRole('button', { name: /管理待执行消息/ })).toHaveCount(0);
     await expect(input).toHaveValue('这条补充只发送一次');
+    const { messages } = await f.hub.store.snapshot('owner', f.chats[0]!.id);
+    const authorMessages = messages.filter(message => message.authorType === 'user');
+    expect(authorMessages).toHaveLength(2);
+    expect(authorMessages.flatMap(message => message.blocks)).toContainEqual(expect.objectContaining({ type: 'steering', outcome: 'unknown' }));
   } finally { await page.close(); await f.close(); }
 });
 
@@ -82,7 +109,7 @@ test('a task transition during preflight never steers the next task or silently 
   let release = () => {};
   try {
     const input = await open(page, f), send = page.getByRole('button', { name: '发送消息', exact: true });
-    await input.fill('预先排队的第二个任务'); await send.click(); await expect(input).toHaveValue('');
+    await page.locator('[data-mode=next]').check(); await input.fill('预先排队的第二个任务'); await send.click(); await expect(input).toHaveValue('');
     await page.getByRole('radio', { name: /^(补充当前|补充)$/ }).check(); await input.fill('只补充第一个任务');
     let entered = false; const gate = new Promise<void>(resolve => { release = resolve; });
     await page.route('**/steer?botId=bot', async route => { entered = true; await gate; await route.continue(); });
@@ -137,16 +164,16 @@ test('Chinese and English choices fit narrow phone and expanded layouts without 
   } finally { await page.close(); await f.close(); }
 });
 
-test('a temporary capability failure cannot change an already selected supplement into queue', async ({ page }) => {
+test('a temporary capability failure cannot silently change a default supplement into queue', async ({ page }) => {
   const f = await codexSendChoiceFixture();
   try {
     const input = await open(page, f), current = page.getByRole('radio', { name: /^(补充当前|补充)$/ });
-    await current.check(); await input.fill('保留补充意图');
+    await expect(current).toBeChecked(); await input.fill('保留补充意图');
     await page.route('**/steer?botId=bot&review=1', route => route.fulfill({ json: { supported: false, reason: 'not_ready' } }));
     await page.waitForResponse(response => response.url().endsWith('/steer?botId=bot&review=1'));
     // Wait for the delivered poll to paint its capability update.
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await current.click(); await expect(current).toBeChecked();
+    await expect(current).toBeChecked();
     await page.getByRole('button', { name: '发送消息', exact: true }).click();
     await expect.poll(() => f.inputs).toEqual(['保留补充意图']); await expect(input).toHaveValue('');
     expect(f.turns).toHaveLength(1); await expect(page.getByRole('button', { name: /管理待执行消息/ })).toHaveCount(0);
@@ -171,14 +198,15 @@ test('an accepted old receipt never silently clears a supplement intended for th
   const f = await codexSendChoiceFixture();
   try {
     const input = await open(page, f), send = page.getByRole('button', { name: '发送消息', exact: true });
-    await input.fill('第二个任务'); await send.click(); await expect(input).toHaveValue('');
+    await page.locator('[data-mode=next]').check(); await input.fill('第二个任务'); await send.click(); await expect(input).toHaveValue('');
     await page.getByRole('radio', { name: /^(补充当前|补充)$/ }).check(); await input.fill('任务中的补充');
     await page.route('**/steer', async route => { await route.fetch(); await route.abort(); }); await send.click();
     await expect(page.locator('.error-banner')).toBeVisible(); await expect(send).toBeEnabled();
     await expect.poll(() => f.inputs).toEqual(['任务中的补充']); await page.unroute('**/steer');
+    await page.locator('[data-mode=next]').check();
     f.finish(); await expect.poll(() => f.turns.length).toBe(2);
-    await expect(page.getByRole('radio', { name: /^(排到下一轮|排队)$/ })).toBeChecked({ timeout: 10_000 });
-    await page.getByRole('radio', { name: /^(补充当前|补充)$/ }).check(); await send.click();
+    await expect(page.getByRole('radio', { name: /^(补充当前|补充)$/ })).toBeChecked({ timeout: 10_000 });
+    await send.click();
     await expect(page.locator('.error-banner')).toContainText('已补充到之前的任务');
     await expect(input).toHaveValue('任务中的补充'); expect(f.inputs).toHaveLength(1);
     await input.fill('当前任务的新补充'); await send.click(); await expect(input).toHaveValue('');
@@ -217,20 +245,19 @@ test('opening a Workbench whiteboard keeps Codex Add selectable, preserves board
     await input.fill(draftText);
     await expect(current).toBeEnabled();
     await expect(next).toBeEnabled();
-    await expect(next).toBeChecked();
+    await expect(current).toBeChecked();
 
     // Open Workbench and open a whiteboard tab without altering the turn or draft.
-    await page.getByRole('button', { name: '工作台', exact: true }).click();
+    await page.getByRole('button', { name: '侧边栏', exact: true }).click();
     const panel = page.getByRole('complementary', { name: '工作台', exact: true });
     await expect(panel).toBeVisible();
     await panel.getByRole('button', { name: '白板', exact: true }).click();
     await expect(panel.locator('.workbench-canvas')).toBeVisible();
     await expect(input).toHaveValue(draftText);
 
-    // Add stays selectable alongside Queue; choosing Add delivers once into the current turn with board context.
+    // The default Add delivers once into the current turn with board context.
     await expect(current).toBeEnabled();
     await expect(next).toBeEnabled();
-    await current.check();
     await expect(current).toBeChecked();
     await send.click();
     await expect(input).toHaveValue('');
@@ -267,7 +294,7 @@ test('opening a Workbench whiteboard keeps Codex Add selectable, preserves board
     await expect(current).toBeEnabled();
 
     // Closing Workbench keeps Add selectable and delivers plain text without board context metadata.
-    await page.getByRole('button', { name: '工作台', exact: true }).click();
+    await page.getByRole('button', { name: '侧边栏', exact: true }).click();
     await expect(panel).toBeHidden();
     await expect(current).toBeEnabled();
     await current.check();

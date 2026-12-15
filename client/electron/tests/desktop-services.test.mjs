@@ -1,8 +1,71 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { DesktopServices, externalURL } from '../desktop-services.mjs';
-import { validateViewRequest } from '../contract.mjs';
+import { createMemoryPressureProbe, DesktopServices, externalURL } from '../desktop-services.mjs';
+import { DESKTOP_MEMORY_PRESSURE, validateViewRequest } from '../contract.mjs';
+
+test('memory pressure requires the desktop controller and rejects caller-supplied parameters', async () => {
+  const request = { command: DESKTOP_MEMORY_PRESSURE, args: {} };
+  assert.throws(() => validateViewRequest(request), /native_controller_required/);
+  assert.doesNotThrow(() => validateViewRequest(request, { controller: true }));
+  const window = Object.assign(new EventEmitter(), { isDestroyed: () => false, webContents: { send() {} } });
+  const service = new DesktopServices(window, {});
+  try {
+    await assert.rejects(service.request(request.command, { raw: true }, () => true), /invalid_desktop_args/);
+    await assert.rejects(service.request(request.command, request.args, () => false), /native_document_retired/);
+  } finally { service.dispose(); }
+});
+
+test('Linux and Windows report pressure only with little available RAM', async () => {
+  const total = 16 * 1024 * 1024;
+  let memory = { total, free: 32 * 1024, available: 2 * 1024 * 1024 };
+  const readMemory = () => memory;
+  const linux = createMemoryPressureProbe({ platform: 'linux', readMemory });
+  const windows = createMemoryPressureProbe({ platform: 'win32', readMemory });
+  assert.equal(await linux(), false, 'Linux MemFree excludes reclaimable cache');
+  assert.equal(await windows(), true, 'Windows reports standby memory as available');
+  memory = { total, available: 256 * 1024, free: 768 * 1024 };
+  assert.equal(await linux(), true);
+  assert.equal(await windows(), false, '768 MiB remains despite the low fraction');
+  memory = { total: 2 * 1024 * 1024, free: 256 * 1024 };
+  assert.equal(await linux(), false, 'missing MemAvailable fails closed');
+  assert.equal(await windows(), false, 'the fraction remaining is still healthy');
+  memory = { total: 0, free: 0, available: 0 };
+  assert.equal(await linux(), false, 'invalid system totals fail closed');
+  assert.equal(await createMemoryPressureProbe({ platform: 'freebsd', readMemory })(), false);
+  const unavailable = createMemoryPressureProbe({ platform: 'win32', readMemory: () => { throw new Error('sample failed'); } });
+  assert.equal(await unavailable(), false);
+});
+
+test('macOS coalesces fixed sysctl reads and recognizes only kernel warning or critical', async () => {
+  let time = 0, reads = 0, release;
+  const probe = createMemoryPressureProbe({
+    platform: 'darwin',
+    now: () => time,
+    runSysctl: (executable, args, options) => {
+      assert.equal(executable, '/usr/sbin/sysctl');
+      assert.deepEqual(args, ['-n', 'kern.memorystatus_vm_pressure_level']);
+      assert.deepEqual(options, { timeout: 500, maxBuffer: 1024, env: {} });
+      reads++;
+      return new Promise((resolve, reject) => {
+        release = output => output instanceof Error ? reject(output) : resolve({ stdout: output });
+      });
+    },
+  });
+  const first = probe(), concurrent = probe();
+  assert.equal(reads, 1);
+  release('2\n');
+  assert.deepEqual(await Promise.all([first, concurrent]), [true, true]);
+  assert.equal(await probe(), true);
+  assert.equal(reads, 1);
+  for (const [output, pressured] of [['4\n', true], ['1\n', false], ['unknown', false], [new Error('sysctl failed'), false]]) {
+    time += 1000;
+    const sampled = probe();
+    release(output);
+    assert.equal(await sampled, pressured);
+  }
+  assert.equal(reads, 5);
+});
 
 test('Windows unread counts use a taskbar overlay and remove it when read; other platforms keep native badges', async () => {
   const window = new EventEmitter(), calls = [], badgeCounts = [], tips = [];
@@ -240,4 +303,49 @@ test('desktop_set_global_shortcut enforces controller gate and strict schema (#1
     await assert.rejects(service.request('desktop_set_global_shortcut', { action: 'show_app', accelerator: '' }, () => true), /invalid_desktop_args/);
     await assert.rejects(service.request('desktop_set_global_shortcut', { action: 'show_app', accelerator: 'Alt+V' }, () => false), /native_document_retired/);
   } finally { service.dispose(); }
+});
+
+test('window blur pauses screen viewer input without releasing control, while hide and minimize drop visibility (#766)', () => {
+  const window = new EventEmitter();
+  let visible = true, minimized = false;
+  Object.assign(window, { isDestroyed: () => false, isVisible: () => visible, isMinimized: () => minimized, webContents: { send() {} } });
+  const service = new DesktopServices(window, {});
+  const calls = [];
+  service.screenViewers = {
+    windowBlur: () => calls.push(['windowBlur']),
+    releaseAll: () => calls.push(['releaseAll']),
+    windowVisibility: value => calls.push(['windowVisibility', value]),
+    retire: () => calls.push(['retire']),
+  };
+  try {
+    window.emit('blur');
+    assert.deepEqual(calls, [['windowBlur']], 'blur must not call releaseAll');
+    minimized = true; window.emit('minimize');
+    minimized = false; visible = false; window.emit('hide');
+    visible = true; window.emit('show');
+    assert.deepEqual(calls, [
+      ['windowBlur'],
+      ['windowVisibility', false],
+      ['windowVisibility', false],
+      ['windowVisibility', true],
+    ]);
+  } finally { service.dispose(); }
+});
+
+test('only Windows accepts compact and theme hints for the native caption', async () => {
+  const calls = [];
+  for (const platform of ['darwin', 'linux', 'win32']) {
+    const window = Object.assign(new EventEmitter(), { isDestroyed: () => false, webContents: { send() {} },
+      setTitleBarOverlay: value => calls.push(value) });
+    const service = new DesktopServices(window, {}, { platform });
+    const caption = (args, active = true) => service.request('desktop_window_caption', args, () => active);
+    try {
+      await caption({ dark: true, compact: true });
+      await caption({ dark: false, compact: false });
+      await assert.rejects(caption({ dark: true, compact: true, height: 0 }), /invalid_desktop_args/);
+      await assert.rejects(caption({ dark: 'system', compact: true }), /invalid_desktop_args/);
+      await assert.rejects(caption({ dark: true, compact: false }, false), /native_document_retired/);
+    } finally { service.dispose(); }
+  }
+  assert.deepEqual(calls, [{ symbolColor: '#f2f2f2', height: 32 }, { symbolColor: '#252525', height: 48 }]);
 });

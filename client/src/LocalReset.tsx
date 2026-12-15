@@ -7,6 +7,8 @@ import { clearLocalPush } from "./notifications.js";
 import { deleteNativeIdentity } from "./native.js";
 import { t } from "./i18n.js";
 import { clearLocalBrowserData } from "./workbench-reset.js";
+import { clearHostWakeConfig } from "./host-wake.js";
+import { runtimeHostId } from "./runtime-host-id.js";
 
 export function LocalReset({ complete }: { complete: () => void }) {
   const [step, setStep] = useState<ResetStep>("shared"), [error, setError] = useState(false), [attempt, setAttempt] = useState(0);
@@ -15,7 +17,14 @@ export function LocalReset({ complete }: { complete: () => void }) {
     if (running.current) return;
     running.current = true; setError(false);
     const reset = () => completeLocalReset({ pending: () => cache.pendingReset(), shared: clearShareInbox, push: clearLocalPush,
-      browser: async () => { const identity = await cache.identity(); await clearLocalBrowserData(identity?.hubPublicKey, identity?.hubPublicKey ? await cache.workbenchBrowserScopes(identity.hubPublicKey) : []); },
+      browser: async () => {
+        const identity = await cache.identity();
+        await clearLocalBrowserData(identity?.hubPublicKey, identity?.hubPublicKey ? await cache.workbenchBrowserScopes(identity.hubPublicKey) : []);
+        let wakeHostId: string | undefined;
+        try { wakeHostId = identity?.hubPublicKey ? runtimeHostId(identity.hubPublicKey) : undefined; } catch { /* malformed legacy key has no wake slot */ }
+        // A native clear failure must fail this step so reset can be retried.
+        if (wakeHostId) await clearHostWakeConfig(wakeHostId);
+      },
       key: deleteNativeIdentity, finish: () => cache.finishReset() }, setStep);
     // Coordinate multiple browser tabs; every page re-reads the durable record
     // inside the lock, so a late tab cannot unregister a newly paired device.

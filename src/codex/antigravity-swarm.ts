@@ -318,7 +318,10 @@ function normalizeMemberEntry(raw: unknown, fallbackName?: string, now = Date.no
     ?? nonEmptyString(record.lastMessage, 2000)
     ?? nonEmptyString(record.summary, 2000)
     ?? nonEmptyString(record.task, 2000);
-  const conversationId = nonEmptyString(record.conversationId, 128) ?? nonEmptyString(record.sessionId, 128);
+  const conversationId = nonEmptyString(record.conversationId, 128)
+    ?? nonEmptyString(record.conversation_id, 128)
+    ?? nonEmptyString(record.sessionId, 128)
+    ?? nonEmptyString(record.session_id, 128);
   const updatedAt = parseTimestamp(record.updatedAt ?? record.updated_at ?? record.lastSeenAt ?? record.timestamp, now);
   const startedAt = record.startedAt !== undefined || record.started_at !== undefined || record.createdAt !== undefined
     ? parseTimestamp(record.startedAt ?? record.started_at ?? record.createdAt, updatedAt)

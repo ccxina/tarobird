@@ -3,7 +3,17 @@ import { z } from "zod";
 import { idSchema, MESSAGE_ATTACHMENT_LIMIT, textSchema } from "./index.js";
 import { signedBotPassportSchema } from "./bot-messages.js";
 
-export const TEAMWORK_HANDOFF_ATTACHMENT_LIMIT = 16;
+// Files can span several upstream replies. A batch is a transfer boundary,
+// never a separate Bot input. The final manifest fits one ordinary message.
+export const TEAMWORK_HANDOFF_ATTACHMENT_LIMIT = MESSAGE_ATTACHMENT_LIMIT;
+export const TEAMWORK_TRANSFER_BATCH_SIZE = 16;
+
+export function* teamworkTransferBatches<T>(files: readonly T[]): Generator<T[]> {
+  for (let start = 0; start < files.length; start += TEAMWORK_TRANSFER_BATCH_SIZE) {
+    yield files.slice(start, start + TEAMWORK_TRANSFER_BATCH_SIZE);
+  }
+}
+
 export const TEAMWORK_HANDOFF_PATH = "/api/bot-messages/teamwork-handoff";
 const key = z.string().min(1).max(128);
 const origin = z.object({ hostPublicKey: key, botId: idSchema }).strict();

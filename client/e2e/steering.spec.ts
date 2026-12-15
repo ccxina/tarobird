@@ -18,7 +18,7 @@ async function pair(page: Page, hub: HubServer) {
   await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect((page.viewportSize()?.width ?? 1360) <=760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeVisible();
+  await expect((page.viewportSize()?.width ?? 1360) <=760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeAttached();
 }
 async function select(page: Page, title: string) {
   const menu = page.getByRole("button", { name: "打开会话列表", exact: true }); if (await menu.isVisible()) await menu.click();
@@ -78,6 +78,7 @@ test("explicit steering and ordinary queueing have distinct cross-device receipt
     await expect(phone.getByText("正在调研", { exact: true })).toBeVisible();
     await expect(phone.getByRole("button", { name: "发送消息", exact: true })).toHaveCount(0);
     await expect(phone.getByRole("button", { name: "停止当前轮次", exact: true })).toBeVisible();
+    await desktop.locator(".claude-send-choice [data-mode=next]").check();
     await text(desktop).fill("调研完再做另一项"); await send(desktop);
     await expect.poll(async () => (await hub.store.db.get<{ count: number }>("SELECT COUNT(*) AS count FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.conversation_id=? AND d.status='pending' AND d.dispatched=0", [chat.id]))?.count).toBe(1);
     expect(steers).toEqual([]); expect(calls).toHaveLength(1);
@@ -85,7 +86,7 @@ test("explicit steering and ordinary queueing have distinct cross-device receipt
     phone.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/steer")) { controlBody = request.postData()!; authorization = request.headers().authorization!; } });
     await phone.setViewportSize({width:320,height:400});
     await text(phone).fill("把范围缩小到移动端");
-    await expect(phone.getByRole("button", { name: "发送消息", exact: true })).toHaveAttribute("title", "等待当前任务结束后再处理");
+    await expect(phone.getByRole("button", { name: "发送消息", exact: true })).toHaveAttribute("title", "补充到当前任务，不改变待执行顺序");
     await expect(phone.getByRole("button",{name:"发送消息",exact:true})).toBeInViewport();
     await phone.getByRole("button", { name: "更多聊天操作", exact: true }).click();
     await expect(phone.getByRole("button",{name:"引导当前任务",exact:true})).toBeInViewport();
@@ -126,7 +127,7 @@ test("explicit steering and ordinary queueing have distinct cross-device receipt
       await expect(text(phone)).toHaveValue("保留这条草稿");
     }
     for (const page of [desktop, phone]) {
-      await page.reload(); await expect((page.viewportSize()?.width ?? 1360) <=760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeVisible(); await select(page, chat.title);
+      await page.reload(); await expect((page.viewportSize()?.width ?? 1360) <=760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeAttached(); await select(page, chat.title);
       await expect(page.getByText("CLI 已接收引导", { exact: true })).toBeVisible();
       await expect(page.locator(".steering-receipt.rejected")).toContainText("这条消息仍在排队");
     }
@@ -290,7 +291,17 @@ test("an owner's steer is shown inside the one reply card of its turn, live, aft
       await expect(reply).toHaveCount(1);
       const steer = reply.locator(".run-steer");
       await expect(steer).toHaveCount(1);
-      await expect(steer).toContainText("改用轻量方案");
+      const meta = steer.locator(".run-steer-meta");
+      await expect(meta.locator("svg")).toHaveCount(0);
+      await expect(meta.locator("time")).toBeVisible();
+      const label = meta.getByText("补充", { exact: true });
+      const body = steer.getByText("改用轻量方案", { exact: true });
+      await expect(label).toBeVisible();
+      await expect(body).toBeVisible();
+      const quote = steer.locator(":scope > .message-blocks");
+      const left = (await quote.boundingBox())!.x;
+      expect(Math.abs((await label.boundingBox())!.x - left)).toBeLessThanOrEqual(1);
+      expect((await body.boundingBox())!.x).toBeGreaterThan(left);
       await expect(steer.getByText(receipt, { exact: true })).toBeVisible();
       await expect(page.locator("article.message.user")).not.toContainText("改用轻量方案");
       const post = reply.locator(".native-run-prose .card-text").filter({ hasText: "已切换到轻量方案继续执行" });
@@ -343,7 +354,7 @@ test("an owner's steer is shown inside the one reply card of its turn, live, aft
     // The same view after a reload, from the stored records.
     for (const page of [desktop, phone]) {
       await page.reload();
-      await expect((page.viewportSize()?.width ?? 1360) <= 760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeVisible();
+      await expect((page.viewportSize()?.width ?? 1360) <= 760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeAttached();
       await select(page, chat.title);
       await assertInside(page, "补充已进入模型上下文", false);
     }

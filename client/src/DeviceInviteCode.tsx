@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Globe, Smartphone } from "lucide-react";
-import { HOST_ROUTES_PATH, hostRoutesViewSchema } from "../../src/client-protocol/host-routes.js";
+import { HOST_ROUTES_PATH, HOST_ROUTE_SELF_CHECK_PATH, hostRouteSelfCheckViewSchema, hostRoutesViewSchema, type HostRouteSelfCheckEntry } from "../../src/client-protocol/host-routes.js";
 import { isLoopbackOrUnspecified } from "../../src/client-protocol/loopback-address.js";
 import { selectPairingInviteRoutes, type NetworkCandidateMeta, type WindowsFirewallStatus } from "../../src/client-protocol/network-candidates.js";
 import { isDirectRoute, isEdgeTlsRoute, isRelayRoute, legacyV1Routes, MAX_VPS_ROUTES } from "../../src/client-protocol/routes.js";
@@ -12,6 +12,7 @@ import { ConnectionInviteCode } from "./ConnectionInviteCode.js";
 import { WindowsFirewallNotice } from "./WindowsFirewallNotice.js";
 import { describeNetworkCandidate, savePreferredPairingAddress } from "./network-address-label.js";
 import { connectionPairingPayload } from "./pairing-link.js";
+import { routeSelfCheckCautionMessage, routeSelfCheckConflictMessage } from "./route-self-check.js";
 import { isBrowserTrustedRoute, isWebBrowser } from "./web-browser.js";
 import { t, useLocale } from "./i18n.js";
 import "./device-invite.css";
@@ -23,10 +24,12 @@ export function DeviceInviteCode({ connection, localHost, busyChange }: { connec
   const state = useSyncExternalStore(notify => connection.subscribe(notify), () => connection.state);
   const key = connection.identity.hubPublicKey!;
   const available = state.status === "online" && state.user?.role === "owner" && !!state.hostRoutesAvailable;
+  const selfCheckAvailable = available && !!state.hostRouteSelfCheckAvailable;
   const [read, setRead] = useState<{ key: string; routes: Route[]; failed?: boolean; unavailable?: boolean; unavailableNames?: Route["name"][]; selectionRequired?: boolean }>();
+  const [selfCheck, setSelfCheck] = useState<{ key: string; token: number; results?: HostRouteSelfCheckEntry[]; failed?: boolean }>();
   const [preparing, setPreparing] = useState(false);
   useEffect(() => { busyChange?.(preparing); return () => busyChange?.(false); }, [preparing, busyChange]);
-  const [prepared, setPrepared] = useState<{ key: string; route: Route; allRoutes: Route[]; candidates: NetworkCandidateMeta[]; windowsFirewall?: WindowsFirewallStatus; unavailableRouteCount?: number }>();
+  const [prepared, setPrepared] = useState<{ key: string; route: Route; allRoutes: Route[]; candidates: NetworkCandidateMeta[]; windowsFirewall?: WindowsFirewallStatus; unavailableRouteCount?: number; routeConflicts?: HostRouteSelfCheckEntry[] }>();
   const [retry, setRetry] = useState(0), [configure, setConfigure] = useState(false), [selected, setSelected] = useState("");
   // Apps up to 1.6.0 read only a v1 code (one direct address) and call any
   // other code damaged, so several candidates are the owner's explicit choice.
@@ -59,6 +62,27 @@ export function DeviceInviteCode({ connection, localHost, busyChange }: { connec
     catch { return false; }
   });
   const directs = routes.filter(isDirectRoute);
+  const hasCheckableDirect = directs.length > 0;
+  useEffect(() => {
+    if (!selfCheckAvailable || read?.key !== key || read.failed || !hasCheckableDirect) {
+      setSelfCheck(undefined);
+      return;
+    }
+    const token = retry;
+    setSelfCheck(previous => previous?.key === key && previous.token === token ? previous : undefined);
+    const abort = new AbortController();
+    void connection.http(HOST_ROUTE_SELF_CHECK_PATH, { signal: anySignal([abort.signal, timeoutSignal(6000)]) }).then(raw => {
+      const view = hostRouteSelfCheckViewSchema.parse(raw);
+      if (view.hostPublicKey !== key) throw new Error("invite_host_mismatch");
+      if (!abort.signal.aborted) setSelfCheck({ key, token, results: view.results });
+    }).catch(() => { if (!abort.signal.aborted) setSelfCheck({ key, token, failed: true }); });
+    return () => abort.abort();
+  }, [connection, key, selfCheckAvailable, read?.key, read?.failed, hasCheckableDirect, retry]);
+  const selfCheckResults = selfCheck?.key === key && selfCheck.token === retry ? selfCheck.results : undefined;
+  const conflictedUrls = new Set([
+    ...(selfCheckResults?.filter(item => item.conflict).map(item => item.url) ?? []),
+    ...(prepared?.key === key ? (prepared.routeConflicts ?? []).map(item => item.url) : []),
+  ]);
   // Keep QR v1's bounded relay list, preserving the connection in use first.
   // Keep LAN/Tailscale/VPS invites free of Cloudflare routes so v1.6.0 Apps can
   // still decode them: a Cloudflare route gets its own v1 code, never a v2 code
@@ -89,8 +113,14 @@ export function DeviceInviteCode({ connection, localHost, busyChange }: { connec
   const preferredBrowser = defaults.find(isBrowserTrustedRoute);
   const chosen = activeChoices.find(route => route.url === selected) ?? (targetMode === "browser" ? preferredBrowser : undefined) ?? defaults.find(route => route.url === state.route?.url) ?? (localHost ? defaults.find(route => route.name === "Direct") : undefined) ?? defaults.find(route => route.name === "Tailscale") ?? defaults[0];
   const chosenIsLoopback = !!chosen && !!localLoopback && chosen.url === localLoopback.url;
+  const chosenNeedsSelfCheck = targetMode === "app" && !!chosen && isDirectRoute(chosen) && !chosenIsLoopback && !(prepared?.key === key && prepared.route.url === chosen.url);
+  const selfCheckPending = selfCheckAvailable && chosenNeedsSelfCheck && !(selfCheck?.key === key && selfCheck.token === retry);
+  const chosenSelfCheck = chosen && targetMode === "app" ? selfCheckResults?.find(item => item.url === chosen.url) : undefined;
+  const chosenBlockedByTlsConflict = !!chosenSelfCheck?.conflict;
+  const chosenCaution = chosenSelfCheck && !chosenSelfCheck.ok && !chosenSelfCheck.conflict ? routeSelfCheckCautionMessage(chosenSelfCheck) : undefined;
   const browserTrusted = chosen ? isBrowserTrustedRoute(chosen) : false;
   const trustedRelays = relays.filter(isBrowserTrustedRoute);
+  const inviteDirects = chosen ? directs.filter(route => route.url === chosen.url || !conflictedUrls.has(route.url)) : directs;
   const title = (route: Route) => {
     if (isLoopbackHost(route.url)) return t("本机浏览器");
     return route.name === "Tailscale" ? t("Tailscale") : route.name === "VPS" ? t("VPS 中转") : route.name === "Cloudflare" ? "Cloudflare Tunnel" : t("同一局域网");
@@ -111,20 +141,20 @@ export function DeviceInviteCode({ connection, localHost, busyChange }: { connec
         ? cfRelays
         : chosen.name === "VPS"
           ? relays
-          : selectPairingInviteRoutes(directs, relays, {
+          : selectPairingInviteRoutes(inviteDirects, relays, {
               primaryUrl: chosen.url,
               candidates: prepared?.key === key ? prepared.candidates : undefined,
               version: multiAddress ? 2 : 1,
             })
     : [];
   const directInviteCount = inviteRoutes.filter(isDirectRoute).length;
-  const canOfferMultiAddress = targetMode === "app" && !!chosen && isDirectRoute(chosen) && selectPairingInviteRoutes(directs, relays, {
+  const canOfferMultiAddress = targetMode === "app" && !!chosen && !chosenBlockedByTlsConflict && !selfCheckPending && isDirectRoute(chosen) && selectPairingInviteRoutes(inviteDirects, relays, {
     primaryUrl: chosen.url,
     candidates: prepared?.key === key ? prepared.candidates : undefined,
     version: 2,
   }).filter(isDirectRoute).length > 1;
-  const handleReady = (route: Route, unavailableRouteCount?: number, allRoutes?: Route[], candidates?: NetworkCandidateMeta[], windowsFirewall?: WindowsFirewallStatus) => {
-    setPrepared({ key, route, allRoutes: allRoutes?.length ? allRoutes : [route], candidates: candidates ?? [], windowsFirewall, unavailableRouteCount });
+  const handleReady = (route: Route, unavailableRouteCount?: number, allRoutes?: Route[], candidates?: NetworkCandidateMeta[], windowsFirewall?: WindowsFirewallStatus, routeConflicts?: HostRouteSelfCheckEntry[]) => {
+    setPrepared({ key, route, allRoutes: allRoutes?.length ? allRoutes : [route], candidates: candidates ?? [], windowsFirewall, unavailableRouteCount, routeConflicts: routeConflicts?.length ? routeConflicts : undefined });
     setSelected(route.url);
     setConfigure(false);
     setRetry(value => value + 1);
@@ -144,16 +174,26 @@ export function DeviceInviteCode({ connection, localHost, busyChange }: { connec
       {targetMode === "browser" && !browserTrusted ? <div role="status" className="settings-warning device-invite-browser-cert">
         <p>{chosen.name === "Tailscale" ? t("这条 Tailscale 线路使用主机自签名证书（或私有 IP），浏览器不会信任它。请勿绕过浏览器的证书安全警告。") : chosen.name === "VPS" ? t("这条中转线路使用私有证书或非公网受信任地址，浏览器不会信任它。请勿绕过浏览器的证书安全警告。") : t("这条局域网线路使用主机自签名证书，浏览器不会信任它。请勿绕过浏览器的证书安全警告。")}</p>
         <p>{localLoopback ? t("要从其他设备的浏览器打开，请切换到具备受信任 HTTPS 证书的线路（如 VPS 中转、Tailscale HTTPS），或在本机直接选择「本机浏览器」。") : t("要从浏览器打开，请切换到具备受信任 HTTPS 证书的线路（如 VPS 中转或 Tailscale HTTPS 域名），或使用原生 TaroBird App。")}</p>
-      </div> : <ConnectionInviteCode connection={connection} browserUrl={targetMode === "browser" ? chosen.url : undefined} hideQr={targetMode === "browser" && chosenIsLoopback} payload={connectionPairingPayload(key, inviteRoutes, connection.identity.deployment, chosen.url, { version: multiAddress && targetMode === "app" ? 2 : 1 })}/>}
-      {directInviteCount > 1 && <p className="settings-note pairing-multi-note" role="status">{t("二维码已包含 {0} 个可用候选地址{1}，新设备会同时尝试并选择最快的一条。", directInviteCount, relays.length ? t("和备用中转") : "")}</p>}
+      </div> : selfCheckPending ? <p role="status">{t("正在检查主机线路证书…")}</p> : chosenBlockedByTlsConflict && chosenSelfCheck ? <div role="alert" className="settings-warning device-invite-tls-warning">
+        <p>{routeSelfCheckConflictMessage(chosenSelfCheck)}</p>
+        <div className="device-invite-tls-actions">
+          <button type="button" onClick={() => setRetry(value => value + 1)}>{t("重新检查")}</button>
+          {localHost && <button type="button" className="primary" onClick={() => setConfigure(true)}>{t("设置其他连接方式")}</button>}
+        </div>
+      </div> : <>
+        {chosenCaution && <p role="status" className="settings-note">{chosenCaution}</p>}
+        <ConnectionInviteCode connection={connection} browserUrl={targetMode === "browser" ? chosen.url : undefined} hideQr={targetMode === "browser" && chosenIsLoopback} payload={connectionPairingPayload(key, inviteRoutes, connection.identity.deployment, chosen.url, { version: multiAddress && targetMode === "app" ? 2 : 1 })}/>
+      </>}
+      {!chosenBlockedByTlsConflict && !selfCheckPending && directInviteCount > 1 && <p className="settings-note pairing-multi-note" role="status">{t("二维码已包含 {0} 个可用候选地址{1}，新设备会同时尝试并选择最快的一条。", directInviteCount, relays.length ? t("和备用中转") : "")}</p>}
       {canOfferMultiAddress && <label className="pairing-qr-compat"><input type="checkbox" checked={multiAddress} onChange={(e) => setMultiAddress(e.target.checked)}/><span>{t("加入多个候选地址（仅适用于高于 1.6.0 的 App）")}</span></label>}
       {prepared?.key === key && <WindowsFirewallNotice status={prepared.windowsFirewall} hasFallback={relays.length > 0 || directs.some(route => route.name === "Tailscale")}/>}
-      {!(targetMode === "browser" && !browserTrusted) && <p className="settings-note device-invite-note">{targetMode === "browser" ? chosenIsLoopback ? t("复制上方一次性链接并在这台电脑的浏览器中打开（仅限本机访问，无法用手机扫码），再在已配对设备核对 8 位配对码确认。浏览器会出现在设备列表中，可随时吊销。") : t("用桌面或手机浏览器打开一次性链接（或直接用系统相机扫码），再在已配对设备核对 8 位配对码确认。浏览器会出现在设备列表中，可随时吊销。") : chosen.name === "Tailscale" ? t("新设备和主机都需开启 Tailscale，并允许互相访问。") : chosen.name === "Cloudflare" ? t("新设备联网即可通过你自建的 Cloudflare Tunnel 连接主机。") : chosen.name === "VPS" ? t("新设备联网即可通过已配置的中转连接主机。") : t("新设备与主机需连接同一 Wi-Fi 或局域网。")} {targetMode === "app" && t("扫码后仍需核对 8 位配对码并确认，才会授权新设备。")}</p>}
+      {!(targetMode === "browser" && !browserTrusted) && !chosenBlockedByTlsConflict && !selfCheckPending && <p className="settings-note device-invite-note">{targetMode === "browser" ? chosenIsLoopback ? t("复制上方一次性链接并在这台电脑的浏览器中打开（仅限本机访问，无法用手机扫码），再在已配对设备核对 8 位配对码确认。浏览器会出现在设备列表中，可随时吊销。") : t("用桌面或手机浏览器打开一次性链接（或直接用系统相机扫码），再在已配对设备核对 8 位配对码确认。浏览器会出现在设备列表中，可随时吊销。") : chosen.name === "Tailscale" ? t("新设备和主机都需开启 Tailscale，并允许互相访问。") : chosen.name === "Cloudflare" ? t("新设备联网即可通过你自建的 Cloudflare Tunnel 连接主机。") : chosen.name === "VPS" ? t("新设备联网即可通过已配置的中转连接主机。") : t("新设备与主机需连接同一 Wi-Fi 或局域网。")} {targetMode === "app" && t("扫码后仍需核对 8 位配对码并确认，才会授权新设备。")}</p>}
     </> : <>
       {unavailableWarning}
       <p className="settings-note">{localHost ? t("首次设置：选择连接方式并生成二维码。") : t("此主机尚未提供可分享的连接地址。请在主机电脑打开「添加设备」，生成连接二维码。")}</p>
       {localHost && <DesktopHostInvite compact connection={connection} hubKey={key} busyChange={setPreparing} onReady={handleReady}/>}
     </>}
+    {prepared?.key === key && chosen && (chosen.url === prepared.route.url || preparedRoutes.some(item => item.url === chosen.url)) && prepared.routeConflicts?.filter(conflict => !(chosenBlockedByTlsConflict && chosenSelfCheck?.url === conflict.url)).map(conflict => <p key={conflict.url} role="alert" className="settings-warning">{routeSelfCheckConflictMessage(conflict)}</p>)}
     {prepared?.key === key && chosen?.url === prepared.route.url && (prepared.unavailableRouteCount ?? 0) > 0 && <p role="status" className="settings-note">{t("{0} 个地址暂未就绪，已显示可用地址。", prepared.unavailableRouteCount)}</p>}
     {localHost && chosen && !loading && !failed && <details className="device-invite-options"><summary>{t("其他连接方式")}</summary><p>{t("已有线路不适用时，可在这里配置局域网或 Tailscale。")}</p><button type="button" onClick={() => setConfigure(true)}>{t("设置其他连接方式")}</button></details>}
   </section>;

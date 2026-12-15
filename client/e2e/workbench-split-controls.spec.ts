@@ -6,6 +6,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
 import { openSettings, closeSettings } from "./fixtures/settings.js";
+import { createFromStartPage, openWebPageFromStart } from "./fixtures/side-panel.js";
 
 test.use({ serviceWorkers: "block" });
 const panel = (page: Page) => page.getByRole("complementary", { name: "工作台", exact: true });
@@ -37,7 +38,7 @@ async function fixture(page: Page, native = false, english = false) {
     }});
   });
   if (english) { await openSettings(page,"general"); await page.locator("#language").selectOption("en"); await closeSettings(page,true); }
-  await page.getByRole("button", { name: english ? "Workbench" : "工作台", exact: true }).click();
+  await page.getByRole("button", { name: english ? "Side panel" : "侧边栏", exact: true }).click();
   await expect(page.getByRole("complementary",{name:english ? "Workbench" : "工作台",exact:true})).toBeVisible();
   return { close: async () => { await page.close(); await hub.close(); await rm(directory, { recursive: true, force: true }); } };
 }
@@ -84,7 +85,7 @@ test("the visible split action tiles two notes, merges without closing, and keep
     await expect(draft).toHaveValue("保留聊天草稿");
     await page.screenshot({ path: info.outputPath("split-notes-desktop.png") });
     await page.reload(); await waitForClientOnline(page); await selectConversation(page, "工作台操作验收");
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await expect.poll(() => visibleNames(page)).toEqual(["A.md", "B.md"]); await expect(draft).toHaveValue("保留聊天草稿");
   } finally { await f.close(); }
 });
@@ -122,11 +123,9 @@ test("notes, boards and browser pages tile together and native layout follows vi
   const f = await fixture(page, true);
   try {
     await notes(page, ["研究笔记"]);
-    await panel(page).getByRole("button", { name: "新建内容", exact: true }).click();
-    await panel(page).getByRole("button", { name: "新建白板", exact: true }).click();
+    await createFromStartPage(page, "白板");
     await expect(panel(page).locator(".excalidraw")).toBeVisible();
-    await panel(page).getByRole("button", { name: "新建内容", exact: true }).click();
-    await panel(page).getByRole("button", { name: "新建网页", exact: true }).click();
+    await openWebPageFromStart(page);
     await expect(panel(page).getByRole("textbox", { name: "网址或搜索", exact: true })).toBeVisible();
     await panel(page).getByRole("button", { name: "分屏", exact: true }).click();
     await expect.poll(() => page.evaluate(() => (window as any).workbenchNativeFixture.layouts.at(-1)?.hidden)).toBe(true);
@@ -277,7 +276,7 @@ test("split chooser selects any four, cancels drafts, replaces a full selection 
     await expect.poll(() => visibleNames(page)).toEqual(["计划.md", "资料.md", "草稿.md", "清单.md"]);
     await expect(adjust).toBeFocused();
     await page.reload(); await waitForClientOnline(page); await selectConversation(page, "工作台操作验收");
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await expect.poll(() => visibleNames(page)).toEqual(["计划.md", "资料.md", "草稿.md", "清单.md"]);
     await adjust.click(); await applySplit(page, ["资料.md", "回顾.md"]);
     await expect.poll(() => visibleNames(page)).toEqual(["资料.md", "回顾.md"]);

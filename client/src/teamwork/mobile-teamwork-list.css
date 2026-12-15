@@ -1,0 +1,105 @@
+.mobile-teamwork-list {
+  padding: 12px max(12px, var(--app-safe-right)) 12px max(12px, var(--app-safe-left));
+}
+
+.mobile-teamwork-list .mobile-teamwork-rows {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mobile-teamwork-list .mobile-teamwork-row {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) minmax(0, auto) 16px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 64px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: start;
+}
+
+.mobile-teamwork-list .mobile-teamwork-row:hover,
+.mobile-teamwork-list .mobile-teamwork-row:active {
+  background: var(--hover);
+}
+
+.mobile-teamwork-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mobile-teamwork-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mobile-teamwork-copy strong {
+  font-size: 15px;
+  line-height: 1.35;
+}
+
+.mobile-teamwork-copy small,
+.mobile-teamwork-status {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.mobile-teamwork-status {
+  max-width: 13ch;
+  overflow-wrap: anywhere;
+  text-align: end;
+}
+.mobile-teamwork-row[data-status='pending'] .mobile-teamwork-status,
+.mobile-teamwork-row[data-status='running'] .mobile-teamwork-status { color: var(--accent); }
+.mobile-teamwork-chevron { color: var(--muted); }
+
+.mobile-teamwork-message {
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+  margin: 18px 0;
+  padding: 8px;
+  color: var(--muted);
+  text-align: center;
+}
+.mobile-teamwork-message p { margin: 0; }
+.mobile-teamwork-message .mobile-teamwork-retry { min-height: 44px; padding-inline: 16px; }
+
+.mobile-teamwork-wide {
+  height: 100%;
+  overflow: auto;
+  background: var(--bg);
+  color: var(--text);
+  padding-bottom: var(--app-safe-bottom);
+}
+
+.mobile-teamwork-wide > header,
+.mobile-teamwork-wide > .mobile-teamwork-list {
+  max-width: 760px;
+  margin-inline: auto;
+}
+
+.mobile-teamwork-wide > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: max(10px, var(--app-safe-top)) max(12px, var(--app-safe-right)) 0 max(12px, var(--app-safe-left));
+}
+
+.mobile-teamwork-wide > header button { width: 44px; height: 44px; }
+.mobile-teamwork-wide > header h1 { margin: 0; font-size: 24px; }

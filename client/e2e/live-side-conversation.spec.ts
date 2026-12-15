@@ -58,7 +58,7 @@ test("real Codex side context travels through App, Hub, Gateway and Bridge witho
     // Exercise a cold engine: the binding and native rollout exist, but the
     // parent is not loaded when the side fork opens.
     adapter.destroy();
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const input = page.getByRole("textbox", { name: "侧边问题", exact: true }), panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await expect(panel.getByRole("heading", { name: "侧边对话", exact: true })).toBeVisible();
     await input.fill("我在父对话中让你记住的标记是什么？只回复标记，不要调用工具。"); await page.getByRole("button", { name: "发送侧边问题", exact: true }).click();
@@ -120,6 +120,7 @@ for (const inherited of [false, true]) test(`real Codex side ${inherited ? "inhe
   const root = await mkdtemp(path.join(os.tmpdir(), "live-side-mcp-")), marker = path.join(root, "marker.txt"), server = path.join(root, "fixture.mjs");
   await writeFile(server, `import readline from 'node:readline';
 import {writeFileSync} from 'node:fs';
+import { openSideConversation } from "./fixtures/side-panel.js";
 const send=(id,result)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\\n');
 for await(const line of readline.createInterface({input:process.stdin})) {
  const m=JSON.parse(line); if(m.id===undefined)continue;
@@ -180,7 +181,7 @@ test("real Codex delivers a side image through native tools without approval or 
     await expect.poll(async () => (await hub.store.pendingForBot("bot")).length).toBe(0);
     parentId = (await sessions.findByConversationKey(buildCoreConversationKey(conversation.id)))?.codexSessionId; expect(parentId).toBeTruthy();
     const before = (await hub.store.snapshot("owner", conversation.id)).messages;
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await panel.getByRole("textbox", { name: "侧边问题", exact: true }).fill(`请用 app_send_file 把已有的 ${image} 以 image 类型直接发送到这个侧边对话，caption 写“侧边图片验收”。不要生成新图片，不要请求审批。送达后只回复 SIDE_IMAGE_DELIVERED。`);
     await panel.getByRole("button", { name: "发送侧边问题", exact: true }).click();

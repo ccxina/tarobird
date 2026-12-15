@@ -28,6 +28,10 @@ export async function awaitTeamworkBackgroundAnswer(
   const tasks = new Map<string, string>();
   const reports = new Map<string, Notification>();
   const consumed = new Set<string>();
+  // Terminal receipts settled while this turn was still running. The turn saw
+  // them; its own result decides (foregroundTaskIds) whether it answered them.
+  const settledInTurn = new Set<string>();
+  let turnOpen = true;
   const deliver = input.onEngineEvent;
   const signal = input.abortSignal;
   const artifacts = new AbortController();
@@ -44,6 +48,7 @@ export async function awaitTeamworkBackgroundAnswer(
       return deliver?.({ ...event, suppressUserDelivery: true });
     }
     if (!observing) return deliver?.(event);
+    if (event.type === "result") turnOpen = false;
     if (event.type === "result" && !signal?.aborted) {
       for (const taskId of event.foregroundTaskIds ?? []) {
         const callId = tasks.get(taskId);
@@ -68,7 +73,9 @@ export async function awaitTeamworkBackgroundAnswer(
       }
     } else if (event.type === "task_notification" && event.origin === "bound" && event.taskId && event.status !== "update") {
       const callId = tasks.get(event.taskId);
-      if (callId) {
+      if (callId && turnOpen && !event.collectedByTurn && !(event.reviewedAnswer && !event.suppressUserDelivery)) {
+        settledInTurn.add(event.taskId);
+      } else if (callId) {
         calls.delete(callId);
         tasks.delete(event.taskId);
         if (event.reviewedAnswer && !event.suppressUserDelivery) {
@@ -86,7 +93,10 @@ export async function awaitTeamworkBackgroundAnswer(
   try {
     foreground = await run({ ...input, onEngineEvent: observe,
       teamworkBackgroundArtifactSignal: input.suppressAppDelivery ? undefined : teamworkBackgroundArtifactSignal });
+    turnOpen = false;
     signal?.throwIfAborted();
+    // A task settled inside the turn but not answered by its result has no later review.
+    if ([...settledInTurn].some(taskId => tasks.has(taskId))) failure = true;
     if (!failure && pending()) {
       waiting = true;
       const sessionId = foreground.sessionId;

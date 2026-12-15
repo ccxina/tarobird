@@ -19,7 +19,7 @@ async function open(page: Page, hub: HubServer, phone: boolean, title: string) {
   await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect(phone ? mobileHome(page) : page.locator(".connection-pill.online")).toBeVisible();
+  await expect(phone ? mobileHome(page) : page.locator(".connection-pill.online")).toBeAttached();
   if (phone) await enterMobileChat(page, title); else await page.locator(".conversation-row").filter({ hasText: title }).click();
 }
 for (const phone of [false, true]) test(`${phone ? "phone" : "desktop"}: native receipts, atomic edit, immediate send and reload uncertainty`, async ({ page }, info) => {

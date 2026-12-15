@@ -108,7 +108,9 @@ function library() {
     return el;
   };
   const scrollState = () => ({ x: Math.round(scrollX), y: Math.round(scrollY) });
-  return { S, squash, clip, sensitive, prefix, refFor, resolve, rect, visible, inViewport, within, role, name, describe, brief, documents, interactive, hit, active, scrollState };
+  // A hit that stops on a frame element is a frame this world cannot enter.
+  const frameOrigin = el => { if (!el || !['IFRAME', 'FRAME'].includes(el.tagName)) return undefined; try { return new URL(el.src, el.baseURI).origin; } catch { return ''; } };
+  return { S, squash, clip, sensitive, prefix, refFor, resolve, rect, visible, inViewport, within, role, name, describe, brief, documents, interactive, hit, active, scrollState, frameOrigin };
 }
 
 function observe(lib, args) {
@@ -187,7 +189,7 @@ function prepare(lib, args) {
         doc.addEventListener('pointerdown', onDown, true); doc.addEventListener('click', onClick, true);
         mark.dispose = () => { doc.removeEventListener('pointerdown', onDown, true); doc.removeEventListener('click', onClick, true); };
         lib.S.marks.get(args.token)?.dispose?.(); lib.S.marks.set(args.token, mark);
-        return { x, y, target: lib.brief(el) };
+        return { x, y, target: lib.brief(el), frameOrigin: lib.frameOrigin(target) };
       }
       covering ??= target;
     }
@@ -230,7 +232,7 @@ function pointTarget(lib, args) {
   document.addEventListener('click', onClick, true);
   mark.dispose = () => document.removeEventListener('click', onClick, true);
   lib.S.marks.get(args.token)?.dispose?.(); lib.S.marks.set(args.token, mark);
-  return { scroll: lib.scrollState(), target: lib.brief(target), frame: mark.frame };
+  return { scroll: lib.scrollState(), target: lib.brief(target), frame: mark.frame, frameOrigin: lib.frameOrigin(target) };
 }
 
 function settle(lib, args) {

@@ -9,6 +9,13 @@
   display: none;
 }
 
+.brand > .mobile-teamwork-entry {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin-inline-start: auto;
+}
+
 /* Shares the motion vocabulary in brand-theme.css: --t-med with --ease-out. */
 @keyframes mh-menu-in {
   from { opacity: 0; transform: translateY(-4px) scale(.97); }
@@ -182,14 +189,19 @@
     overflow: visible;
   }
 
+  /* The trigger is pulled left so its tap area starts at the title's edge.
+     Give that width back in max-width: otherwise a heading sized to its own
+     max-content (data-host-filtered) is narrower than the trigger and the
+     Host name gets clipped when the title row is exactly full. */
   .mobile-home .mh-host-trigger {
+    --mh-host-trigger-pull: 6px;
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    max-width: 100%;
+    max-width: calc(100% + var(--mh-host-trigger-pull));
     min-width: 0;
     min-height: 44px;
-    margin-left: -6px;
+    margin-left: calc(-1 * var(--mh-host-trigger-pull));
     padding: 0 8px 0 6px;
     border: 0;
     border-radius: 10px;
@@ -294,8 +306,8 @@
     }
 
     .mobile-home .mh-host-trigger {
+      --mh-host-trigger-pull: 4px;
       gap: 3px;
-      margin-left: -4px;
       padding: 0 5px 0 4px;
     }
   }
@@ -922,10 +934,27 @@
     color: var(--muted);
   }
 
-  .mobile-home .mh-row-time {
+  .mobile-home .mh-row-clock {
+    display: inline-flex;
     flex: none;
-    margin-left: auto;
-    padding-left: 8px;
+    align-items: center;
+    gap: 6px;
+    margin-inline-start: auto;
+    padding-inline-start: 8px;
+    white-space: nowrap;
+  }
+
+  /* Keep the icon column stable for empty conversations and short day labels. Longer dates can expand. */
+  :root:not([data-model-icons=hidden]) .mobile-home .mh-row-model + .mh-row-time {
+    min-inline-size: min(5.5ch, 3.1em);
+    text-align: end;
+  }
+
+  :root[data-model-icons=hidden] .mobile-home .mh-row-model {
+    display: none;
+  }
+
+  .mobile-home .mh-row-time {
     color: var(--muted);
     font-size: 11.5px;
     font-weight: 400;
@@ -1258,14 +1287,19 @@
     background: var(--bg);
   }
 
+  .mobile-home .mh-tabbar[data-teamwork] {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
   .mobile-home .mh-tab {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 3px;
+    min-width: 0;
     min-height: 56px;
-    padding: 6px 0 5px;
+    padding: 6px 2px 5px;
     border: 0;
     background: transparent;
     color: var(--muted);
@@ -1280,7 +1314,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 56px;
+    width: min(56px, 100%);
     height: 30px;
     isolation: isolate;
   }
@@ -1306,6 +1340,7 @@
     transform: none;
   }
 
+  .mobile-home .mh-workflow-badge,
   .mobile-home .mh-tab-badge {
     position: absolute;
     top: -2px;
@@ -1324,7 +1359,34 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .mobile-home .mh-workflow-badge {
+    padding: 0 4px;
+    font-size: 11px;
+    font-weight: 650;
+    pointer-events: none;
+  }
+  .mobile-home .mh-workflow-badge[data-state="pending"] { background: #e47c0a; }
+  .mobile-home .mh-workflow-badge[data-state="running"] {
+    top: 1px;
+    left: calc(50% + 8px);
+    min-width: 8px;
+    height: 8px;
+    padding: 0;
+    background: #367fe5;
+  }
+  .mobile-home .mh-workflow-badge[data-state="completed"] {
+    display: grid;
+    place-items: center;
+    min-width: 15px;
+    height: 15px;
+    padding: 0;
+    background: #27865a;
+  }
+  .mobile-home .mh-workflow-badge svg { width: 11px; height: 11px; color: #fff; }
+
   .mobile-home .mh-tab-label {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     font-size: 11px;
     font-weight: 500;
     line-height: 1.2;

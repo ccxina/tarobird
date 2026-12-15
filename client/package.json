@@ -1,6 +1,6 @@
 {
   "name": "tarocub-client",
-  "version": "1.9.0",
+  "version": "1.10.3",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
@@ -19,6 +19,8 @@
     "desktop:build": "node scripts/electron-build.mjs",
     "desktop:windows": "node scripts/windows-build.mjs",
     "desktop:macos": "node scripts/macos-build.mjs",
+    "desktop:linux": "node scripts/linux-build.mjs",
+    "desktop:linux:arm64": "node scripts/linux-build.mjs --arch arm64",
     "mobile:sync": "node scripts/widget-native-guard.mjs && cap sync",
     "capacitor:sync:before": "node scripts/widget-native-guard.mjs",
     "capacitor:copy:before": "node scripts/widget-native-guard.mjs",
@@ -103,7 +105,7 @@
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.0",
-    "electron": "45.6.1",
+    "electron": "45.7.0",
     "typescript": "7.0.2",
     "vite": "8.3.7"
   },

@@ -113,7 +113,7 @@ try {
       await page.getByLabel(anyReadmeLabel('主机名称')).fill(data.host);
       await prepareReadmePairing(page, hub);
       await pairReadmeDevice(page, hub);
-      await expect(page.locator('.host-workspace:not([hidden]) .connection-pill.online')).toBeVisible();
+      await expect(page.locator('.host-workspace:not([hidden]) .connection-pill.online')).toBeAttached(); // 1.10: attached, not visible.
       // Seed only fresh demonstration browser preferences; never change UI styles.
       await readmePreferences(page, locale, 'conversations');
       await page.reload();

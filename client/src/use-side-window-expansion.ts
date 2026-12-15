@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { isDesktop, isElectron, invoke } from "./desktop-bridge.js";
-import { createSideWindowExpansion, type SideWindowPort } from "./side-window-expansion.js";
+import { createSideWindowExpansion, SIDE_DIVIDER_COMMITTED, SIDE_PANEL_WIDTH_PROPERTY, sideWindowLivePanelWidth, sideWindowOpeningPanelWidth, type SideWindowPort } from "./side-window-expansion.js";
 
 async function nativeWindow(): Promise<SideWindowPort> {
   if (isElectron()) return {
@@ -26,9 +26,10 @@ async function nativeWindow(): Promise<SideWindowPort> {
 const expansion = createSideWindowExpansion(nativeWindow);
 
 /** Native desktop only. Browser tabs retain their existing in-page split. */
-export function useSideWindowExpansion(root: RefObject<HTMLElement | null>, visible: boolean) {
+export function useSideWindowExpansion(root: RefObject<HTMLElement | null>, visible: boolean, scope?: string) {
   const native = isDesktop(), owner = useRef({}), [layout, setLayout] = useState<"expanded" | "pending" | "split" | "restoring">("pending");
   const closing = useRef<Promise<number | undefined> | undefined>(undefined);
+  const resetLiveAllocation = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     const shell = root.current;
     const clear = () => { for (const key of ["base-width", "panel-width", "sidebar-width"]) shell?.style.removeProperty(`--side-window-${key}`); };
@@ -57,7 +58,10 @@ export function useSideWindowExpansion(root: RefObject<HTMLElement | null>, visi
     // A close can be reopened before Chromium delivers the shrink event. Its
     // pinned CSS width is still the right baseline for the new opening.
     const restoringBase = shell.dataset.sideWindow === "restoring" ? parseFloat(shell.style.getPropertyValue("--side-window-base-width")) : NaN;
-    let active = true, base = Number.isFinite(restoringBase) ? restoringBase : innerWidth, panel = 400;
+    let active = true, base = Number.isFinite(restoringBase) ? restoringBase : innerWidth;
+    const chosen = parseFloat(document.documentElement.style.getPropertyValue(SIDE_PANEL_WIDTH_PROPERTY));
+    const preferred = Number.isFinite(chosen) ? chosen : undefined;
+    let openingPanel = sideWindowOpeningPanelWidth(base, preferred);
     let resolved = false, expanded = false, presented = false;
     let trackingWidth: number | undefined, stableBase: number | undefined;
     let modeTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -66,11 +70,24 @@ export function useSideWindowExpansion(root: RefObject<HTMLElement | null>, visi
     let modePort: Promise<SideWindowPort> | undefined;
     const panels = () => Array.from(shell.querySelectorAll<HTMLElement>(":scope > .conversation-side-panel"));
     const side = () => panels().find(node => !node.hidden && getComputedStyle(node).display !== "none" && getComputedStyle(node).position !== "absolute");
+    const readBase = () => {
+      const width = side()?.getBoundingClientRect().width;
+      return width ? innerWidth - width : undefined;
+    };
     const protect = () => {
       if (!active || !expanded || trackingWidth === undefined || resizing || modeRestricted) return;
-      const width = side()?.getBoundingClientRect().width;
-      if (width && width > 0) { stableBase = innerWidth - width; expansion.protect(owner.current, stableBase + 320); }
+      stableBase = readBase() ?? stableBase;
+      if (stableBase !== undefined) expansion.protect(owner.current, stableBase + 320);
     };
+    resetLiveAllocation.current = () => {
+      shell.style.removeProperty(SIDE_PANEL_WIDTH_PROPERTY);
+      clearResizeHold();
+      if (!expanded || !presented || modeRestricted) return;
+      trackingWidth = innerWidth;
+      stableBase = readBase();
+      protect();
+    };
+    shell.addEventListener(SIDE_DIVIDER_COMMITTED, protect);
     const observer = new ResizeObserver(protect);
     let observedSide: HTMLElement | undefined;
     const observeSide = () => {
@@ -97,27 +114,25 @@ export function useSideWindowExpansion(root: RefObject<HTMLElement | null>, visi
     };
     watchPanels();
     let revealTimeout: ReturnType<typeof setTimeout> | undefined;
-    const chosen = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--side-panel-width"));
-    panel = Number.isFinite(chosen) ? Math.max(320, chosen) : innerWidth >= 1500 ? 440 : 400;
     const sidebar = shell.querySelector<HTMLElement>(":scope > .sidebar")?.getBoundingClientRect().width ?? 272;
-    shell.style.setProperty("--side-window-base-width", `${base}px`);
-    shell.style.setProperty("--side-window-panel-width", `${panel}px`);
-    shell.style.setProperty("--side-window-sidebar-width", `${sidebar}px`);
+    const publishGeometry = (sidebarWidth: number) => {
+      shell.style.setProperty("--side-window-base-width", `${base}px`);
+      // Keep the reset default tied to the original viewport, even when the
+      // opening plan uses a different width or crosses the wide breakpoint.
+      shell.style.setProperty("--side-window-panel-width", `${sideWindowOpeningPanelWidth(base)}px`);
+      shell.style.setProperty("--side-window-sidebar-width", `${sidebarWidth}px`);
+    };
+    publishGeometry(sidebar);
     setLayout("pending");
     const measure = () => {
       if (!active || !resolved) return;
-      let fits = innerWidth + 1 >= base + panel;
-      if (expanded && trackingWidth !== undefined && !resizing && !modeRestricted) {
-        // Native right-edge resizing belongs to the right panel. Internal
-        // splitter drags still choose a new main/panel allocation themselves.
-        const current = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--side-panel-width"));
-        const before = Number.isFinite(current) ? current : panel;
-        const width = before + innerWidth - trackingWidth;
-        fits = width >= 319;
-        if (fits && innerWidth !== trackingWidth) {
-          panel = Math.max(320, width);
-          document.documentElement.style.setProperty("--side-panel-width", `${panel}px`);
-        }
+      let fits = innerWidth + 1 >= base + openingPanel;
+      if (expanded && trackingWidth !== undefined && stableBase !== undefined && !resizing && !modeRestricted) {
+        // Keep the current main allocation during a normal-window resize.
+        // The live width belongs to this shell and never writes the user's choice.
+        const width = sideWindowLivePanelWidth(innerWidth, stableBase);
+        fits = width !== undefined;
+        if (width !== undefined && innerWidth !== trackingWidth) shell.style.setProperty(SIDE_PANEL_WIDTH_PROPERTY, `${width}px`);
       }
       // Native frame acknowledgement can precede the WebView resize event.
       // Do not animate an old-width split before the final right edge exists.
@@ -135,9 +150,8 @@ export function useSideWindowExpansion(root: RefObject<HTMLElement | null>, visi
         observeSide();
       }
     };
-    // Maximize/fullscreen also emit resize. Confirm the native mode before
-    // remembering a right-edge drag, or a temporary viewport jump becomes the
-    // next panel's saved width. Coalesce reads and reject stale IPC replies.
+    // Maximize/fullscreen also emit resize. Apply the live allocation only
+    // in normal mode. Coalesce reads and reject stale IPC replies.
     const resized = () => {
       if (!active) return;
       // The renderer resizes before mode IPC answers. Hold the last allocation
@@ -156,6 +170,7 @@ export function useSideWindowExpansion(root: RefObject<HTMLElement | null>, visi
       void Promise.race([(modePort ??= nativeWindow()).then(port => port.read()), deadline]).then(frame => {
         if (!active || version !== resizeVersion) return;
         const restricted = frame.maximized || frame.fullscreen;
+        if (restricted) shell.style.removeProperty(SIDE_PANEL_WIDTH_PROPERTY);
         if (restricted || modeRestricted) trackingWidth = undefined;
         modeRestricted = restricted; resizing = false; clearResizeHold(); measure();
       }).catch(() => {
@@ -179,20 +194,24 @@ export function useSideWindowExpansion(root: RefObject<HTMLElement | null>, visi
       presented = true;
       measure();
     }, 2_000);
-    expansion.acquire({ owner: owner.current, panel, viewport: base, sidebar, changed: state => {
+    expansion.acquire({ owner: owner.current, panel: preferred, viewport: base, sidebar, changed: state => {
       if (!active) return;
-      base = state.viewport; panel = state.panel;
-      shell.style.setProperty("--side-window-base-width", `${base}px`);
-      shell.style.setProperty("--side-window-panel-width", `${state.panel}px`);
-      shell.style.setProperty("--side-window-sidebar-width", `${state.sidebar}px`);
+      base = state.viewport; openingPanel = state.panel;
+      publishGeometry(state.sidebar);
       resolved = true; expanded = state.expanded;
       measure();
     } });
     window.addEventListener("resize", resized);
     return () => {
+      shell.removeEventListener(SIDE_DIVIDER_COMMITTED, protect);
       active = false; observer.disconnect(); panelObserver.disconnect(); clearTimeout(revealTimeout); clearTimeout(modeTimeout); clearResizeHold(); window.removeEventListener("resize", resized);
+      resetLiveAllocation.current = undefined;
+      shell.style.removeProperty(SIDE_PANEL_WIDTH_PROPERTY);
       closing.current = expansion.release(owner.current);
     };
   }, [native, visible, root]);
+  // A conversation or panel switch reuses the expanded native window, while
+  // the next panel starts from the shared width chosen at the divider.
+  useLayoutEffect(() => { resetLiveAllocation.current?.(); }, [scope]);
   return native && (visible || layout === "restoring") ? layout : undefined;
 }

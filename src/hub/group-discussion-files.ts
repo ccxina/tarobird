@@ -22,7 +22,7 @@ export async function discussionFileDescriptors(store: HubStore, conversationId:
 }
 
 /** The caller has checked the registered peer and its exact turn manifest. */
-export async function readDiscussionFile(attachments: HubAttachments, userId: string, file: GroupDiscussionPeerFile, request: GroupDiscussionPeerFileRequest) {
+export async function readDiscussionFile(attachments: HubAttachments, userId: string, file: GroupDiscussionPeerFile, request: Pick<GroupDiscussionPeerFileRequest, "fileId" | "index">) {
   const position = request.index * CHUNK_BYTES;
   if (file.id !== request.fileId || position >= file.size) throw new HubError("invalid_chunk", 400);
   const source = await attachments.download({ userId }, file.id);

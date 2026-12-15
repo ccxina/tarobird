@@ -88,6 +88,23 @@ describe("Windows updater bundle", () => {
     await writeFile(archive, "changed");
     await expect(verifyDesktopUpdateArtifact(input)).rejects.toThrow(/signature verification/i);
   });
+  it("isolates macOS Intel x64 tag, manifest filename and darwin-x86_64 platform key from Apple Silicon", async () => {
+    const app = path.join(path.dirname(installer), "TaroBird.app");
+    await mkdir(app); await writeFile(path.join(app, "fixture"), "disposable non-executable intel test bundle");
+    const archive = path.join(path.dirname(installer), "TaroBird_x64.app.tar.gz");
+    await execute("tar", ["-czf", archive, "-C", path.dirname(app), path.basename(app)]);
+    await tauri(["sign", "--private-key-path", path.join(directory, "disposable.key"), "--password", "", "--app-version", version, archive]);
+    const intelInput = options({ installer: archive, platform: "macos", arch: "x64", outputDir: `${outputDir}-intel` });
+    const intel = await createDesktopUpdateBundle(intelInput);
+    expect(intel.tag).toBe("macos-x64-tarobot-v1.2.3");
+    expect(path.basename(intel.manifestFile)).toBe("macos-x64-tarobot-latest.json");
+    const intelManifest = JSON.parse(await readFile(intel.manifestFile, "utf8"));
+    expect(Object.keys(intelManifest.platforms)).toEqual(["darwin-x86_64"]);
+    expect(intelManifest.platforms["darwin-x86_64"].url).toBe(assetUrl);
+    // Reject cross-architecture tag mixups.
+    await expect(createDesktopUpdateBundle({ ...intelInput, tag: "macos-tarobot-v1.2.3", outputDir: `${outputDir}-wrong-tag` })).rejects.toThrow(/tag/i);
+    await expect(createDesktopUpdateBundle({ installer: archive, publicKey, repository, assetUrl, version, platform: "macos", tag: "macos-x64-tarobot-v1.2.3", outputDir: `${outputDir}-arm-wrong-tag` })).rejects.toThrow(/tag/i);
+  });
   it("verifies a real Tauri signature and writes an immutable GitHub manifest and checksums", async () => {
     const result = await createWindowsUpdateBundle(options({ notes: "Windows update test" }));
     expect(result).toEqual({

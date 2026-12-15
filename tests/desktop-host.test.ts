@@ -223,4 +223,19 @@ describe("desktop first installation", () => {
     expect(restored.routes[0]!.url).toBe(first.routes[0]!.url);
     expect(restored.routes[0]!.certificateAuthority).toBe(first.routes[0]!.certificateAuthority);
   }, 30_000);
+  it("returns running resume status via control IPC without acquiring desktop-start mutex", async () => {
+    const dir = await directory();
+    const started = await desktopHost("start", dir, entry);
+    expect(started).toMatchObject({ running: true });
+    const mutexModule = await import("../src/state/file-mutex.js");
+    const mutexSpy = vi.spyOn(mutexModule, "withFileMutex");
+    try {
+      const resumed = await desktopHost("resume", dir, entry);
+      expect(resumed).toEqual(started);
+      // macOS still runs desktopUpdateSession once (unchanged); non-macOS (including Windows) takes 0 mutexes.
+      expect(mutexSpy).toHaveBeenCalledTimes(process.platform === "darwin" ? 1 : 0);
+    } finally {
+      mutexSpy.mockRestore();
+    }
+  }, 30_000);
 });

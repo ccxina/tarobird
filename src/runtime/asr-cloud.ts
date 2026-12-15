@@ -458,6 +458,7 @@ export function runCloudAsrProcess(options: {
     const child = spawn(options.pythonPath, options.args, {
       stdio: ["ignore", "pipe", "pipe"],
       env: buildCloudAsrChildEnv(),
+      windowsHide: true,
     });
     child.stdout.pipe(stdoutStream);
     child.stderr.pipe(stderrStream);

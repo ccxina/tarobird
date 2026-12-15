@@ -1,6 +1,6 @@
 {
   "name": "tarobot",
-  "version": "1.9.0",
+  "version": "1.10.3",
   "description": "TaroBird: desktop and mobile AI workspace with a self-hosted Hub, multi-engine Bots and optional VPS relay.",
   "private": true,
   "license": "AGPL-3.0-only",
@@ -37,6 +37,9 @@
   },
   "scripts": {
     "build": "node scripts/build-standalone.mjs",
+    "desktop:build": "node client/scripts/electron-build.mjs",
+    "desktop:linux": "node client/scripts/linux-build.mjs",
+    "desktop:linux:arm64": "node client/scripts/linux-build.mjs --arch arm64",
     "check:translations": "node scripts/check-translations.mjs",
     "build:web": "vite build web && node scripts/inline-web.mjs",
     "dev": "tsx src/index.ts",

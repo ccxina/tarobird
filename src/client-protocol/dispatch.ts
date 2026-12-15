@@ -4,10 +4,10 @@ import { botCapabilitiesSchema } from "./capabilities.js";
 // to avoid an initialization cycle.
 
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
-const effort = z.enum(["", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const effort = z.enum(["", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 // Becomes a native CLI argument; never an option-like or shell-like value.
 const modelValue = z.string().trim().max(512).regex(/^(?!-)[A-Za-z0-9.%_:/@+~!'()*[\]-]*$/);
-export const dispatchEngineSelectionValid = (value: { engine: string; model?: string; effort?: string }) => value.engine === "deepseek"
+export const dispatchEngineSelectionValid = (value: { engine: string; model?: string; effort?: string }) => value.engine === "deepseek" || value.engine === "opencode"
   || ((!value.model || value.model.length <= 128 && /^(?!-)[A-Za-z0-9._:/@+[\]-]*$/.test(value.model)) && value.effort !== "off" && value.effort !== "minimal");
 
 /** A dispatcher Bot, hidden ticket conversations and the ticket ledger. */
@@ -15,6 +15,9 @@ export const DISPATCH_CAPABILITY = "dispatch.v1";
 /** Cross-host Superagent dispatch, node load reporting, split planning & batch summary. */
 export const DISPATCH_CROSS_HOST_CAPABILITY = "dispatch.cross-host.v1";
 export function dispatchWireRoute(route: string, crossHostSupported?: boolean): string {
+  if (crossHostSupported && /^\/api\/bots\/[^/]+\/dispatch-nodes(?:\?|$)/.test(route)) {
+    return `${route}${route.includes("?") ? "&" : "?"}acceptEngines=${encodeURIComponent(DISPATCH_ENGINES.join(","))}`;
+  }
   if (!crossHostSupported || !/^\/api\/(?:bots\/[^/]+\/(?:dispatcher|tickets)(?:[/?]|$)|tickets\/)/.test(route)) return route;
   return `${route}${route.includes("?") ? "&" : "?"}crossHostDispatch=1`;
 }
@@ -26,9 +29,19 @@ export const REMOTE_DISPATCH_TARGET_BOT = "__dispatch__" as const;
 export const botRoleSchema = z.enum(["dispatcher", "worker"]);
 export type BotRole = z.infer<typeof botRoleSchema>;
 
-export const DISPATCH_ENGINES = ["codex", "claude", "kimi", "deepseek", "antigravity"] as const;
+export const DISPATCH_ENGINES = ["codex", "claude", "kimi", "deepseek", "antigravity", "opencode"] as const;
 export const dispatchEngineSchema = z.enum(DISPATCH_ENGINES);
 export type DispatchEngine = z.infer<typeof dispatchEngineSchema>;
+/** Engines that every Hub and App with cross-host dispatch can parse. Older
+ * releases check Host load reports against this closed list and reject the whole
+ * report on any other engine, so a Host sends a later engine only to a requester
+ * that lists it in `acceptEngines` (probe body or dispatch-nodes query). */
+export const LEGACY_DISPATCH_ENGINES = ["codex", "claude", "kimi", "deepseek", "antigravity"] as const satisfies readonly DispatchEngine[];
+/** Engines a requester declared it can parse; unknown values are ignored. */
+export function acceptedDispatchEngines(raw: unknown): DispatchEngine[] {
+  const values: unknown[] = typeof raw === "string" ? raw.split(",") : Array.isArray(raw) ? raw : [];
+  return DISPATCH_ENGINES.filter(engine => values.includes(engine));
+}
 
 /** `ask`: confirm with the owner before dispatching; `auto`: dispatch, then report. */
 export const dispatchModeSchema = z.enum(["ask", "auto"]);
@@ -258,11 +271,25 @@ export const hostLoadReportSchema = z.object({
   freeMemoryRatio: z.number().min(0).max(1).optional(),
   activeTurns: z.number().int().nonnegative(),
   activeTickets: z.number().int().nonnegative(),
-  engines: z.array(hostEngineCapacitySchema),
+  // Skip engines this release does not know instead of rejecting a newer peer's whole report.
+  engines: z.preprocess(
+    value => Array.isArray(value)
+      ? value.filter(item => typeof item?.engine !== "string" || (DISPATCH_ENGINES as readonly string[]).includes(item.engine))
+      : value,
+    z.array(hostEngineCapacitySchema),
+  ),
   observedAt: z.number().int(),
   error: z.string().max(128).optional(),
 }).strict();
 export type HostLoadReport = z.infer<typeof hostLoadReportSchema>;
+/** A Host load report the requester can parse: post-legacy engines appear only when installed and accepted. */
+export function hostLoadReportFor(report: HostLoadReport, accepted: readonly DispatchEngine[]): HostLoadReport {
+  return {
+    ...report,
+    engines: report.engines.filter(item =>
+      (LEGACY_DISPATCH_ENGINES as readonly DispatchEngine[]).includes(item.engine) || (item.installed && accepted.includes(item.engine))),
+  };
+}
 
 export const dispatchNodeTargetSchema = z.object({
   hostId: id,
@@ -290,6 +317,9 @@ export const dispatchNodesResponseSchema = z.object({
   nodes: z.array(dispatchNodeTargetSchema),
 }).strict();
 export type DispatchNodesResponse = z.infer<typeof dispatchNodesResponseSchema>;
+export function dispatchNodesResponseFor(response: DispatchNodesResponse, accepted: readonly DispatchEngine[]): DispatchNodesResponse {
+  return { ...response, nodes: response.nodes.map(node => ({ ...node, load: hostLoadReportFor(node.load, accepted) })) };
+}
 
 export const dispatchSplitPlanRequestSchema = z.object({
   conversationId: id.optional(),

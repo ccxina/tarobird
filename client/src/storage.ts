@@ -22,6 +22,7 @@ import { conversationPinsSchema, pinReconcileItemSchema, type ConversationPinsSt
 import { crossHostFolderOrderSchema, type CrossHostFolderOrderState } from "../../src/client-protocol/cross-host-folder-order.js";
 import { DEFAULT_MONO_ACCENT, DEFAULT_PALETTE, DEFAULT_THEME, isColorPalette, isMonoAccent, type ColorPalette, type MonoAccent } from "./palettes.js";
 import { normalizeLayoutDensity, type LayoutDensity } from "./layout-density.js";
+import { DEFAULT_REPLY_COLORS, normalizeReplyColors, type ReplyColors } from "./reply-colors.js";
 import { storedLocale, type LocalePreference } from "./system-locale.js";
 import { forgetSavedQuotaHost } from "./usage-readings.js";
 import type { NamedBot } from "./bot-references.js";
@@ -45,11 +46,12 @@ export type { Route } from "../../src/client-protocol/routes.js";
 // same device key and request ID across retries/reload; never generate a new key
 // after a possibly accepted request. The short-lived invite is cleared on auth.
 export type PendingPairing = { code: string; expiresAt: number; serverTimeOffset?: number; request?: { invite?: string; requestId: string } };
-export type Identity = { deviceId: string; name: string; privateKey?: CryptoKey; keyRef?: string; platform?: "web" | "macos" | "windows" | "ios" | "android"; publicKey: string; hubPublicKey?: string; deployment?: Deployment; routes: Route[]; pendingPairing?: PendingPairing };
+export type Identity = { deviceId: string; name: string; privateKey?: CryptoKey; keyRef?: string; platform?: "web" | "macos" | "windows" | "linux" | "ios" | "android"; publicKey: string; hubPublicKey?: string; deployment?: Deployment; routes: Route[]; pendingPairing?: PendingPairing };
 export type LocalReset = { keyRef?: string };
 type SortTimeBackfill = { after?: string; maxAt: number; seq?: number; lineage?: string };
 // Keep receipt sequence numbers and the messages' creation times separately.
 export type ConversationActivity = { preview: string; previewStatus?: ConversationPreviewStatus | null; at: number; lastMessageAt?: number; sortTimeBackfill?: SortTimeBackfill; unread: Record<string, number>; unreadMessageTimes?: Record<string, number>; lastContentSeq: number; attention?: Record<string, MessageAttention>; replies?: Record<string, BotReply>; workingReplies?: Record<string, number> };
+export type TrayReplyAuthor = { conversationId: string; authorId: string; remoteName?: string };
 
 function addUnreadMessage(activity: ConversationActivity, message: Message, seq: number): void {
   activity.unread[message.id] = seq;
@@ -86,10 +88,11 @@ function advanceSortTimeCheckpoint(progress: SortTimeBackfill | undefined, previ
 }
 const SORT_TIME_BATCH = 64;
 
-export type SidebarLayout = "bots" | "conversations";
+/** 最近 (#744): every conversation in one list, newest activity first, no folders, Host sections or pins. */
+export type SidebarLayout = "bots" | "conversations" | "recent";
 import { defaultLoadBalancingPreferences, type LoadBalancingPreferences } from "../../src/client-protocol/host-balancer.js";
-export type Preferences = { sidebarLayout: SidebarLayout; /** 全览 in the Host sidebar; the layout above is kept for when it closes. */ sidebarOverview?: boolean; sidebarGroupByHost: boolean; showDisconnectedBots: boolean; showTicketConversations: boolean; /** When enabled, editing model or effort in a conversation applies globally to the Bot and all of its conversations (#343). Off by default. */ globalModelChanges?: boolean; layoutDensity: LayoutDensity; theme: "system" | "light" | "dark"; palette: ColorPalette; monoAccent?: MonoAccent; locale: LocalePreference; fontSize: number; quietStart: string; quietEnd: string; showModelIcons: boolean; animatedAvatars: boolean; animations: boolean; linkPreviewStyle: LinkPreviewStyle; loadBalancing?: LoadBalancingPreferences; /** Legacy device-wide defaults for scopes where the user has not made an explicit choice. */ pinnedPlugins?: string[]; /** Header pins keyed by the plugin installation scope. */ pinnedPluginsByScope?: Record<string, string[]> };
-export const defaultPreferences: Preferences = { sidebarLayout: "bots", sidebarGroupByHost: false, showDisconnectedBots: false, showTicketConversations: false, globalModelChanges: false, layoutDensity: normalizeLayoutDensity(undefined), theme: DEFAULT_THEME, palette: DEFAULT_PALETTE, monoAccent: DEFAULT_MONO_ACCENT, locale: "system", fontSize: 14, quietStart: "", quietEnd: "", showModelIcons: true, animatedAvatars: true, animations: true, linkPreviewStyle: "card", loadBalancing: defaultLoadBalancingPreferences };
+export type Preferences = { sidebarLayout: SidebarLayout; /** 全览 in the Host sidebar; the layout above is kept for when it closes. */ sidebarOverview?: boolean; sidebarGroupByHost: boolean; showDisconnectedBots: boolean; showTicketConversations: boolean; /** When enabled, editing model or effort in a conversation applies globally to the Bot and all of its conversations (#343). Off by default. */ globalModelChanges?: boolean; layoutDensity: LayoutDensity; theme: "system" | "light" | "dark"; palette: ColorPalette; monoAccent?: MonoAccent; replyColors: ReplyColors; locale: LocalePreference; fontSize: number; quietStart: string; quietEnd: string; showModelIcons: boolean; animatedAvatars: boolean; animations: boolean; linkPreviewStyle: LinkPreviewStyle; loadBalancing?: LoadBalancingPreferences; /** Legacy device-wide defaults for scopes where the user has not made an explicit choice. */ pinnedPlugins?: string[]; /** Header pins keyed by the plugin installation scope. */ pinnedPluginsByScope?: Record<string, string[]> };
+export const defaultPreferences: Preferences = { sidebarLayout: "bots", sidebarGroupByHost: false, showDisconnectedBots: false, showTicketConversations: false, globalModelChanges: false, layoutDensity: normalizeLayoutDensity(undefined), theme: DEFAULT_THEME, palette: DEFAULT_PALETTE, monoAccent: DEFAULT_MONO_ACCENT, replyColors: DEFAULT_REPLY_COLORS, locale: "system", fontSize: 14, quietStart: "", quietEnd: "", showModelIcons: true, animatedAvatars: true, animations: true, linkPreviewStyle: "card", loadBalancing: defaultLoadBalancingPreferences };
 export type ConversationDraft = { files: File[]; workbench?: WorkbenchDraft; reply?: Message; previewChoice?: string | null; previewStyle: import("../../src/client-protocol/links.js").LinkPreviewStyle; recipients?: string[];
   /** 「回复 {名}」 on a group message: that member answers this draft only. The
    * nonce lets a send receipt clear exactly the choice it used. */
@@ -209,6 +212,13 @@ function messageInvalidation(value: unknown): { conversationId?: string } | unde
 }
 const workbenchHostCopyPrefix = (scope: string) => "workbench-host-copy:[" + JSON.stringify(scope) + ",";
 const workbenchHostCopyKey = (scope: string, id: string) => workbenchHostCopyPrefix(scope) + JSON.stringify(id) + "]";
+function parseRecentTabs(raw: unknown): Array<{ id: string; at: number }> {
+  if (typeof raw !== "string") return [];
+  try {
+    const items = JSON.parse(raw);
+    return Array.isArray(items) ? items.slice(0, 128).filter(item => typeof item?.id === "string" && Number.isSafeInteger(item.at) && item.at > 0) : [];
+  } catch { return []; }
+}
 function parseWorkbenchHostCopyLink(raw: unknown): WorkbenchHostCopyLink | undefined {
   if (typeof raw !== "string") return undefined;
   try { return workbenchHostCopyLinkSchema.safeParse(JSON.parse(raw)).data; } catch { return undefined; }
@@ -496,6 +506,18 @@ export class ClientCache {
     await tx.done;
   }
 
+  // Only IDs and last-viewed times. Keep this optional index outside the strict layout
+  // schema so older clients still open the same documents. The layout owns membership.
+  async readRecentWorkbenchTabs(scope: string) {
+    return parseRecentTabs(await (await this.db).get("settings", "recent-tabs:" + scope));
+  }
+  async recordWorkbenchVisit(scope: string, id: string): Promise<void> {
+    const key = "recent-tabs:" + scope;
+    const tx = await this.write(["settings"]), store = tx.objectStore("settings");
+    const recent = parseRecentTabs(await store.get(key)).filter(item => item.id !== id);
+    await store.put(JSON.stringify([{ id, at: Date.now() }, ...recent.slice(0, 127)]), key);
+    await tx.done;
+  }
   async readWorkbench(scope: string): Promise<WorkbenchLayout | undefined> {
     if (this.closed) throw new Error("local_cache_closed");
     const value = await (await this.db).get("workbenchLayouts", scope);
@@ -1016,12 +1038,12 @@ export class ClientCache {
   }
   async botNames(): Promise<NamedBot[]> {
     try { const raw = await (await this.db).get("settings", "botNames"); const values: unknown = JSON.parse(typeof raw === "string" ? raw : "[]");
-      return Array.isArray(values) ? values.filter((v): v is NamedBot => !!v && typeof v.id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v.id) && typeof v.name === "string" && v.name.length <= 100).map(({ id, name, engine, model, deletedAt, defaultAvatar, role }) => ({ id, name, ...(typeof deletedAt === "number" && deletedAt > 0 ? { deletedAt } : {}), ...(typeof engine === "string" && engine.length <= 64 ? { engine } : {}), ...(typeof model === "string" && model.length <= (engine === "pi" || engine === "omp" || engine === "deepseek" ? 512 : 128) ? { model } : {}), ...(typeof defaultAvatar === "string" && /^[a-z-]{1,64}$/.test(defaultAvatar) ? { defaultAvatar } : {}), ...(role === "dispatcher" ? { role } : {}) })) : [];
+      return Array.isArray(values) ? values.filter((v): v is NamedBot => !!v && typeof v.id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v.id) && typeof v.name === "string" && v.name.length <= 100).map(({ id, name, engine, model, deletedAt, defaultAvatar, role }) => ({ id, name, ...(typeof deletedAt === "number" && deletedAt > 0 ? { deletedAt } : {}), ...(typeof engine === "string" && engine.length <= 64 ? { engine } : {}), ...(typeof model === "string" && model.length <= (engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek" ? 512 : 128) ? { model } : {}), ...(typeof defaultAvatar === "string" && /^[a-z-]{1,64}$/.test(defaultAvatar) ? { defaultAvatar } : {}), ...(role === "dispatcher" ? { role } : {}) })) : [];
     } catch { return []; }
   }
   async saveBotNames(bots: readonly NamedBot[], identity: Identity): Promise<void> {
     const tx = await this.write(["settings"]); const current = await tx.objectStore("settings").get("identity") as Identity | undefined;
-    if (current?.deviceId === identity.deviceId && current.hubPublicKey === identity.hubPublicKey) await tx.objectStore("settings").put(JSON.stringify(bots.map(({ id, name, engine, model, deletedAt, defaultAvatar, role }) => ({ id, name, ...(typeof deletedAt === "number" && deletedAt > 0 ? { deletedAt } : {}), ...(typeof engine === "string" && engine.length <= 64 ? { engine } : {}), ...(typeof model === "string" && model.length <= (engine === "pi" || engine === "omp" || engine === "deepseek" ? 512 : 128) ? { model } : {}), ...(typeof defaultAvatar === "string" && /^[a-z-]{1,64}$/.test(defaultAvatar) ? { defaultAvatar } : {}), ...(role === "dispatcher" ? { role } : {}) }))), "botNames");
+    if (current?.deviceId === identity.deviceId && current.hubPublicKey === identity.hubPublicKey) await tx.objectStore("settings").put(JSON.stringify(bots.map(({ id, name, engine, model, deletedAt, defaultAvatar, role }) => ({ id, name, ...(typeof deletedAt === "number" && deletedAt > 0 ? { deletedAt } : {}), ...(typeof engine === "string" && engine.length <= 64 ? { engine } : {}), ...(typeof model === "string" && model.length <= (engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek" ? 512 : 128) ? { model } : {}), ...(typeof defaultAvatar === "string" && /^[a-z-]{1,64}$/.test(defaultAvatar) ? { defaultAvatar } : {}), ...(role === "dispatcher" ? { role } : {}) }))), "botNames");
     await tx.done;
   }
   /** Authenticated routing metadata is not an unsent user draft. */
@@ -1298,7 +1320,7 @@ export class ClientCache {
     // Missing or retired palettes use Monochrome; preserve all other saved choices.
     // A saved record keeps its language; a device without one follows the system.
     // Retain the legacy animations field, but the retired App switch is always on.
-    return { ...defaultPreferences, ...saved, locale: storedLocale(saved), animations: true, animatedAvatars: saved?.animatedAvatars !== false, linkPreviewStyle: saved?.linkPreviewStyle === "inline" ? "inline" : "card", layoutDensity: normalizeLayoutDensity(saved?.layoutDensity), sidebarGroupByHost: saved?.sidebarGroupByHost === true, showDisconnectedBots: saved?.showDisconnectedBots === true, showTicketConversations: saved?.showTicketConversations === true, globalModelChanges: saved?.globalModelChanges === true, sidebarLayout: saved?.sidebarLayout === "conversations" ? "conversations" : "bots", palette: isColorPalette(saved?.palette) ? saved.palette : DEFAULT_PALETTE, monoAccent: isMonoAccent(saved?.monoAccent) ? saved.monoAccent : DEFAULT_MONO_ACCENT };
+    return { ...defaultPreferences, ...saved, locale: storedLocale(saved), animations: true, animatedAvatars: saved?.animatedAvatars !== false, linkPreviewStyle: saved?.linkPreviewStyle === "inline" ? "inline" : "card", layoutDensity: normalizeLayoutDensity(saved?.layoutDensity), sidebarGroupByHost: saved?.sidebarGroupByHost === true, showDisconnectedBots: saved?.showDisconnectedBots === true, showTicketConversations: saved?.showTicketConversations === true, globalModelChanges: saved?.globalModelChanges === true, sidebarLayout: saved?.sidebarLayout === "conversations" || saved?.sidebarLayout === "recent" ? saved.sidebarLayout : "bots", palette: isColorPalette(saved?.palette) ? saved.palette : DEFAULT_PALETTE, monoAccent: isMonoAccent(saved?.monoAccent) ? saved.monoAccent : DEFAULT_MONO_ACCENT, replyColors: normalizeReplyColors(saved?.replyColors) };
   }
   async savePreferences(value: Preferences): Promise<void> { const tx = await this.write(["settings"]); await tx.objectStore("settings").put(value, "preferences"); await tx.done; }
   async draft(id: string): Promise<string> { return (await (await this.db).get("settings", `draft:${id}`)) as string ?? ""; }
@@ -1634,6 +1656,12 @@ export class ClientCache {
   }
   async conversations(): Promise<Conversation[]> { return (await this.db).getAll("conversations"); }
   async conversation(id: string): Promise<Conversation | undefined> { return (await this.db).get("conversations", id); }
+  async trayReplyAuthor(id: string): Promise<TrayReplyAuthor | undefined> {
+    const message = await (await this.db).get("messages", id);
+    if (message?.authorType === "bot" && message.status !== "deleted" && !message.forwardedFrom) {
+      return { conversationId: message.conversationId, authorId: message.authorId, remoteName: message.botSource?.botName };
+    }
+  }
   async saveConversations(values: Conversation[]): Promise<void> { const tx = await this.write(["conversations"]); for (const value of values) await tx.objectStore("conversations").put(value); await tx.done; }
   async seedConversation(value: Conversation): Promise<Conversation> {
     // HTTP creation receipts can arrive after newer WebSocket metadata. Make

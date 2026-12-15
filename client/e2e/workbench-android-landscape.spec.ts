@@ -53,12 +53,12 @@ const layout = test.extend<{ fourHosts: void }>({
         await page.getByRole("button", { name: "配对此设备", exact: true }).click();
         await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
         await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-        await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+        await expect(workspace(page).locator(".connection-pill.online")).toBeAttached();
       }
       await expect(sidebar(page).getByLabel("筛选运行主机", { exact: true }).locator("option")).toHaveCount(5);
       await page.evaluate(() => sessionStorage.setItem("androidPresentation", "1"));
       await page.reload();
-      await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+      await expect(workspace(page).locator(".connection-pill.online")).toBeAttached();
       await sidebar(page).locator(".conversation-row").filter({ hasText: chatTitle }).tap();
       await expect(workspace(page).getByRole("heading", { name: chatTitle, exact: true })).toBeVisible();
       await expect(page.locator("html")).toHaveAttribute("data-platform", "android");
@@ -87,7 +87,10 @@ async function expectDraftAndSend(page: Page) {
 }
 
 async function expectWorkbenchOpen(page: Page) {
-  await expect(button(page, "工作台")).toHaveAttribute("aria-expanded", "true");
+  if (page.viewportSize()!.width === landscape.width) {
+    await expect(button(page, "侧边栏")).toHaveAttribute("aria-expanded", "true");
+  }
+  await expect(workbench(page)).toBeVisible();
   await expect(workbench(page).getByRole("button", { name: "白板", exact: true })).toBeVisible();
 }
 
@@ -95,7 +98,7 @@ const returnToChat = (panel: Locator) => panel.getByRole("button", { name: "返�
 
 layout("opens Workbench directly after a portrait cold start on the fourth host", async ({ page, fourHosts: _ }) => {
   await page.setViewportSize(landscape);
-  await button(page, "工作台").tap();
+  await button(page, "侧边栏").tap();
   await expectWorkbenchOpen(page);
 
   for (let start = 0; start < 2; start++) {
@@ -105,8 +108,8 @@ layout("opens Workbench directly after a portrait cold start on the fourth host"
     await page.setViewportSize(landscape);
     await expect(workspace(page).getByRole("heading", { name: chatTitle, exact: true })).toBeVisible();
     await expect(editor(page)).toHaveValue(draft);
-    await expect(button(page, "工作台")).toHaveAttribute("aria-expanded", "false");
-    await button(page, "工作台").tap();
+    await expect(button(page, "侧边栏")).toHaveAttribute("aria-expanded", "false");
+    await button(page, "侧边栏").tap();
     await expectWorkbenchOpen(page);
     await expectDraftAndSend(page);
   }
@@ -123,7 +126,7 @@ layout("opens Workbench directly after a portrait cold start on the fourth host"
 layout("keeps the draft and Send reachable beside Workbench at 882 × 344", async ({ page, fourHosts: _ }) => {
   await page.setViewportSize(landscape);
   await expect(sidebar(page)).toBeVisible();
-  await button(page, "工作台").tap();
+  await button(page, "侧边栏").tap();
   await expectWorkbenchOpen(page);
   await expect.soft(sidebar(page)).toBeHidden({ timeout: 1_500 });
   await expectDraftAndSend(page);
@@ -134,7 +137,7 @@ layout("keeps the draft and Send reachable beside Workbench at 882 × 344", asyn
   await expectDraftAndSend(page);
 
   await button(page, "收起侧栏").tap();
-  await button(page, "工作台").tap();
+  await button(page, "侧边栏").tap();
   await expectWorkbenchOpen(page);
   await returnToChat(workbench(page)).tap();
   await expect(workbench(page)).toBeHidden();
@@ -143,21 +146,22 @@ layout("keeps the draft and Send reachable beside Workbench at 882 × 344", asyn
   await button(page, "展开侧栏").tap();
   await expect(sidebar(page)).toBeVisible();
 
-  await button(page, /^文件(?:，|$)/).tap();
+  await button(page, "侧边栏").tap();
+  await workbench(page).getByRole("tab", { name: "文件", exact: true }).tap();
   await expect(files(page)).toBeVisible();
   await expect(sidebar(page)).toBeHidden();
   await expectDraftAndSend(page);
-  await button(page, "工作台").tap();
+  await files(page).getByRole("button", { name: "新标签页", exact: true }).tap();
   await expectWorkbenchOpen(page);
   await expect(files(page)).toBeHidden();
   await expectDraftAndSend(page);
 
-  // The rail's own Close still restores the covered panel. Expanding the
+  // The chat toggle restores the covered panel. Expanding the
   // directory gives it room even when the rail was covering Workbench.
   await button(page, "会话工作区").tap();
   await expect(rail(page)).toBeVisible();
   await expect(workbench(page)).toBeHidden();
-  await button(page, "关闭工作区").tap();
+  await button(page, "会话工作区").tap();
   await expectWorkbenchOpen(page);
   await button(page, "会话工作区").tap();
   await expect(rail(page)).toBeVisible();
@@ -167,7 +171,7 @@ layout("keeps the draft and Send reachable beside Workbench at 882 × 344", asyn
   await expect(sidebar(page)).toBeVisible();
   await expectDraftAndSend(page);
 
-  await button(page, "工作台").tap();
+  await button(page, "侧边栏").tap();
   await expectWorkbenchOpen(page);
   await page.setViewportSize({ width: landscape.width, height: 480 });
   await expect(sidebar(page)).toBeHidden();

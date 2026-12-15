@@ -75,5 +75,16 @@ describe('independent personal browser',()=>{
     };
     await owner.openBrowser();expect(owner.getSnapshot().tabs.some(tab=>tab.tab==='early-child')).toBe(true);owner.dispose();
   });
+  it('returns focus to the opener tab when a popup tab closes itself',async()=>{
+    const browser=new Browser(),owner=new PersonalBrowserController(browser);await owner.initialize();
+    const first=owner.getSnapshot().active!;
+    await owner.openBrowser('https://other.test');
+    owner.select(first);
+    browser.emit({kind:'opened',tab:'oauth-popup',opener:first,url:'https://accounts.google.com/o/oauth2/v2/auth'});
+    expect(owner.getSnapshot().active).toBe('oauth-popup');
+    browser.emit({kind:'closed',tab:'oauth-popup',reason:'page'});
+    expect(owner.getSnapshot().active).toBe(first);
+    owner.dispose();
+  });
 
 });

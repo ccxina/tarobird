@@ -259,15 +259,18 @@ export function claudeQuotaForModel(snapshot: QuotaSnapshot, model: string | und
   return { ...snapshot, pools, ...(!pools.length && snapshot.state === "ready" ? { state: "unknown" as const } : {}) };
 }
 
-/** Antigravity CLI only guarantees local zero-turn `/usage --output-format json` from 1.1.11 onward. */
-export function isAntigravityQuotaSupportedVersion(versionOutput: string): boolean {
-  const match = versionOutput.trim().match(/\bv?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]*)?\b/);
-  if (!match) return false;
+/** Use the standalone reader starting at 1.5.22. On older versions a
+ * positional "usage" could be a prompt, so select the command before spawning. */
+export function antigravityQuotaArgs(versionOutput: string): string[] | undefined {
+  const match = versionOutput.trim().match(/\bv?(\d+)\.(\d+)\.(\d+)(-[^\s+]*)?(?:\+[^\s]*)?\b/);
+  if (!match) return;
   const major = Number(match[1]);
   const minor = Number(match[2]);
   const patch = Number(match[3]);
-  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return false;
-  return major > 1 || (major === 1 && minor > 1) || (major === 1 && minor === 1 && patch >= 11);
+  if (![major, minor, patch].every(Number.isSafeInteger)) return;
+  if (major < 1 || (major === 1 && (minor < 1 || (minor === 1 && patch < 11)))) return;
+  const standalone = major > 1 || minor > 5 || (minor === 5 && (patch > 22 || (patch === 22 && !match[4])));
+  return standalone ? ["usage", "--json"] : ["-p", "/usage", "--output-format", "json"];
 }
 
 const antigravityWindows: Record<string, { label: string; periodSeconds: number }> = {
@@ -305,7 +308,7 @@ export function withAntigravityModelIds(snapshot: QuotaSnapshot, catalog: readon
   return { ...snapshot, pools };
 }
 
-/** Parses `agy -p /usage --output-format json`. Requires `num_turns === 0` so a model turn is never accepted as quota. */
+/** Both `agy usage --json` and legacy `-p /usage` must return a successful, zero-turn usage command. */
 export function parseAntigravityQuota(value: unknown, now = Date.now()): QuotaSnapshot {
   const reply = quotaObject(value);
   if (reply.num_turns !== 0 || reply.status !== "SUCCESS") throw new QuotaReadError("invalid_response");

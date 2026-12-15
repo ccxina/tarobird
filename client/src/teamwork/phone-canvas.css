@@ -1,0 +1,138 @@
+/* The graph and command controls share the desktop components. Only the plane
+   consumes gestures, so the sheets, history and input can scroll normally. */
+.teamwork-shell.teamwork-phone {
+  padding: var(--app-safe-top, 0px) var(--app-safe-right, 0px) var(--app-safe-bottom, 0px) var(--app-safe-left, 0px);
+}
+.teamwork-phone-header {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 6px 12px 6px 5px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.teamwork-phone-header > .teamwork-btn {
+  width: 40px;
+  height: 42px;
+  flex: none;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+.teamwork-phone-header div { flex: 1; min-width: 0; }
+.teamwork-phone-header strong,
+.teamwork-phone-header small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.45;
+}
+.teamwork-phone-header strong { font-size: 16px; }
+.teamwork-phone-header span,
+.teamwork-phone-header small { font-size: 11px; color: var(--muted); }
+.teamwork-phone-header > span { max-width: 34%; text-align: end; }
+.teamwork-phone .teamwork-stage-wrap {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  cursor: default;
+}
+.teamwork-phone-plane {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: clip;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.teamwork-phone .teamwork-edge-pill:disabled {
+  pointer-events: none;
+  opacity: 1;
+  -webkit-text-fill-color: currentColor;
+}
+.teamwork-phone .teamwork-node {
+  min-height: 90px;
+  padding: 10px 8px;
+  gap: 7px;
+}
+.teamwork-phone .teamwork-node-head { gap: 3px; }
+.teamwork-phone .teamwork-node-main { gap: 7px; }
+.teamwork-phone .teamwork-node-copy strong { font-size: 14px; line-height: 1.5; }
+.teamwork-phone .teamwork-node-host { min-width: 0; }
+.teamwork-phone .teamwork-node-status { flex: none; max-width: 65%; overflow-wrap: anywhere; }
+.teamwork-phone .teamwork-approval-callout { gap: 4px; font-size: 11px; padding: 3px 4px; }
+.teamwork-phone .teamwork-approval-callout button { min-height: 36px; font-size: 12px; padding: 6px; }
+.teamwork-phone .teamwork-node-actions > div { width: 100%; }
+.teamwork-phone .teamwork-node-continue { width: 100%; min-height: 38px; justify-content: center; font-size: 13px; }
+.teamwork-phone .teamwork-phone-locate {
+  margin-left: auto;
+  color: inherit;
+  background: transparent;
+  border: none;
+  font-size: 12px;
+  min-height: 36px;
+  flex: none;
+}
+.teamwork-phone .teamwork-waiting-bar { padding-block: 3px; }
+.teamwork-phone .teamwork-perm-bar { max-height: 14vh; flex-shrink: 0; overflow: auto; overflow-wrap: anywhere; }
+.teamwork-phone .teamwork-command-bar {
+  flex: none;
+  position: relative;
+  left: auto;
+  bottom: auto;
+  transform: none;
+  width: min(100% - 20px, 720px);
+  max-height: 42%;
+  margin: 4px auto 9px;
+  padding: 9px 10px;
+  overflow: auto;
+  box-shadow: 0 4px 12px #00000008;
+}
+.teamwork-phone .teamwork-command-bar.is-focus-open { display: none; }
+.teamwork-phone .teamwork-command-row { display: flex; flex-wrap: wrap; gap: 7px; }
+.teamwork-phone .teamwork-command-row > svg { display: none; }
+.teamwork-phone .teamwork-goal-editor { flex: 1 0 100%; width: 100%; }
+.teamwork-phone .teamwork-goal-editor::after,
+.teamwork-phone .teamwork-command-row .teamwork-goal-input { font-size: 16px; line-height: 1.4; }
+.teamwork-phone .teamwork-command-row > .teamwork-btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  font-size: 13px;
+  min-height: 40px;
+}
+.teamwork-phone .teamwork-latest-goal-bar { flex-shrink: 0; }
+.teamwork-phone .teamwork-focus-collapsed-bar {
+  position: relative;
+  inset: auto;
+  transform: none;
+  width: min(100% - 20px, 720px);
+  margin-inline: auto;
+  flex-shrink: 0;
+}
+.teamwork-phone .teamwork-focus-anchor {
+  position: relative;
+  inset: auto;
+  width: min(100%, 680px);
+  transform: none;
+  align-self: center;
+  min-height: 0;
+  flex: none;
+  max-height: 78%;
+}
+.teamwork-phone .teamwork-focus-card { max-height: min(65dvh, 100%); }
+.teamwork-phone .teamwork-focus-card textarea { font-size: 16px; }
+@media (max-height: 540px) {
+  .teamwork-phone-header { padding-block: 0; }
+  .teamwork-phone .teamwork-focus-card { max-height: 75dvh; }
+  .teamwork-phone .teamwork-command-bar { padding-block: 4px; margin-block: 0 3px; }
+  .teamwork-phone .teamwork-command-row { flex-wrap: nowrap; }
+  .teamwork-phone .teamwork-goal-editor { flex: 1 1 auto; min-width: 0; }
+  .teamwork-phone .teamwork-command-row > .teamwork-btn { flex: none; }
+}
+.teamwork-phone [data-phone-measuring] { visibility: hidden; }
+.teamwork-phone-foreground { color: var(--muted); font-size: 12px; line-height: 1.4; }

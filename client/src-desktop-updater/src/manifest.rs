@@ -172,4 +172,15 @@ mod tests {
         let url = endpoint("https://u.test/{{target}}/{{arch}}/{{current_version}}/%7B%7Bbundle_type%7D%7D", "1.0.0");
         assert_eq!(url, format!("https://u.test/{}/{}/1.0.0/{}", os(), arch(), bundle_type()));
     }
+
+    #[test]
+    fn darwin_x86_64_manifest_selects_intel_target_and_rejects_arm64_only() {
+        let intel_targets = vec!["darwin-x86_64-app".into(), "darwin-x86_64".into()];
+        let manifest = json!({"version":"1.2.3","platforms":{"darwin-x86_64":{"url":"https://api.github.com/repos/o/r/releases/assets/42","signature":"intel"}}});
+        let release = parse(&manifest, &intel_targets).unwrap();
+        assert_eq!(release.signature, "intel");
+        let arm_only = json!({"version":"1.2.3","platforms":{"darwin-aarch64":{"url":"https://api.github.com/repos/o/r/releases/assets/41","signature":"arm"}}});
+        assert!(parse(&arm_only, &intel_targets).is_err());
+        assert!(parse(&manifest, &targets()).is_err());
+    }
 }

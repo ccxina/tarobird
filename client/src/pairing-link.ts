@@ -2,6 +2,7 @@ import {
   isDirectRoute,
   isEdgeTlsRoute,
   isRelayRoute,
+  routeUrlSchema,
   routesSchema,
   localRoutesSchema,
   deploymentSchema,
@@ -12,8 +13,13 @@ import {
 } from "../../src/client-protocol/routes.js";
 import { z } from "zod";
 import { t } from "./i18n.js";
-import { validateRoute } from "./identity.js";
 import type { Route } from "./storage.js";
+
+function validateRoute(value: string): string {
+  const result = routeUrlSchema.safeParse(value);
+  if (!result.success) throw new Error(t("请输入有效 Hub HTTPS 地址"));
+  return result.data;
+}
 
 const certificateAuthoritySchema = z.string().min(100).max(4096).regex(/^[A-Za-z0-9+/]+={0,2}$/);
 const hubPublicKeySchema = z.string().min(40).max(100);
@@ -148,15 +154,17 @@ export function pairingLink(payload: PairingPayload): string {
 
 export function parsePairingLink(value: string): PairingPayload {
   if (value.length > MAX_PAIRING_LINK_LENGTH) throw new Error(t("配对二维码无效"));
-  let url: URL;
-  try { url = new URL(value.trim()); }
-  catch { throw new Error(t("这不是 TaroBird 配对码")); }
-  if (url.protocol !== "tarocub:" || url.hostname !== "pair" || url.pathname || url.hash || url.username || url.password || url.port) throw new Error(t("这不是 TaroBird 配对码"));
+  // Some WebViews expose //pair as a path with an empty hostname for custom
+  // schemes. Match the literal endpoint before decoding any query parameters.
+  const parts = /^([A-Za-z]+):\/\/pair(\?[^#\r\n\t]*)?$/.exec(value.trim());
+  if (!parts || parts[1]!.toLowerCase() !== "tarocub") throw new Error(t("这不是 TaroBird 配对码"));
   try {
-    if ([...url.searchParams.keys()].some(key => key !== "data" && key !== "invite") || url.searchParams.getAll("data").length !== 1 || url.searchParams.getAll("invite").length > 1) throw new Error("invalid_pairing_query");
-    const parsedJson: unknown = JSON.parse(url.searchParams.get("data") ?? "{}");
+    // Include the first '?' so URLSearchParams strips exactly one delimiter.
+    const params = new URLSearchParams(parts[2]);
+    if ([...params.keys()].some(key => key !== "data" && key !== "invite") || params.getAll("data").length !== 1 || params.getAll("invite").length > 1) throw new Error("invalid_pairing_query");
+    const parsedJson: unknown = JSON.parse(params.get("data") ?? "{}");
     const isV2 = typeof parsedJson === "object" && parsedJson !== null && (parsedJson as { v?: unknown }).v === 2;
-    const invite = url.searchParams.get("invite");
+    const invite = params.get("invite");
     if (isV2) {
       const v2 = connectV2Schema.parse(parsedJson);
       const routes = v2.routes.map((r): Route => ({

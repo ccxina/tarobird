@@ -245,7 +245,7 @@ test("ADHD board panes do not duplicate actionable route diagnoses across offlin
     await page.getByRole("button", { name: "配对此设备", exact: true }).click();
     await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden", timeout: 15_000 });
-    await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+    await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
     await showDisconnectedBots(page);
     await selectConversation(page, chat.title);
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();

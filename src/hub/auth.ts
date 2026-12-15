@@ -11,6 +11,7 @@ import { withFileMutex } from "../state/file-mutex.js";
 import { isLoopback } from "./network.js";
 import { sourceAddress } from "../relay/sources.js";
 import { HubError, HubStore, type Device } from "./store.js";
+import { HubDatabase } from "./database.js";
 import { deviceActionSchema, deviceActionStatementSchema, deviceActionProofText, type DeviceAction, type DeviceActionStatement, type DeviceActionProof } from "../client-protocol/device-actions.js";
 import { networkManifestProof, networkProposalProof, networkPeerProof, type NetworkManifest, type NetworkProposal, type NetworkPeerRequest } from "../client-protocol/private-network.js";
 import { desktopControllerChallengeSchema, desktopControllerProofSchema, desktopControllerProofText, localDesktopControllersInTransaction, type DesktopControllerChallenge } from "./local-controller.js";
@@ -67,11 +68,13 @@ export class HubAuth {
   private nextLimitExpiry = Infinity;
   private revocationListeners = new Set<(deviceId: string) => void>();
   private readonly invites: PairingInviteRegistry;
+  private heartbeatReader?: Promise<HubDatabase>;
   private constructor(readonly store: HubStore, identity: z.infer<typeof identitySchema>, private readonly now: () => number, monotonic: () => number) {
     this.publicKey = identity.publicKey;
     this.privateKey = createPrivateKey(identity.privateKey);
     if (this.privateKey.asymmetricKeyType !== "ed25519" || createPublicKey(this.privateKey).export({ type: "spki", format: "der" }).toString("base64") !== identity.publicKey) throw new Error("invalid_hub_identity");
     this.invites = new PairingInviteRegistry(now, monotonic);
+    store.db.beforeClose(async () => { await (await this.heartbeatReader)?.close(); });
   }
   static async open(store: HubStore, directory: string, now = Date.now, monotonic: () => number = () => performance.now()): Promise<HubAuth> {
     const file = path.join(directory, "identity.json");
@@ -443,6 +446,15 @@ export class HubAuth {
     // `rate` throws once the budget is spent; the caller reports its own 401.
     try { this.rate(`canvas-bridge:${rateSource(source)}`, CANVAS_BRIDGE_REJECTIONS, isLoopback(source) ? "trusted" : "anonymous"); } catch { /* counted */ }
   }
+  pluginBridgeRefused(source: string): void {
+    this.prune();
+    const limits = isLoopback(source) ? this.trustedLimits : this.limits;
+    const entry = limits.get(`plugin-bridge:${rateSource(source)}`);
+    if (entry && entry.count > CANVAS_BRIDGE_REJECTIONS) throw new HubError("rate_limited", 429);
+  }
+  pluginBridgeRejected(source: string): void {
+    try { this.rate(`plugin-bridge:${rateSource(source)}`, CANVAS_BRIDGE_REJECTIONS, isLoopback(source) ? "trusted" : "anonymous"); } catch { /* counted */ }
+  }
   tlsIdentity(nonce: string, certificate: Buffer, source: string): TlsIdentity {
     this.rate(`tls-identity:${rateSource(source)}`, 60, isLoopback(source) ? "trusted" : "anonymous");
     tlsIdentityNonceSchema.parse(nonce);
@@ -534,10 +546,23 @@ export class HubAuth {
   async validateSession(session: AuthSession): Promise<Device> {
     return this.store.db.serial(() => this.validateSessionInTransaction(session));
   }
+  /** A heartbeat needs the latest committed device status, even when the
+   * writer is busy. Use one read-only connection with no long-lived transaction
+   * so revocations from another process are visible on the very next probe. */
+  async validateHeartbeat(session: AuthSession): Promise<void> {
+    const reader = await (this.heartbeatReader ??= HubDatabase.snapshot(this.store.db.file).catch(error => {
+      this.heartbeatReader = undefined;
+      throw error;
+    }));
+    await reader.serial(() => this.checkSession(reader, session));
+  }
   /** Caller already owns the database queue/transaction; never enqueue recursively. */
   async validateSessionInTransaction(session: AuthSession): Promise<Device> {
+    return this.checkSession(this.store.db, session);
+  }
+  private async checkSession(db: HubDatabase, session: AuthSession): Promise<Device> {
     if (session.expiresAt <= this.now()) throw new HubError("session_expired", 401);
-    const device = await this.store.db.get<Device>("SELECT * FROM devices WHERE id=?", [session.deviceId]);
+    const device = await db.get<Device>("SELECT * FROM devices WHERE id=?", [session.deviceId]);
     if (!device || device.revoked || device.user_id !== session.userId) throw new HubError("device_revoked", 401);
     if (session.expiresAt <= this.now()) throw new HubError("session_expired", 401);
     return device;
@@ -579,6 +604,7 @@ export class HubAuth {
       const result = await this.store.db.run("UPDATE devices SET revoked=1,push_json=NULL WHERE id=?", [deviceId]);
       if (!result.changes) throw new HubError("device_not_found", 404);
       await this.store.db.run("DELETE FROM push_bindings WHERE device_id=?", [deviceId]);
+      await this.store.db.run("DELETE FROM device_muted_bots WHERE device_id=?", [deviceId]);
       await this.store.db.run("UPDATE push_outbox SET status='cancelled' WHERE device_id=? AND status='pending'", [deviceId]);
     });
     this.notifyRevokedDevices([deviceId]);

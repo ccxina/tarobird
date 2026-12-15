@@ -52,3 +52,20 @@
 .connection-checks ul{margin:0;padding-left:18px;color:var(--grey);display:grid;gap:4px}
 /* Its own page: the screen section starts the page instead of following routes. */
 .screen-control-dialog .settings-content>.screen-settings{margin-top:0;padding-top:0;border-top:0}
+/* Wake on Send collapsed per-Host settings section */
+.host-wake-settings{margin-top:20px;padding-top:14px;border-top:1px solid var(--border)}
+.host-wake-settings>summary{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14px;font-weight:600;color:var(--text);cursor:pointer;list-style:none}
+.host-wake-settings>summary::-webkit-details-marker{display:none}
+.host-wake-badge{margin-left:auto;padding:2px 8px;border-radius:999px;background:color-mix(in srgb,var(--accent,var(--blue)) 14%,var(--surface));color:var(--accent,var(--blue));font-size:11.5px;font-weight:500}
+.host-wake-body{padding-top:6px;display:grid;gap:10px}
+.host-wake-body .settings-note{margin:0}
+.host-wake-form{display:grid;gap:12px;margin-top:4px}
+.host-wake-field{display:grid;gap:6px;min-width:0}
+.host-wake-field label{font-size:13px;font-weight:500;color:var(--text)}
+.host-wake-field input{width:100%;min-width:0;box-sizing:border-box}
+.host-wake-token-note{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted)}
+.host-wake-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:2px}
+.host-wake-actions .text-danger{margin-left:auto}
+@media(max-width:600px){
+  .host-wake-actions button{min-height:40px}
+}

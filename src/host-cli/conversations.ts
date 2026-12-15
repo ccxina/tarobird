@@ -105,7 +105,7 @@ export async function runConversationsCommand(client: Pick<LocalHostClient, 'req
       ? await client.request(`${HOST_BALANCE_RESOURCES_PATH}?meta=1`).then(raw => hostBalanceResourcesSchema.parse(raw)).catch(() => undefined)
       : undefined;
     const quotas: QuotaDirectory | undefined = caps.includes(ENGINE_QUOTA_CAPABILITY)
-      ? await client.request('/api/engine-quotas').then(raw => {
+      ? await client.request(engine === 'opencode' ? '/api/engine-quotas?includeOpenCode=1' : '/api/engine-quotas').then(raw => {
         const parsed = quotaDirectorySchema.safeParse(raw);
         return parsed.success ? parsed.data : undefined;
       }).catch(() => undefined)
@@ -130,7 +130,7 @@ export async function runConversationsCommand(client: Pick<LocalHostClient, 'req
       );
       const catalog: BotCatalog | undefined = usableMatching
         ? undefined
-        : await client.request(`/api/bots/catalog?includePi=1${workspace ? `&workspace=${encodeURIComponent(workspace)}` : ''}`)
+        : await client.request(`/api/bots/catalog?includePi=1&includeOmp=1&includeOpenCode=1${workspace ? `&workspace=${encodeURIComponent(workspace)}` : ''}`)
           .catch(() => undefined) as BotCatalog | undefined;
       const evaluated = evaluateHostEngineCandidate({
         engine,

@@ -16,9 +16,11 @@
 .wf-crumb.is-current{color:var(--text);font-weight:550;cursor:default}
 .wf-toolbar{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);flex:none}
 .wf-search{flex:1;min-width:0;display:flex;align-items:center;gap:6px;height:30px;padding:0 9px;border:1px solid var(--border);border-radius:7px;background:var(--bg);color:var(--muted)}
-.wf-search:focus-within{border-color:var(--focus);box-shadow:0 0 0 2px color-mix(in srgb,var(--focus) 16%,transparent)}
+.workspace-files-panel .wf-search:focus-within{border-color:color-mix(in srgb,var(--accent) 36%,var(--border));box-shadow:none;outline:none}
+:root[data-focus-intent=keyboard] .workspace-files-panel .wf-search:focus-within{border-color:color-mix(in srgb,var(--accent) 64%,var(--border))}
+@media (forced-colors:active){.workspace-files-panel .wf-search:focus-within{outline:1px solid Highlight}}
 .wf-search input{width:100%;min-width:0;border:0;outline:none;background:transparent;color:var(--text);font-size:12.5px}
-.wf-search input:focus-visible{outline:none}
+.workspace-files-panel .wf-search input:focus{outline:none;box-shadow:none;border:0}
 .wf-filter-pill{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 9px;border:1px solid var(--border);border-radius:7px;background:transparent;color:var(--muted);font-size:12px;cursor:pointer;white-space:nowrap;flex:none}
 .wf-filter-pill:hover{background:var(--hover);color:var(--text)}
 .wf-filter-pill.is-active{border-color:color-mix(in srgb,var(--accent,var(--blue)) 40%,var(--border));background:color-mix(in srgb,var(--accent,var(--blue)) 10%,transparent);color:var(--text);font-weight:550}
@@ -93,11 +95,14 @@
 .wf-code-block .code-copy{top:5px;right:8px}
 .wf-preview-image img{max-width:100%;height:auto;border-radius:8px;border:1px solid var(--border);background:var(--hover)}
 .wf-preview-pdf{padding:0;display:flex;flex-direction:column}
+.wf-preview-html{display:flex;flex-direction:column;overflow:hidden}
+.wf-preview-html>.wf-preview-meta{flex:none}
+.wf-preview-html>.html-reader{flex:1 1 auto;min-height:0}
 /* Right side panel switcher pill (Workbench | Files) */
-/* Phone header: no second panel icon. It took 52px from the conversation title (36px left on a 320px split screen);
-   the Workbench entry stays as it was before the Files panel. */
+/* Phone header: no Files panel icon. It took 52px from the conversation title (36px left on a 320px split screen);
+   workspace files stay in the phone More menu regardless of which panel shortcut sits in the header. */
 @media (max-width:760px){
-  .conversation-header>.workbench-trigger+.files-trigger{display:none}
+  .conversation-header>.files-trigger{display:none}
 }
 @media(hover:none) and (pointer:coarse){
  .wf-mention-btn{opacity:1}

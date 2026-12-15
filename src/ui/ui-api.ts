@@ -4,6 +4,7 @@
 
 import path from "node:path";
 import { decodePiModel } from "../codex/pi-models.js";
+import { isValidOpenCodeModelId } from "../runtime/opencode-model-discovery.js";
 
 import {
   applyEngineSelection,
@@ -57,13 +58,13 @@ export interface UiApiDeps {
 const EDITABLE_FIELDS = ["engine", "model", "effort", "locale", "verbosity", "budgetUsd"] as const;
 type EditableField = (typeof EDITABLE_FIELDS)[number];
 
-const VALID_ENGINES = new Set(["codex", "claude", "antigravity", "kimi", "deepseek", "pi", "omp"]);
+const VALID_ENGINES = new Set(["codex", "claude", "antigravity", "kimi", "deepseek", "pi", "omp", "opencode"]);
 
 class UiConfigValidationError extends Error {}
 
 function configEngine(config: Record<string, unknown>): InstanceConfig["engine"] {
   return config.engine === "claude" || config.engine === "antigravity" ||
-      config.engine === "kimi" || config.engine === "deepseek" || config.engine === "pi" || config.engine === "omp"
+      config.engine === "kimi" || config.engine === "deepseek" || config.engine === "pi" || config.engine === "omp" || config.engine === "opencode"
     ? config.engine
     : "codex";
 }
@@ -90,6 +91,11 @@ function applyUiConfigPatch(
   const compatibilityChanged = "engine" in applied || "model" in applied || "effort" in applied;
   if (compatibilityChanged && (configEngine(config) === "pi" || configEngine(config) === "omp") && config.model !== undefined && config.model !== "") {
     if (typeof config.model !== "string" || config.model.length > 512 || !decodePiModel(config.model)) {
+      throw new UiConfigValidationError("Model must be a provider/model pair.");
+    }
+  }
+  if (compatibilityChanged && configEngine(config) === "opencode" && config.model !== undefined && config.model !== "") {
+    if (typeof config.model !== "string" || !isValidOpenCodeModelId(config.model)) {
       throw new UiConfigValidationError("Model must be a provider/model pair.");
     }
   }

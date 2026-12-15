@@ -2,6 +2,7 @@ import { readWorkbenchImage } from "../runtime/workbench-image.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { workbenchRequestSchema, workbenchOperations, workbenchRequestShapeError } from "../client-protocol/workbench.js";
 import { CANVAS_TOOL_NAMES, isCanvasToolName, parseCanvasToolInput } from "../client-protocol/infinite-canvas.js";
+import { pluginAgentIdSchema } from "../client-protocol/plugin-agent.js";
 import { widgetsEnabled } from "../runtime/widget-policy.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -125,12 +126,39 @@ const canvasAgentArgsSchema = z.object({
 const workbenchDefinitionsV15 = [...workbenchDefinitionsV13, canvasAgentDefinition];
 const minimalWorkbenchDefinitionsV15 = [...minimalWorkbenchDefinitionsV13, canvasAgentDefinition];
 const toolVersionV15 = hash(JSON.stringify(workbenchDefinitionsV15)), minimalToolVersionV15 = hash(JSON.stringify(minimalWorkbenchDefinitionsV15));
+// v16 adds app_plugin_agent for any user-authorized live plugin tab in this conversation; v1-v15 stay frozen.
+const pluginAgentDefinition: AppPlatformTools["definitions"][number] = {
+  name: "app_plugin_agent",
+  description: "Inspect or invoke live tools on user-authorized plugin tabs connected to this conversation (e.g. tarobird.arcade live RAM/profile control) via TaroBird Host. Pass action ('list_sessions', 'list_tools', or 'call_tool'), optional pluginId/tabId, and for call_tool pass tool and arguments. Requires an active user turn.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["list_sessions", "list_tools", "call_tool"] },
+      pluginId: { type: "string", description: "Optional target plugin ID (e.g. tarobird.arcade)." },
+      tabId: { type: "string", description: "Optional target tab ID when multiple tabs of the same plugin are open." },
+      tool: { type: "string", description: "Tool name to invoke when action is call_tool." },
+      arguments: { type: "object", description: "Tool arguments object when action is call_tool." },
+    },
+    required: ["action"],
+    additionalProperties: false,
+  },
+};
+const pluginAgentArgsSchema = z.object({
+  action: z.enum(["list_sessions", "list_tools", "call_tool"]),
+  pluginId: pluginAgentIdSchema.optional(),
+  tabId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/).optional(),
+  tool: z.string().min(1).max(160).optional(),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+const workbenchDefinitionsV16 = [...workbenchDefinitionsV15, pluginAgentDefinition];
+const minimalWorkbenchDefinitionsV16 = [...minimalWorkbenchDefinitionsV15, pluginAgentDefinition];
+const toolVersionV16 = hash(JSON.stringify(workbenchDefinitionsV16)), minimalToolVersionV16 = hash(JSON.stringify(minimalWorkbenchDefinitionsV16));
 const reportToolVersion = hash(JSON.stringify(definitions));
 const toolVersion = hash(JSON.stringify(workbenchDefinitions)), batchToolVersion = hash(JSON.stringify(batchDefinitions)), legacyToolVersion = hash(JSON.stringify(legacyDefinitions));
 const result = (value: unknown, isError = false) => ({ text: JSON.stringify(value), ...(isError ? { isError: true } : {}) });
 
 export function createAppPlatformTools(input: {
-  channel: Pick<GatewayChannel, "sendArtifact" | "sendArtifactBatch"> & Partial<Pick<GatewayChannel, "sendWidget" | "workbench" | "workbenchScreenshot" | "workbenchImage" | "workbenchContext" | "workbenchContextOmitted" | "canvasAgentTools" | "canvasAgentCall" | "supportsCanvasAgent">>;
+  channel: Pick<GatewayChannel, "sendArtifact" | "sendArtifactBatch"> & Partial<Pick<GatewayChannel, "sendWidget" | "workbench" | "workbenchScreenshot" | "workbenchImage" | "workbenchContext" | "workbenchContextOmitted" | "canvasAgentTools" | "canvasAgentCall" | "supportsCanvasAgent" | "pluginAgentSessions" | "pluginAgentTools" | "pluginAgentCall" | "supportsPluginAgent">>;
   stateDir: string;
   conversationId: string;
   replyTo?: string;
@@ -155,25 +183,55 @@ export function createAppPlatformTools(input: {
   const publications = input.deliveryCache ?? new Map<string, Promise<Json>>();
   const registration = (id: string) => appToolRegistration(input.stateDir, id);
   const versionFor = async (id: string) => (await registration(id).read(null).catch(() => null))?.toolVersion;
-  const makeTools = (version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15, minimal = false): AppPlatformTools => {
+  const makeTools = (version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16, minimal = false): AppPlatformTools => {
     const batch = version !== 1;
     const options = { ...input.options, nativeDelivery: true, nativeBatchDelivery: batch, nativeWidgets: version >= 4 && !minimal, nativeReports: version >= 5 && !minimal, widgetsEnabled: enabled };
     return {
-      definitions: version === 15 ? minimal ? minimalWorkbenchDefinitionsV15 : workbenchDefinitionsV15 : version === 14 ? minimal ? minimalWorkbenchDefinitionsV13 : workbenchDefinitionsV14 : version === 13 ? minimal ? minimalWorkbenchDefinitionsV13 : workbenchDefinitionsV13 : version === 12 ? minimal ? minimalWorkbenchDefinitionsV12 : workbenchDefinitionsV12 : version === 11 ? minimal ? minimalWorkbenchDefinitionsV11 : workbenchDefinitionsV11 : version === 10 ? minimal ? minimalWorkbenchDefinitionsV10 : workbenchDefinitionsV10 : version === 9 ? minimal ? minimalWorkbenchDefinitionsV9 : workbenchDefinitionsV9 : version === 8 ? workbenchDefinitionsV8 : version === 7 ? minimal ? minimalWorkbenchDefinitionsV7 : workbenchDefinitionsV7 : version === 6 ? minimal ? minimalWorkbenchDefinitions : workbenchDefinitions : version === 5 ? definitions : version === 4 ? widgetDefinitions : version === 3 ? permissionDefinitions : batch ? batchDefinitions : legacyDefinitions,
+      definitions: version === 16 ? minimal ? minimalWorkbenchDefinitionsV16 : workbenchDefinitionsV16 : version === 15 ? minimal ? minimalWorkbenchDefinitionsV15 : workbenchDefinitionsV15 : version === 14 ? minimal ? minimalWorkbenchDefinitionsV13 : workbenchDefinitionsV14 : version === 13 ? minimal ? minimalWorkbenchDefinitionsV13 : workbenchDefinitionsV13 : version === 12 ? minimal ? minimalWorkbenchDefinitionsV12 : workbenchDefinitionsV12 : version === 11 ? minimal ? minimalWorkbenchDefinitionsV11 : workbenchDefinitionsV11 : version === 10 ? minimal ? minimalWorkbenchDefinitionsV10 : workbenchDefinitionsV10 : version === 9 ? minimal ? minimalWorkbenchDefinitionsV9 : workbenchDefinitionsV9 : version === 8 ? workbenchDefinitionsV8 : version === 7 ? minimal ? minimalWorkbenchDefinitionsV7 : workbenchDefinitionsV7 : version === 6 ? minimal ? minimalWorkbenchDefinitions : workbenchDefinitions : version === 5 ? definitions : version === 4 ? widgetDefinitions : version === 3 ? permissionDefinitions : batch ? batchDefinitions : legacyDefinitions,
       instructions: [appAgentInstructions(options), input.suppressDelivery ? "This scheduled run is muted: keep artifacts locally; do not publish attachments or emit delivery directives." : undefined].filter(Boolean).join("\n"),
       turnInstructions: [input.turnInstructions, input.turnText ? appTurnInstructions(input.turnText, options) : undefined].filter(Boolean).join("\n\n") || undefined,
       executionInstructions: input.executionInstructions,
       // Codex persists dynamic tools with NEW threads. /resume of an older thread
       // must keep the compatible contract; never reset history to install tools.
-      isRegistered: async (id) => [toolVersionV15, minimalToolVersionV15, toolVersionV14, toolVersionV13, minimalToolVersionV13, toolVersionV12, minimalToolVersionV12, toolVersionV11, minimalToolVersionV11, toolVersionV10, minimalToolVersionV10, toolVersionV9, minimalToolVersionV9, toolVersionV8, toolVersionV7, minimalToolVersionV7, toolVersion, minimalWorkbenchToolVersion, reportToolVersion, widgetToolVersion, permissionToolVersion, batchToolVersion, legacyToolVersion].includes(await versionFor(id) ?? ""),
+      isRegistered: async (id) => [toolVersionV16, minimalToolVersionV16, toolVersionV15, minimalToolVersionV15, toolVersionV14, toolVersionV13, minimalToolVersionV13, toolVersionV12, minimalToolVersionV12, toolVersionV11, minimalToolVersionV11, toolVersionV10, minimalToolVersionV10, toolVersionV9, minimalToolVersionV9, toolVersionV8, toolVersionV7, minimalToolVersionV7, toolVersion, minimalWorkbenchToolVersion, reportToolVersion, widgetToolVersion, permissionToolVersion, batchToolVersion, legacyToolVersion].includes(await versionFor(id) ?? ""),
       forSession: async (id) => {
         const version = await versionFor(id);
-        return version === toolVersionV15 ? makeTools(15) : version === minimalToolVersionV15 ? makeTools(15, true) : version === toolVersionV14 ? makeTools(14) : version === toolVersionV13 ? makeTools(13) : version === minimalToolVersionV13 ? makeTools(13, true) : version === toolVersionV12 ? makeTools(12) : version === minimalToolVersionV12 ? makeTools(12, true) : version === toolVersionV11 ? makeTools(11) : version === minimalToolVersionV11 ? makeTools(11, true) : version === toolVersionV10 ? makeTools(10) : version === minimalToolVersionV10 ? makeTools(10, true) : version === toolVersionV9 ? makeTools(9) : version === minimalToolVersionV9 ? makeTools(9, true) : version === toolVersionV8 ? makeTools(8) : version === minimalToolVersionV7 ? makeTools(7, true) : version === toolVersionV7 ? makeTools(7) : version === minimalWorkbenchToolVersion ? makeTools(6, true) : version === toolVersion ? makeTools(6) : version === reportToolVersion ? makeTools(5) : version === widgetToolVersion ? makeTools(4) : version === permissionToolVersion ? makeTools(3) : version === batchToolVersion ? makeTools(2) : version === legacyToolVersion ? makeTools(1) : undefined;
+        return version === toolVersionV16 ? makeTools(16) : version === minimalToolVersionV16 ? makeTools(16, true) : version === toolVersionV15 ? makeTools(15) : version === minimalToolVersionV15 ? makeTools(15, true) : version === toolVersionV14 ? makeTools(14) : version === toolVersionV13 ? makeTools(13) : version === minimalToolVersionV13 ? makeTools(13, true) : version === toolVersionV12 ? makeTools(12) : version === minimalToolVersionV12 ? makeTools(12, true) : version === toolVersionV11 ? makeTools(11) : version === minimalToolVersionV11 ? makeTools(11, true) : version === toolVersionV10 ? makeTools(10) : version === minimalToolVersionV10 ? makeTools(10, true) : version === toolVersionV9 ? makeTools(9) : version === minimalToolVersionV9 ? makeTools(9, true) : version === toolVersionV8 ? makeTools(8) : version === minimalToolVersionV7 ? makeTools(7, true) : version === toolVersionV7 ? makeTools(7) : version === minimalWorkbenchToolVersion ? makeTools(6, true) : version === toolVersion ? makeTools(6) : version === reportToolVersion ? makeTools(5) : version === widgetToolVersion ? makeTools(4) : version === permissionToolVersion ? makeTools(3) : version === batchToolVersion ? makeTools(2) : version === legacyToolVersion ? makeTools(1) : undefined;
       },
-      register: async (id) => registration(id).write({ toolVersion: version === 15 ? minimal ? minimalToolVersionV15 : toolVersionV15 : version === 14 ? minimal ? minimalToolVersionV13 : toolVersionV14 : version === 13 ? minimal ? minimalToolVersionV13 : toolVersionV13 : version === 12 ? minimal ? minimalToolVersionV12 : toolVersionV12 : version === 11 ? minimal ? minimalToolVersionV11 : toolVersionV11 : version === 10 ? minimal ? minimalToolVersionV10 : toolVersionV10 : version === 9 ? minimal ? minimalToolVersionV9 : toolVersionV9 : version === 8 ? toolVersionV8 : version === 7 ? minimal ? minimalToolVersionV7 : toolVersionV7 : version === 6 ? minimal ? minimalWorkbenchToolVersion : toolVersion : version === 5 ? reportToolVersion : version === 4 ? widgetToolVersion : version === 3 ? permissionToolVersion : batch ? batchToolVersion : legacyToolVersion }),
+      register: async (id) => registration(id).write({ toolVersion: version === 16 ? minimal ? minimalToolVersionV16 : toolVersionV16 : version === 15 ? minimal ? minimalToolVersionV15 : toolVersionV15 : version === 14 ? minimal ? minimalToolVersionV13 : toolVersionV14 : version === 13 ? minimal ? minimalToolVersionV13 : toolVersionV13 : version === 12 ? minimal ? minimalToolVersionV12 : toolVersionV12 : version === 11 ? minimal ? minimalToolVersionV11 : toolVersionV11 : version === 10 ? minimal ? minimalToolVersionV10 : toolVersionV10 : version === 9 ? minimal ? minimalToolVersionV9 : toolVersionV9 : version === 8 ? toolVersionV8 : version === 7 ? minimal ? minimalToolVersionV7 : toolVersionV7 : version === 6 ? minimal ? minimalWorkbenchToolVersion : toolVersion : version === 5 ? reportToolVersion : version === 4 ? widgetToolVersion : version === 3 ? permissionToolVersion : batch ? batchToolVersion : legacyToolVersion }),
       call: async (call) => inTurn(() => withChannelProfile("gateway", async () => {
         const signal = AbortSignal.any([input.signal, call.abortSignal]);
         if (signal.aborted) return result({ error: "turn_ended" }, true);
+        if (version >= 16 && call.name === "app_plugin_agent") {
+          if (input.suppressDelivery || input.ephemeral) return result({ error: "plugin_agent_user_turn_required" }, true);
+          const parsed = pluginAgentArgsSchema.safeParse(call.arguments);
+          if (!parsed.success) return result({ error: "invalid_plugin_agent_request" }, true);
+          const { action, pluginId, tabId, tool, arguments: toolArgs } = parsed.data;
+          if (action === "list_sessions") {
+            if (!input.channel.pluginAgentSessions) return result({ error: "plugin_agent_unavailable" }, true);
+            try {
+              return result({ ok: true, action, result: await input.channel.pluginAgentSessions(signal) });
+            } catch (error) {
+              return result({ ok: false, action, error: error instanceof Error ? error.message : "plugin_agent_failed" }, true);
+            }
+          }
+          if (action === "list_tools") {
+            if (!input.channel.pluginAgentTools) return result({ error: "plugin_agent_unavailable" }, true);
+            try {
+              return result({ ok: true, action, result: await input.channel.pluginAgentTools({ pluginId, tabId }, signal) });
+            } catch (error) {
+              return result({ ok: false, action, error: error instanceof Error ? error.message : "plugin_agent_failed" }, true);
+            }
+          }
+          if (!tool) return result({ error: "plugin_agent_tool_required" }, true);
+          if (!input.channel.pluginAgentCall) return result({ error: "plugin_agent_unavailable" }, true);
+          try {
+            const output = await input.channel.pluginAgentCall({ tool, arguments: toolArgs ?? {}, pluginId, tabId }, signal);
+            return result({ ok: true, action, tool, result: output });
+          } catch (error) {
+            return result({ ok: false, action, tool, error: error instanceof Error ? error.message : "plugin_agent_failed" }, true);
+          }
+        }
         if (version >= 15 && call.name === "app_canvas_agent") {
           if (input.suppressDelivery || input.ephemeral) return result({ error: "canvas_agent_user_turn_required" }, true);
           const parsed = canvasAgentArgsSchema.safeParse(call.arguments);
@@ -351,8 +409,12 @@ export function createAppPlatformTools(input: {
       })),
     };
   };
-  // New sessions with Canvas Agent channel wiring on a Host that announces the
-  // canvas agent get v15; others keep v13 (an older Hub closes the Bot socket on
-  // canvas.agent.* requests), and sessions registered with v1-v14 stay resumable.
-  return makeTools(typeof input.channel.canvasAgentCall === "function" && input.channel.supportsCanvasAgent?.() === true ? 15 : 13, !enabled);
+  // New sessions on a Host announcing plugin.agent.v1 get v16 (adds app_plugin_agent),
+  // Hosts with only canvas.agent.v1 get v15, and older Hosts keep v13. v1-v15 stay resumable.
+  const targetVersion: 13 | 15 | 16 = typeof input.channel.pluginAgentCall === "function" && input.channel.supportsPluginAgent?.() === true
+    ? 16
+    : typeof input.channel.canvasAgentCall === "function" && input.channel.supportsCanvasAgent?.() === true
+      ? 15
+      : 13;
+  return makeTools(targetVersion, !enabled);
 }

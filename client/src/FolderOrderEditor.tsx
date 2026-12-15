@@ -1,7 +1,7 @@
 import { useId, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpToLine, GripVertical, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from 'lucide-react';
 import { conversationFolderOrder, emptyConversationFolders, isFolderPinned, pinnedFolderOrder } from '../../src/client-protocol/conversation-folders.js';
-import type { HubConnection } from './connection.js';
+import type { HostPlatform, HubConnection } from './connection.js';
 import { useFolderOrderDrag } from './folder-order-drag.js';
 import { HostSourceBadge } from './HostSourceBadge.js';
 import { t, useLocale } from './i18n.js';
@@ -11,6 +11,7 @@ export type FolderOrderRow = {
   folderId: string | null;
   name: string;
   hostName?: string;
+  hostPlatform?: HostPlatform;
   pinned: boolean;
   canEdit: boolean;
   renameUnfiled?: boolean;
@@ -101,7 +102,7 @@ export function FolderOrderList({
         <div className="folder-manager-row">
           {row.hostName ? <div className="folder-order-identity">
             <div className="folder-order-title"><span className="folder-order-name" title={row.name}>{row.name}</span>{row.pinned && <Pin size={14} className="folder-pin" role="img" aria-label={t('已置顶')}/>}</div>
-            <HostSourceBadge name={row.hostName}/>
+            <HostSourceBadge name={row.hostName} platform={row.hostPlatform}/>
           </div> : <><span className="folder-order-name" title={row.name}>{row.name}</span>{row.pinned && <Pin size={14} className="folder-pin" role="img" aria-label={t('已置顶')}/>}</>}
           <button type="button" className="icon-button" aria-label={t('分组操作：{0}', label)} aria-expanded={open} aria-controls={panelId} onClick={() => setExpanded(open ? undefined : row.key)}><MoreHorizontal size={18}/></button>
           <button type="button" className="icon-button folder-order-handle" data-folder-drag-handle disabled={!canReorder} aria-label={t('拖动排序：{0}', label)} onKeyDown={event => {

@@ -3,6 +3,7 @@ import { isDirectRoute, isEdgeTlsRoute, MAX_CLOUDFLARE_ROUTES, routesSchema, rou
 import { hostNameSchema, hostProfileSchema } from "./host-profile.js";
 import { deviceActionProofSchema, deviceActionStatementSchema } from "./device-actions.js";
 import { isLoopbackOrUnspecified } from "./loopback-address.js";
+import { devicePlatformSchema } from "./device-platform.js";
 
 export const PRIVATE_NETWORK_CAPABILITY = "private-network.v2";
 export const PRIVATE_NETWORK_RECOVERY_CAPABILITY = "private-network.recovery.v1";
@@ -44,7 +45,7 @@ export const networkHostSchema = networkHostDescriptorSchema.extend({ state: z.e
     if (host.reinstated !== undefined && (!host.revoked || host.reinstated !== (host.generation ?? 1) + 1)) ctx.addIssue({ code: "custom", message: "invalid_network_host_state" });
   });
 export type NetworkHost = z.infer<typeof networkHostSchema>;
-export const networkEnrollmentSchema = z.object({ id, publicKey: key, host: key, name: hostNameSchema, platform: z.enum(["web", "macos", "windows", "android", "ios"]) }).strict();
+export const networkEnrollmentSchema = z.object({ id, publicKey: key, host: key, name: hostNameSchema, platform: devicePlatformSchema }).strict();
 export type NetworkEnrollment = z.infer<typeof networkEnrollmentSchema>;
 export const networkPublishedEnrollmentSchema = networkEnrollmentSchema.extend({ scope: z.enum(["host", "network"]).optional() }).strict();
 export type NetworkPublishedEnrollment = z.infer<typeof networkPublishedEnrollmentSchema>;

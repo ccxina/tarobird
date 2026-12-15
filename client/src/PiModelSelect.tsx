@@ -1,13 +1,15 @@
 import { decodePiModel } from "../../src/codex/pi-models.js";
+import { parseOpenCodeModelId } from "../../src/codex/opencode-models.js";
 import { modelOptionLabel, type ModelOption } from "./model-selection.js";
 import { t } from "./i18n.js";
 import "./pi-model-select.css";
 
-/** Pi and omp identify models natively as provider + model, not one globally unique model ID. */
+/** Pi, omp, and OpenCode identify models natively as provider + model, not one globally unique model ID. */
 export function PiModelSelect({ models, value, disabled, change, engine = "pi", defaultLabel, searching = false }: {
-  models: readonly ModelOption[]; value: string; disabled?: boolean; change: (value: string) => void; engine?: "pi" | "omp"; defaultLabel?: string; searching?: boolean;
+  models: readonly ModelOption[]; value: string; disabled?: boolean; change: (value: string) => void; engine?: "pi" | "omp" | "opencode"; defaultLabel?: string; searching?: boolean;
 }) {
-  const effectiveDefaultLabel = defaultLabel ?? (engine === "omp" ? t("跟随 omp 默认") : t("跟随 Pi 默认"));
+  const effectiveDefaultLabel = defaultLabel ?? (engine === "opencode" ? t("跟随 OpenCode 默认") : engine === "omp" ? t("跟随 omp 默认") : t("跟随 Pi 默认"));
+  const parsed = engine === "opencode" ? parseOpenCodeModelId(value) : decodePiModel(value);
   if (searching) {
     if (!models.length) return <div className="pi-model-fields"><p className="muted" role="status">{t("没有匹配的模型")}</p></div>;
     return <div className="pi-model-fields">
@@ -18,7 +20,7 @@ export function PiModelSelect({ models, value, disabled, change, engine = "pi", 
     </div>;
   }
   const selected = models.find(model => model.id === value);
-  const provider = selected?.provider ?? decodePiModel(value)?.provider ?? "";
+  const provider = selected?.provider ?? parsed?.provider ?? "";
   const providers = [...new Set(models.flatMap(model => model.provider ? [model.provider] : []))];
   if (provider && !providers.includes(provider)) providers.push(provider);
   const choices = provider ? models.filter(model => model.provider === provider) : models.filter(model => !model.id);
@@ -28,14 +30,19 @@ export function PiModelSelect({ models, value, disabled, change, engine = "pi", 
       change(next ? models.find(model => model.provider === next)?.id ?? value : "");
     }}><option value="">{effectiveDefaultLabel}</option>{providers.map(name => <option key={name} value={name}>{name}</option>)}</select></label>
     <label>{t("模型")}<select aria-label={t("模型")} value={value} disabled={disabled || !provider} onChange={event => change(event.target.value)}>
-      {!choices.some(model => model.id === value) && <option value={value}>{value ? (selected?.label || decodePiModel(value)?.modelId || value) : effectiveDefaultLabel}</option>}
+      {!choices.some(model => model.id === value) && <option value={value}>{value ? (selected?.label || parsed?.modelId || value) : effectiveDefaultLabel}</option>}
       {choices.map(model => <option key={model.id} value={model.id}>{model.id ? (model.label?.endsWith(` · ${model.provider}`) ? model.label.slice(0, -(` · ${model.provider}`).length) : model.label) || model.modelId || model.id : modelOptionLabel(model, effectiveDefaultLabel)}</option>)}
     </select></label>
   </div>;
 }
 
-export function PiModelCatalogNotice({ status, engine = "pi" }: { status: "ready" | "no-models" | "unavailable" | undefined; engine?: "pi" | "omp" }) {
+export function PiModelCatalogNotice({ status, engine = "pi" }: { status: "ready" | "no-models" | "unavailable" | undefined; engine?: "pi" | "omp" | "opencode" }) {
   if (status === "ready") return null;
+  if (engine === "opencode") {
+    return <p className="dashboard-notice" role="status">{status === "no-models"
+      ? t("OpenCode 已安装，但未提供可用模型。请在主机上执行 opencode auth login 完成登录，或配置模型供应商，然后重新读取。")
+      : t("暂未读取到 OpenCode 模型列表。请检查主机上的 OpenCode 配置，然后重新读取；已保存的选择不会被清除。")}</p>;
+  }
   if (engine === "omp") {
     return <p className="dashboard-notice" role="status">{status === "no-models"
       ? t("omp 已安装，但未提供可用模型。请在主机上运行 omp 并执行 /login 完成登录，或配置本地模型，然后重新读取。")

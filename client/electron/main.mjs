@@ -11,7 +11,7 @@ import { DesktopAutostart } from './autostart.mjs';
 import { installDesktopLifecycle } from './lifecycle.mjs';
 import { installNativeIPC } from './native-owner.mjs';
 import { createDesktopWindow } from './window.mjs';
-import { UpdaterProcess } from './updater.mjs';
+import { LinuxNoticeUpdater, UpdaterProcess } from './updater.mjs';
 import { LegacyReader } from './legacy-reader.mjs';
 import { developmentMigration } from './migration-acceptance.mjs';
 import { helperEnvironment } from './helper-rpc.mjs';
@@ -20,10 +20,14 @@ import { ScreenService } from './screen-service.mjs';
 import { ScreenCaptureHost, desktopSource } from './screen-capture-host.mjs';
 import { desktopScreenTicket } from './screen-host-control.mjs';
 import { ScreenIndicator } from './screen-indicator.mjs';
+import { DesktopQuitHost, queryWorkingBots } from './quit-host.mjs';
+import { applyScreenRtcFieldTrials } from './screen-rtc-trials.mjs';
 
 const { app, protocol, ipcMain, dialog } = electron;
 app.setName('TaroBird');
 app.enableSandbox();
+// Before `ready`: remote-screen UDP shows each frame on arrival (#747).
+applyScreenRtcFieldTrials(app.commandLine);
 protocol.registerSchemesAsPrivileged(SCHEMES);
 async function failStartup(error) {
   const code = error instanceof Error ? error.message.slice(0, 512) : 'desktop_start_failed';
@@ -49,26 +53,28 @@ const installerExit = addon.notificationInstallerCommand();
 if (installerExit !== undefined && installerExit !== null) app.exit(installerExit);
 else {
   const owners = new Map();
-  let paths, migration, updater, reader, screenService, screenIndicator, autostart;
+  let paths, migration, updater, reader, screenService, screenIndicator, autostart, quitHost;
   const helper = path.join(process.resourcesPath, 'native', process.platform === 'win32' ? 'tarobot-desktop-core.exe' : 'tarobot-desktop-core');
   const lifecycle = installDesktopLifecycle(electron, { addon, production, updating: () => updater?.installing === true || [...owners.values()].some(owner => owner.services?.updates?.preparing),
-    prepareQuit: async () => { for (const owner of owners.values()) if (await owner.services?.prepareQuit?.() === false) return false; await screenService?.prepareQuit(); return true; },
+    prepareQuit: async () => { for (const owner of owners.values()) if (await owner.services?.prepareQuit?.() === false) return false; return true; },
     stopSharing: () => screenService?.stop(undefined, 'screen_service_stopped'),
     quitCancelled: () => { for (const owner of owners.values()) owner.services?.quitCancelled?.(); },
+    // The Windows installer handoff quits (not relaunches) after an update.
+    hostQuit: { skip: () => !quitHost || updater?.handoff === true, decide: window => quitHost.decide(window), stop: window => quitHost.stop(window) },
     icon: path.join(application, process.platform === 'darwin' ? 'tray-macos.png' : 'icon.png'),
     createWindow: options => createDesktopWindow({ ...options,
       assets: path.join(application, 'dist'), preload: path.join(application, 'preload.cjs'),
       nativeConfig: { ...paths, executable: helper,
         keyringService: production ? 'com.tarobot.client.device' : `com.tarobot.client.device.dev-${createHash('sha256').update(paths.profile).digest('hex').slice(0, 20)}` },
-      partition: 'persist:desktop-v1', owners, addon, screenService, migration, updater, production, cloudAccountOrigin: metadata.cloudAccountOrigin, quitting: () => lifecycle.quitting,
-      restart: () => lifecycle.restart(), autostart: (autostart ??= new DesktopAutostart(app, { production, addon })),
+      partition: 'persist:desktop-v1', owners, addon, screenService, migration, updater, production, cloudAccountOrigin: metadata.cloudAccountOrigin, icon: path.join(application, 'icon.png'), quitting: () => lifecycle.quitting,
+      restart: () => lifecycle.restart(), autostart: (autostart ??= new DesktopAutostart(app, { production, addon })), quitHost,
       setGlobalShortcut: (action, accelerator) => lifecycle.setGlobalShortcut(action, accelerator),
     }),
   });
   const prepare = async () => {
     if (production) {
       if (!app.isPackaged || process.argv.some(arg => arg.startsWith('--tarobot-development') || arg.startsWith('--tarobot-migration-acceptance'))) throw new Error('invalid_production_launch');
-      paths = productionPaths({ platform: process.platform, appData: app.getPath('appData'), localAppData: process.env.LOCALAPPDATA, resources: process.resourcesPath });
+      paths = productionPaths({ platform: process.platform, appData: app.getPath('appData'), localAppData: process.env.LOCALAPPDATA, home: app.getPath('home'), xdgDataHome: process.env.XDG_DATA_HOME, resources: process.resourcesPath });
     } else {
       const flags = process.argv.filter(arg => arg.startsWith('--tarobot-development='));
       if (flags.length !== 1) throw new Error('isolated_development_profile_required');
@@ -77,33 +83,49 @@ else {
     }
     const acceptance = await developmentMigration({ production, root: paths.root });
     if (acceptance) paths.legacyWebviewDirs = acceptance.legacyWebviewDirs;
-    const required = await legacyDesktopPresent(paths.stateDir, paths.legacyWebviewDirs);
+    const required = process.platform !== 'linux' && await legacyDesktopPresent(paths.stateDir, paths.legacyWebviewDirs, process.platform);
     await preparePaths(paths);
     app.setName(production ? 'TaroBird' : 'TaroBird Electron Acceptance');
     app.setPath('userData', paths.profile); app.setPath('sessionData', paths.cache);
-    app.setAppUserModelId(production ? 'com.tarobot.client' : 'com.tarobot.electron.acceptance');
+    if (process.platform === 'win32') app.setAppUserModelId(production ? 'com.tarobot.client' : 'com.tarobot.electron.acceptance');
     if (!app.requestSingleInstanceLock()) { app.quit(); return false; }
-    reader = production || acceptance ? new LegacyReader(process.platform === 'darwin'
+    reader = process.platform !== 'linux' && (production || acceptance) ? new LegacyReader(process.platform === 'darwin'
       ? path.join(path.dirname(process.execPath), 'tarobot-migration-exporter')
       : path.join(process.resourcesPath, 'native', 'tarobot-migration-exporter.exe'), acceptance
         ? { environment: () => ({ ...helperEnvironment(), TAROBOT_MIGRATION_AUDIT_ROOT: acceptance.auditRoot }) } : {}) : undefined;
     migration = new DesktopMigration({ ...paths, legacyRequired: required, reader });
-    updater = new UpdaterProcess(production ? {
-      executable: path.join(process.resourcesPath, 'native', process.platform === 'win32' ? 'tarobot-desktop-updater.exe' : 'tarobot-desktop-updater'),
-      configFile: path.join(process.resourcesPath, 'native', 'update-config.json'), appVersion: app.getVersion(),
-      appBundle: process.platform === 'darwin' ? path.resolve(process.resourcesPath, '../..') : path.dirname(process.execPath),
-      resourcesDir: paths.resourcesDir, hostStateDir: paths.hostStateDir, workDir: path.join(paths.stateDir, 'updates.noindex'),
-    } : undefined);
+    updater = process.platform === 'linux'
+      ? new LinuxNoticeUpdater(production ? {
+        configFile: path.join(process.resourcesPath, 'native', 'update-config.json'),
+        appVersion: app.getVersion(),
+        metadata,
+      } : undefined)
+      : new UpdaterProcess(production ? {
+        executable: path.join(process.resourcesPath, 'native', process.platform === 'win32' ? 'tarobot-desktop-updater.exe' : 'tarobot-desktop-updater'),
+        configFile: path.join(process.resourcesPath, 'native', 'update-config.json'), appVersion: app.getVersion(),
+        appBundle: process.platform === 'darwin' ? path.resolve(process.resourcesPath, '../..') : path.dirname(process.execPath),
+        resourcesDir: paths.resourcesDir, hostStateDir: paths.hostStateDir, workDir: path.join(paths.stateDir, 'updates.noindex'),
+      } : undefined);
     // App-level remote screen target (#99): independent of the chat window and
     // its document; it captures nothing until the Host starts a session.
     // The ticket resolves the canonical Host directory below hostStateDir the
     // same way the native core does (`<id>/host`, or an existing legacy Host).
     screenService = new ScreenService({ electron, addon, stateDir: paths.stateDir, log: code => console.warn('TaroBird screen:', code),
       hostControl: { ticket: desktopId => desktopScreenTicket(paths.hostStateDir, desktopId) },
-      captureHost: hooks => new ScreenCaptureHost({ electron, root: path.join(application, 'screen-capture'), preload: path.join(application, 'screen-capture-preload.cjs'),
-        resolveSource: display => desktopSource(electron.desktopCapturer, display), ...hooks }),
+      captureHost: hooks => new ScreenCaptureHost({ electron, identify: addon.screenSurfaceMonitor, createSurface: addon.ScreenSurfaceSource && ((options, wake) => new addon.ScreenSurfaceSource(options, wake)),
+        root: path.join(application, 'screen-capture'), preload: path.join(application, 'screen-capture-preload.cjs'),
+        resolveSource: display => desktopSource(electron.desktopCapturer, display, { displayCount: electron.screen.getAllDisplays().length }), ...hooks }),
       onSharing: items => { lifecycle.setSharing(items); (screenIndicator ??= new ScreenIndicator({ electron, root: path.join(application, 'screen-capture') })).update(items); },
       isUpdating: () => updater?.installing === true });
+    // Main-initiated local Host control goes through the main window's own
+    // native owner: one helper, one migration gate, one bundle fence.
+    const hostCommand = action => {
+      const owner = lifecycle.window && !lifecycle.window.isDestroyed() ? owners.get(lifecycle.window.webContents.id) : undefined;
+      if (!owner) return Promise.reject(new Error('desktop_host_unavailable'));
+      return owner.hostCommand(action);
+    };
+    quitHost = new DesktopQuitHost({ profile: paths.profile, app, dialog, host: { status: () => hostCommand('status'), stop: () => hostCommand('stop') },
+      workingBots: () => queryWorkingBots(lifecycle.window && !lifecycle.window.isDestroyed() ? lifecycle.window.webContents : undefined) });
     installNativeIPC(ipcMain, owners);
     return true;
   };
@@ -123,7 +145,7 @@ else {
     if (!lifecycle.quitting) void failStartup(error);
   });
   // Quit can be cancelled by unsaved work. Retire only after windows close.
-  app.on('will-quit', () => { screenService?.dispose(); screenIndicator?.close(); for (const owner of owners.values()) owner.dispose(); updater?.shutdown(); reader?.shutdown(); });
+  app.on('will-quit', () => { try { addon?.screenShortcutCaptureStop?.(); } catch {} screenService?.dispose(); screenIndicator?.close(); for (const owner of owners.values()) owner.dispose(); updater?.shutdown(); reader?.shutdown(); });
 }
 
 }

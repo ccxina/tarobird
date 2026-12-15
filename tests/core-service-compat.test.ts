@@ -2218,7 +2218,7 @@ describe("core service compatibility profile", () => {
     }
   });
 
-  it("says Feishu rejected the upload when the file read fine but the send failed", async () => {
+  it("says the upload failed when the file read fine but the send failed", async () => {
     const stateDir = await mkdtemp(path.join(os.tmpdir(), "cctb-lark-file-upload-failed-"));
     const reportPath = path.join(stateDir, "workspace", "report_pack.zip");
     await mkdir(path.dirname(reportPath), { recursive: true });
@@ -2251,7 +2251,7 @@ describe("core service compatibility profile", () => {
         .filter((text): text is string => typeof text === "string");
       const notice = texts.find((text) => text.includes("report_pack.zip"));
       expect(notice).toBeDefined();
-      expect(notice).toContain("上传被飞书拒绝");
+      expect(notice).toContain("上传失败");
       expect(notice).not.toContain("读取文件失败");
     } finally {
       await rm(stateDir, { recursive: true, force: true });
@@ -8342,7 +8342,7 @@ describe("core service compatibility profile", () => {
       expect(bridge.handleAuthorizedMessage).not.toHaveBeenCalled();
       expect(channel.send).toHaveBeenCalledWith(
         "oc_chat",
-        { markdown: expect.stringContaining("/compact 仅支持 Claude、Kimi 与 DeepSeek 引擎") },
+        { markdown: expect.stringContaining("/compact 仅支持 Claude、Kimi、DeepSeek 与 OpenCode 引擎") },
         { replyTo: "om_compact_wrong_engine", replyInThread: false },
       );
     } finally {
@@ -9848,7 +9848,7 @@ describe("core service compatibility profile", () => {
       expect(textSent).toBe(true);
       expect((channel.send.mock.calls as unknown[][]).some((c) => {
         const payload = c[1] as { text?: string } | undefined;
-        return payload?.text?.includes("上传被飞书拒绝") === true;
+        return payload?.text?.includes("上传失败") === true;
       })).toBe(true);
     } finally {
       await rm(stateDir, { recursive: true, force: true });
@@ -10616,7 +10616,7 @@ describe("core service compatibility profile", () => {
           { replyTo: "om_kimi_captioned_files" },
         );
       }
-      expect(JSON.stringify(channel.send.mock.calls)).not.toContain("飞书工具参数无效");
+      expect(JSON.stringify(channel.send.mock.calls)).not.toContain("工具参数无效");
     } finally {
       await rm(stateDir, { recursive: true, force: true });
     }
@@ -10823,7 +10823,7 @@ describe("core service compatibility profile", () => {
       expect(rendered).not.toContain("Done.");
       expect(channel.send).toHaveBeenCalledWith(
         "oc_chat",
-        { text: "错误：不支持的飞书工具 send.location。" },
+        { text: "错误：不支持的工具 send.location。" },
         { replyTo: "om_unknown_tool" },
       );
     } finally {
@@ -12857,7 +12857,7 @@ describe("core service compatibility profile", () => {
 
       expect(channel.send).toHaveBeenCalledWith(
         "oc_chat",
-        { text: "错误：飞书工具执行失败，详细原因已记录到日志。" },
+        { text: "错误：工具执行失败，详细原因已记录到日志。" },
         { replyTo: "om_doc_fail" },
       );
       const rendered = JSON.stringify(channel.send.mock.calls);
@@ -13540,7 +13540,7 @@ describe("core service compatibility profile", () => {
       await vi.waitFor(() => expect(runtime.chatQueue.isBusy("lark:oc_chat")).toBe(false));
       expect(channel.send).toHaveBeenCalledWith(
         "oc_chat",
-        { text: "错误：飞书工具执行失败，详细原因已记录到日志。" },
+        { text: "错误：工具执行失败，详细原因已记录到日志。" },
         { replyTo: "card_1" },
       );
       const timeline = parseTimelineEvents(await readFile(path.join(stateDir, "timeline.log.jsonl"), "utf8"));

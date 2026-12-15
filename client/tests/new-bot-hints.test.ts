@@ -13,12 +13,16 @@ describe("New Bot unavailable engine hints", () => {
       partialUnavailable: false,
       unavailableIds: [],
       unavailableLabels: [],
+      unsupportedIds: [],
+      unsupportedLabels: [],
     });
     expect(unavailableEngines({ engines: [] })).toEqual({
       allUnavailable: false,
       partialUnavailable: false,
       unavailableIds: [],
       unavailableLabels: [],
+      unsupportedIds: [],
+      unsupportedLabels: [],
     });
   });
 

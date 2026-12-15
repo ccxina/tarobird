@@ -2,6 +2,7 @@ import { SessionHistoryPendingError } from "../state/session-history-error.js";
 import { PiRpcCommandError } from "../codex/pi-rpc-client.js";
 import { OmpRpcCommandError, OmpStartupError } from "../codex/omp-rpc-client.js";
 import { OmpFrameError, OmpProtocolVersionError } from "../codex/omp-rpc-protocol.js";
+import { DEEPSEEK_INVALID_TOOL_ARGUMENTS_MESSAGE } from "../codex/deepseek-harness-failure.js";
 import { ENGINE_CONFIG_ERROR_CODE, EngineConfigError } from "../state/engine-config-error.js";
 import { FileWorkflowPreparationError } from "./file-workflow.js";
 import { CodexModelUnavailableError, EngineHistoryBusyError, EngineIncompleteResponseError, KimiPromptBusyError, KimiPromptFailureError } from "../codex/adapter.js";
@@ -62,7 +63,7 @@ export function renderMalformedToolInputError(locale: Locale): string {
 /** An Office-specific wait is not evidence that the user needs to remove all
  * runtime limits. Keep the recovery advice consistent across App and CLI. */
 export function renderDeepSeekOfficeTimeout(error: unknown, locale: Locale): string | undefined {
-  const minutes = normalizeErrorText(error).match(/DeepSeek Harness turn timed out after (\d+) minutes? waiting for office_(?:render|convert|recalculate);/)?.[1];
+  const minutes = normalizeErrorText(error).match(/DeepSeek Harness turn timed out after (\d+) minutes? waiting for (?:office|document)_(?:render|convert|recalculate);/)?.[1];
   if (!minutes) return undefined;
   return hostT(locale, "Office 工具超过 {0} 分钟未返回，本轮已停止。请先检查运行 Bot 的 Mac 上是否有待处理的权限提示；若文件已经生成，可让 Bot 先发送文件，再重试预览或转换。", minutes);
 }
@@ -76,9 +77,9 @@ export function extractModelEffortMismatch(error: unknown): { model: string; eff
   if (conflict) return { model: conflict[1]!, effort: conflict[3]!.toLowerCase(), available: [conflict[2]!.toLowerCase()] };
   // Pi provider/model IDs may include escaped providers, tags and context
   // suffixes. Require the whole bounded identifier, never a partial path/tail.
-  const match = text.match(/invalid model selection(?: \([^\r\n]{1,512}\))?: ([a-zA-Z0-9][a-zA-Z0-9._/%:\[\]-]{0,511}|the current model) has no "(off|minimal|low|medium|high|xhigh|max|ultra)" effort \(available: ([a-z, ]{1,80})\)/i);
+  const match = text.match(/invalid model selection(?: \([^\r\n]{1,512}\))?: ([a-zA-Z0-9][a-zA-Z0-9._/%:\[\]-]{0,511}|the current model) has no "(off|minimal|low|medium|high|xhigh|max|ultra|persistent)" effort \(available: ([a-z, ]{1,80})\)/i);
   if (!match) return undefined;
-  const available = match[3]!.split(",").map((v) => v.trim().toLowerCase()).filter((v) => /^(off|minimal|low|medium|high|xhigh|max|ultra)$/.test(v));
+  const available = match[3]!.split(",").map((v) => v.trim().toLowerCase()).filter((v) => /^(off|minimal|low|medium|high|xhigh|max|ultra|persistent)$/.test(v));
   return available.length ? { model: match[1]!, effort: match[2]!, available } : undefined;
 }
 export function renderEngineSettingsError(error: unknown, locale: Locale): string {
@@ -130,6 +131,9 @@ export function renderEngineSettingsError(error: unknown, locale: Locale): strin
   }
   if (isOmpModelUnavailable(normalizeErrorText(error))) {
     return hostT(locale, "所选模型在 omp 中不可用。请检查模型名称和供应商登录状态，或选择可用模型后重试。");
+  }
+  if (isOpenCodeModelUnavailable(normalizeErrorText(error))) {
+    return hostT(locale, "所选模型在 OpenCode 中不可用。请检查模型名称和供应商登录状态，或选择可用模型后重试。");
   }
   if (isPiModelUnavailable(normalizeErrorText(error))) {
     return hostT(locale, "所选模型在 Pi 中不可用。请检查模型名称和供应商登录状态，或选择可用模型后重试。");
@@ -215,7 +219,7 @@ export function extractQuotaResetHint(error: unknown): string | undefined {
   return match?.[0]?.trim();
 }
 
-const NAMED_ENGINE_RE = /(?:^|[^a-z0-9_./-])(?:codex|claude|kimi|deepseek|dsh|antigravity|agy)(?=$|[^a-z0-9_./-])/;
+const NAMED_ENGINE_RE = /(?:^|[^a-z0-9_./-])(?:codex|claude|kimi|deepseek|dsh|antigravity|agy|opencode)(?=$|[^a-z0-9_./-])/;
 // A bare "pi" also means a number or a Raspberry Pi. Require a runtime label
 // or one of our typed adapter error names before treating it as this engine.
 const PI_RUNTIME_LABEL_RE = /(?:^|[^a-z0-9_./-])pi (?:cli|rpc|adapter|bridge)(?=$|[^a-z0-9_./-])/;
@@ -236,6 +240,9 @@ function isPiModelUnavailable(text: string): boolean {
 }
 function isOmpModelUnavailable(text: string): boolean {
   return /invalid model selection: [^\r\n]{1,512} is not available in omp\./i.test(text);
+}
+function isOpenCodeModelUnavailable(text: string): boolean {
+  return /invalid model selection: [^\r\n]{1,512} is not available in opencode\./i.test(text);
 }
 const ENGINE_RUNTIME_RE =
   /\b(?:runtime|process|spawn|adapter|binary|cli|app-server|startup|start|starting|transport|stream|session|turn|exited|exit code)\b/;
@@ -307,7 +314,9 @@ export function classifyFailure(error: unknown): FailureCategory {
   // Harness rejects the provider's assembled tool arguments at message_stop.
   // Earlier tools may already have run; this is neither a CLI crash nor proof
   // that replay is safe. Do not match arbitrary JSON/config/tool-file failures.
-  if (/^(?:DeepSeek Harness agent failed: )?DeepSeek Messages stream: tool input is invalid JSON(?:\r?\n|$)/i.test(error instanceof Error ? error.message : typeof error === "string" ? error : "")) {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (message === DEEPSEEK_INVALID_TOOL_ARGUMENTS_MESSAGE
+    || /^(?:DeepSeek Harness agent failed: )?DeepSeek Messages stream: tool input is invalid JSON(?:\r?\n|$)/i.test(message)) {
     return "engine-tool-input";
   }
 
@@ -323,7 +332,7 @@ export function classifyFailure(error: unknown): FailureCategory {
   // Native Pi labels can contain Unicode or spaces. Recognize that bounded
   // diagnostic as settings, while rendering only the safe identifier above.
   if (deepSeekSelectionFailure(error)) return "engine-settings";
-  if (extractModelEffortMismatch(text) || /invalid model selection: [^\r\n]{1,512} has no "(?:off|minimal|low|medium|high|xhigh|max|ultra)" effort \(available: [a-z, ]{1,80}\)/.test(text) || isPiModelUnavailable(text) || isOmpModelUnavailable(text) || /invalid model selection: \S{1,512} does not support effort/.test(text)) return "engine-settings";
+  if (extractModelEffortMismatch(text) || /invalid model selection: [^\r\n]{1,512} has no "(?:off|minimal|low|medium|high|xhigh|max|ultra|persistent)" effort \(available: [a-z, ]{1,80}\)/.test(text) || isPiModelUnavailable(text) || isOmpModelUnavailable(text) || isOpenCodeModelUnavailable(text) || /invalid model selection: \S{1,512} does not support effort/.test(text)) return "engine-settings";
 
   // A Codex thread whose writer lock is held elsewhere. The adapter appends an
   // actionable diagnosis naming the holder; keep it as its own category so the
@@ -443,7 +452,7 @@ export function classifyFailure(error: unknown): FailureCategory {
     text.includes("telegram api request failed for downloadfile") ||
     // Lark equivalent: an inbound Feishu attachment over the documented
     // download limit. Without this branch it fell through to "unknown" and the
-    // user got the generic "failed to prepare the Lark message" instead of a
+    // user got the generic "failed to prepare this message" instead of a
     // message telling them to compress or split the file.
     text.includes("lark attachment is too large to download")
   ) {

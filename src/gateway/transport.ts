@@ -1,8 +1,9 @@
 import { TEAMWORK_STOP_CAPABILITY } from "../client-protocol/teamwork-stop.js";
 import { TEAMWORK_INPUT_STATUS_CAPABILITY } from "../client-protocol/teamwork-progress.js";
 import { GROUP_HANDOFFS_CAPABILITY, GROUP_PROJECT_TASKS_CAPABILITY, GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY } from "../client-protocol/group-handoff.js";
-import { MODEL_REFRESH_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY } from "../client-protocol/model.js";
+import { DEEPSEEK_SETTINGS_CAPABILITY, MODEL_REFRESH_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY } from "../client-protocol/model.js";
 import { CANVAS_AGENT_HOST_CAPABILITY } from "../client-protocol/infinite-canvas.js";
+import { PLUGIN_AGENT_HOST_CAPABILITY, pluginAgentTurnSummarySchema, type PluginAgentTurnSummary } from "../client-protocol/plugin-agent.js";
 import { CONVERSATION_HISTORY_CAPABILITY } from "../client-protocol/conversation-history.js";
 import { BOT_MESSAGE_STEER_CAPABILITY, supportsBotMessageSteerEngine } from "../client-protocol/bot-message-delivery.js";
 import { ENGINE_QUOTA_CAPABILITY } from "../client-protocol/engine-quota.js";
@@ -17,7 +18,7 @@ import { PI_SESSION_CAPABILITY } from "../client-protocol/pi-session.js";
 import { STEERING_OUTCOME_CAPABILITY } from "../client-protocol/steering-outcome.js";
 import { WIDGET_POLICY_CAPABILITY } from "../client-protocol/widget-settings.js";
 import { VOICE_POLICY_CAPABILITY } from "../client-protocol/voice-settings.js";
-import { PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, PROMPT_QUEUE_ENGINES } from "../client-protocol/prompt-queue.js";
+import { QUEUE_STEER_CAPABILITY, PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, PROMPT_QUEUE_ENGINES } from "../client-protocol/prompt-queue.js";
 import { RUN_SCOPES_CAPABILITY } from "../client-protocol/run.js";
 import { GROUP_DISCUSSION_LATE_REPLY_CAPABILITY } from "../client-protocol/group-discussion.js";
 import { randomBytes } from "node:crypto";
@@ -27,10 +28,11 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { z } from "zod";
+import { ENGINE_TASK_DETAILS_CAPABILITY } from "../client-protocol/engine-tasks.js";
 import { AUDIO_RECORDING_CAPABILITY, MAX_FRAME_BYTES, conversationSchema, idSchema, jsonSchema, messageSchema, type Conversation, type Json } from "../client-protocol/index.js";
 import { JsonStore } from "../state/json-store.js";
 import { isLoopback } from "../hub/network.js";
-import { EXTERNAL_ROUTE_ALERT_UNCONFIGURED, botRuntimeStatusSchema } from "../client-protocol/instance.js";
+import { DEFERRED_DELIVERY_CAPABILITY, EXTERNAL_ROUTE_ALERT_UNCONFIGURED, botRuntimeStatusSchema } from "../client-protocol/instance.js";
 import { AGENT_BUS_WORKER_CAPABILITY, AGENT_BUS_LEGACY_WORKER_CAPABILITY, agentBusDispatchSchema, type AgentBusDispatch } from "../client-protocol/agent-bus.js";
 import { GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY, GROUP_DISCUSSION_WORKER_CAPABILITY, groupDiscussionDispatchSchema, type GroupDiscussionDispatch } from "../client-protocol/group-discussion.js";
 import { groupLocalSessionDispatchSchema, type GroupLocalSessionDispatch } from "../client-protocol/group-members.js";
@@ -49,13 +51,13 @@ type JournalUpdate = {
   resolve: () => void;
   reject: (error: unknown) => void;
 };
-const gatewayDeliveryMessageSchema = messageSchema.extend({ teamworkTurn: teamworkTurnSchema.optional(), teamworkBackground: z.literal(true).optional(), teamworkScoped: z.literal(true).optional(), groupSchedule: groupScheduleTurnSchema.optional() });
+const gatewayDeliveryMessageSchema = messageSchema.extend({ teamworkTurn: teamworkTurnSchema.optional(), teamworkBackground: z.literal(true).optional(), teamworkHandoff: z.literal(true).optional(), teamworkScoped: z.literal(true).optional(), groupSchedule: groupScheduleTurnSchema.optional() });
 export type GatewayDeliveryMessage = z.infer<typeof gatewayDeliveryMessageSchema>;
 const inboundSchema = z.discriminatedUnion("type", [
   z.object({ v: z.literal(1), type: z.literal("instance.ready"), capabilities: z.array(z.string()).optional(), quotaProofKey: z.string().regex(QUOTA_ACCOUNT_KEY_HEX).optional() }),
   z.object({ v: z.literal(1), type: z.literal("instance.queue"), conversationId: idSchema }),
   z.object({ v: z.literal(1), type: z.literal("instance.result"), id: idSchema, result: jsonSchema.optional(), error: z.string().optional() }),
-  z.object({ v: z.literal(1), type: z.literal("instance.message"), workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), message: gatewayDeliveryMessageSchema, conversation: conversationSchema, ticketNotice: z.boolean().optional(), agentBus: agentBusDispatchSchema.optional(), groupDiscussion: groupDiscussionDispatchSchema.optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional() }),
+  z.object({ v: z.literal(1), type: z.literal("instance.message"), workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), message: gatewayDeliveryMessageSchema, conversation: conversationSchema, ticketNotice: z.boolean().optional(), agentBus: agentBusDispatchSchema.optional(), groupDiscussion: groupDiscussionDispatchSchema.optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional(), connectedPlugins: z.array(pluginAgentTurnSummarySchema).max(8).optional() }),
   z.object({ v: z.literal(1), type: z.literal("instance.call"), id: idSchema, method: z.string(), params: jsonSchema, timeoutMs: z.number().int().positive().optional() }),
   z.object({ v: z.literal(1), type: z.literal("pong") }),
 ]);
@@ -139,7 +141,7 @@ export class GatewayTransport {
   /** Includes admission/approval and publication persistence before runtime
    * activeRuns is populated, so an idle drain cannot cut off accepted work. */
   isBusy(): boolean { return this.receiving > 0 || this.pending.size > 0 || this.journal.length > 0 || this.bootPending || this.partialFrame; }
-  onMessage?: (message: GatewayDeliveryMessage, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean, groupTaskStopped?: boolean) => Promise<void>;
+  onMessage?: (message: GatewayDeliveryMessage, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean, groupTaskStopped?: boolean, connectedPlugins?: PluginAgentTurnSummary[]) => Promise<void>;
   onQueue?: (conversationId: string) => void;
   onCall?: (method: string, params: Json, meta?: GatewayCallMeta) => Promise<Json>;
   /** Once per process attachment, after old publications and before new input. */
@@ -177,7 +179,7 @@ export class GatewayTransport {
         await this.readStatus();
         // Standalone/manual workers without a Host binding still use their own
         // environment; do not claim that the Host's voice settings apply.
-        if (this.ws === ws && !this.stopped) this.send({ v: 1, type: "instance.hello", capabilities: [TEAMWORK_STOP_CAPABILITY, TEAMWORK_INPUT_STATUS_CAPABILITY, MODEL_REFRESH_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, ...(this.options.engine === "codex" ? [CODEX_PICKER_CATALOG_CAPABILITY] : []), AUDIO_RECORDING_CAPABILITY, ...(this.options.externalRouteAlertUnconfigured ? [EXTERNAL_ROUTE_ALERT_UNCONFIGURED] : []), ENGINE_QUOTA_CAPABILITY, ...(this.options.engineQuotaAccountMatch ? [ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY] : []), CONTEXT_USAGE_CAPABILITY, CONVERSATION_HISTORY_CAPABILITY, SPEED_SETTINGS_CAPABILITY, ...(this.status.engine === "pi" ? [PI_SESSION_CAPABILITY] : []), ...(this.status.engine === "claude" ? [NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY] : []), ...(process.env.TAROBOT_HOST_DIR ? [VOICE_POLICY_CAPABILITY, WIDGET_POLICY_CAPABILITY] : []), FRAGMENT_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, "conversations.tasks.v1", "bot-messages.v1", ...(supportsBotMessageSteerEngine(this.status.engine) ? [BOT_MESSAGE_STEER_CAPABILITY] : []), AGENT_BUS_WORKER_CAPABILITY, AGENT_BUS_LEGACY_WORKER_CAPABILITY, GROUP_DISCUSSION_WORKER_CAPABILITY, GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY, GROUP_HANDOFFS_CAPABILITY, GROUP_PROJECT_TASKS_CAPABILITY, GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY, ...((PROMPT_QUEUE_ENGINES as readonly string[]).includes(this.status.engine) ? [PROMPT_QUEUE_CAPABILITY, ...(this.onQueue ? [PROMPT_QUEUE_PULL_CAPABILITY] : [])] : [])], botId: this.options.botId, secret: this.options.secret, ...this.status });
+        if (this.ws === ws && !this.stopped) this.send({ v: 1, type: "instance.hello", capabilities: [DEFERRED_DELIVERY_CAPABILITY, TEAMWORK_STOP_CAPABILITY, TEAMWORK_INPUT_STATUS_CAPABILITY, MODEL_REFRESH_CAPABILITY, ...(this.options.engine === "deepseek" ? [DEEPSEEK_SETTINGS_CAPABILITY, QUEUE_STEER_CAPABILITY] : []), CANVAS_AGENT_HOST_CAPABILITY, PLUGIN_AGENT_HOST_CAPABILITY, ...(this.options.engine === "codex" ? [CODEX_PICKER_CATALOG_CAPABILITY] : []), AUDIO_RECORDING_CAPABILITY, ...(this.options.externalRouteAlertUnconfigured ? [EXTERNAL_ROUTE_ALERT_UNCONFIGURED] : []), ENGINE_QUOTA_CAPABILITY, ...(this.options.engineQuotaAccountMatch ? [ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY] : []), CONTEXT_USAGE_CAPABILITY, CONVERSATION_HISTORY_CAPABILITY, SPEED_SETTINGS_CAPABILITY, ...(this.status.engine === "pi" ? [PI_SESSION_CAPABILITY] : []), ...(this.status.engine === "claude" ? [NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY] : []), ...(process.env.TAROBOT_HOST_DIR ? [VOICE_POLICY_CAPABILITY, WIDGET_POLICY_CAPABILITY] : []), FRAGMENT_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, "conversations.tasks.v1", ENGINE_TASK_DETAILS_CAPABILITY, "bot-messages.v1", ...(supportsBotMessageSteerEngine(this.status.engine) ? [BOT_MESSAGE_STEER_CAPABILITY] : []), AGENT_BUS_WORKER_CAPABILITY, AGENT_BUS_LEGACY_WORKER_CAPABILITY, GROUP_DISCUSSION_WORKER_CAPABILITY, GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY, GROUP_HANDOFFS_CAPABILITY, GROUP_PROJECT_TASKS_CAPABILITY, GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY, ...((PROMPT_QUEUE_ENGINES as readonly string[]).includes(this.status.engine) ? [PROMPT_QUEUE_CAPABILITY, ...(this.onQueue ? [PROMPT_QUEUE_PULL_CAPABILITY] : [])] : [])], botId: this.options.botId, secret: this.options.secret, ...this.status });
       }).catch(() => undefined);
     });
     ws.on("message", (data) => {
@@ -218,7 +220,7 @@ export class GatewayTransport {
       const reading = (async () => {
         while (this.pendingSettingsCommits.size > 0) await Promise.all([...this.pendingSettingsCommits]);
         if ((await stat(file)).size > 256 * 1024) return;
-        const config = z.object({ engine: z.string().max(64).optional(), model: z.string().max(512).optional(), effort: z.string().max(32).optional(), workspacePath: z.string().max(4096).optional() }).refine(value => value.engine === "pi" || value.engine === "omp" || value.engine === "deepseek" || !value.model || value.model.length <= 128).parse(JSON.parse(await readFile(file, { encoding: "utf8", signal: controller.signal })));
+        const config = z.object({ engine: z.string().max(64).optional(), model: z.string().max(512).optional(), effort: z.string().max(32).optional(), workspacePath: z.string().max(4096).optional() }).refine(value => value.engine === "pi" || value.engine === "omp" || value.engine === "opencode" || value.engine === "deepseek" || !value.model || value.model.length <= 128).parse(JSON.parse(await readFile(file, { encoding: "utf8", signal: controller.signal })));
         const rawWorkspace = config.workspacePath?.trim();
         const workspacePath = rawWorkspace ? path.resolve(rawWorkspace) : path.resolve(path.join(this.options.stateDir, "workspace"));
         return botRuntimeStatusSchema.parse({ engine: config.engine ?? this.options.engine ?? "", model: config.model ?? "", effort: config.effort ?? "", workspacePath });
@@ -340,7 +342,7 @@ export class GatewayTransport {
         // old callback cross the boot barrier after shutdown or reconnect.
         if (this.stopped || this.ws !== ws || ws?.readyState !== WebSocket.OPEN) return;
         if (frame.type === "instance.queue") { this.onQueue?.(frame.conversationId); return; }
-        await this.onMessage?.(frame.message, frame.conversation, frame.agentBus, frame.groupDiscussion, frame.workbench, frame.workbenchContextOmitted, frame.ticketNotice, frame.groupSession, frame.canvasConnected, groupTaskHandoff?.stopped); return;
+        await this.onMessage?.(frame.message, frame.conversation, frame.agentBus, frame.groupDiscussion, frame.workbench, frame.workbenchContextOmitted, frame.ticketNotice, frame.groupSession, frame.canvasConnected, groupTaskHandoff?.stopped, frame.connectedPlugins); return;
       } finally {
         if (groupTaskHandoff) this.pendingGroupTaskHandoffs.delete(groupTaskHandoff);
         releaseHandoff?.();
@@ -434,6 +436,7 @@ export class GatewayTransport {
     this.throwIfStopped(); signal?.throwIfAborted();
     // A Hub without the canvas agent methods closes the Bot socket on them.
     if (method.startsWith("canvas.agent.") && !this.capabilities.includes(CANVAS_AGENT_HOST_CAPABILITY)) throw new Error("canvas_agent_unsupported");
+    if (method.startsWith("plugin.agent.") && !this.capabilities.includes(PLUGIN_AGENT_HOST_CAPABILITY)) throw new Error("plugin_agent_unsupported");
     if (!this.ready || this.ws?.readyState !== WebSocket.OPEN) throw new Error("gateway_disconnected");
     const id = `live_${randomBytes(16).toString("hex")}`;
     const result = new Promise<Json>((resolve, reject) => { this.pending.set(id, { resolve, reject }); this.transient.add(id); });
@@ -452,8 +455,8 @@ export class GatewayTransport {
    * on reattachment through GatewayReceipts, just like a lost push delivery. */
   async takeQueued(
     conversationId: string,
-    onAccepted?: (payload: { message: GatewayDeliveryMessage; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean }) => void,
-  ): Promise<{ message: GatewayDeliveryMessage; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean } | null> {
+    onAccepted?: (payload: { message: GatewayDeliveryMessage; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean; connectedPlugins?: PluginAgentTurnSummary[] }) => void,
+  ): Promise<{ message: GatewayDeliveryMessage; conversation: Conversation; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; ticketNotice?: boolean; groupSession?: GroupLocalSessionDispatch; canvasConnected?: boolean; connectedPlugins?: PluginAgentTurnSummary[] } | null> {
     this.throwIfStopped();
     if (!this.capabilities.includes(PROMPT_QUEUE_PULL_CAPABILITY)) throw new Error("queue_unsupported");
     const ws = this.ws;
@@ -463,7 +466,7 @@ export class GatewayTransport {
     const timer = setTimeout(() => { this.pending.get(id)?.reject(new Error("gateway_queue_timeout")); this.pending.delete(id); this.transient.delete(id); ws.terminate(); }, 10_000); timer.unref();
     this.send({ v: 1, type: "instance.request", id, method: "queue.take", params: { conversationId } });
     try {
-      const parsed = z.object({ message: gatewayDeliveryMessageSchema, conversation: conversationSchema, workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), ticketNotice: z.boolean().optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional() }).nullable().parse(await result);
+      const parsed = z.object({ message: gatewayDeliveryMessageSchema, conversation: conversationSchema, workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), ticketNotice: z.boolean().optional(), groupSession: groupLocalSessionDispatchSchema.optional(), canvasConnected: z.literal(true).optional(), connectedPlugins: z.array(pluginAgentTurnSummarySchema).max(8).optional() }).nullable().parse(await result);
       if (parsed) onAccepted?.(parsed);
       return parsed;
     } finally {
@@ -485,6 +488,7 @@ export class GatewayTransport {
     if (method.startsWith("history.") && !this.capabilities.includes(CONVERSATION_HISTORY_CAPABILITY)) throw new Error("history_unsupported");
     if (method.startsWith("workbench.")) throw new Error("workbench_requires_live_request");
     if (method.startsWith("canvas.agent.")) throw new Error("canvas_agent_requires_live_request");
+    if (method.startsWith("plugin.agent.")) throw new Error("plugin_agent_requires_live_request");
     if (method === "queue.take") throw new Error("queue_pull_requires_live_slot");
     if (method === "run.scope.write" && !this.capabilities.includes(RUN_SCOPES_CAPABILITY)) throw new Error("run_scopes_unsupported");
     if (method === "input.progress" && !this.capabilities.includes(NATIVE_INPUT_CAPABILITY)) throw new Error("native_input_unsupported");

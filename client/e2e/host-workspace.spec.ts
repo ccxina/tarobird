@@ -23,7 +23,7 @@ async function pair(page: Page, hub: HubServer, name: string, add = false) {
   await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect(visible(page).locator(".connection-pill.online")).toBeVisible();
+  await expect(visible(page).locator(".connection-pill.online")).toBeAttached();
   await expect(visible(page)).toHaveAttribute("data-active-host", `hub_${createHash("sha256").update(Buffer.from(hub.auth.publicKey, "base64")).digest("hex")}`);
   await showDisconnectedBots(page);
   if (add && (page.viewportSize()?.width ?? 1360) > 760) await setListOption(page, '按主机分组', true);
@@ -227,6 +227,8 @@ test("the footer menu lists paired hosts and one click switches to another (mock
     const menu = visible(page).locator(".workspace-menu");
     await expect(menu).toContainText("当前主机：Mac mini");
     await expect(menu.locator(".workspace-host-option")).toHaveCount(0);
+    await expect(menu.locator(".desktop-menu-label")).toHaveText(["文件中心", "Skills 与 MCP", "定时任务", "Bot 运行状态", "跨 Bot 用量汇总", "资源管理", "已归档对话"]);
+    await expect(visible(page).getByRole("button", { name: "打开 ADHD 模式", exact: true })).toBeVisible();
     await page.keyboard.press("Escape");
     await pair(page, b, "笔记本", true);
     await expect(visible(page)).toHaveAttribute("data-active-host", id(b));

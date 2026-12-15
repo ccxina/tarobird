@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_SCREEN_UDP_BOOST_CAPABILITY, screenConfigureSchema, screenConfigureText, screenPolicySchema, screenStatusSchema, type ScreenConfigure } from "../client-protocol/remote-screen.js";
+import { REMOTE_SCREEN_AUDIO_CAPABILITY, REMOTE_SCREEN_UDP_BOOST_CAPABILITY, screenConfigureSchema, screenConfigureText, screenPolicySchema, screenStatusSchema, type ScreenConfigure } from "../client-protocol/remote-screen.js";
 import { hashSecret } from "../hub/auth.js";
 import type { LocalHostClient } from "./client.js";
 
@@ -9,9 +9,11 @@ export async function screenCommand(client: LocalHostClient, sub: string, device
     if (!options.yes) throw new Error("停止指定屏幕会话（未填 ID 则停止全部），确认后加 --yes。");
     return client.request("/api/screens/stop", "POST", { ...(deviceId ? { sessionId: deviceId } : {}) });
   }
-  // This CLI reads a Windows desktop as well as a Mac's; see `HubRemoteScreen.status`.
+  // This CLI reads macOS, Windows and Linux desktops; see `HubRemoteScreen.status`.
   const includeUdpStatus = client.supports(REMOTE_SCREEN_UDP_BOOST_CAPABILITY);
-  const status = screenStatusSchema.parse(await client.request(includeUdpStatus ? "/api/screens/status?includeWindows=1&includeUdpStatus=1" : "/api/screens/status?includeWindows=1"));
+  const includeAudio = client.supports(REMOTE_SCREEN_AUDIO_CAPABILITY);
+  const query = `includeWindows=1&includeLinux=1${includeUdpStatus ? "&includeUdpStatus=1" : ""}${includeAudio ? "&includeAudio=1" : ""}`;
+  const status = screenStatusSchema.parse(await client.request(`/api/screens/status?${query}`));
   if (sub === "status") return status;
   if (!["configure", "enable", "disable", "allow", "revoke"].includes(sub)) throw new Error("未知 screens 命令。");
   if (!options.yes) throw new Error("先用 screens status 核对目标设备与权限，确认后加 --yes。");
@@ -33,5 +35,6 @@ export async function screenCommand(client: LocalHostClient, sub: string, device
     }
   }
   const proof = await client.deviceAction({ operation: "screen-grant", target: hashSecret(screenConfigureText(command)) });
-  return screenPolicySchema.parse(await client.request(includeUdpStatus ? "/api/screens/configure?includeUdpStatus=1" : "/api/screens/configure", "POST", { command, proof }));
+  const configureQuery = [includeUdpStatus ? "includeUdpStatus=1" : "", includeAudio ? "includeAudio=1" : ""].filter(Boolean).join("&");
+  return screenPolicySchema.parse(await client.request(configureQuery ? `/api/screens/configure?${configureQuery}` : "/api/screens/configure", "POST", { command, proof }));
 }

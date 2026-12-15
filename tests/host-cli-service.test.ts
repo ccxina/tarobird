@@ -390,10 +390,10 @@ it("rejects runtime rebinding until the OS owner is explicitly stopped", async (
 });
 it("matches desktop engine PATH vectors and preserves only validated engine path overrides", () => {
   expect(buildHostEnvironment({ platform: "darwin", home: "/Users/Tester", executable: "/runtime/node", env: { PATH: "/usr/bin", CLAUDE_EXECUTABLE: "/custom/claude", API_KEY: "secret" } })).toEqual({
-    HOME: "/Users/Tester", PATH: "/runtime:/Users/Tester/.local/bin:/Users/Tester/.npm-global/bin:/Users/Tester/.kimi-code/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin", CLAUDE_EXECUTABLE: "/custom/claude",
+    HOME: "/Users/Tester", PATH: "/runtime:/Users/Tester/.local/bin:/Users/Tester/.npm-global/bin:/Users/Tester/.kimi-code/bin:/Users/Tester/.opencode/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin", CLAUDE_EXECUTABLE: "/custom/claude",
   });
   const win = buildHostEnvironment({ platform: "win32", home: "C:\\Users\\Tester", executable: "C:\\runtime\\node.exe", env: { Path: "C:\\Windows", APPDATA: "C:\\Users\\Tester\\AppData\\Roaming" } });
-  expect(win.PATH).toBe("C:\\runtime;C:\\Users\\Tester\\.local\\bin;C:\\Users\\Tester\\.npm-global\\bin;C:\\Users\\Tester\\.kimi-code\\bin;C:\\Users\\Tester\\AppData\\Roaming\\npm;C:\\Users\\Tester\\.cargo\\bin;C:\\Users\\Tester\\scoop\\shims;C:\\Windows");
+  expect(win.PATH).toBe("C:\\runtime;C:\\Users\\Tester\\.local\\bin;C:\\Users\\Tester\\.npm-global\\bin;C:\\Users\\Tester\\.kimi-code\\bin;C:\\Users\\Tester\\.opencode\\bin;C:\\Users\\Tester\\AppData\\Roaming\\npm;C:\\Users\\Tester\\.cargo\\bin;C:\\Users\\Tester\\scoop\\shims;C:\\Windows");
   expect(() => buildHostEnvironment({ env: { CODEX_EXECUTABLE: "codex --unsafe-flag" } })).toThrow("absolute_path_required");
 });
 it("recovers an interrupted runtime refresh without starting either revision implicitly", async () => {

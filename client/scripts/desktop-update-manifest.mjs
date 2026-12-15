@@ -81,8 +81,8 @@ async function readRegularFile(file, label) {
   } finally { await handle.close(); }
 }
 
-async function readVerifiedDesktopArtifact({ installer, publicKey, version, platform = "windows" }) {
-  const channel = desktopUpdatePlatform(platform);
+async function readVerifiedDesktopArtifact({ installer, publicKey, version, platform = "windows", arch }) {
+  const channel = desktopUpdatePlatform(platform, arch);
   stableVersion(version);
   // Keep this key validation aligned with the updater configuration used to build the App.
   releaseConfig("https://api.github.com/", publicKey);
@@ -97,21 +97,21 @@ async function readVerifiedDesktopArtifact({ installer, publicKey, version, plat
 }
 
 /** Verify the exact local installer/signature pair before any upload occurs. */
-export async function verifyDesktopUpdateArtifact({ installer, publicKey, version, platform = "windows" }) {
-  await readVerifiedDesktopArtifact({ installer, publicKey, version, platform });
+export async function verifyDesktopUpdateArtifact({ installer, publicKey, version, platform = "windows", arch }) {
+  await readVerifiedDesktopArtifact({ installer, publicKey, version, platform, arch });
   return { installerFile: path.resolve(installer), signatureFile: path.resolve(`${installer}.sig`), version };
 }
 
 /** Build a verified local bundle after the private release's installer is uploaded. */
-export async function createDesktopUpdateBundle({ installer, publicKey, repository, assetUrl, version, platform = "windows", tag = `${desktopUpdatePlatform(platform).prefix}${version}`, outputDir, notes = "" }) {
-  const channel = desktopUpdatePlatform(platform);
+export async function createDesktopUpdateBundle({ installer, publicKey, repository, assetUrl, version, platform = "windows", arch, tag = `${desktopUpdatePlatform(platform, arch).prefix}${version}`, outputDir, notes = "" }) {
+  const channel = desktopUpdatePlatform(platform, arch);
   validateGithubRepository(repository);
   validateGithubAssetUrl(assetUrl, repository);
   stableVersion(version);
   if (tag !== `${channel.prefix}${version}`) throw new Error("Desktop release tag must match the selected platform and version");
   if (typeof outputDir !== "string" || !outputDir) throw new Error("Output directory is required");
   if (typeof notes !== "string") throw new Error("Release notes must be a string");
-  const { data, signature, signatureText, basename } = await readVerifiedDesktopArtifact({ installer, publicKey, version, platform });
+  const { data, signature, signatureText, basename } = await readVerifiedDesktopArtifact({ installer, publicKey, version, platform, arch });
   const directory = path.resolve(outputDir);
   const result = {
     manifestFile: path.join(directory, channel.manifest),

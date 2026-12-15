@@ -6,12 +6,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import { SCHEMES } from '../assets.mjs';
+import { surfaceFixture } from './screen-surface-fixture.mjs';
 import { ScreenCaptureHost } from '../screen-capture-host.mjs';
 import { ScreenService } from '../screen-service.mjs';
 import { screenServiceTicket } from '../screen-host-control.mjs';
 
 const { app, BrowserWindow, protocol } = electron;
 const dir = path.dirname(fileURLToPath(import.meta.url));
+const [hostDir, quality] = process.argv.slice(1).filter(arg => !arg.startsWith('--')).slice(1);
 protocol.registerSchemesAsPrivileged(SCHEMES);
 app.setPath('userData', path.join(dir, 'profile.noindex'));
 app.dock?.hide();
@@ -20,8 +22,19 @@ app.dock?.hide();
 if (process.argv.includes('--fixture-loopback-turn')) app.commandLine.appendSwitch('allow-loopback-in-peer-connection');
 
 app.whenReady().then(async () => {
-  const [width, height] = process.argv[3] === 'qhd' ? [2560, 1440] : process.argv[3] === 'sharp' ? [3072, 1920] : [640, 360];
-  const synthetic = new BrowserWindow({ show: false, width, height, frame: false, webPreferences: { sandbox: true, backgroundThrottling: false } });
+  const surfaceLab = process.argv.includes('--surface-lab');
+  const [width, height] = quality === 'qhd' ? [2560, 1440] : quality === 'sharp' ? [3072, 1920] : [640, 360];
+  // A scaled Windows work area or ordering the lab window can change its
+  // aspect ratio. Chromium then reports the requested track size but delivers
+  // a narrower VideoFrame, correctly rejected by the HD sender.
+  const fullSize = (surfaceLab || process.platform === 'win32') && width >= 2560;
+  const synthetic = new BrowserWindow({ show: false, width, height, frame: false,
+    // WGC includes the Windows resize border even on a frameless window.
+    // Keep the fixture pixel-exact without relaxing production validation.
+    ...(surfaceLab && process.platform === 'win32' ? { thickFrame: false, resizable: false, maximizable: false, transparent: false, hasShadow: false } : {}),
+    ...(fullSize ? { useContentSize: true, enableLargerThanScreen: true } : {}),
+    webPreferences: { sandbox: true, backgroundThrottling: false } });
+  if (fullSize) synthetic.setContentSize(width, height);
   await synthetic.loadURL(`data:text/html,${encodeURIComponent(`<!doctype html><body style="margin:0"><canvas width="${width}" height="${height}"></canvas><script>
   const canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d');
   let n=0;
@@ -30,7 +43,7 @@ app.whenReady().then(async () => {
     ctx.fillStyle='#fcffef';ctx.fillRect(40+n%450,70,120,80);
     ctx.fillStyle=window.inputMarker || '#000000'; ctx.fillRect(12,12,24,24);
     ctx.font='24px sans-serif';ctx.fillText('Synthetic screen '+n++,32,200);
-  },45);
+  },${surfaceLab ? 16 : 45});
   </script>`)}`);
 
   let monitor = false, cursor = { x: 0, y: 0 };
@@ -56,15 +69,21 @@ app.whenReady().then(async () => {
   };
   const service = new ScreenService({
     electron: platform, addon: native, stateDir: path.join(dir, 'service'), platform: 'darwin',
-    hostControl: { ticket: id => screenServiceTicket(process.argv[2], id) },
+    hostControl: { ticket: id => screenServiceTicket(hostDir, id) },
     captureHost: hooks => new ScreenCaptureHost({
-      ...hooks, electron, root: path.join(dir, 'screen-capture'), preload: path.join(dir, 'capture-preload.cjs'),
+      ...hooks, identify: () => 'fixture', createSurface: surfaceLab ? surfaceFixture(dir, synthetic) : undefined,
+      onMessage: message => {
+        if (message?.type === 'capture-backend' && message.nativeSurface) writeFileSync(path.join(dir, 'surface-active'), 'active');
+        hooks.onMessage(message);
+      },
+      electron, root: path.join(dir, 'screen-capture'), preload: path.join(dir, 'capture-preload.cjs'),
       resolveSource: async () => synthetic.webContents.mainFrame,
     }),
     log: code => console.error(code),
   });
+  if (surfaceLab && process.platform === 'win32') service.geometry.physical = () => ({ x: 0, y: 0, width, height, monitorKey: 'fixture' });
   await service.start();
-  const cpuSampler = process.argv[4] === '--sample-cpu' ? setInterval(() => {
+  const cpuSampler = process.argv.includes('--sample-cpu') ? setInterval(() => {
     const capture = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().startsWith('tarobot-screen://'));
     const capturePid = capture?.webContents.getOSProcessId();
     const metrics = app.getAppMetrics();

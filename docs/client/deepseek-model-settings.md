@@ -74,9 +74,18 @@ caller can reuse a short read that succeeds. A short deadline expiry can trigger
 one shared longer read after rechecking authorization and catalog inputs. The
 longer preparation window includes cleanup of the previous read.
 
-Existing Bot settings read through the Gateway RPC. Passive reads keep a
-seven-second budget and explicit refreshes or retries get twelve seconds.
-The Hub gives model and effort RPCs eighteen seconds.
+For existing Bots the Hub asks a capable DeepSeek Gateway to prepare the
+catalog before taking the dispatch barrier. The Gateway uses its own CLI,
+workspace and source profile. The query gets 30 seconds, separate from
+preparation of a shared mirror (60 seconds on Windows, 30 elsewhere).
+The client allows 112 seconds including a possible short probe and transport
+overhead. A fresh selection is checked against DSH again. Model and effort
+share the prepared result through a Gateway-local handle. Changing the profile
+or superseding that read invalidates the handle. A manual reload always
+bypasses a settled result. The final settings RPC keeps its 18-second bound
+and the original revision, authorization and cancellation checks.
+Older Gateways retain their existing passive (7 seconds) and refresh
+(12 seconds) budgets.
 
 The twelve-second budget comes from cold reads of DSH 0.2.2-rc.5 with synthetic
 providers on a 10-core Apple Silicon Mac (2026-11-21), all under other load:

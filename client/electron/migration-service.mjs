@@ -25,7 +25,8 @@ function replacementFields(ids) {
 
 /** This check runs before the helper can create an installation marker. Native
  * state stays in the Tauri location; only Chromium's profile has a new folder. */
-export async function legacyDesktopPresent(stateDir, webviewDirs = []) {
+export async function legacyDesktopPresent(stateDir, webviewDirs = [], platform) {
+  if (platform === 'linux') return false;
   for (const name of ['tarobot-client-installation-v1', 'WebKit', 'EBWebView']) if (!await absent(path.join(stateDir, name))) return true;
   // On macOS WKWebView lives in Library/WebKit/<bundle-id>, not app_data_dir.
   // An unpaired old installation can have preferences but no native marker.

@@ -1,3 +1,4 @@
+import { MAX_ELEMENTS, MAX_OTHER_MESSAGE, MAX_RENDER_MESSAGE, packSnapshot } from './snapshot.js';
 import { parseHTML } from 'linkedom/worker';
 // This runs in an opaque-origin dedicated Worker. Captured transport stays in
 // this closure; guest code is evaluated in a different function scope.
@@ -19,11 +20,12 @@ const encode = value => {
   return '{' + text + '}';
 };
 let transportClosed=false, transportAt=0, transportMessages=0, transportBytes=0;
+const messageLimit = data => data.type === 'render' ? MAX_RENDER_MESSAGE : MAX_OTHER_MESSAGE;
 const send = (data, overflow='limit') => {
   if(transportClosed)return;
   const now=nativeNow();if(now-transportAt>=1000){transportAt=now;transportMessages=0;transportBytes=0}
   let text;try{text=encode(data)}catch{/* Cyclic or overly deep guest values close the transport. */}
-  if(typeof text!=='string'||text.length>262144){transportClosed=true;transport(overflow==='unsupported'?encode({type:'unsupported',stateKnown:true,...(pendingState===undefined?{}:{state:pendingState})}):'{"type":"limit"}');return}
+  if(typeof text!=='string'||text.length>messageLimit(data)){transportClosed=true;transport(overflow==='unsupported'?encode({type:'unsupported',stateKnown:true,...(pendingState===undefined?{}:{state:pendingState})}):'{"type":"limit"}');return}
   if(++transportMessages>128||(transportBytes+=text.length)>2*1024*1024){transportClosed=true;transport('{"type":"limit"}');return}
   transport(text);
 };
@@ -497,8 +499,9 @@ function render(initial=false) {
   // Exceeding a bound on the first snapshot is deterministic for this source,
   // not a runaway update: the viewer keeps its static rendering visible.
   const overflow=initial?'unsupported':'limit';
+  const reject=()=>{if(initial)unsupportedSnapshot();else send({type:overflow});return false};
   const elements=[doc.documentElement,doc.body,...doc.body.querySelectorAll('*')];
-  if(elements.length>2048){if(initial)unsupportedSnapshot();else send({type:overflow});return false}
+  if(elements.length>MAX_ELEMENTS)return reject();
   nodes=new Map();const controls=[],sent=new Map();let more=false;
   for(const node of elements){let id=ids.get(node);if(!id){id=String(++nextId);ids.set(node,id)}nodes.set(id,node);if(node.getAttribute('data-tarobot-node')!==id)node.setAttribute('data-tarobot-node',id);
     for(const attr of [...node.attributes]) if(/^on[a-z]+$/i.test(attr.name)){
@@ -510,12 +513,16 @@ function render(initial=false) {
     if(previous===key){sent.set(id,key)}else if(controls.length<512){controls.push([id,state]);sent.set(id,key)}else{more=true;if(previous!==undefined)sent.set(id,previous)}
   }
   // Each element gains at most 32 characters of data-tarobot-node annotation.
-  const html=doc.body.innerHTML;if(typeof html!=='string'||html.length>128*1024+32*elements.length){if(initial)unsupportedSnapshot();else send({type:overflow});return false}
+  const html=doc.body.innerHTML;
+  const packed=packSnapshot(html,elements);
+  if(packed===undefined)return reject();
   const attributes=element=>[...element.attributes].filter(attr=>/^(?:class|style|id|lang|dir|data-[a-z0-9_-]+|aria-[a-z0-9_-]+)$/i.test(attr.name)&&attr.value.length<=2000).slice(0,24).map(attr=>[attr.name,attr.value]);
   const body=attributes(doc.body),root=attributes(doc.documentElement);
   const snapshot=html+encode([body,root]),changed=snapshot!==lastSnapshot;
-  const payload=changed?{type:'render',html,body,root,controls,ack,bodyId:ids.get(doc.body)}:{type:'controls',controls,ack};
+  const payload=changed?{type:'render',html:packed,body,root,controls,ack,bodyId:ids.get(doc.body)}:{type:'controls',controls,ack};
   const cost=changed||controls.length?encode(payload).length:0,now=nativeNow();
+  // A frame over the packet limit can never fit, even in an empty rate window.
+  if(cost>messageLimit(payload))return reject();
   // Dense SVGs can be valid yet exhaust the transport during ordinary slider
   // dragging. Coalesce to the latest DOM under backpressure, retaining room
   // for state/ACK/heartbeat traffic. Keep all hard size/rate limits unchanged.
@@ -523,7 +530,8 @@ function render(initial=false) {
     nextRenderAt=transportAt+1001;schedule(true);return;
   }
   sentControls=sent;lastRender=now;
-  if(cost){nextRenderAt=now+cost/(600*1024/1000);send(payload,overflow)}
+  // A small packet may still require a large DOM patch after image reuse.
+  if(cost){nextRenderAt=now+Math.max(cost,changed?html.length/4:0)/(600*1024/1000);send(payload,overflow)}
   if(changed)lastSnapshot=snapshot;
   if(more)schedule(true);
   return !transportClosed;

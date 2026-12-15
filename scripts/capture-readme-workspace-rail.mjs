@@ -116,9 +116,9 @@ try {
       await page.getByLabel(anyReadmeLabel('主机名称')).fill(data.host);
       await prepareReadmePairing(page, hub);
       await pairReadmeDevice(page, hub);
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       await readmePreferences(page, locale, 'conversations'); await page.reload();
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       await page.locator('.conversation-row').filter({ has: page.getByText(data.title, { exact: true }) }).click();
       await page.getByRole('heading', { name: data.title, exact: true, level: 1 }).waitFor();
       // Turn 2: the follow-up goes to the Bot through the real Gateway, which shows its own live run while the

@@ -4,6 +4,7 @@ export const CORE_BRIDGE_RUNTIME_ENV_KEYS = [
   "TAROBOT_ELEMENT_STREAM",
   "DSH_EXECUTABLE",
   "KIMI_EXECUTABLE",
+  "OPENCODE_EXECUTABLE",
   "CCTB_LARK_ALLOW_ANY_FILE_PATH",
   "CCTB_LARK_ELEMENT_STREAM",
   "TINGWU_ASR_DIR",
@@ -94,10 +95,11 @@ function isSupportedCoreEnvKey(key: string): boolean {
     key === "TAROCUB_INSTANCE" ||
     key === "CODEX_TELEGRAM_INSTANCE" ||
     // Explicitly whitelisted executable settings. The extras path admits only
-    // named Kimi API-key variables; DeepSeek and Kimi endpoint/home/header/plugin
+    // named Kimi API-key variables; DeepSeek and Kimi endpoint, home, header, and plugin
     // controls stay reserved so they cannot reconfigure the bridge process.
     key === "DSH_EXECUTABLE" ||
     key === "KIMI_EXECUTABLE" ||
+    key === "OPENCODE_EXECUTABLE" ||
     // Long-audio cloud ASR: whitelisted so lark.env stays the operator-facing
     // config surface, while TINGWU_/ASR_ remain reserved on the EXTRAS path (an
     // extra must never redirect the subprocess the bridge itself spawns).
@@ -132,6 +134,7 @@ const RESERVED_BRIDGE_ENV_PREFIXES = [
   // listed below; otherwise every new Kimi control variable becomes an
   // implicit shared.env privilege escalation until the bridge learns its name.
   "KIMI_",
+  "OPENCODE_",
   "ANTIGRAVITY_",
   "ASR_",
   "TELEGRAM_",

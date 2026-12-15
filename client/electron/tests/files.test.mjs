@@ -46,3 +46,50 @@ test('destination replacement and symlinks cannot widen the save grant', async t
   await rm(f.file); await symlink(path.join(f.root, 'not-granted'), f.file);
   await assert.rejects(f.call('desktop_save_begin', { name: 'test.md', size: 0 }), /not_granted/);
 });
+
+test('workspace selection uses one system directory chooser without granting access to saved files', async t => {
+  const f = await fixture(t);
+  const folder = path.join(f.root, '项目 A');
+  await mkdir(folder);
+  const options = [];
+  f.port.dialog.showOpenDialog = async (parent, args) => {
+    assert.equal(parent, f.port.window);
+    options.push(args);
+    return { canceled: false, filePaths: [folder] };
+  };
+  await assert.rejects(f.call('desktop_pick_workspace', { defaultPath: folder }), /invalid_desktop_file_args/);
+  assert.equal(await f.call('desktop_pick_workspace', {}), folder);
+  assert.deepEqual(options, [{ properties: process.platform === 'darwin' ? ['openDirectory', 'createDirectory'] : ['openDirectory'] }]);
+  await assert.rejects(f.call('open_saved_file', { path: folder }), /not_granted/);
+  f.port.dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [folder] });
+  assert.equal(await f.call('desktop_pick_workspace', {}), null);
+  f.port.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: ['relative'] });
+  await assert.rejects(f.call('desktop_pick_workspace', {}), /invalid_workspace_folder/);
+});
+
+test('workspace chooser discards a retired result and always releases the shared dialog lock', async t => {
+  const f = await fixture(t);
+  let active = true, finish;
+  f.port.dialog.showOpenDialog = () => new Promise(resolve => { finish = resolve; });
+  const pending = f.port.request('desktop_pick_workspace', {}, () => active);
+  await assert.rejects(f.call('desktop_pick_workspace', {}), /busy/);
+  await assert.rejects(f.call('desktop_save_begin', { name: 'draft.md', size: 0 }), /busy/);
+  active = false;
+  finish({ canceled: false, filePaths: [f.root] });
+  await assert.rejects(pending, /native_document_retired/);
+  f.port.dialog.showOpenDialog = async () => { throw new Error('dialog_failed'); };
+  await assert.rejects(f.call('desktop_pick_workspace', {}), /dialog_failed/);
+  f.port.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [f.root] });
+  assert.equal(await f.call('desktop_pick_workspace', {}), f.root);
+});
+
+test('the Windows workspace dialog keeps drive roots, spaces, non-Latin names and network shares intact', async () => {
+  for (const folder of ['D:\\', 'D:\\Projects\\开发 空间', '\\\\server\\share\\工作目录']) {
+    const dialog = { showOpenDialog: async (_window, options) => {
+      assert.deepEqual(options, { properties: ['openDirectory'] });
+      return { canceled: false, filePaths: [folder] };
+    } };
+    const files = new DesktopFiles({}, { dialog }, { platform: 'win32' });
+    assert.equal(await files.request('desktop_pick_workspace', {}, () => true), folder);
+  }
+});

@@ -26,6 +26,45 @@ async function pair(page: Page, hub: HubServer, title: string, offlineHistory = 
   await selectConversation(page, title);
 }
 
+test("the Windows queue drawer leaves the window controls clear and returns to the same queue", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "queue-caption-"));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,online) VALUES('alpha','测试助手','fixture','codex',1)");
+    const queue = new HubPromptQueue(hub.store);
+    await queue.registerWorker("alpha", true);
+    const chat = await hub.store.createConversation("owner", ["alpha"], "测试对话", "create");
+    await hub.store.sendMessage("owner", { conversationId: chat.id, clientMsgId: "waiting", text: "整理今天的工作计划", attachments: [] });
+    await pair(page, hub, chat.title);
+    await page.evaluate(() => { document.documentElement.dataset.windowChrome = "windows-overlay"; });
+    const trigger = page.getByRole("button", { name: "管理待执行消息，共 1 条", exact: true });
+    const panel = page.getByRole("dialog", { name: "待执行消息", exact: true });
+    const close = panel.getByRole("button", { name: "关闭待执行消息", exact: true });
+    await trigger.click();
+    await expect(panel.getByText("整理今天的工作计划", { exact: true })).toBeVisible();
+    await expect(close.locator("svg.lucide-arrow-left")).toBeVisible();
+    for (const width of [1360, 800]) {
+      await page.setViewportSize({ width, height: 740 });
+      await expect(close).toBeVisible();
+      const bounds = await panel.locator("header").evaluate(header => {
+        const action = header.querySelector("button")!.getBoundingClientRect();
+        const title = header.querySelector("h2")!.getBoundingClientRect();
+        return { actionEnd: action.right, titleStart: title.left, titleEnd: title.right };
+      });
+      expect(bounds.actionEnd).toBeLessThanOrEqual(bounds.titleStart);
+      expect(bounds.titleEnd).toBeLessThanOrEqual(width - 144);
+    }
+    await close.click();
+    await expect(panel).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await trigger.click();
+    await expect(panel.getByText("整理今天的工作计划", { exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+    await expect(trigger).toBeVisible();
+  } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("an owned queued prompt can cross an immutable Bus goal without offering edits to the goal", async ({ page }) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "queue-bus-barrier-"));
   const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
@@ -792,4 +831,53 @@ test("an edit losing the head claim preserves text without offering a conflictin
     await expect(panel.getByRole("button", { name: "保存修改", exact: true })).toBeDisabled();
     expect(blocksText((await hub.store.messageForUser("owner", message.id)).blocks)).toBe("原内容");
   } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+for (const width of [1360, 390]) test(`a queued DeepSeek message can join only the current turn at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 844 });
+  const root = await mkdtemp(path.join(os.tmpdir(), "dsh-promote-"));
+  const stateDir = path.join(root, "worker"); await mkdir(stateDir);
+  const hub = await HubServer.start({ stateDir: path.join(root, "host"), clientDir: path.resolve("dist") });
+  let gateway: GatewayChannel | undefined, release: (() => void) | undefined;
+  const ordinary: string[] = [], steers: string[] = [];
+  try {
+    const secret = randomBytes(32).toString("base64url");
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('alpha','DeepSeek',?,'deepseek')", [hashSecret(secret)]);
+    const chat = await hub.store.createConversation("owner", ["alpha"], "排队转补充", "create");
+    gateway = await attachGateway({ stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", secret, botId: "alpha", engine: "deepseek", runtime: createCoreServiceRuntime(), bridge: {
+      supportsSteering: () => true,
+      steerActiveTurn: async input => { steers.push(input.text); return true; },
+      handleAuthorizedMessage: async input => {
+        ordinary.push(input.text);
+        if (ordinary.length === 1) {
+          await input.onEngineEvent?.({ type: "assistant_text", text: "第一项正在处理" });
+          await new Promise<void>(resolve => { release = resolve; input.abortSignal?.addEventListener("abort", () => resolve(), { once: true }); });
+        }
+        return { text: "已完成" };
+      },
+    } });
+    await pair(page, hub, chat.title);
+    const send = async (text: string) => {
+      await page.getByRole("textbox", { name: "消息", exact: true }).fill(text);
+      await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    };
+    await send("先写大纲");
+    await expect.poll(() => !!release).toBe(true);
+    await send("第二轮写摘要");
+    await send("大纲仅限三段");
+    await page.getByRole("button", { name: "管理待执行消息，共 2 条" }).click();
+    const panel = page.getByRole("dialog", { name: "待执行消息" });
+    await panel.getByRole("button", { name: "将第 2 条消息补充到当前任务" }).click();
+    await expect(panel.getByText("当前任务已接收补充，不再排队。")).toBeVisible();
+    await expect(panel.getByText("第二轮写摘要", { exact: true })).toBeVisible();
+    await expect(panel.getByText("大纲仅限三段", { exact: true })).toHaveCount(0);
+    expect(steers).toEqual(["大纲仅限三段"]);
+    expect(ordinary).toHaveLength(1);
+    release!();
+    await expect.poll(() => ordinary.length).toBe(2);
+    expect(ordinary[1]).toContain("第二轮写摘要");
+    expect(steers).toHaveLength(1);
+  } finally {
+    release?.(); await gateway?.disconnect(); await hub.close(); await rm(root, { recursive: true, force: true });
+  }
 });

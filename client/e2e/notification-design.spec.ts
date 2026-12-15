@@ -24,11 +24,14 @@ for (const [platform, width, theme] of [["android", 390, "light"], ["ios", 390, 
   test(`notification settings are readable and operable on ${platform} ${width} ${theme}`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 900 }); await open(page, `platform=${platform}&theme=${theme}`);
     await expect(toggle(page, "消息提醒")).toHaveAttribute("aria-checked", "true");
-    for (const label of ["回复完成", "收到文件", "需要处理", "显示消息详情"]) {
+    for (const label of ["回复完成", "收到文件", "需要处理", "显示消息详情", "Atlas", "Codex Runner", "Research"]) {
       await expect(toggle(page, label)).toBeVisible();
       const box = await toggle(page, label).boundingBox();
       expect(box!.width).toBeGreaterThanOrEqual(44); expect(box!.height).toBeGreaterThanOrEqual(44);
     }
+    const avatarBox = await page.locator(".notification-bot-option .profile-avatar").first().boundingBox();
+    expect(avatarBox!.width).toBeLessThanOrEqual(32);
+    expect(Math.abs(avatarBox!.width - avatarBox!.height)).toBeLessThanOrEqual(1);
     await expect(page.locator("details.notification-quiet")).not.toHaveAttribute("open");
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await toggle(page, "显示消息详情").press("Space");
@@ -67,7 +70,9 @@ test("an older host exposes no unsupported category or preview controls", async 
   await open(page, "platform=android&customization=false");
   await expect(toggle(page, "回复完成")).toHaveCount(0);
   await expect(toggle(page, "显示消息详情")).toHaveCount(0);
+  await expect(toggle(page, "Atlas")).toHaveCount(0);
   await expect(page.getByText("更新主机后，可分别选择提醒内容和隐藏消息详情。", { exact: true })).toBeVisible();
+  await expect(page.getByText("更新主机后，可按 Bot 分别选择是否提醒。", { exact: true })).toBeVisible();
   await toggle(page, "消息提醒").click();
   await expect(toggle(page, "消息提醒")).toHaveAttribute("aria-checked", "false");
   const writes = await page.evaluate(() => window.readinessFixture.fixture.writes);
@@ -363,4 +368,118 @@ test("Windows readiness offers the shortcut repair and reports a refused creatio
   await expect(page.getByText("接收条件已就绪", { exact: true })).toBeVisible();
   expect((await permissionCalls(page)).filter((args: any) => args.request)).toHaveLength(1);
   expect(await page.evaluate(() => window.readinessFixture.fixture.writes)).toEqual([]);
+});
+
+for (const locale of ["zh", "en"] as const) test(`per-Bot notification filter toggles individual Bots and select/deselect all (${locale})`, async ({ page }) => {
+  const zh = locale === "zh";
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await open(page, `platform=macos&lang=${locale}`);
+  const summary = page.locator(".notification-bots-summary");
+  const selectAll = page.getByRole("button", { name: zh ? "全选" : "Select all", exact: true });
+  const deselectAll = page.getByRole("button", { name: zh ? "全不选" : "Deselect all", exact: true });
+  await expect(summary).toHaveText(zh ? "全部 Bot（3 个）" : "All Bots (3)");
+  await expect(selectAll).toBeDisabled();
+  await expect(deselectAll).toBeEnabled();
+
+  await toggle(page, "Atlas").click();
+  await expect(toggle(page, "Atlas")).toHaveAttribute("aria-checked", "false");
+  await expect(toggle(page, "Codex Runner")).toHaveAttribute("aria-checked", "true");
+  await expect(summary).toHaveText(zh ? "已选 2 / 3 个 Bot" : "2 / 3 Bots selected");
+  await expect(selectAll).toBeEnabled();
+  await expect(deselectAll).toBeEnabled();
+
+  await deselectAll.click();
+  await expect(summary).toHaveText(zh ? "已关闭全部 Bot（0 / 3）" : "All Bots muted (0 / 3)");
+  await expect(deselectAll).toBeDisabled();
+  await expect(selectAll).toBeEnabled();
+  for (const name of ["Atlas", "Codex Runner", "Research"]) {
+    await expect(toggle(page, name)).toHaveAttribute("aria-checked", "false");
+  }
+
+  await selectAll.click();
+  await expect(summary).toHaveText(zh ? "全部 Bot（3 个）" : "All Bots (3)");
+  await expect(selectAll).toBeDisabled();
+  for (const name of ["Atlas", "Codex Runner", "Research"]) {
+    await expect(toggle(page, name)).toHaveAttribute("aria-checked", "true");
+  }
+
+  const writes = await page.evaluate(() => window.readinessFixture.fixture.writes);
+  expect(writes).toEqual([
+    { route: "/api/notifications/bots", method: "PUT", body: { mutedBotIds: ["bot_atlas"] } },
+    { route: "/api/notifications/bots", method: "PUT", body: { mutedBotIds: ["bot_atlas", "bot_codex", "bot_research"] } },
+    { route: "/api/notifications/bots", method: "PUT", body: { mutedBotIds: [] } },
+  ]);
+});
+
+test("failed per-Bot write rolls back state and preserves quiet-hours draft", async ({ page }) => {
+  await open(page, "platform=android");
+  await openQuietHours(page);
+  await page.getByLabel("勿扰开始", { exact: true }).fill("22:30");
+  await page.getByLabel("勿扰结束", { exact: true }).fill("07:30");
+  await page.evaluate(() => { window.readinessFixture.fixture.holdBots = true; window.readinessFixture.fixture.rejectBots = true; });
+  await toggle(page, "Atlas").click();
+  await expect(toggle(page, "Atlas")).toBeDisabled();
+  await expect(toggle(page, "Atlas")).toHaveAttribute("aria-checked", "true");
+  await page.evaluate(() => { const f = window.readinessFixture.fixture; f.holdBots = false; f.botReleases.splice(0).forEach((r: () => void) => r()); });
+  await expect(page.getByRole("alert")).toHaveText("bots_write_failed");
+  await expect(toggle(page, "Atlas")).toHaveAttribute("aria-checked", "true");
+
+  await page.evaluate(() => { window.readinessFixture.fixture.rejectBots = false; });
+  await toggle(page, "Atlas").click();
+  await expect(toggle(page, "Atlas")).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByLabel("勿扰开始", { exact: true })).toHaveValue("22:30");
+  await expect(page.getByLabel("勿扰结束", { exact: true })).toHaveValue("07:30");
+});
+
+test("per-Bot filter can be adjusted with master alerts off without turning alerts on or registering push", async ({ page }) => {
+  await open(page, "platform=android&enabled=false");
+  await toggle(page, "Codex Runner").click();
+  await expect(toggle(page, "Codex Runner")).toHaveAttribute("aria-checked", "false");
+  await expect(toggle(page, "消息提醒")).toHaveAttribute("aria-checked", "false");
+  expect(await page.evaluate(() => window.readinessFixture.fixture.writes)).toEqual([
+    { route: "/api/notifications/bots", method: "PUT", body: { mutedBotIds: ["bot_codex"] } },
+  ]);
+  expect(await page.evaluate(() => window.readinessFixture.nativeState.calls)).not.toContain("TOKEN");
+});
+
+test("host with customization but without botFilter shows only the Bot filter upgrade note", async ({ page }) => {
+  await open(page, "platform=android&customization=true&botFilter=false");
+  await expect(toggle(page, "回复完成")).toBeVisible();
+  await expect(toggle(page, "Atlas")).toHaveCount(0);
+  await expect(page.getByText("更新主机后，可按 Bot 分别选择是否提醒。", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.readinessFixture.fixture.writes)).toEqual([]);
+});
+
+test("empty and many-Bot lists remain clean without horizontal overflow on narrow phones", async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 900 });
+  await open(page, "platform=ios&bots=none&theme=light");
+  await expect(page.getByText("当前主机暂无 Bot。", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  await open(page, "platform=android&bots=many&mutedBots=bot_2,bot_5&theme=dark");
+  await expect(page.locator(".notification-bots-summary")).toHaveText("已选 7 / 9 个 Bot");
+  await expect(toggle(page, "Bot 2")).toHaveAttribute("aria-checked", "false");
+  await expect(toggle(page, "Bot 1")).toHaveAttribute("aria-checked", "true");
+  const listHeight = await page.locator(".notification-bots-list").evaluate((el) => el.getBoundingClientRect().height);
+  expect(listHeight).toBeLessThanOrEqual(400);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath("android-390-dark-many-bots.png"), fullPage: true });
+});
+
+test("Select all and Deselect all keep 44px touch targets on wide touch screens (iPad / tablets)", async ({ browser }) => {
+  const tablet = await browser.newContext({ viewport: { width: 1024, height: 900 }, isMobile: true, hasTouch: true });
+  const page = await tablet.newPage();
+  try {
+    await open(page, "platform=ios&theme=light");
+    expect(await page.evaluate(() => matchMedia("(min-width: 761px) and (pointer: coarse)").matches)).toBe(true);
+    for (const label of ["全选", "全不选"]) {
+      const box = await page.getByRole("button", { name: label, exact: true }).boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.height).toBeGreaterThanOrEqual(44);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  } finally {
+    await tablet.close();
+  }
 });

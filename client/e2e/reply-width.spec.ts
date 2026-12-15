@@ -212,7 +212,7 @@ test("widening stops at the chat area, withdraws when the area is narrow and ret
     await expect.poll(async () => { const now = await layout(page); return [now.room, Math.round(now.rows.table!.width) === Math.round(now.list.width), Math.round(now.rows.short!.width), now.seam < 1]; }).toEqual([true, true, 760, true]);
 
     // A side panel takes its space from the chat area; the reply ends there too.
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     const panel = page.locator(".conversation-side-panel").first(); await expect(panel).toBeVisible();
     // The loading fallback can be replaced between visibility and measurement.
     // A missing box is not success: keep polling until the real panel is visible

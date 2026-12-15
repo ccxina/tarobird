@@ -30,22 +30,30 @@ export function LocalAsrSetup({ connection }: { connection: HubConnection }) {
     try { if (id) localStorage.setItem(receiptKey, id); else localStorage.removeItem(receiptKey); } catch { /* Server receipt still deduplicates this mount. */ }
   };
   const generation = useRef(0);
+  const viewRef = useRef<AsrState | undefined>(undefined);
   const mounted = useRef(false), reading = useRef(false), writing = useRef(false);
   const controller = useRef<AbortController | undefined>(undefined);
   const online = state.status === "online", owner = state.user?.role === "owner", supported = state.asrSetupAvailable === true;
-  const refresh = async () => {
+  const refresh = async (force = false) => {
     if (!online || !owner || !supported || reading.current) return;
     const epoch = generation.current; reading.current = true; const abort = new AbortController(); controller.current = abort;
     const timer = setTimeout(() => abort.abort(), 15_000);
     try {
-      const fresh = asrStateSchema.parse(await connection.http("/api/integrations/asr", { signal: abort.signal }));
-      if (mounted.current && generation.current === epoch) { setView(fresh); if (pendingRef.current && fresh.job?.requestId === pendingRef.current) savePending(""); setError(fresh.supported && fresh.error ? t("暂时无法核对语音服务状态，请刷新重试。") : ""); }
+      const fresh = asrStateSchema.parse(await connection.http(force ? "/api/integrations/asr?refresh=1" : "/api/integrations/asr", { signal: abort.signal }));
+      if (mounted.current && generation.current === epoch) { viewRef.current = fresh; setView(fresh); if (pendingRef.current && fresh.job?.requestId === pendingRef.current) savePending(""); setError(fresh.supported && fresh.error ? t("暂时无法核对语音服务状态，请刷新重试。") : ""); }
     } catch (failure) { if (mounted.current && generation.current === epoch) setError(failure instanceof HubHttpError && failure.status === 404 ? t("请更新主机后使用本地语音安装。") : t("暂时无法核对语音服务状态，请刷新重试。")); }
     finally { clearTimeout(timer); if (generation.current === epoch) reading.current = false; }
   };
   useEffect(() => {
-    generation.current++; reading.current = false; mounted.current = true; setView(undefined); setError(""); setConfirm(false);
-    void refresh(); const timer = setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 5_000);
+    generation.current++; reading.current = false; mounted.current = true; viewRef.current = undefined; setView(undefined); setError(""); setConfirm(false);
+    void refresh();
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      const current = viewRef.current;
+      // Unsupported platforms (e.g. Windows) cannot run one-click installs; avoid periodic polling while keeping manual refresh.
+      if (current && !current.supported && current.job?.status !== "running" && !pendingRef.current) return;
+      void refresh();
+    }, 5_000);
     return () => { generation.current++; mounted.current = false; clearInterval(timer); controller.current?.abort(); };
   }, [connection, online, owner, supported]);
   const install = async () => {
@@ -64,7 +72,7 @@ export function LocalAsrSetup({ connection }: { connection: HubConnection }) {
   const running = view?.job?.status === "running", ready = view?.running && view.managed;
   const registered = view?.autostart === "login" && !view.running;
   return <section className="local-asr-setup" aria-label={t("本地语音转写")}>
-    <header><AudioLines size={18}/><strong>{t("本地语音转写")}</strong><button type="button" className="icon" aria-label={t("刷新语音服务状态")} onClick={() => void refresh()} disabled={!online || !supported}><RefreshCw size={16}/></button></header>
+    <header><AudioLines size={18}/><strong>{t("本地语音转写")}</strong><button type="button" className="icon" aria-label={t("刷新语音服务状态")} onClick={() => void refresh(true)} disabled={!online || !supported}><RefreshCw size={16}/></button></header>
     {!supported ? <p>{t("请更新主机后使用本地语音安装。")}</p> : !online ? <p>{t("连接恢复后即可操作")}</p> : <>
       {!view && !error && <p>{t("正在检查语音服务…")}</p>}
       {view && <>

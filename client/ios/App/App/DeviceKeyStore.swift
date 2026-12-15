@@ -82,7 +82,7 @@ final class InstallationDeviceStore: DeviceIdentityStore {
         return SymmetricKey(data: bytes)
     }
     private func context(_ key: String) -> Data { Data(("tarobot/device-installation/v2\0" + key).utf8) }
-    private func installationBound(_ key: String) -> Bool { key.hasPrefix("device_") || key.hasPrefix("cloud-session-v1-") }
+    private func installationBound(_ key: String) -> Bool { key.hasPrefix("device_") || key.hasPrefix("cloud-session-v1-") || key.hasPrefix("host-wake-v1-") }
     func read(_ key: String, legacy: Bool) throws -> String? {
         guard let value = try backing.read(key, legacy: legacy) else { return nil }
         guard installationBound(key) else { return value }

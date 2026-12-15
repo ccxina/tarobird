@@ -180,6 +180,27 @@ test('bundle recovery fence also blocks Host commands through an already running
   f.owner.dispose();
 });
 
+test('main-initiated Host status/stop (Quit prompt, #814) reuses the helper, the migration gate and the bundle fence', async () => {
+  const migration = { ready: false };
+  const f = fixture({ migration, retire() {}, dispose() {} });
+  await assert.rejects(f.owner.hostCommand('stop'), /migration_not_complete/);
+  assert.equal(f.helpers.length, 0);
+  migration.ready = true;
+  await f.call('net_document');
+  f.helpers[0].run = (command, args) => command === 'desktop_host' ? { available: true, running: args.action === 'status' } : null;
+  assert.deepEqual(await f.owner.hostCommand('status'), { available: true, running: true });
+  assert.deepEqual(await f.owner.hostCommand('stop'), { available: true, running: false });
+  assert.deepEqual(f.helpers[0].calls.slice(-2), [{ command: 'desktop_host', args: { action: 'status' } }, { command: 'desktop_host', args: { action: 'stop' } }]);
+  assert.equal(f.helpers.length, 1, 'no second helper');
+  for (const action of ['start', 'resume', 'pair', 'network', undefined]) await assert.rejects(f.owner.hostCommand(action), /invalid_desktop_host_action/);
+  const before = f.helpers[0].calls.length;
+  f.owner.beforeNativeStart = reason => { assert.equal(reason, 'host-command'); throw new Error('github_update_recovery'); };
+  await assert.rejects(f.owner.hostCommand('stop'), /github_update_recovery/);
+  assert.equal(f.helpers[0].calls.length, before);
+  f.owner.dispose();
+  await assert.rejects(f.owner.hostCommand('status'), /native_document_retired/);
+});
+
 test('cancelled navigation still retires remote viewing while preserving pending local service work', async () => {
   let screens = 0, services = 0;
   const f = fixture({ retireScreen() { screens++; }, retire() { services++; }, dispose() {}, request: async () => null });

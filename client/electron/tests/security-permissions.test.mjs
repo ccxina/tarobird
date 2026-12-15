@@ -13,6 +13,8 @@ test('only the owned main App can request microphone; widgets and unsupported pe
  let prompts=0;const f=setup({getMediaAccessStatus:()=> 'not-determined',askForMediaAccess:async()=>{prompts++;return true;}});
  assert.equal(await f.request('media'),true);assert.equal(prompts,1);
  assert.equal(await f.request('fullscreen'),true);assert.equal(f.handlers.check(f.contents,'fullscreen','tarobot://app',f.details),true);
+ assert.equal(await f.request('keyboardLock'),true);assert.equal(f.handlers.check(f.contents,'keyboardLock','tarobot://app',f.details),true);
+ assert.equal(await f.request('keyboardLock',{isMainFrame:false,requestingUrl:'tarobot-widget://sandbox/widget-sandbox.html'}),false);
  assert.equal(await f.request('media',{isMainFrame:false,requestingUrl:'tarobot-widget://sandbox/widget-sandbox.html'}),false);
  assert.equal(await f.request('media',{mediaTypes:['display']}),false);
  assert.equal(await f.request('clipboard-read'),false);assert.equal(await f.request('fileSystem'),false);

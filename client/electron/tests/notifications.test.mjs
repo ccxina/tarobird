@@ -114,3 +114,38 @@ test('creating the shortcut writes our identity only where none exists, then let
 test('the registration confirmation activation is an accepted Windows launch argument', () => {
   assert.equal(validProductionLaunch(['C:\\TaroBird\\tarocub-client.exe', 'tarocub://notification/ready'], true, 'win32'), true);
 });
+
+test('Teamwork Linux notification click yields only the exact scoped workflow and run target', async () => {
+  const shown = [], emitted = [];
+  class Notification {
+    static isSupported() { return true; }
+    listeners = {};
+    constructor(options) { this.options = options; }
+    on(name, listener) { this.listeners[name] = listener; }
+    show() { shown.push(this); }
+  }
+  const notifications = new DesktopNotifications(window, null, (...event) => emitted.push(event), { Notification, platform: 'linux' });
+  try {
+    const documentId = await notifications.request('desktop_notification_context', {});
+    const hostId = `hub_${'a'.repeat(64)}`;
+    const teamwork = { ownerId: 'owner', workflowId: 'workflow', runId: 'run', nodeId: 'node' };
+    const notice = { id: 'notice', title: 'TaroCub', body: 'Team work needs your attention.', kind: 'action', at: 1, hostId, teamwork };
+    for (const bad of [
+      { ...notice, conversationId: 'chat', messageId: 'message' },
+      { ...notice, teamwork: { ...teamwork, ownerId: '' } },
+      { ...notice, teamwork: { ...teamwork, nodeId: '../other' } },
+      { ...notice, teamwork: { ...teamwork, extra: 'unexpected' } },
+    ]) {
+      await assert.rejects(notifications.request('desktop_notification_show', { documentId, notice: bad }), /invalid_notification/);
+    }
+    await notifications.request('desktop_notification_show', { documentId, notice });
+    assert.equal(shown.length, 1);
+    assert.deepEqual(shown[0].options, { title: 'TaroBird', body: notice.body });
+    shown[0].listeners.click();
+    assert.deepEqual(emitted, [['tarocub-notification-action', null]]);
+    const action = await notifications.request('desktop_notification_peek', {});
+    assert.deepEqual(action.target, { hostId, teamwork });
+    await notifications.request('desktop_notification_clear', { documentId, hostId });
+    assert.equal(await notifications.request('desktop_notification_peek', {}), null);
+  } finally { notifications.dispose(); }
+});

@@ -1,4 +1,5 @@
 import { readModelCatalog, modelEffortChoices } from "./model-catalog.js";
+import type { PreparedDeepSeekCatalog } from "./deepseek-settings-catalog.js";
 import { findDeepSeekModel } from "../codex/deepseek-models.js";
 import type { ModelSettings } from "../client-protocol/model.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -30,24 +31,30 @@ export async function effortSettings(
   activeTurns: number | (() => number),
   patch?: unknown,
   cancel?: SettingsWriteCancellation,
+  prepared?: PreparedDeepSeekCatalog | null,
 ) {
   const activeCount = () => typeof activeTurns === "function" ? activeTurns() : activeTurns;
   try {
     assertSettingsWriteActive(cancel);
     const file = path.join(stateDir, "config.json");
-    const initial = engine === "pi" || engine === "omp" || engine === "deepseek" ? await readConfig(file) : undefined;
+    const initial = engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek" ? await readConfig(file) : undefined;
     const workspace = initial?.workspacePath ?? initial?.resume?.workspacePath ?? path.join(stateDir, "workspace");
-    const catalog = await readModelCatalog(engine, process.env, workspace, patch !== undefined, { deepseekConfigSource: initial?.deepseekConfigSource }), models = catalog.choices;
+    const update = patch === undefined ? undefined : effortPatchSchema.parse(patch);
+    const fresh = !!update && (engine !== "deepseek" || update.effort !== (initial?.effort ?? ""));
+    const catalog = prepared?.catalog ?? await readModelCatalog(engine, process.env, workspace, fresh, {
+      deepseekConfigSource: initial?.deepseekConfigSource, interactiveDeepSeek: engine === "deepseek" && prepared !== null,
+    });
+    const models = catalog.choices;
     assertSettingsWriteActive(cancel);
     const settings = await withFileMutex(file, async () => {
       assertSettingsWriteActive(cancel);
       const config = await readConfig(file);
       if (engine === "deepseek" && (config.deepseekConfigSource ?? "web") !== (initial?.deepseekConfigSource ?? "web")) throw new Error("effort_conflict");
+      if (prepared && !await prepared.current(workspace, config.deepseekConfigSource)) throw new Error("effort_conflict");
       const before = snapshot(config, engine, activeCount(), models);
       if (engine === "deepseek") before.catalogStatus = catalog.status;
-      if ((engine === "pi" || engine === "omp" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("effort_conflict");
-      if (patch === undefined) return before;
-      const update = effortPatchSchema.parse(patch);
+      if ((engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek") && (config.workspacePath ?? config.resume?.workspacePath ?? path.join(stateDir, "workspace")) !== workspace) throw new Error("effort_conflict");
+      if (!update) return before;
       if (update.revision !== before.revision) throw new Error("effort_conflict");
       if (engine === "deepseek" && update.effort === before.effort) return before;
       if (engine === "deepseek") {

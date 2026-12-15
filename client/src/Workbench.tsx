@@ -1,8 +1,8 @@
 import type { DesignBotDraft } from "./workbench-design-comments.js";
 import { workbenchErrorText } from "./workbench-error.js";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent, type ReactNode } from "react";
-import { ArrowLeft, ChevronDown, Columns2, Download, FileText, FolderOpen, Globe, LayoutGrid, Presentation, List, Maximize2, Minimize2, MoreHorizontal, Plus, Puzzle, RotateCw, Square, SquarePen, Trash2, Users, X } from "lucide-react";
-import { getPluginRegistry, resolvePluginScopeId, unavailablePluginRegistry, type PluginRegistry } from "./plugin-registry.js";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent, type ReactNode } from "react";
+import { ArrowLeft, ArrowRight, ChevronDown, Columns2, Download, FileInput, FileText, FolderOpen, Globe, LayoutGrid, Presentation, List, Maximize2, Minimize2, MoreHorizontal, PanelRight, Plus, Puzzle, RotateCw, Search, Square, SquarePen, Trash2, Users, X } from "lucide-react";
+import { DEVICE_PLUGIN_SCOPE, getPluginRegistry, type PluginRegistry } from "./plugin-registry.js";
 import { PluginSandboxFrame } from "./PluginSandboxFrame.js";
 import { isPluginSandboxSupported } from "./plugin-sandbox-runtime.js";
 import { InstalledPluginGlyph, PluginGlyph } from "./PluginsPanel.js";
@@ -11,7 +11,8 @@ import { t, useLocale } from "./i18n.js";
 import { WorkbenchHostCopies, WorkbenchHostCopySave } from "./WorkbenchHostCopies.js";
 import { WorkbenchSplitPicker } from "./WorkbenchSplitPicker.js";
 import { WorkbenchController } from "./workbench-controller.js";
-import { scheduleBrowserLayout } from "./workbench-browser.js";
+import { SidePanelRecents, isRecentFile } from "./SidePanelRecents.js";
+import { scheduleBrowserLayout, sidePanelUrl } from "./workbench-browser.js";
 import type { WorkbenchTab } from "./workbench-model.js";
 import type { BoardAnnotation } from "./workbench-board.js";
 import type { Message } from "../../src/client-protocol/index.js";
@@ -20,9 +21,13 @@ import { Report } from "./Report.js";
 import { RuntimeHostActiveContext } from "./RuntimeHost.js";
 import { SidePanelResize } from "./SidePanelResize.js";
 import { DesktopMenu } from "./DesktopMenu.js";
+import { useBackAction } from "./back-navigation.js";
 import { WidgetComposeProvider } from "./widget-compose.js";
 import { BrowserPage } from "./BrowserPage.js";
 import { saveDesignBackup } from "./workbench-design-export.js";
+import { navigatePanelTabs, SidePanelExtraTabButton, SidePanelFilesTab, SidePanelStartTab, type SidePanelChrome, type SidePanelStart } from "./SidePanelTabs.js";
+import { SidePanelStartArt } from "./side-panel-start-art.js";
+import { displayPluginIcon } from "../../src/client-protocol/plugins.js";
 import "./workbench.css";
 
 const WorkbenchDesign = lazy(() => import("./WorkbenchDesign.js"));
@@ -32,18 +37,15 @@ const WorkbenchCanvas = lazy(() => import("./WorkbenchCanvas.js"));
 const Widget = lazy(() => import("./Widget.js").then(module => ({ default: module.Widget })));
 export { workbenchErrorText } from "./workbench-error.js";
 
-export type WorkbenchProps = { id?: string; compact?: boolean; controller: WorkbenchController; pluginRegistry?: PluginRegistry; visible: boolean; phone: boolean; onClose(): void; onManageFiles?(): void; onOpenPlugins?(): void; onAnnotate?(value: BoardAnnotation): Promise<void> | void; onExpandedChange?(expanded: boolean): void; onDesignCompose?(draft: DesignBotDraft): Promise<"opened"|"declined">; onCompose?(message: Message, text: string): boolean; onRequestInstallPlugin?(pluginId: string): void };
-export function Workbench({ id = "conversation-workbench", compact = false, controller, pluginRegistry: pluginRegistryProp, visible, phone, onClose, onManageFiles, onOpenPlugins, onAnnotate, onExpandedChange, onDesignCompose, onCompose, onRequestInstallPlugin }: WorkbenchProps) {
+export type WorkbenchProps = { id?: string; compact?: boolean; controller: WorkbenchController;
+  /** Desktop side panel (owner, 2026-12-12): the pinned Files tab, other side tabs and the 「新标签页」 start page. */
+  sidePanel?: SidePanelChrome & SidePanelStart; pluginRegistry?: PluginRegistry; visible: boolean; phone: boolean; onClose(): void; onManageFiles?(): void; onOpenPlugins?(): void; onAnnotate?(value: BoardAnnotation): Promise<void> | void; onExpandedChange?(expanded: boolean): void; onDesignCompose?(draft: DesignBotDraft): Promise<"opened"|"declined">; onCompose?(message: Message, text: string): boolean; onRequestInstallPlugin?(pluginId: string): void };
+export function Workbench({ id = "conversation-workbench", compact = false, sidePanel, controller, pluginRegistry: pluginRegistryProp, visible, phone, onClose, onManageFiles, onOpenPlugins, onAnnotate, onExpandedChange, onDesignCompose, onCompose, onRequestInstallPlugin }: WorkbenchProps) {
   useEffect(()=>controller.setDesignComposer(onDesignCompose),[controller,onDesignCompose]);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot), locale = useLocale();
   const connection = controller.connection, subscribeConnection = useCallback((listener: () => void) => connection.subscribe(listener), [connection]);
-  const connectionUserId = useSyncExternalStore(subscribeConnection, () => connection.state.user?.id);
-  const resolvedPluginScope = resolvePluginScopeId(connection.identity.hubPublicKey, connectionUserId, connection.identity.deviceId);
-  const activePluginRegistry = useMemo(
-    () => resolvedPluginScope === null ? unavailablePluginRegistry
-      : pluginRegistryProp?.getScopeId() === resolvedPluginScope ? pluginRegistryProp : getPluginRegistry(resolvedPluginScope),
-    [pluginRegistryProp, resolvedPluginScope],
-  );
+  // Plugins follow this device, whichever Host the conversation is on.
+  const activePluginRegistry = pluginRegistryProp?.getScopeId() === DEVICE_PLUGIN_SCOPE ? pluginRegistryProp : getPluginRegistry(DEVICE_PLUGIN_SCOPE);
   const pluginState = useSyncExternalStore(activePluginRegistry.subscribe, activePluginRegistry.getSnapshot);
   const pluginRuntimeAvailable = isPluginSandboxSupported();
   const pluginUnavailableMessage = pluginRuntimeAvailable ? undefined : t("当前版本缺少插件隔离运行支持，请更新 App 或系统后重试。");
@@ -68,6 +70,16 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
   const [menu, setMenu] = useState<"add" | "all" | string>(), [rename, setRename] = useState<string>(), [name, setName] = useState("");
   const [menuPoint, setMenuPoint] = useState<{ x: number; y: number }>();
   const [deleting, setDeleting] = useState<string>(), dialog = useRef<HTMLDialogElement>(null);
+  const cancelDialog = () => { setRename(undefined); setDeleting(undefined); };
+  const dismissMenu = useCallback(() => { setMenu(undefined); menuTrigger.current?.focus({ preventScroll: true }); }, []);
+  useBackAction(dialog, () => {
+    if (!phone || !visible || !dialog.current?.open) return false;
+    cancelDialog();
+  });
+  useBackAction(menuElement, () => {
+    if (!phone || !visible || !menu) return false;
+    dismissMenu();
+  });
   const [ratio, setRatio] = useState<{ column: number; row: number }>();
   const [expandedBounds, setExpandedBounds] = useState<CSSProperties>();
   const markdownImporter = useRef<HTMLInputElement>(null), designImporter = useRef<HTMLInputElement>(null), pptxImporter = useRef<HTMLInputElement>(null);
@@ -79,8 +91,19 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
   const fullscreenBrowser = layout.tabs.find(tab => tab.kind === "browser" && state.browserTabs.get(tab.id)?.fullscreen)?.id;
   const expanded = compact || layout.expanded || !!fullscreenBrowser;
   const shown = fullscreenBrowser ? [fullscreenBrowser] : phone ? (layout.active ? [layout.active] : []) : maximized ? [maximized] : layout.visible;
+  // 「新标签页」 (desktop side panel): the start page in front of the open pages, which stay open behind it.
+  const setStartOpen = (open: boolean) => controller.setStartPage(open);
+  const startShowing = !!sidePanel && !phone && state.startPage && !fullscreenBrowser;
+  useEffect(() => {
+    if (visible && state.startPage && (!sidePanel || phone)) controller.setStartPage(false);
+  }, [controller, visible, state.startPage, !!sidePanel, phone]);
+  const viewedFile = visible && sidePanel && !startShowing ? layout.tabs.find(tab => tab.id === layout.active && isRecentFile(tab))?.id : undefined;
+  useEffect(() => {
+    if (viewedFile) void controller.connection.cache.recordWorkbenchVisit(controller.scope, viewedFile).catch(() => {});
+  }, [controller, viewedFile]);
+  const paneIds = startShowing ? [] : shown;
   // A single page uses the tab bar; its restore action also lives there.
-  const showPaneHeaders = !phone && shown.length > 1;
+  const showPaneHeaders = !phone && paneIds.length > 1;
   const hasSplit = layout.visible.length > 1;
   const splitLabel = t(maximized ? "返回分屏" : hasSplit ? "合并分屏" : "分屏");
   const splitHint = fullscreenBrowser ? t("请先退出网页全屏")
@@ -116,7 +139,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
   }, [splitBusy, menu]);
   useEffect(() => { controller.setVisible(visible); return () => controller.setVisible(false); }, [controller, visible]);
   useEffect(() => { onExpandedChange?.(expanded); }, [expanded, onExpandedChange]);
-  useLayoutEffect(() => { scheduleBrowserLayout(); }, [visible, phone, shown.join(","), ratio, expanded, sharedList]);
+  useLayoutEffect(() => { scheduleBrowserLayout(); }, [visible, phone, paneIds.join(","), ratio, expanded, sharedList]);
   useLayoutEffect(() => {
     const strip = tabbar.current;
     if (!strip || !visible) return;
@@ -130,7 +153,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
     };
     const observer = new ResizeObserver(reveal); observer.observe(strip); reveal();
     return () => observer.disconnect();
-  }, [visible, layout.active, layout.tabs.length, locale]);
+  }, [visible, layout.active, layout.tabs.length, locale, startShowing]);
   useLayoutEffect(() => {
     const element = panel.current;
     if (!element || !visible || phone || expanded) return;
@@ -142,7 +165,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
     const measure = () => {
       const measured = header.getBoundingClientRect().height;
       const height = `${measured}px`;
-      element.dataset.headerRoomy = String(measured >= 64);
+      element.dataset.headerRoomy = String(measured >= 48);
       if (element.style.getPropertyValue("--workbench-header-height") === height) return;
       element.style.setProperty("--workbench-header-height", height); scheduleBrowserLayout();
     };
@@ -171,7 +194,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
     window.addEventListener("resize", measure); return () => { observer.disconnect(); window.removeEventListener("resize", measure); };
   }, [visible, phone, expanded]);
   useEffect(() => { if (!visible) { setMenu(undefined); setRename(undefined); setDeleting(undefined); } }, [visible]);
-  useEffect(() => { if (menu && menu !== "add" && menu !== "all" && menu !== "split" && !layout.tabs.some(tab => tab.id === menu)) setMenu(undefined); }, [menu, layout.tabs]);
+  useEffect(() => { if (menu && menu !== "add" && menu !== "all" && menu !== "split" && menu !== "import" && !layout.tabs.some(tab => tab.id === menu)) setMenu(undefined); }, [menu, layout.tabs]);
   useEffect(() => {
     // Pointer/keyboard tab menus use the shared portalled context menu.
     // Toolbar disclosures retain their existing in-panel focus handling.
@@ -181,7 +204,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
     const keys = (event: KeyboardEvent) => {
       const element = menuElement.current;
       if (!element || !(event.target instanceof Node) || !element.contains(event.target) && event.target !== menuTrigger.current) return;
-      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setMenu(undefined); menuTrigger.current?.focus({preventScroll:true}); return; }
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismissMenu(); return; }
       // WebKit may move Tab focus outside the document without a focusin.
       // Close explicitly and let normal Tab traversal continue from the opener.
       if (event.key === "Tab") { setMenu(undefined); menuTrigger.current?.focus({preventScroll:true}); return; }
@@ -200,7 +223,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
     (restored || element?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({preventScroll:true});
     document.addEventListener("pointerdown", close); document.addEventListener("keydown", keys); document.addEventListener("focusin", leave);
     return () => { document.removeEventListener("pointerdown", close); document.removeEventListener("keydown", keys); document.removeEventListener("focusin", leave); };
-  }, [menu, menuPoint]);
+  }, [menu, menuPoint, dismissMenu]);
   useEffect(() => { if (phone || fullscreenBrowser) setMenu(current => current === "split" ? undefined : current); }, [phone, fullscreenBrowser]);
   useEffect(() => { if (rename || deleting) dialog.current?.showModal(); else dialog.current?.close(); }, [rename, deleting]);
   const dragRatio = (event: PointerEvent<HTMLDivElement>, axis: "column" | "row") => {
@@ -266,22 +289,86 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
       </div>}
     </section>}
   </div>;
+  const [query, setQuery] = useState("");
+  const [invalidUrl, setInvalidUrl] = useState(false);
+  const browserSearch = !!state.browser, fileSearch = !!sidePanel?.searchFiles;
+  const submitAddress = () => {
+    const url = sidePanelUrl(query);
+    if (!url) { setInvalidUrl(true); return; }
+    setQuery(""); setInvalidUrl(false);
+    action(() => controller.openBrowser(url));
+  };
+  const createTile = (kind: "side" | "slides" | "board" | "note", icon: ReactNode, name: string, run: () => void, disabled = false) =>
+    <button type="button" className="side-panel-create-tile" data-kind={kind} aria-label={name} disabled={disabled} onClick={run}>
+      <span className="side-panel-create-art"><SidePanelStartArt kind={kind}/></span><span className="side-panel-create-name">{icon}{name}</span>
+    </button>;
+  const appTile = (key: string, icon: string | undefined, fallbackIcon: string | undefined, label: string, run: () => void, attributes: Record<string, string> = {}) =>
+    <button type="button" key={key} className="side-panel-app" disabled={!pluginRuntimeAvailable} title={pluginUnavailableMessage ?? label} onClick={run} {...attributes}>
+      <span className="plugin-art-badge is-sm" data-icon-tone={displayPluginIcon(icon, fallbackIcon)}><PluginGlyph icon={icon} fallbackIcon={fallbackIcon} size={19}/></span><small>{label}</small>
+    </button>;
+  const sidePlugins = sidePanel?.sidePlugins ?? [];
+  const sideStartPage = sidePanel && <div className="workbench-start side-panel-start">
+    {(browserSearch || fileSearch) && <div className="side-panel-tools">
+      {browserSearch && <form className="side-panel-search" role="search" onSubmit={event => { event.preventDefault(); submitAddress(); }}>
+        <Globe size={16} aria-hidden="true"/>
+        <input value={query} onChange={event => { setQuery(event.target.value); setInvalidUrl(false); }}
+          aria-invalid={invalidUrl} placeholder={t("输入网址")} aria-label={t("输入网址")} autoCapitalize="off" autoCorrect="off" spellCheck={false} enterKeyHint="go"/>
+        {query.trim() && <button type="submit" aria-label={t("打开网址")} title={t("打开网址")}><ArrowRight size={16}/></button>}
+      </form>}
+      {fileSearch && <button type="button" className="side-file-search" aria-label={t("搜索文件")} title={t("搜索文件")} onClick={() => sidePanel.searchFiles?.()}>
+        <Search size={17} aria-hidden="true"/>{!browserSearch && t("搜索文件")}
+      </button>}
+    </div>}
+    {browserSearch && invalidUrl && <p className="side-url-error" role="alert">{t("网址格式无效，请检查输入。")}</p>}
+    <section aria-label={t("新建")}>
+      <h3><span>{t("新建")}</span><button type="button" className="side-panel-start-link" data-workbench-menu aria-haspopup="menu" aria-expanded={menu === "import"} onClick={event => toggleMenu("import", event.currentTarget)}><FileInput size={14} aria-hidden="true"/>{t("导入")}</button>
+        {menu === "import" && <div ref={menuElement} className="workbench-menu side-panel-import-menu" role="menu" data-workbench-menu data-workbench-overlay>
+          <button onClick={() => { setMenu(undefined); markdownImporter.current?.click(); }}><Download size={15}/>{t("导入 Markdown / 文本")}</button>
+          <button onClick={() => { setMenu(undefined); pptxImporter.current?.click(); }}><Presentation size={15}/>{t("导入演示文稿 (.pptx)")}</button>
+          <button onClick={() => { setMenu(undefined); designImporter.current?.click(); }}><LayoutGrid size={15}/>{t("导入项目")}</button>
+          {(hostCopyAvailable || sharingAvailable) && <hr/>}
+          {hostCopyAvailable && <button disabled={!hostCopyOnline} onClick={() => { setMenu(undefined); setHostCopiesOpen(true); }}><FolderOpen size={15}/>{t("从主机打开")}</button>}
+          {sharingAvailable && <button onClick={() => { setMenu(undefined); setSharedList(true); }}><Users size={15}/>{t("共享给我的项目")}</button>}
+        </div>}
+      </h3>
+      <div className="side-panel-create">
+        {sidePanel.openSide && createTile("side", <PanelRight size={12}/>, t("侧边对话"), sidePanel.openSide.open, sidePanel.openSide.disabled)}
+        {createTile("slides", <Presentation size={12}/>, t("演示文稿"), () => action(() => controller.createDesign(t("演示文稿"), undefined, undefined, undefined, "slides")))}
+        {createTile("board", <SquarePen size={12}/>, t("白板"), () => action(() => controller.createBoard(t("白板"))))}
+        {createTile("note", <FileText size={12}/>, t("笔记"), () => action(() => controller.createMarkdown(t("笔记.md"))))}
+      </div>
+    </section>
+    {(workbenchPlugins.length > 0 || sidePlugins.length > 0 || marketEntry) && <section aria-label={t("插件")}>
+      <h3><span>{t("插件")}</span>{marketEntry && <button type="button" className="side-panel-start-link workbench-browse-plugins" onClick={onOpenPlugins}>{t("插件市场 ›")}</button>}</h3>
+      <div className="side-panel-apps">
+        {workbenchPlugins.map(({ plugin, contribution }) => { const label = locale === "zh" ? contribution.titleZh ?? contribution.title : contribution.title; return appTile(`${plugin.manifest.id}:${contribution.id}`, contribution.icon, plugin.manifest.icon, label, () => action(() => controller.openPlugin(plugin.manifest.id, contribution.id, label)), { "data-workbench-plugin": plugin.manifest.id }); })}
+        {sidePlugins.map(item => appTile(item.key, item.icon, item.fallbackIcon, item.label, item.open))}
+        {marketEntry && <button type="button" className="side-panel-app is-add" aria-label={t("添加插件")} onClick={onOpenPlugins}><span className="plugin-art-badge is-sm" aria-hidden="true"><Plus size={18}/></span><small aria-hidden="true">{t("添加")}</small></button>}
+      </div>
+    </section>}
+    {visible && <SidePanelRecents key={controller.scope} controller={controller} layout={layout}
+      open={tab => action(() => controller.openLibraryFile({ scope: controller.scope, conversationId: controller.conversationId, kind: tab.kind, id: tab.id, title: tab.title }))}/>}
+  </div>;
   return <aside id={id} ref={panel} className={`workbench${phone ? " workbench-phone" : expanded ? " workbench-wide" : " conversation-side-panel"}`} style={expandedBounds} hidden={!visible} onAnimationEnd={event => { if (event.target === event.currentTarget) scheduleBrowserLayout(); }} aria-label={t("工作台")}>
     <SidePanelResize panel={panel} visible={visible && !phone && !expanded} controls={id} label={t("调整工作台宽度")}/>
     <div className="workbench-tabrow">
       <div className="workbench-tab-strip">
-      <div className="workbench-tabs" role="tablist" aria-label={t("工作台标签")} ref={tabbar}>
-        {layout.tabs.map(tab => <button key={tab.id} role="tab" data-kind={tabKind(tab)} aria-selected={layout.active === tab.id} aria-controls={`${id}-pane-${tab.id}`} tabIndex={layout.active === tab.id ? 0 : -1}
-          onClick={() => action(() => controller.change({ type: "select", id: tab.id }))}
+      <div className="workbench-tabs" role="tablist" aria-label={t("工作台标签")} ref={tabbar} onKeyDown={sidePanel ? navigatePanelTabs : undefined}>
+        {sidePanel?.files && <SidePanelFilesTab selected={false} select={sidePanel.files.select}/>}
+        {layout.tabs.map(tab => <button key={tab.id} role="tab" data-kind={tabKind(tab)} data-tab-id={tab.id} aria-selected={layout.active === tab.id && !startShowing} aria-controls={`${id}-pane-${tab.id}`} tabIndex={layout.active === tab.id && !startShowing ? 0 : -1}
+          onClick={() => { setStartOpen(false); action(() => controller.change({ type: "select", id: tab.id })); }}
           onContextMenu={event => { event.preventDefault(); event.stopPropagation(); openTabMenu(tab, event.currentTarget, event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : undefined); }}
           onKeyDown={event => {
             if (event.key === "ContextMenu" || event.key === "F10" && event.shiftKey) { event.preventDefault(); event.stopPropagation(); openTabMenu(tab, event.currentTarget); return; }
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return; event.preventDefault();
+            if (sidePanel || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return; event.preventDefault();
             const index = layout.tabs.findIndex(value => value.id === tab.id), next = event.key === "Home" ? 0 : event.key === "End" ? layout.tabs.length - 1 : (index + (event.key === "ArrowLeft" ? -1 : 1) + layout.tabs.length) % layout.tabs.length;
-            const target = layout.tabs[next]; action(() => controller.change({ type: "select", id: target.id })); (tabbar.current?.children[next] as HTMLElement | undefined)?.focus();
+            const target = layout.tabs[next]; setStartOpen(false); action(() => controller.change({ type: "select", id: target.id })); tabbar.current?.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(target.id)}"]`)?.focus();
           }}>{tabIcon(tab)}<span>{tab.title}</span></button>)}
+        {sidePanel?.extraTabs.map(tab => <SidePanelExtraTabButton key={tab.key} tab={tab}/>)}
+        {sidePanel && state.ready && !paneIds.length && <SidePanelStartTab close={() => { if (shown.length) setStartOpen(false); else sidePanel.close(); }}/>}
       </div>
-      <button className="workbench-new-tab" data-workbench-menu aria-label={t("新建内容")} title={t("新建内容")} aria-controls={`${id}-new-content`} aria-expanded={menu === "add"} onClick={event => toggleMenu("add", event.currentTarget)}><Plus size={18}/></button>
+      {sidePanel ? <button className="workbench-new-tab" aria-label={t("新标签页")} title={t("新标签页")} onClick={() => { setMenu(undefined); setStartOpen(true); }}><Plus size={18}/></button>
+        : <button className="workbench-new-tab" data-workbench-menu aria-label={t("新建内容")} title={t("新建内容")} aria-controls={`${id}-new-content`} aria-expanded={menu === "add"} onClick={event => toggleMenu("add", event.currentTarget)}><Plus size={18}/></button>}
       {menu === "add" && !menuPoint && <div id={`${id}-new-content`} ref={menuElement} className="workbench-menu workbench-new-menu" role="menu" data-workbench-menu data-workbench-overlay>
         {hostCopyAvailable && <button disabled={!hostCopyOnline} onClick={() => { setMenu(undefined); setHostCopiesOpen(true); }}><FolderOpen size={15}/>{t("从主机打开")}</button>}
         {sharingAvailable && <><button onClick={() => { setMenu(undefined); setSharedList(true); }}><Users size={15}/>{t("共享给我的项目")}</button><hr/></>}
@@ -298,7 +385,7 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
         {menu === "split" && !phone && !fullscreenBrowser && <WorkbenchSplitPicker id={`${id}-split-picker`} tabs={layout.tabs} visible={layout.visible} busy={splitBusy} trigger={menuTrigger.current} icon={tabIcon} onApply={ids => void changeSplit(ids)} onClose={() => setMenu(undefined)}/>}
         {!phone && !compact && <button disabled={!!fullscreenBrowser} aria-label={t(expanded ? "返回右侧" : "展开到主区")} title={t(expanded ? "返回右侧" : "展开到主区")} onClick={() => action(() => controller.change({ type: "expanded", value: !layout.expanded }))}>{expanded ? <Minimize2 size={17}/> : <Maximize2 size={17}/>}</button>}
         <button aria-label={t("返回聊天")} title={t("返回聊天")} onClick={onClose}><X size={18}/></button>
-        {menu && menu !== "add" && menu !== "split" && !menuPoint && <div ref={menuElement} className="workbench-menu" role="menu" data-workbench-overlay>
+        {menu && menu !== "add" && menu !== "split" && menu !== "import" && !menuPoint && <div ref={menuElement} className="workbench-menu" role="menu" data-workbench-overlay>
           {menu === "all" ? <>{onManageFiles && <button onClick={() => { setMenu(undefined); onManageFiles(); }}><FolderOpen size={15}/>{t("管理所有工作台文件")}</button>}{!layout.tabs.length && !layout.closed.length && <small>{t("还没有标签，点击 + 新建内容")}</small>}{layout.tabs.map(tab => <div key={tab.id} className="workbench-tab-list-row"><button aria-label={tab.title} aria-describedby={layout.active !== tab.id && !phone && layout.visible.includes(tab.id) ? `${id}-tab-status-${tab.id}` : undefined} aria-current={layout.active === tab.id ? "true" : undefined} title={tab.title} onClick={() => action(() => controller.change({ type: "select", id: tab.id }))}>{tabIcon(tab)}<span>{tab.title}</span>{layout.active === tab.id ? <small>{t("当前")}</small> : !phone && layout.visible.includes(tab.id) && <small id={`${id}-tab-status-${tab.id}`}>{t("分屏中")}</small>}</button><button data-workbench-tab-options={tab.id} aria-label={t("标签选项：{0}", tab.title)} title={t("标签选项")} onClick={() => { tabListReturn.current = { id: tab.id, scrollTop: menuElement.current?.scrollTop ?? 0 }; setMenuPoint(undefined); setListTabOptions(true); setMenu(tab.id); }}><MoreHorizontal size={16}/></button></div>)}{!!layout.closed.length && <><hr/><small>{t("最近关闭 · 内容保留")}</small>{layout.closed.slice().reverse().map(tab => <div key={tab.id} className="workbench-closed-row"><button onClick={() => action(() => controller.reopen(tab.id))}>{tabIcon(tab)}<span>{tab.title}</span><RotateCw size={13}/></button>{tab.kind === "whiteboard" || tab.kind === "markdown" || tab.kind === "design" ? <button aria-label={t(tab.kind === "design" ? tab.designFormat === "slides" ? "删除这个演示文稿：{0}" : "删除这个设计：{0}" : tab.kind === "markdown" ? "删除这篇笔记：{0}" : "删除这张白板：{0}", tab.title)} onClick={() => { setMenu(undefined); setDeleting(tab.id); }}><Trash2 size={14}/></button> : <button aria-label={t("移除最近关闭记录：{0}", tab.title)} title={t("仅移除此记录，聊天和网站数据保留")} onClick={() => action(() => controller.forgetClosed(tab.id))}><X size={14}/></button>}</div>)}</>}</>
               : layout.tabs.find(tab => tab.id === menu) ? <>{listTabOptions && <button onClick={() => { restoreTabList.current = true; setListTabOptions(false); setMenu("all"); }}><ArrowLeft size={14}/>{t("返回标签列表")}</button>}<small className="workbench-menu-tab-title">{layout.tabs.find(tab => tab.id === menu)!.title}</small>{tabMenu(layout.tabs.find(tab => tab.id === menu)!)}</> : null}
         </div>}
@@ -315,10 +402,10 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
     <input ref={pptxImporter} type="file" accept=".pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation" hidden onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) action(() => controller.importPptx(file)); }}/>
     <input ref={markdownImporter} type="file" accept=".md,.markdown,.txt,text/plain,text/markdown" multiple hidden onChange={event => { const files = [...(event.currentTarget.files ?? [])]; event.currentTarget.value = ""; action(async () => { for (const file of files) await controller.importMarkdown(file); }); }}/>
     {state.error && <div className="workbench-error" role="alert"><span>{workbenchErrorText(state.error, locale)}</span><button aria-label={t("关闭提示")} onClick={() => controller.setError()}><X size={15}/></button></div>}
-    {!state.ready ? <div className="workbench-empty" role="status">{t("正在打开工作台…")}</div> : !shown.length ? startPage : null}
-    <div ref={grid} className="workbench-panes" data-count={shown.length} style={{ "--workbench-column": `${(ratio?.column ?? layout.column) * 100}%`, "--workbench-row": `${(ratio?.row ?? layout.row) * 100}%` } as CSSProperties}>
+    {!state.ready ? <div className="workbench-empty" role="status">{t("正在打开工作台…")}</div> : !paneIds.length ? sidePanel ? sideStartPage : startPage : null}
+    <div ref={grid} className="workbench-panes" data-count={paneIds.length} style={{ "--workbench-column": `${(ratio?.column ?? layout.column) * 100}%`, "--workbench-row": `${(ratio?.row ?? layout.row) * 100}%` } as CSSProperties}>
       {layout.tabs.map(tab => {
-        const index = shown.indexOf(tab.id), active = visible && index >= 0;
+        const index = paneIds.indexOf(tab.id), active = visible && index >= 0;
         return <section key={tab.id} id={`${id}-pane-${tab.id}`} role="tabpanel" aria-label={tab.title} className={`workbench-pane${layout.active === tab.id ? " workbench-pane-active" : ""}`} data-slot={index} hidden={index < 0}
           onPointerDownCapture={() => { if (layout.active !== tab.id) action(() => controller.change({ type: "select", id: tab.id })); }}>
           {showPaneHeaders && <header className="workbench-pane-header"><span>{tab.title}</span><button aria-label={t("标签选项")} onClick={event => toggleMenu(tab.id, event.currentTarget)}><MoreHorizontal size={14}/></button>
@@ -326,24 +413,24 @@ export function Workbench({ id = "conversation-workbench", compact = false, cont
             <button aria-label={t("移出分屏，保留标签")} onClick={() => action(() => controller.change({ type: "remove", id: tab.id }))}><X size={15}/></button></header>}
           {active && hostCopyAvailable && (tab.kind === "whiteboard" || tab.kind === "markdown") && <WorkbenchHostCopySave controller={controller} tab={tab} revision={(tab.kind === "markdown" ? state.notes : state.boards).get(tab.id)?.revision} online={hostCopyOnline} linkChange={hostCopyLinkChange}/>}
           <div className={`workbench-pane-content workbench-${tab.kind}`}>
-            {tab.kind === "whiteboard" ? state.boards.has(tab.id) ? <Suspense fallback={<p role="status">{t("正在加载白板…")}</p>}><WorkbenchCanvas key={tab.id} scope={controller.scope} document={state.boards.get(tab.id)!} savedRevision={() => controller.boardSavedRevision(tab.id)} visible={active} lang={locale}
+            {tab.kind === "whiteboard" ? state.boards.has(tab.id) ? <Suspense fallback={<p role="status">{t("正在加载白板…")}</p>}><WorkbenchCanvas key={tab.id} scope={controller.scope} document={state.boards.get(tab.id)!} savedRevision={() => controller.boardSavedRevision(tab.id)} visible={active} phone={phone} lang={locale}
               persist={(revision, document) => controller.persistBoard(revision, document)} onDocument={controller.boardDocument} onController={value => controller.bindBoard(tab.id, value)} onAnnotate={onAnnotate} onImportBoard={content => controller.importBoard(content)}/></Suspense> : <p>{t("白板文件不可用。")}</p>
               : tab.kind === "design" ? tab.designFormat === "slides" && controller.designSession(tab.id) ? <Suspense fallback={<p role="status">{t("正在打开演示文稿…")}</p>}><WorkbenchDesign controller={controller} session={controller.designSession(tab.id)!} active={active} title={tab.title} phone={phone} botAvailable={controller.connection.state.workbenchSlidesAvailable === true} onActivate={() => { if (controller.getSnapshot().layout.active !== tab.id) action(() => controller.change({ type: "select", id: tab.id })); }}/></Suspense> : tab.designFormat !== "slides" ? <div className="workbench-removed-canvas"><p>{t("Baoyu 画布已从工作台移除。可导出此项目。")}</p><button onClick={() => action(async () => saveDesignBackup(await controller.exportRemovedCanvas(tab.id, tab.title), tab.title))}><Download size={15}/>{t("导出项目")}</button></div> : <p>{t("正在打开演示文稿…")}</p>
               : tab.kind === "markdown" ? active && controller.markdownSession(tab.id) ? <Suspense fallback={<p role="status">{t("正在打开笔记…")}</p>}><WorkbenchMarkdown session={controller.markdownSession(tab.id)!} title={tab.title} botAvailable={controller.connection.state.workbenchMarkdownAvailable === true}/></Suspense> : <p>{t("正在打开笔记…")}</p>
                 : tab.kind === "chart" ? <ChartPane controller={controller} tab={tab} active={active} compact={shown.length > 2} version={state.chartVersion} onCompose={onCompose}/>
-                : tab.kind === "plugin" ? (activePluginRegistry && tab.pluginId && pluginState.installed[tab.pluginId]?.enabled ? <PluginSandboxFrame plugin={pluginState.installed[tab.pluginId]!} title={tab.title} registry={activePluginRegistry} connection={controller.connection} conversationId={controller.conversationId} windowId={state.windowId} tabId={tab.id}/> : <p className="workbench-unavailable" role="status">{t("此插件已停用或已卸载，请在插件页重新启用。")}</p>)
+                : tab.kind === "plugin" ? (activePluginRegistry && tab.pluginId && pluginState.installed[tab.pluginId]?.enabled ? <PluginSandboxFrame plugin={pluginState.installed[tab.pluginId]!} title={tab.title} registry={activePluginRegistry} connection={controller.connection} conversationId={controller.conversationId} windowId={state.windowId} tabId={tab.id} pluginAgentVisible={active}/> : <p className="workbench-unavailable" role="status">{t("此插件已停用或已卸载，请在插件页重新启用。")}</p>)
                 : <BrowserPane controller={controller} tab={tab} active={active}/>}
           </div>
         </section>;
       })}
-      {!phone && !maximized && shown.length > 1 && <div className="workbench-divider workbench-divider-column" role="separator" tabIndex={0} aria-label={t("调整左右比例")} aria-orientation="vertical" aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round(layout.column * 100)} onPointerDown={event => dragRatio(event, "column")} onKeyDown={event => {
+      {!phone && !maximized && paneIds.length > 1 && <div className="workbench-divider workbench-divider-column" role="separator" tabIndex={0} aria-label={t("调整左右比例")} aria-orientation="vertical" aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round(layout.column * 100)} onPointerDown={event => dragRatio(event, "column")} onKeyDown={event => {
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return; event.preventDefault(); event.stopPropagation(); action(() => controller.change({ type: "ratio", axis: "column", value: layout.column + (event.key === "ArrowLeft" ? -.05 : .05) }));
       }}/>}
-      {!phone && !maximized && shown.length > 2 && <div className="workbench-divider workbench-divider-row" role="separator" tabIndex={0} aria-label={t("调整上下比例")} aria-orientation="horizontal" aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round(layout.row * 100)} onPointerDown={event => dragRatio(event, "row")} onKeyDown={event => {
+      {!phone && !maximized && paneIds.length > 2 && <div className="workbench-divider workbench-divider-row" role="separator" tabIndex={0} aria-label={t("调整上下比例")} aria-orientation="horizontal" aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round(layout.row * 100)} onPointerDown={event => dragRatio(event, "row")} onKeyDown={event => {
         if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return; event.preventDefault(); event.stopPropagation(); action(() => controller.change({ type: "ratio", axis: "row", value: layout.row + (event.key === "ArrowUp" ? -.05 : .05) }));
       }}/>}
     </div>
-    <dialog ref={dialog} className="workbench-dialog" onCancel={event => { event.preventDefault(); setRename(undefined); setDeleting(undefined); }}>
+    <dialog ref={dialog} className="workbench-dialog" onCancel={event => { event.preventDefault(); cancelDialog(); }}>
       {rename ? <form onSubmit={event => { event.preventDefault(); const id = rename; setRename(undefined); action(() => controller.change({ type: "rename", id, title: name })); }}><label>{t("重命名标签")}<input autoFocus value={name} maxLength={128} required onChange={event => setName(event.target.value)}/></label><div><button type="button" onClick={() => setRename(undefined)}>{t("取消")}</button><button type="submit">{t("保存")}</button></div></form> : deleting ? <><h3>{t(deletingSlides ? "删除这个演示文稿？" : deletingTab?.kind === "design" ? "删除这个设计？" : deletingNote ? "删除这篇笔记？" : "删除这张白板？")}</h3><p>{t("仅删除此对话中的「{0}」及其在当前设备保存的内容。其他设计、笔记、白板和聊天消息保留。需要保留时请先导出。", deletingTab?.title ?? "")}</p><div><button onClick={() => setDeleting(undefined)}>{t("取消")}</button><button className="danger" onClick={() => { const id = deleting; setDeleting(undefined); action(() => deletingTab?.kind === "design" ? controller.deleteDesign(id) : deletingNote ? controller.deleteMarkdown(id) : controller.deleteBoard(id)); }}>{t(deletingSlides ? "删除演示文稿" : deletingTab?.kind === "design" ? "删除设计" : deletingNote ? "删除笔记" : "删除白板")}</button></div></> : null}
     </dialog>
   </aside>;

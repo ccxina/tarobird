@@ -25,7 +25,7 @@ async function pair(page: Page, hub: HubServer, name: string, add = false) {
   await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+  await expect(workspace(page).locator(".connection-pill.online")).toBeAttached();
 }
 
 async function seed(hub: HubServer, prefix: string, ...titles: string[]) {
@@ -86,7 +86,7 @@ test("desktop host scope survives ordinary navigation, background updates and re
     const reconnect = async () => {
       offline = false;
       await page.evaluate(() => window.dispatchEvent(new Event("online")));
-      await expect(workspace(page).locator(".connection-pill.online")).toBeVisible({ timeout: 20_000 });
+      await expect(workspace(page).locator(".connection-pill.online")).toBeAttached({ timeout: 20_000 });
     };
     await test.step("same pairing offline, then empty and populated after reconnects", async () => {
       await disconnect();

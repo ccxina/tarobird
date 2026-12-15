@@ -21,7 +21,7 @@ export const steerStatusCallSchema = z.object({ conversationId: idSchema, backgr
 /** Hub → Gateway. `messageId` (the Hub steering record) is sent only to a
  * worker advertising NATIVE_REVIEW_INPUT_CAPABILITY; `workbench` (non-opener
  * open panel context) is sent only to a worker advertising STEERING_WORKBENCH_CAPABILITY. */
-export const steerCallSchema = steerRequestSchema.omit({ botId: true }).extend({ conversationId: idSchema, userId: idSchema, messageId: idSchema.optional() }).strict();
+export const steerCallSchema = steerRequestSchema.omit({ botId: true }).extend({ conversationId: idSchema, userId: idSchema, queueAttemptId: idSchema.optional(), messageId: idSchema.optional() }).strict();
 /** `sourceMessageId`: the source of the live run that admitted (or may have
  * admitted) the input. `replyToMessageId`: display anchor for a card-triggered
  * turn that has no source input. Only the former can bind a Workbench input. */

@@ -26,8 +26,13 @@
 .agent-bus-dock.is-open{flex-basis:440px;width:440px;border-left-width:1px;visibility:visible}
 /* WebKit can retain inherited hidden visibility on first expansion. Explicit
    child state keeps the painted panel and its accessibility tree in sync. */
-.agent-bus-dock.is-open .agent-bus-panel{visibility:visible}
-.agent-bus-dock:not(.is-open) .agent-bus-panel{visibility:hidden}
+.agent-bus-dock.is-open .agent-bus-panel,.agent-bus-dock.is-open>.agent-bus-list{visibility:visible}
+.agent-bus-dock:not(.is-open) .agent-bus-panel,.agent-bus-dock:not(.is-open)>.agent-bus-list{visibility:hidden}
+/* Saved Buses sit above the open Bus; the panel keeps the remaining height. */
+.agent-bus-dock{display:flex;flex-direction:column}
+.agent-bus-dock>.agent-bus-list{flex:none;width:440px;max-height:38%;margin:0;padding:10px 12px 8px;overflow-y:auto;border-bottom:1px solid var(--border)}
+.agent-bus-dock>.agent-bus-list[hidden]{display:none}
+.agent-bus-dock>.agent-bus-panel{flex:1 1 auto;min-height:0;height:auto}
 .agent-bus-panel{outline:none;width:440px;max-width:none;height:100%;display:flex;flex-direction:column;min-height:0;color:var(--text);background:var(--bg);font-size:12px}
 .agent-bus-panel-header{display:flex;align-items:center;gap:10px;padding:15px 18px 10px;flex:none}
 .agent-bus-emblem{display:grid;place-items:center;width:30px;height:30px;flex:none;border-radius:9px;background:color-mix(in srgb,var(--accent,var(--blue)) 11%,var(--bg));color:var(--accent,var(--blue));border:1px solid color-mix(in srgb,var(--accent,var(--blue)) 15%,transparent)}
@@ -70,7 +75,7 @@
 @keyframes agent-bus-flow{to{stroke-dashoffset:-18}}@keyframes agent-bus-pulse{50%{opacity:.45}}@keyframes agent-bus-enter{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
 @media(max-width:1359px){
 .adhd-shell{position:relative}.agent-bus-dock{position:absolute;right:0;top:0;bottom:0;z-index:30;flex-basis:auto!important;width:420px;max-width:calc(100% - 32px);transform:translateX(100%);opacity:0;transition:transform .24s cubic-bezier(.2,.8,.2,1),opacity .2s,visibility .24s;box-shadow:-12px 0 36px #00000012}
-.agent-bus-dock.is-open{width:420px;transform:none;opacity:1}.agent-bus-panel{width:100%}.agent-bus-panel-header{padding:16px 15px 11px}.agent-bus-scope,.agent-bus-tabs{margin-left:15px;margin-right:15px}.agent-bus-panel-scroll{padding:15px}.agent-bus-panel-footer{padding:12px 15px}}
+.agent-bus-dock.is-open{width:420px;transform:none;opacity:1}.agent-bus-panel,.agent-bus-dock>.agent-bus-list{width:100%}.agent-bus-panel-header{padding:16px 15px 11px}.agent-bus-scope,.agent-bus-tabs{margin-left:15px;margin-right:15px}.agent-bus-panel-scroll{padding:15px}.agent-bus-panel-footer{padding:12px 15px}}
 
 .agent-bus-next-config{display:flex;flex-direction:column;gap:5px;margin:0 0 14px;padding:10px 11px;border:1px solid var(--border);border-radius:8px;background:var(--surface);font-size:10px;line-height:1.6;color:var(--muted)}.agent-bus-next-config strong{font-size:11px;font-weight:550;color:var(--text);overflow-wrap:anywhere}
 

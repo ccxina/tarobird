@@ -161,15 +161,17 @@
 .composer-accessories.is-compact:has(> .claude-send-choice) .has-dock .engine-tasks-trigger.is-compact { max-width:100%; padding:4px; border:0; border-radius:7px; }
 .composer-accessories.is-compact:has(> .claude-send-choice) .has-dock .engine-tasks-activity { display:none; }
 .composer-accessories.is-compact:has(.has-dock) > .claude-send-choice { flex:none; margin:0 0 0 auto; }
-.composer-accessories.is-compact:has(> .claude-send-choice):has(.has-dock) > .prompt-queue { order:-1; flex:0 0 100%; margin-inline:0; }
+.composer-accessories.is-compact:has(> .claude-send-choice):has(.has-dock) > .prompt-queue { order:-2; flex:0 0 100%; margin-inline:0; }
+.composer-accessories.is-compact:has(> .claude-send-choice):has(.has-dock) .engine-tasks-live-strip { order:-1; flex:0 0 100%; width:100%; }
 @media(forced-colors:active) {
   .composer-accessories.is-compact .claude-send-choice [role=radio][aria-checked=true]::before { border-color:Highlight; }
 }
 .composer-accessories.is-compact:has(> .claude-send-choice):not(:has(.has-dock)) { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; column-gap:6px; flex:none; min-width:0; }
 .composer-accessories.is-compact:has(> .claude-send-choice):not(:has(.has-dock)) > .engine-tasks { display:contents; }
-.composer-accessories.is-compact:has(> .claude-send-choice):not(:has(.has-dock)) .conversation-task-bar { grid-column:1; grid-row:2; min-width:0; margin:0; border:0; background:transparent; }
-.composer-accessories.is-compact:has(> .claude-send-choice):not(:has(.has-dock)) > .claude-send-choice { grid-column:2; grid-row:2; margin:0; }
 .composer-accessories.is-compact:has(> .claude-send-choice):not(:has(.has-dock)) > .prompt-queue { grid-column:1 / -1; grid-row:1; }
+.composer-accessories.is-compact:has(> .claude-send-choice):not(:has(.has-dock)) .engine-tasks-live-strip { grid-column:1 / -1; grid-row:2; min-width:0; }
+.composer-accessories.is-compact:has(> .claude-send-choice):not(:has(.has-dock)) .conversation-task-bar { grid-column:1; grid-row:3; min-width:0; margin:0; border:0; background:transparent; }
+.composer-accessories.is-compact:has(> .claude-send-choice):not(:has(.has-dock)) > .claude-send-choice { grid-column:2; grid-row:3; margin:0; }
 .composer-accessories.is-compact:has(> .claude-send-choice):not(:has(.has-dock)) .engine-tasks-trigger:not(.is-compact) { min-height:32px; padding:0 4px; gap:4px; min-width:0; }
 .composer-accessories.is-compact:has(> .claude-send-choice):has(> .pi-session-controls):where(:not(:has(.has-dock)):not(:has(.conversation-task-bar))) { display:flex; flex-wrap:wrap; align-items:center; gap:0 6px; flex:none; min-width:0; }
 .composer-accessories.is-compact:has(> .claude-send-choice):has(> .pi-session-controls):where(:not(:has(.has-dock)):not(:has(.conversation-task-bar))) > .prompt-queue { order:-1; flex:0 0 100%; margin-inline:0; }

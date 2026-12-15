@@ -512,18 +512,100 @@ mod os {
     unsafe extern "system" fn monitor_rect(monitor: HMONITOR, _dc: HDC, _clip: *mut RECT, data: LPARAM) -> BOOL {
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         // SAFETY: `data` is the Vec `monitors` owns for the whole enumeration, which is synchronous.
-        let rects = unsafe { &mut *(data.0 as *mut Vec<Option<Rect>>) };
+        let rects = unsafe { &mut *(data.0 as *mut Vec<Option<(HMONITOR, Rect)>>) };
         rects.push(unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then(|| {
-            let r = info.rcMonitor; Rect { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top }
+            let r = info.rcMonitor; (monitor, Rect { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top })
         }));
         true.into()
     }
     /// Physical bounds of every monitor, as Windows itself lists them. All or nothing.
-    pub fn monitors() -> Result<Vec<Rect>, String> {
+    fn monitor_handles() -> Result<Vec<(HMONITOR, Rect)>, String> {
         let _physical = Physical::enter()?;
-        let mut rects: Vec<Option<Rect>> = Vec::new();
+        let mut rects: Vec<Option<(HMONITOR, Rect)>> = Vec::new();
         if !unsafe { EnumDisplayMonitors(None, None, Some(monitor_rect), LPARAM(&mut rects as *mut _ as isize)) }.as_bool() { return Err("screen_input_unavailable".into()); }
-        rects.into_iter().collect::<Option<Vec<Rect>>>().filter(|list| !list.is_empty() && list.len() <= 64).ok_or_else(|| "screen_input_unavailable".into())
+        rects.into_iter().collect::<Option<Vec<_>>>().filter(|list| !list.is_empty() && list.len() <= 64).ok_or_else(|| "screen_input_unavailable".into())
+    }
+    pub fn monitors() -> Result<Vec<Rect>, String> {
+        Ok(monitor_handles()?.into_iter().map(|(_, rect)| rect).collect())
+    }
+    // A laptop can keep its built-in panel active without exposing a monitor
+    // interface. Accept only a single forced internal output, never a dock,
+    // mirror, external output or rectangle alone. Pin both adapter endpoints.
+    #[cfg(all(feature = "addon", not(feature = "screen-lab")))]
+    fn internal_output(gdi_name: &[u16]) -> Option<String> {
+        use windows::Win32::Devices::Display::*;
+        use windows::Win32::Graphics::Gdi::{
+            DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT,
+            DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_PATH, DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_SYSTEM,
+            DISPLAYCONFIG_TARGET_IN_USE,
+        };
+        let (mut count, mut modes) = (0, 0);
+        // SAFETY: the query uses initialized storage sized by Windows. A
+        // topology change between sizing and querying fails closed.
+        let path = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut count, &mut modes).ok().ok()?;
+            if !(1..=64).contains(&count) || !(1..=256).contains(&modes) { return None; }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); count as usize];
+            let mut info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+            QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut count, paths.as_mut_ptr(), &mut modes, info.as_mut_ptr(), None).ok().ok()?;
+            if count != 1 { return None; }
+            paths[0]
+        };
+        let (source, target) = (path.sourceInfo, path.targetInfo);
+        let forced = DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT | DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_PATH
+            | DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_SYSTEM;
+        if path.flags & DISPLAYCONFIG_PATH_ACTIVE == 0 || !target.targetAvailable.as_bool()
+            || target.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+            || target.statusFlags & DISPLAYCONFIG_TARGET_IN_USE == 0 || target.statusFlags & forced == 0 { return None; }
+        let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: source.adapterId,
+                id: source.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: header is the first field of this complete repr(C) request.
+        if unsafe { DisplayConfigGetDeviceInfo(std::ptr::addr_of_mut!(name).cast()) } != 0 { return None; }
+        let end = name.viewGdiDeviceName.iter().position(|&ch| ch == 0)?;
+        if end == 0 || &name.viewGdiDeviceName[..end] != gdi_name { return None; }
+        Some(format!("internal:{}:{}:{}:{}:{}:{}", source.adapterId.HighPart, source.adapterId.LowPart,
+            source.id, target.adapterId.HighPart, target.adapterId.LowPart, target.id))
+    }
+
+    #[cfg(all(feature = "addon", not(feature = "screen-lab")))]
+    pub(crate) fn capture_monitor(expected: Rect) -> Option<(HMONITOR, String)> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, MONITORINFOEXW};
+        use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+        let monitors = monitor_handles().ok()?;
+        let mut matches = monitors.iter().copied().filter(|(_, rect)| *rect == expected);
+        let (monitor, _) = matches.next()?;
+        if matches.next().is_some() { return None; }
+        // Coordinates alone can select a replacement monitor after a hotplug
+        // or a layout change. Pin the monitor interface and runtime handle.
+        // This value is main-process only and never goes on the wire.
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        let mut device = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        let mut other = device;
+        // SAFETY: pass the complete extended buffer. The adapter name and
+        // device records remain live for these synchronous calls.
+        if !unsafe { GetMonitorInfoW(monitor, std::ptr::addr_of_mut!(info).cast()) }.as_bool() { return None; }
+        let name_end = info.szDevice.iter().position(|&ch| ch == 0)?;
+        if name_end == 0 { return None; }
+        let name = PCWSTR(info.szDevice.as_ptr());
+        let path = if unsafe { EnumDisplayDevicesW(name, 0, &mut device, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool() {
+            if unsafe { EnumDisplayDevicesW(name, 1, &mut other, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool() { return None; }
+            let end = device.DeviceID.iter().position(|&c| c == 0)?;
+            if end == 0 { return None; }
+            String::from_utf16(&device.DeviceID[..end]).ok()?
+        } else {
+            if monitors.len() != 1 { return None; }
+            internal_output(&info.szDevice[..name_end])?
+        };
+        Some((monitor, format!("{:p}:{}", monitor.0, path)))
     }
     /// Physical pixels, the units of every point this backend posts.
     pub fn cursor() -> Result<(i32, i32), String> {

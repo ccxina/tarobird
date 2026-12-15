@@ -14,6 +14,13 @@ const older = (left, right) => {
   return false;
 };
 
+/** One quoted Exec= argument per the Desktop Entry spec: inside quotes escape
+ * `"`, `` ` ``, `$` and `\`; write `%` as `%%`; then apply the string-value
+ * escape, which doubles every backslash (`$` becomes `\\$`, `\` becomes four). */
+export function desktopExecArgument(value) {
+  return `"${value.replace(/(["`$\\])/g, '\\$1').replaceAll('%', '%%').replaceAll('\\', '\\\\')}"`;
+}
+
 /** Keep the login items the Tauri autostart plugin (auto-launch 0.6.0) made:
  * Mac `~/Library/LaunchAgents/TaroBot.plist` (Label `TaroBot`, canonical
  * executable path), Windows `HKCU\...\Run\TaroBot` through the native addon's
@@ -23,14 +30,32 @@ const older = (left, right) => {
  * Development/acceptance Apps never register login items. */
 export class DesktopAutostart {
   constructor(app, { production = false, platform = process.platform, executable = process.execPath, home = app.getPath('home'), addon,
+    xdgConfigHome = process.env.XDG_CONFIG_HOME, appImage = process.env.APPIMAGE,
     installationRoots = ['/Applications', path.join(home, 'Applications')] } = {}) {
     this.app = app; this.production = production; this.platform = platform; this.executable = executable; this.addon = addon;
+    this.appImage = appImage;
     this.file = path.join(home, 'Library', 'LaunchAgents', 'TaroBot.plist');
+    const configRoot = xdgConfigHome && path.posix.isAbsolute(xdgConfigHome) ? xdgConfigHome : path.posix.join(home, '.config');
+    this.linuxFile = path.posix.join(configRoot, 'autostart', 'tarobird.desktop');
     this.installationRoots = installationRoots; this.mutations = Promise.resolve();
   }
   #mutate(work) { const result = this.mutations.then(work); this.mutations = result.catch(() => {}); return result; }
-  /** Tauri wrote `current_exe().canonicalize()`. */
-  async #program() { return realpath(this.executable).catch(() => this.executable); }
+  /** Tauri wrote `current_exe().canonicalize()`. For Linux AppImages, keep
+   * the persistent `$APPIMAGE` path rather than the ephemeral `/tmp/.mount_*`. */
+  async #program() {
+    if (this.platform === 'linux' && typeof this.appImage === 'string' && path.posix.isAbsolute(this.appImage) && !/[\x00-\x1f\x7f]/.test(this.appImage)) {
+      return this.appImage;
+    }
+    return realpath(this.executable).catch(() => this.executable);
+  }
+  async #linuxEntry() {
+    let stat;
+    try { stat = await lstat(this.linuxFile); } catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16384) throw new Error('autostart_configuration_conflict');
+    const content = await readFile(this.linuxFile, 'utf8');
+    if (!/^X-TaroBird-Managed=true$/m.test(content)) throw new Error('autostart_configuration_conflict');
+    return content;
+  }
   /** Our agent (Label TaroBot), possibly stale. Links, other files or another
    * label at this path are never read through, replaced or removed. */
   async #agent() {
@@ -51,6 +76,13 @@ export class DesktopAutostart {
   async get() {
     if (!this.production) return false;
     if (this.platform === 'win32') return this.#windows().autostartEnabled();
+    if (this.platform === 'linux') {
+      await this.mutations;
+      const content = await this.#linuxEntry();
+      if (!content) return false;
+      const execLine = /^Exec=(.+)$/m.exec(content)?.[1]?.trim();
+      return execLine === desktopExecArgument(await this.#program()) && !/^Hidden=true$/m.test(content) && !/^X-GNOME-Autostart-enabled=false$/m.test(content);
+    }
     if (this.platform !== 'darwin') return false;
     await this.mutations;
     const agent = (await this.#agent())?.value;
@@ -61,6 +93,18 @@ export class DesktopAutostart {
   async #set(enabled) {
     if (!this.production) throw new Error('autostart_requires_installed_app');
     if (this.platform === 'win32') { this.#windows().setAutostart(enabled); return; }
+    if (this.platform === 'linux') {
+      const existing = await this.#linuxEntry();
+      if (!enabled) { if (existing) await unlink(this.linuxFile); return; }
+      const program = await this.#program();
+      if (/[\r\n\0]/.test(program)) throw new Error('autostart_unavailable');
+      await mkdir(path.posix.dirname(this.linuxFile), { recursive: true, mode: 0o700 });
+      const content = `[Desktop Entry]\nType=Application\nName=TaroBird\nExec=${desktopExecArgument(program)}\nIcon=tarobird\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-TaroBird-Managed=true\n`;
+      const temp = `${this.linuxFile}.${randomUUID()}.tmp`, handle = await open(temp, 'wx', 0o600);
+      try { await handle.writeFile(content); await handle.sync(); } finally { await handle.close(); }
+      await rename(temp, this.linuxFile);
+      return;
+    }
     if (this.platform !== 'darwin') throw new Error('autostart_unavailable');
     const old = await this.#agent();
     if (!enabled) { if (old) await unlink(this.file); return; }

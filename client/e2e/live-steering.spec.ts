@@ -45,7 +45,12 @@ test(`native ${engine} steering stays in the same running turn and syncs to both
     await page.getByRole("button", { name: "发送消息", exact: true }).click();
     await expect.poll(async () => (await snapshot()).messages.some((m) => m.authorType === "bot" && m.status === "streaming" && blocksText(m.blocks).includes("NATIVE_STEER_STARTED")), { timeout: 90_000 }).toBe(true);
     await phone.getByRole("textbox", { name: "消息", exact: true }).fill("任务要求已改变，等待刚才的命令完成后，只回复 NATIVE_STEER_APPLIED，然后结束当前轮次。不要调用任何工具。");
-    await clickAppAction(phone, "引导当前任务", phone.getByRole("button", { name: "引导当前任务", exact: true }));
+    if (engine === "codex") {
+      await expect(phone.locator(".claude-send-choice [data-mode=current]")).toBeChecked();
+      await phone.getByRole("button", { name: "发送消息", exact: true }).click();
+    } else {
+      await clickAppAction(phone, "引导当前任务", phone.getByRole("button", { name: "引导当前任务", exact: true }));
+    }
     for (const device of [page, phone]) await expect(device.getByText("CLI 已接收引导", { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect.poll(async () => (await snapshot()).messages.some((m) => m.authorType === "bot" && m.status === "complete" && blocksText(m.blocks).includes("NATIVE_STEER_APPLIED")), { timeout: 60_000 }).toBe(true);
     await expect.poll(async () => (await hub.store.pendingForBot(bot.id)).length).toBe(0);

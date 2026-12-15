@@ -1,3 +1,4 @@
+import { ENGINE_TASK_DETAILS_CAPABILITY } from "../../src/client-protocol/engine-tasks.js";
 import { TEAMWORK_CAPABILITY } from "../../src/client-protocol/teamwork.js";
 import { CODEX_PICKER_CATALOG_CAPABILITY } from "../../src/client-protocol/model.js";
 import canvasArtifact from "./infinite-canvas-artifact.json";
@@ -30,7 +31,7 @@ import { WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENC
 import { STEERING_WORKBENCH_CAPABILITY } from "../../src/client-protocol/steering.js";
 import { DISPATCH_CAPABILITY, DISPATCH_CROSS_HOST_CAPABILITY, dispatchWireRoute, crossHostDispatchGrantCommandSchema, crossHostDispatchGrantsSnapshotSchema, type CrossHostDispatchGrantCommand } from "../../src/client-protocol/dispatch.js";
 import { notifiesWhileHidden } from "./dispatcher.js";
-import { screenStatusSchema, screenJoinSchema, screenConfigureSchema, screenConfigureText, screenPolicySchema, REMOTE_SCREEN_ADAPTIVE_CAPABILITY, REMOTE_SCREEN_FLIGHT_CAPABILITY, REMOTE_SCREEN_QHD_CAPABILITY, REMOTE_SCREEN_QUALITY_CAPABILITY, REMOTE_SCREEN_UDP_BOOST_CAPABILITY, type ScreenConfigure } from "../../src/client-protocol/remote-screen.js";
+import { screenStatusSchema, screenJoinSchema, screenConfigureSchema, screenConfigureText, screenPolicySchema, REMOTE_SCREEN_ADAPTIVE_CAPABILITY, REMOTE_SCREEN_AUDIO_CAPABILITY, REMOTE_SCREEN_FLIGHT_CAPABILITY, REMOTE_SCREEN_QHD_CAPABILITY, REMOTE_SCREEN_QUALITY_CAPABILITY, REMOTE_SCREEN_UDP_BOOST_CAPABILITY, type ScreenConfigure } from "../../src/client-protocol/remote-screen.js";
 import { estimateServerTimeOffset } from "../../src/client-protocol/screen-metrics.js";
 import {
   HOST_TERMINAL_CAPABILITY,
@@ -54,6 +55,7 @@ import { SAVED_WORKSPACES_CAPABILITY } from "../../src/client-protocol/saved-wor
 import { WORKBENCH_HOST_COPY_CAPABILITY } from "../../src/client-protocol/workbench-host-copy.js";
 import { WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_CAPABILITY, workbenchCommandFrameSchema, workbenchCancelFrameSchema, type WorkbenchCommandFrame, type WorkbenchCancelFrame } from "../../src/client-protocol/workbench.js";
 import { CANVAS_AGENT_HOST_CAPABILITY, canvasAgentEventFrameSchema, type CanvasAgentEventFrame } from "../../src/client-protocol/infinite-canvas.js";
+import { PLUGIN_AGENT_HOST_CAPABILITY, pluginAgentEventFrameSchema, type PluginAgentEventFrame, type PluginAgentState, type PluginAgentToolDefinition } from "../../src/client-protocol/plugin-agent.js";
 import { LOCAL_PLUGIN_PROOF_CAPABILITY } from "../../src/client-protocol/local-plugin-package.js";
 import { sha256Hex } from "../../src/client-protocol/plugins.js";
 import { OFFICIAL_PLUGIN_CATALOG_CAPABILITY, officialPluginCatalogResponseSchema, type OfficialPluginCatalogResponse } from "../../src/client-protocol/plugin-catalog.js";
@@ -73,7 +75,7 @@ import { CROSS_HOST_FOLDER_ORDER_CAPABILITY, crossHostFolderOrderSchema, type Cr
 import { connectionTiming } from "./connection-timing.js";
 import { RoutePerformance, ROUTE_OBSERVATION_MS, ROUTE_DWELL_MS, ROUTE_STABLE_PROBE_MS, ROUTE_CANDIDATE_PROBE_MS } from "./route-performance.js";
 import { rememberRouteTrust } from "./route-trust.js";
-import { connectionErrorMessage, connectionVerificationFailure, nativeLifecycleErrorCode } from "./connection-verification.js";
+import { connectionErrorMessage, connectionVerificationFailure, deviceStorageErrorMessage, isQuotaExceededError, nativeLifecycleErrorCode } from "./connection-verification.js";
 import { classifyRouteTransportFailure, diagnoseRouteFailures, type RouteDiagnosis } from "./route-diagnostics.js";
 import { browserPeerRetryDelay, browserPeerRouteGuidance, isBrowserPeerRouteFailure, isCrossOriginBrowserRoute } from "./browser-peer-routes.js";
 import { runtimeHostId } from "./host-registry.js";
@@ -81,7 +83,7 @@ import { isEdgeTlsRoute, isRelayRoute, orderedRoutes, localRoutesSchema, deploym
 import { HOST_CLOUDFLARE_CAPABILITY, HOST_CLOUDFLARE_PATH, HOST_CLOUDFLARE_QUICK_PATH, cloudflareQuickActionProofText, cloudflareQuickActionSchema, cloudflareUpdateProofText, cloudflareUpdateSchema, cloudflareViewSchema, type CloudflareQuickAction, type CloudflareUpdate, type CloudflareView } from "../../src/client-protocol/cloudflare.js";
 import { avatarSchema, avatarKey, profileUserSchema, type ProfileAvatar, type ProfileCache, type AvatarTarget } from "../../src/client-protocol/avatars.js";
 import { BOT_CATALOG_FAILURE_REASON_QUERY, type CreateBotInput } from "../../src/client-protocol/bots.js";
-import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS } from "../../src/client-protocol/deepseek-catalog-timing.js";
+import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS, DEEPSEEK_CATALOG_INTERACTIVE_QUERY } from "../../src/client-protocol/deepseek-catalog-timing.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { FrameReader } from "../../src/client-protocol/fragments.js";
@@ -90,11 +92,15 @@ import { syncShareUploadLimit } from "./share-inbox.js";
 import { getLocale, t } from "./i18n.js";
 import type { DiffReviewScope } from "./diff-review-draft.js";
 import { assertMessageTextSize } from "./message-validation.js";
-import { quietNow } from "../../src/client-protocol/push.js";
+import { botNotificationAllowed, notificationShowsPreview, quietNow } from "../../src/client-protocol/push.js";
+import { genericNotificationBody } from "../../src/client-protocol/notification-content.js";
 import { BACKGROUND_TASK_GROUP_CAPABILITY } from "../../src/client-protocol/background-task-group.js";
 import { RUN_SCOPES_CAPABILITY, RUN_TAIL_CAPABILITY } from "../../src/client-protocol/run.js";
-import { desktopNotice, desktopNotificationLocale } from "./message-notification.js";
+import { desktopNotice, desktopNotificationLocale, localDispatcherOwnerForWorker } from "./message-notification.js";
 import { desktopNotification, type NotificationState } from "./notifications.js";
+import { parseRelayCertAlertsLenient, RELAY_CERT_ALERTS_CAPABILITY, RELAY_CERT_ALERT_CONVERSATION_ID, type RelayCertAlert } from "../../src/client-protocol/relay-cert-alerts.js";
+import { RelayCertDismissals } from "./relay-cert-dismissals.js";
+import { relayCertAlertMessage } from "./relay-cert-alert-text.js";
 import { isNativeAppActive, NATIVE_ACTIVE_EVENT, nativePlatform, verifyEd25519 } from "./native.js";
 import { PRIVATE_NETWORK_CAPABILITY, PRIVATE_NETWORK_RECOVERY_CAPABILITY, networkCanonical, networkCommandSchema, networkCommandResultSchema, networkViewSchema, networkViewWithHostProfileSchema, type NetworkCommandInput, type NetworkView, type SignedNetworkManifest, type SignedNetworkProposal } from "../../src/client-protocol/private-network.js";
 import { hostProfileSchema, type HostProfileState } from "../../src/client-protocol/host-profile.js";
@@ -109,7 +115,7 @@ import { screenViewerRtcAvailable } from "./mobile-screen-viewer-transport.js";
 import { canReceiveScreenRtc, type ScreenRtcSignaling } from "./screen-rtc-receiver.js";
 import { randomNonce, signChallenge, signDeviceAction, verifyHub, verifyRevocation } from "./identity.js";
 import { boundDeviceActionStatement, deviceActionSchema } from "../../src/client-protocol/device-actions.js";
-import { botMessageGrantsCommandSchema, botMessageGrantsSnapshotSchema, type BotMessageGrantsCommand, crossHostMessageGrantsCommandSchema, crossHostMessageGrantsSnapshotSchema, type CrossHostMessageGrantsCommand } from "../../src/client-protocol/bot-message-grants.js";
+import { botMessageGrantsCommandSchema, botMessageGrantsSnapshotSchema, type BotMessageGrantsCommand, crossHostMessageGrantsCommandSchema, crossHostMessageGrantsSnapshotSchema, type CrossHostMessageGrantsCommand, crossHostPairGrantCommandSchema, type CrossHostPairGrantCommand } from "../../src/client-protocol/bot-message-grants.js";
 import { botMessageSteeringCommandSchema, botMessageSteeringProofPayload, botMessageSteeringSnapshotSchema, type BotMessageSteeringCommand } from "../../src/client-protocol/bot-message-delivery.js";
 import { HubHttpError } from "./http-error.js";
 /** Bound for `screenStatus` / `screenOpen` / `screenStop` only. */
@@ -125,10 +131,12 @@ import { DISK_CACHE_MIN_BYTES, diskCacheKey, forgetCachedAttachments, readCached
 export type Bot = { id: string; name: string; engine: string; model: string; effort: string; online: number; managed?: number; deletedAt?: number; defaultAvatar?: string; role?: string; workspacePath?: string };
 // `role` is open-ended so a newer Host role cannot reject the whole directory; only "dispatcher" has meaning here.
 const botSchema = z.object({ id: z.string(), name: z.string(), engine: z.string(), model: z.string(), effort: z.string(), online: z.number(), managed: z.number().optional(), deletedAt: z.number().optional(), defaultAvatar: z.string().max(64).optional(), role: z.string().max(32).optional(), workspacePath: z.string().max(4096).optional() });
-const readySchema = z.object({ serverCapabilities: z.array(z.string()).default([]), conversationFolders: conversationFoldersSchema.optional(), conversationPins: conversationPinsSchema.optional(), crossHostFolderOrder: crossHostFolderOrderSchema.optional(), uploadLimits: uploadLimitsSchema.optional(), user: profileUserSchema, avatars: z.array(avatarSchema).default([]), sessionToken: z.string(), expiresAt: z.number(), serverTime: z.number().optional(), bots: z.array(botSchema), conversations: z.array(conversationSchema) });
+const hostPlatformSchema = z.enum(["darwin", "win32", "linux"]);
+export type HostPlatform = z.infer<typeof hostPlatformSchema>;
+const readySchema = z.object({ hostPlatform: hostPlatformSchema.optional().catch(undefined), serverCapabilities: z.array(z.string()).default([]), conversationFolders: conversationFoldersSchema.optional(), conversationPins: conversationPinsSchema.optional(), crossHostFolderOrder: crossHostFolderOrderSchema.optional(), relayCertAlerts: z.unknown().optional(), uploadLimits: uploadLimitsSchema.optional(), user: profileUserSchema, avatars: z.array(avatarSchema).default([]), sessionToken: z.string(), expiresAt: z.number(), serverTime: z.number().optional(), bots: z.array(botSchema), conversations: z.array(conversationSchema) });
 export type RouteSyncSource = "host" | "network";
 export type RouteSyncResult = { limited: boolean };
-export type ConnectionState = ProfileCache & { codexPickerAvailable?: boolean; canvasAgentAvailable?: boolean; officialPluginCatalogAvailable?: boolean; hostCapabilities?: string[]; /** Host accepts UI locales other than "zh"/"en" in requests. */ requestLocalesAvailable?: boolean; customAgentsAvailable?: boolean; hostResourcesAvailable?: boolean;hostTerminalAvailable?: boolean; savedWorkspacesAvailable?: boolean; audioRecordingMarkerAvailable?: boolean; dispatchAvailable?: boolean; crossHostDispatchAvailable?: boolean; screenAvailable?: boolean; /** Host accepts `screenOpen({ flight })` and an `ack` with `heldMs`. */ screenFlightAvailable?: boolean; /** Host accepts `screenOpen({ quality })`; the target may still refuse (`screen_quality_unsupported`). */ screenQualityAvailable?: boolean; screenQhdAvailable?: boolean; /** Host accepts `screenConfigure({ udpBoost })` and `includeUdpStatus=1`. */ screenUdpBoostAvailable?: boolean; /** Host accepts `screenOpen({ adaptiveResolution: true })` for resolution-first TCP fallback. */ screenAdaptiveAvailable?: boolean; workbenchAvailable?: boolean; workbenchMarkdownAvailable?: boolean; workbenchHostCopyAvailable?: boolean; workbenchDesignAvailable?: boolean; workbenchDesignOpenAvailable?: boolean; steeringWorkbenchAvailable?: boolean; workbenchSlidesAvailable?: boolean; workbenchDesignCommentsAvailable?: boolean; workbenchDesignHistoryAvailable?: boolean; workbenchDesignShareAvailable?:boolean; pairingInvitesAvailable?: boolean; conversationBatchAvailable?: boolean; routeSync?: Partial<Record<RouteSyncSource, RouteSyncResult>>; engineTasksAvailable?: boolean; botCommsAvailable?: boolean; conversationEffortAvailable?: boolean; conversationModelAvailable?: boolean; historyAvailable?: boolean; piSessionAvailable?: boolean; speedSettingsAvailable?: boolean; sideAvailable?: boolean; syncProgress?: { completed: number; total: number; indeterminate?: boolean }; groupDiscussionAvailable?: boolean; groupDiscussionComposerAvailable?: boolean; groupDiscussionRecoveryAvailable?: boolean; groupReplyGuardAvailable?: boolean; groupParallelAvailable?: boolean; crossHostGroupsAvailable?: boolean; crossHostForwardAvailable?: boolean; groupRecipientKeysAvailable?: boolean; groupRecipientRetryAvailable?: boolean; voiceSettingsAvailable?: boolean; widgetSettingsAvailable?: boolean; engineSettingsAvailable?: boolean; engineQuotaAvailable?: boolean; engineQuotaCurrencyAvailable?: boolean; /** Host serves a conversation's context usage. */ contextUsageAvailable?: boolean; backupSettingsAvailable?: boolean; routeSelection?: { reason: "initial" | "reconnected" | "failover" | "quality"; changedAt: number }; hostRoutesAvailable?: boolean; hostBalanceResourcesAvailable?: boolean; hostLanSelectionAvailable?: boolean; hostSharedDirectAvailable?: boolean; cloudflareRoutesAvailable?: boolean; /** Host serves owner File Center › 附件管理 (`attachments.admin.v1`). */ attachmentAdminAvailable?: boolean; /** Bumped when this device deleted host attachments. */ attachmentDeletions?: number; workspaceDiffAvailable?: boolean; workspaceFilesAvailable?: boolean; workspaceFilesDisplayPathAvailable?: boolean; workspaceFilesDownloadAvailable?: boolean; runChangesAvailable?: boolean; asrSetupAvailable?: boolean; navigationGraceUntil?: number; serverTimeOffset?: number; network?: NetworkView; networkChange?: NetworkView; networkAvailable?: boolean; networkRecoveryAvailable?: boolean; hostProfile?: HostProfileState; conversationFolders?: ConversationFoldersState; foldersAvailable?: boolean; conversationPins?: ConversationPinsState; pinsAvailable?: boolean; crossHostFolderOrder?: CrossHostFolderOrderState; crossHostFolderOrderAvailable?: boolean; runScopesAvailable?: boolean; runGroupsAvailable?: boolean; runTailAvailable?: boolean; folderReorderAvailable?: boolean; folderPinAvailable?: boolean; conversationAvatarsAvailable?: boolean; cacheRevision: number; notifications?: NotificationState; routeHealth?: RouteHealth[]; routeDiagnosis?: RouteDiagnosis; maxFileBytes?: number; status: "offline" | "connecting" | "online"; route?: Route; latency?: number; error?: string; awaitingApproval?: boolean; bots: Bot[]; deletedBots?: Bot[]; /** A dispatcher's hidden engine workers: named in their ticket chats, never listed. */ dispatchWorkers?: Bot[]; botDeletionAvailable?: boolean; promptQueueAvailable?: boolean; messageDeletionAvailable?: boolean; messageClearAvailable?: boolean; outbox: number };
+export type ConnectionState = ProfileCache & { hostPlatform?: HostPlatform; codexPickerAvailable?: boolean; canvasAgentAvailable?: boolean; pluginAgentAvailable?: boolean; officialPluginCatalogAvailable?: boolean; hostCapabilities?: string[]; /** Host accepts UI locales other than "zh"/"en" in requests. */ requestLocalesAvailable?: boolean; customAgentsAvailable?: boolean; hostResourcesAvailable?: boolean;hostTerminalAvailable?: boolean; savedWorkspacesAvailable?: boolean; audioRecordingMarkerAvailable?: boolean; dispatchAvailable?: boolean; crossHostDispatchAvailable?: boolean; screenAvailable?: boolean; /** Host accepts `screenOpen({ flight })` and an `ack` with `heldMs`. */ screenFlightAvailable?: boolean; /** Host accepts `screenOpen({ quality })`; the target may still refuse (`screen_quality_unsupported`). */ screenQualityAvailable?: boolean; screenQhdAvailable?: boolean; /** Host accepts `screenConfigure({ udpBoost })` and `includeUdpStatus=1`. */ screenUdpBoostAvailable?: boolean; /** Host accepts `screenOpen({ adaptiveResolution: true })` for resolution-first TCP fallback. */ screenAdaptiveAvailable?: boolean; /** Host accepts `screenConfigure({ allowAudio })` and `includeAudio=1`. */ screenAudioAvailable?: boolean; workbenchAvailable?: boolean; workbenchMarkdownAvailable?: boolean; workbenchHostCopyAvailable?: boolean; workbenchDesignAvailable?: boolean; workbenchDesignOpenAvailable?: boolean; steeringWorkbenchAvailable?: boolean; workbenchSlidesAvailable?: boolean; workbenchDesignCommentsAvailable?: boolean; workbenchDesignHistoryAvailable?: boolean; workbenchDesignShareAvailable?:boolean; pairingInvitesAvailable?: boolean; conversationBatchAvailable?: boolean; routeSync?: Partial<Record<RouteSyncSource, RouteSyncResult>>; engineTasksAvailable?: boolean; engineTaskDetailsAvailable?: boolean; botCommsAvailable?: boolean; conversationEffortAvailable?: boolean; conversationModelAvailable?: boolean; historyAvailable?: boolean; piSessionAvailable?: boolean; speedSettingsAvailable?: boolean; sideAvailable?: boolean; syncProgress?: { completed: number; total: number; indeterminate?: boolean }; groupDiscussionAvailable?: boolean; groupDiscussionComposerAvailable?: boolean; groupDiscussionRecoveryAvailable?: boolean; groupReplyGuardAvailable?: boolean; groupParallelAvailable?: boolean; crossHostGroupsAvailable?: boolean; crossHostForwardAvailable?: boolean; groupRecipientKeysAvailable?: boolean; groupRecipientRetryAvailable?: boolean; voiceSettingsAvailable?: boolean; widgetSettingsAvailable?: boolean; engineSettingsAvailable?: boolean; cliUpdatesAvailable?: boolean; engineQuotaAvailable?: boolean; engineQuotaCurrencyAvailable?: boolean; /** Host serves a conversation's context usage. */ contextUsageAvailable?: boolean; backupSettingsAvailable?: boolean; routeSelection?: { reason: "initial" | "reconnected" | "failover" | "quality"; changedAt: number }; hostRoutesAvailable?: boolean; hostBalanceResourcesAvailable?: boolean; hostLanSelectionAvailable?: boolean; hostSharedDirectAvailable?: boolean; hostRouteSelfCheckAvailable?: boolean; relayCertAlertsAvailable?: boolean; relayCertAlerts?: RelayCertAlert[]; cloudflareRoutesAvailable?: boolean; /** Host serves owner File Center › 附件管理 (`attachments.admin.v1`). */ attachmentAdminAvailable?: boolean; /** Bumped when this device deleted host attachments. */ attachmentDeletions?: number; workspaceDiffAvailable?: boolean; workspaceFilesAvailable?: boolean; workspaceFilesDisplayPathAvailable?: boolean; workspaceFilesDownloadAvailable?: boolean; runChangesAvailable?: boolean; asrSetupAvailable?: boolean; navigationGraceUntil?: number; serverTimeOffset?: number; network?: NetworkView; networkChange?: NetworkView; networkAvailable?: boolean; networkRecoveryAvailable?: boolean; hostProfile?: HostProfileState; conversationFolders?: ConversationFoldersState; foldersAvailable?: boolean; conversationPins?: ConversationPinsState; pinsAvailable?: boolean; crossHostFolderOrder?: CrossHostFolderOrderState; crossHostFolderOrderAvailable?: boolean; runScopesAvailable?: boolean; runGroupsAvailable?: boolean; runTailAvailable?: boolean; folderReorderAvailable?: boolean; folderPinAvailable?: boolean; conversationAvatarsAvailable?: boolean; cacheRevision: number; notifications?: NotificationState; routeHealth?: RouteHealth[]; routeDiagnosis?: RouteDiagnosis; maxFileBytes?: number; status: "offline" | "connecting" | "online"; route?: Route; latency?: number; error?: string; awaitingApproval?: boolean; bots: Bot[]; deletedBots?: Bot[]; /** A dispatcher's hidden engine workers: named in their ticket chats, never listed. */ dispatchWorkers?: Bot[]; botDeletionAvailable?: boolean; promptQueueAvailable?: boolean; messageDeletionAvailable?: boolean; messageClearAvailable?: boolean; outbox: number };
 class RouteDiagnosisError extends Error {
   constructor(readonly diagnosis: RouteDiagnosis) {
     super(diagnosis.message);
@@ -147,9 +155,121 @@ function conversationCatalogQuery(catalog?: { view: string; revision: string }):
   return catalog ? "?" + new URLSearchParams({ view: catalog.view, catalogRevision: catalog.revision }) : "";
 }
 
+function latencyBucket(ms: number): 1 | 2 | 3 | 4 {
+  if (ms <= 80) return 4;
+  if (ms <= 220) return 3;
+  if (ms <= 500) return 2;
+  return 1;
+}
+
 export class HubConnection {
   teamworkAvailable?: boolean;
   private readonly codexCatalogVersions = new Map<string, number>();
+  private readonly notifiedRelayCertAlerts = new Set<string>();
+  private relayCertNotifiedLoaded = false;
+  private relayCertHostId(): string | undefined {
+    if (!this.identity.hubPublicKey) return undefined;
+    try { return runtimeHostId(this.identity.hubPublicKey); } catch { return undefined; }
+  }
+  private relayCertDedupStorageKey(): string | undefined {
+    const hostId = this.relayCertHostId();
+    return hostId ? `tarocub.relayCertNotified.v1:${hostId}` : undefined;
+  }
+  private loadRelayCertNotified(): void {
+    if (this.relayCertNotifiedLoaded) return;
+    this.relayCertNotifiedLoaded = true;
+    const storageKey = this.relayCertDedupStorageKey();
+    if (!storageKey) return;
+    try {
+      const raw = globalThis.localStorage?.getItem(storageKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed.slice(0, 32)) {
+          if (typeof item === "string" && item.length > 0 && item.length <= 160) this.notifiedRelayCertAlerts.add(item);
+        }
+      }
+    } catch { /* ignore unavailable or malformed localStorage */ }
+  }
+  private saveRelayCertNotified(): void {
+    const storageKey = this.relayCertDedupStorageKey();
+    if (!storageKey) return;
+    try {
+      const items = [...this.notifiedRelayCertAlerts].slice(-32);
+      if (items.length === 0) globalThis.localStorage?.removeItem(storageKey);
+      else globalThis.localStorage?.setItem(storageKey, JSON.stringify(items));
+    } catch { /* ignore storage errors */ }
+  }
+  private relayDismissals?: RelayCertDismissals;
+  dismissRelayCertAlert(id: string): void {
+    const current = this.state.relayCertAlerts;
+    if (!current?.some(alert => alert.id === id)) return;
+    this.relayDismissals?.dismiss(id);
+    this.update({ relayCertAlerts: current.filter(alert => alert.id !== id) });
+  }
+  private acceptRelayCertAlerts(alerts: RelayCertAlert[]): void {
+    const hostId = this.relayCertHostId();
+    this.relayDismissals ??= new RelayCertDismissals(hostId
+      ? `tarobird.relayCertDismissed.v1:${hostId}:${this.identity.deviceId}`
+      : undefined);
+    const visible = this.relayDismissals.visible(alerts);
+    this.update({ relayCertAlerts: visible });
+    if (!hostId) return;
+    this.loadRelayCertNotified();
+    const activeIncidents = new Set(alerts.map(alert => alert.incidentId));
+    let dirty = false;
+    for (const existing of [...this.notifiedRelayCertAlerts]) {
+      const incidentId = existing.split(":")[0] ?? "";
+      if (!activeIncidents.has(incidentId)) {
+        this.notifiedRelayCertAlerts.delete(existing);
+        dirty = true;
+      }
+    }
+    if (dirty) this.saveRelayCertNotified();
+    this.notifyRelayCertAlerts(visible);
+  }
+  private notifyRelayCertAlerts(alerts: RelayCertAlert[]): void {
+    const hostId = this.relayCertHostId();
+    if (!hostId || alerts.length === 0) return;
+    if (!["macos", "windows", "linux"].includes(nativePlatform())) return;
+    const preferences = this.state.notifications?.preferences;
+    // Wait until device notification preferences load so enabled/quiet/showPreview
+    // choices are never bypassed on startup before `/api/notifications` returns.
+    if (!preferences || !preferences.enabled) return;
+    this.loadRelayCertNotified();
+    const now = Date.now();
+    const locale = desktopNotificationLocale(typeof document !== "undefined" ? document.documentElement?.lang : undefined, getLocale());
+    const showPreview = notificationShowsPreview(preferences);
+    let dirty = false;
+    for (const alert of alerts) {
+      if (alert.status === "unreachable") continue;
+      const urgent = alert.status === "imminent" || alert.status === "expired" || alert.status === "identity_mismatch";
+      if (!urgent && quietNow(preferences, now)) continue;
+      const key = `${alert.incidentId}:${alert.status}`;
+      if (this.notifiedRelayCertAlerts.has(key)) continue;
+      this.notifiedRelayCertAlerts.add(key);
+      dirty = true;
+      const body = (showPreview ? relayCertAlertMessage(alert, locale) : genericNotificationBody("action", locale)).slice(0, 200);
+      const payload = {
+        hostId,
+        id: alert.id,
+        title: "TaroCub" as const,
+        body,
+        conversationId: RELAY_CERT_ALERT_CONVERSATION_ID,
+        messageId: alert.id,
+        kind: "action" as const,
+        at: alert.checkedAt,
+      };
+      void desktopNotification(payload, () => {
+        const current = this.state.notifications?.preferences;
+        if (this.closed || !current?.enabled || (!urgent && quietNow(current, Date.now()))) return;
+        const allowPreview = showPreview && notificationShowsPreview(current);
+        const latestBody = (allowPreview ? relayCertAlertMessage(alert, locale) : genericNotificationBody("action", locale)).slice(0, 200);
+        return { ...payload, body: latestBody };
+      }).catch(() => undefined);
+    }
+    if (dirty) this.saveRelayCertNotified();
+  }
   codexCatalogVersion(botId: string): number { return this.codexCatalogVersions.get(botId) ?? 0; }
   state: ConnectionState = { cacheRevision: 0, status: "offline", bots: [], outbox: 0, avatars: [] };
   private navigationGraceTimer?: ReturnType<typeof setTimeout>;
@@ -162,13 +282,17 @@ export class HubConnection {
   }
   /** Request fresh local views without reconnecting or sending application data. */
   refreshCache(): void { this.invalidateCachedMessages(); this.update({}, true); }
+  private conversationSettingsQuery(botId: string, catalog?: { view: string; revision: string }) {
+    return !catalog && this.state.bots.some(bot => bot.id === botId && bot.engine === "deepseek")
+      ? `?${DEEPSEEK_CATALOG_INTERACTIVE_QUERY}=1` : conversationCatalogQuery(catalog);
+  }
   async setConversationModel(
     conversationId: string,
     botId: string,
     model: string,
     options?: { scope?: ConversationSettingScope; signal?: AbortSignal; catalog?: { view: string; revision: string } },
   ): Promise<Conversation> {
-    const query = conversationCatalogQuery(options?.catalog);
+    const query = this.conversationSettingsQuery(botId, options?.catalog);
     const raw = await this.http<{ conversation: unknown }>(`/api/conversations/${encodeURIComponent(conversationId)}/model${query}`, {
       method: "PUT",
       body: JSON.stringify({ botId, model, ...(options?.scope ? { scope: options.scope } : {}) }),
@@ -186,7 +310,7 @@ export class HubConnection {
     signalOrOptions?: AbortSignal | { scope?: ConversationSettingScope; signal?: AbortSignal; catalog?: { view: string; revision: string } },
   ): Promise<Conversation> {
     const opts = signalOrOptions instanceof AbortSignal ? { signal: signalOrOptions } : (signalOrOptions ?? {});
-    const query = conversationCatalogQuery(opts.catalog);
+    const query = this.conversationSettingsQuery(botId, opts.catalog);
     const raw = await this.http<{ conversation: unknown }>(`/api/conversations/${encodeURIComponent(conversationId)}/effort${query}`, {
       method: "PUT",
       body: JSON.stringify({ botId, effort, ...(opts.scope ? { scope: opts.scope } : {}) }),
@@ -248,6 +372,10 @@ export class HubConnection {
   private closingReceive?: { generation: number; resume: boolean };
   private userId?: string; private notificationRequest = 0;
   private token?: string; private renewal?: ReturnType<typeof setTimeout>; private reconnect?: ReturnType<typeof setTimeout>; private heartbeat?: ReturnType<typeof setInterval>; private lastPong = 0;
+  private pendingPings: Array<{ sentAt: number; measure: boolean }> = [];
+  private droppedPongs = 0;
+  private wsLatency?: number;
+  private latencyPublishedAt = -Infinity;
   private syncing = true; private inflight?: string; private inflightEntry?: OutboxEntry; private retry = 0;
   private browserPeerFailures = 0;
   private independentSync = false;
@@ -303,11 +431,16 @@ export class HubConnection {
   private networkBlocked = false;
   private deviceRevoked = false;
   private pairingRequired = false;
+  private authRejected = false;
+  private authRejectedCode?: "untrusted_device" | "signature_invalid";
+  private readonly authRejectedRoutes = new Set<string>();
   private networkRevision = 0;
   pinNetwork(id:string, authorityKey:string): void { this.networkPin = {id, authorityKey}; }
   suspendNetwork(): void { this.networkBlocked = true; this.close(true); this.update({error:t("网络授权已失效"), routeDiagnosis: undefined}); }
   get isNetworkBlocked(): boolean { return this.networkBlocked; }
   get isRevoked(): boolean { return this.deviceRevoked; }
+  get isPairingRequired(): boolean { return this.pairingRequired; }
+  get isAuthRejected(): boolean { return this.authRejected; }
   get isReadOnly(): boolean { return this.networkBlocked || this.deviceRevoked || this.pairingRequired; }
   get isClosed(): boolean { return this.closed; }
   beginFileTransfer(): () => void { this.fileTransfers++; let released = false; return () => { if (!released) { released = true; this.fileTransfers--; this.lastTraffic = Date.now(); } }; }
@@ -379,11 +512,34 @@ export class HubConnection {
   }>();
   private readonly canvasAgentStarts = new Map<string, { cancelled: boolean }>();
   private readonly canvasAgentHelloWaiters = new Map<string, { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private readonly pluginAgentSessions = new Map<string, {
+    pluginId: string;
+    pluginTitle?: string;
+    conversationId: string;
+    windowId: string;
+    tabId: string;
+    clientId: string;
+    tools: PluginAgentToolDefinition[];
+    token: string;
+    expiresAt: number;
+    protocolVersion: number;
+    onEvent: (event: PluginAgentEventFrame) => void;
+    renewTimer?: ReturnType<typeof setTimeout>;
+    closed: boolean;
+    renewing?: boolean;
+  }>();
+  private readonly pluginAgentStarts = new Map<string, { cancelled: boolean }>();
+  private readonly pluginAgentHelloWaiters = new Map<string, { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   constructor(readonly identity: Identity, readonly cache: ClientCache = legacyCache, private readonly hostName?: () => string | undefined) { rememberRouteTrust(identity.routes, identity.hubPublicKey); }
   private authenticatedSessionEpoch = 0;
+  private authenticatedConversations = new Set<string>();
   /** Monotonic local identity for each successfully authenticated WS session.
    * Session-scoped registrations must renew even when their content is unchanged. */
   get sessionEpoch(): number { return this.authenticatedSessionEpoch; }
+  /** Cached history can outlive access granted by the current Host session. */
+  hasLiveConversation(id: string): boolean {
+    return this.state.status === "online" && !this.closed && !this.isReadOnly && this.authenticatedConversations.has(id);
+  }
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   subscribeConversationHistory(conversationId: string, listener: () => void): () => void {
     let listeners = this.conversationHistoryListeners.get(conversationId);
@@ -501,7 +657,7 @@ export class HubConnection {
     this.starting = work.catch((error: unknown) => {
       if (lifecycle === this.lifecycle) {
         if (this.cache.isClosed) { this.cacheUnavailable(); throw new Error(connectionErrorMessage("local_cache_unavailable")); }
-        else { this.close(); this.update({ error: error instanceof Error ? error.message : t("连接失败"), routeDiagnosis: undefined }); }
+        else { this.close(); this.update({ error: connectionErrorMessage(error), routeDiagnosis: undefined }); }
       }
       throw error;
     }).finally(() => { if (lifecycle === this.lifecycle) this.starting = undefined; });
@@ -511,6 +667,51 @@ export class HubConnection {
   private awaitingForegroundProbe = false;
   private foregroundProbe?: ReturnType<typeof setTimeout>;
   private clearForegroundProbe(): void { clearTimeout(this.foregroundProbe); this.foregroundProbe = undefined; }
+  private resetLatencyMeasurement(): void {
+    this.pendingPings = [];
+    this.droppedPongs = 0;
+    this.wsLatency = undefined;
+    this.latencyPublishedAt = -Infinity;
+  }
+  private invalidatePendingPings(): void {
+    for (const entry of this.pendingPings) entry.measure = false;
+  }
+  private sendPing(ws: HubSocket, measure = true): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (this.pendingPings.length >= 16) {
+      this.pendingPings.shift();
+      this.droppedPongs++;
+    }
+    this.pendingPings.push({ sentAt: performance.now(), measure });
+    ws.send('{"v":1,"type":"ping"}');
+  }
+  private recordPongRtt(arrivedAt: number, maxSampleMs: number): void {
+    if (this.droppedPongs > 0) {
+      this.droppedPongs--;
+      return;
+    }
+    const pending = this.pendingPings.shift();
+    if (!pending || !pending.measure) return;
+    const sample = arrivedAt - pending.sentAt;
+    if (!Number.isFinite(sample) || sample < 0 || sample > maxSampleMs) return;
+    this.wsLatency = this.wsLatency === undefined ? sample : this.wsLatency * 0.7 + sample * 0.3;
+    const published = Math.max(0, Math.round(this.wsLatency));
+    const current = this.state.latency;
+    if (
+      current === undefined
+      || (
+        current !== published
+        && (
+          Math.abs(published - current) >= 5
+          || latencyBucket(published) !== latencyBucket(current)
+          || arrivedAt - this.latencyPublishedAt >= 15_000
+        )
+      )
+    ) {
+      this.latencyPublishedAt = arrivedAt;
+      this.update({ latency: published });
+    }
+  }
   resume(force = false): void {
     // Background timers may be suspended. Expire the display grace on wake-up
     // even when an existing handshake is still in progress.
@@ -533,6 +734,7 @@ export class HubConnection {
       // Grant one wake-up grace period, not a new lease for every duplicate
       // foreground/online signal. Only incoming traffic proves this link alive.
       if (!this.awaitingForegroundProbe) {
+        this.invalidatePendingPings();
         this.lastPong = performance.now(); this.awaitingForegroundProbe = true;
         if (nativePlatform() === "ios") {
           const ws = this.ws, generation = this.generation, started = performance.now();
@@ -551,7 +753,7 @@ export class HubConnection {
           this.foregroundProbe = probe;
         }
       }
-      this.ws.send('{"v":1,"type":"ping"}');
+      this.sendPing(this.ws, true);
       void this.pollPreferredRoute(this.generation, true); return;
     }
     this.retry = 0;
@@ -613,7 +815,7 @@ export class HubConnection {
       } catch (error) {
         attemptErrors.set(route.url, error);
         const localCode = nativeLifecycleErrorCode(error);
-        if (localCode) localFailure = connectionErrorMessage(localCode);
+        if (localCode) localFailure = localCode;
         const failure = connectionVerificationFailure(error);
         const reason = failure ? undefined : classifyRouteTransportFailure(error, route);
         return { url: route.url, status: failure === "identity-mismatch" ? "wrong-hub" : "unreachable", ...(failure ? { failure } : {}), ...(reason ? { reason } : {}) };
@@ -667,7 +869,7 @@ export class HubConnection {
     if (this.cache.isClosed) { this.cacheUnavailable(); return; }
     this.clearForegroundProbe();
     const handoff = this.routeHandoff?.generation === this.generation ? this.routeHandoff : undefined; this.routeHandoff = undefined;
-    const generation = ++this.generation; this.update({ status: "connecting", syncProgress: undefined }); this.syncing = true; this.inflight = undefined;
+    const generation = ++this.generation; this.resetLatencyMeasurement(); this.update({ status: "connecting", latency: undefined, syncProgress: undefined }); this.syncing = true; this.inflight = undefined;
     this.independentSync = false; this.pendingSync.clear();
     this.preferredProbeAt = 0; this.preferredProbeMisses = 0; this.preferredProbeStarted = -Infinity;
     if (this.reconnect) clearTimeout(this.reconnect); this.reconnect = undefined;
@@ -702,17 +904,29 @@ export class HubConnection {
         if (routes !== this.identity.routes) chosen = undefined;
       } while (!chosen);
       const handshakeStarted = performance.now();
-      this.update({ ...chosen, routeDiagnosis: undefined, ...(this.state.routeDiagnosis ? { error: undefined } : {}) }); const ws = hubSocket(chosen.route.url, this.identity.hubPublicKey); this.ws = ws;
+      this.update({
+        route: chosen.route,
+        latency: undefined,
+        routeDiagnosis: undefined,
+        ...(this.state.routeDiagnosis
+          ? { error: this.authRejected ? connectionErrorMessage(this.authRejectedCode ?? "untrusted_device") : undefined }
+          : {}),
+      }); const ws = hubSocket(chosen.route.url, this.identity.hubPublicKey); this.ws = ws;
       const timing = connectionTiming(chosen.route, usesPinnedTransport());
       let preparation: "socket" | "cache" | "host" | "signature" = "socket";
       const expireHandshake = () => {
         if (generation !== this.generation || this.closed) return;
         if (this.cache.isClosed) { this.cacheUnavailable(); return; }
-        this.update({ error: connectionErrorMessage(preparation === "signature" ? "device_signature_pending" : preparation === "cache" ? "local_cache_preparation_timeout" : "connection_handshake_timeout"), routeDiagnosis: undefined });
-        this.abandon(ws, generation, preparation !== "signature" && preparation !== "cache");
+        const transientTimeout = preparation !== "signature" && preparation !== "cache";
+        if (!this.authRejected || !transientTimeout) {
+          this.update({ error: connectionErrorMessage(preparation === "signature" ? "device_signature_pending" : preparation === "cache" ? "local_cache_preparation_timeout" : "connection_handshake_timeout"), routeDiagnosis: undefined });
+        } else if (!this.state.error || (this.state.routeDiagnosis && !this.state.routeDiagnosis.actionRequired)) {
+          this.update({ error: connectionErrorMessage(this.authRejectedCode ?? "untrusted_device"), routeDiagnosis: undefined });
+        }
+        this.abandon(ws, generation, transientTimeout);
       };
       this.handshake = setTimeout(expireHandshake, timing.handshakeMs);
-      const nonce = randomNonce(); let chain = Promise.resolve(), renewing = false, receiveFailed = false, localFailure = false, signingWait = 0, pendingFrames = 0;
+      const nonce = randomNonce(); let chain = Promise.resolve(), renewing = false, receiveFailed = false, localFailure = false, newlyAuthRejectedRoute = false, signingWait = 0, pendingFrames = 0;
       let handshakeState: "hello" | "auth-sent" | "ready" = "hello";
       // Socket-local tokens fence an old connection's queued cache writes after
       // another window has committed a restored timeline. Reconnects own new maps.
@@ -728,7 +942,7 @@ export class HubConnection {
         if (this.cache.isClosed) { this.cacheUnavailable(); return; }
         // Cache preparation can fail before hello is sent. Surface that failure
         // instead of presenting an endless, unexplained network reconnect.
-        this.cacheFull = error instanceof Error && error.name === "QuotaExceededError";
+        this.cacheFull = isQuotaExceededError(error);
         this.update({ error: connectionErrorMessage(error), routeDiagnosis: undefined });
         this.abandon(ws, generation, preparation !== "cache");
       }); };
@@ -737,9 +951,18 @@ export class HubConnection {
         // Incoming traffic is observed before IndexedDB/render work; a busy
         // catch-up queue must not be mistaken for a blackholed transport.
         const receivedAt = Date.now();
-        this.lastPong = performance.now();
+        const arrivedAt = performance.now();
+        this.lastPong = arrivedAt;
         this.awaitingForegroundProbe = false;
         this.clearForegroundProbe();
+        // Measure steady-state WS ping/pong RTT on arrival before IndexedDB
+        // catch-up work so local persistence backlog does not inflate latency.
+        if (handshakeState === "ready" && typeof event.data === "string" && event.data.length < 128 && event.data.includes('"pong"')) {
+          try {
+            const quick = JSON.parse(event.data) as { v?: unknown; type?: unknown };
+            if (quick.v === 1 && quick.type === "pong") this.recordPongRtt(arrivedAt, timing.staleMs);
+          } catch { /* Handled by the ordered frame reader below. */ }
+        }
         pendingFrames++;
         chain = chain.then(async () => {
         if (generation !== this.generation) return;
@@ -779,15 +1002,18 @@ export class HubConnection {
           if (this.handshake) clearTimeout(this.handshake);
           const ready = readySchema.parse(frame);
           const canvasAgentAvailable = ready.serverCapabilities.includes(CANVAS_AGENT_HOST_CAPABILITY);
+          const pluginAgentAvailable = ready.serverCapabilities.includes(PLUGIN_AGENT_HOST_CAPABILITY);
           const officialPluginCatalogAvailable = ready.serverCapabilities.includes(OFFICIAL_PLUGIN_CATALOG_CAPABILITY);
-          this.update({ canvasAgentAvailable, officialPluginCatalogAvailable, hostCapabilities: [...ready.serverCapabilities] });
+          this.update({ hostPlatform: ready.hostPlatform, canvasAgentAvailable, pluginAgentAvailable, officialPluginCatalogAvailable, hostCapabilities: [...ready.serverCapabilities] });
           if (!canvasAgentAvailable) this.closeCanvasAgentSessions("canvas_agent_unavailable");
+          if (!pluginAgentAvailable) this.closePluginAgentSessions("plugin_agent_unavailable");
           this.independentSync = ready.serverCapabilities.includes(CONVERSATION_SYNC_CAPABILITY);
           lineageCapable = ready.serverCapabilities.includes(SYNC_LINEAGE_CAPABILITY);
-          this.update({ savedWorkspacesAvailable: ready.serverCapabilities.includes(SAVED_WORKSPACES_CAPABILITY), screenFlightAvailable: ready.serverCapabilities.includes(REMOTE_SCREEN_FLIGHT_CAPABILITY), workbenchDesignShareAvailable:ready.serverCapabilities.includes(WORKBENCH_DESIGN_SHARE_CAPABILITY), workbenchDesignCommentsAvailable: ready.serverCapabilities.includes(WORKBENCH_DESIGN_COMMENTS_CAPABILITY), workbenchDesignHistoryAvailable: ready.serverCapabilities.includes(WORKBENCH_DESIGN_HISTORY_CAPABILITY), workbenchSlidesAvailable: ready.serverCapabilities.includes(WORKBENCH_SLIDES_CAPABILITY), screenQualityAvailable: ready.serverCapabilities.includes(REMOTE_SCREEN_QUALITY_CAPABILITY), workbenchDesignOpenAvailable: ready.serverCapabilities.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY), steeringWorkbenchAvailable: ready.serverCapabilities.includes(STEERING_WORKBENCH_CAPABILITY), workbenchDesignAvailable: ready.serverCapabilities.includes(WORKBENCH_DESIGN_CAPABILITY), workbenchAvailable: ready.serverCapabilities.includes(WORKBENCH_CAPABILITY), workbenchMarkdownAvailable: ready.serverCapabilities.includes(WORKBENCH_MARKDOWN_CAPABILITY), workbenchHostCopyAvailable: ready.serverCapabilities.includes(WORKBENCH_HOST_COPY_CAPABILITY), historyAvailable: ready.serverCapabilities.includes(CONVERSATION_HISTORY_CAPABILITY), sideAvailable: ready.serverCapabilities.includes("conversations.side.v1"), engineTasksAvailable: ready.serverCapabilities.includes("conversations.tasks.v1"), botCommsAvailable: ready.serverCapabilities.includes(CONVERSATION_BOT_COMMS_CAPABILITY), piSessionAvailable: ready.serverCapabilities.includes("pi.session.v1"), speedSettingsAvailable: ready.serverCapabilities.includes(SPEED_SETTINGS_CAPABILITY),
+          this.update({ savedWorkspacesAvailable: ready.serverCapabilities.includes(SAVED_WORKSPACES_CAPABILITY), screenFlightAvailable: ready.serverCapabilities.includes(REMOTE_SCREEN_FLIGHT_CAPABILITY), workbenchDesignShareAvailable:ready.serverCapabilities.includes(WORKBENCH_DESIGN_SHARE_CAPABILITY), workbenchDesignCommentsAvailable: ready.serverCapabilities.includes(WORKBENCH_DESIGN_COMMENTS_CAPABILITY), workbenchDesignHistoryAvailable: ready.serverCapabilities.includes(WORKBENCH_DESIGN_HISTORY_CAPABILITY), workbenchSlidesAvailable: ready.serverCapabilities.includes(WORKBENCH_SLIDES_CAPABILITY), screenQualityAvailable: ready.serverCapabilities.includes(REMOTE_SCREEN_QUALITY_CAPABILITY), workbenchDesignOpenAvailable: ready.serverCapabilities.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY), steeringWorkbenchAvailable: ready.serverCapabilities.includes(STEERING_WORKBENCH_CAPABILITY), workbenchDesignAvailable: ready.serverCapabilities.includes(WORKBENCH_DESIGN_CAPABILITY), workbenchAvailable: ready.serverCapabilities.includes(WORKBENCH_CAPABILITY), workbenchMarkdownAvailable: ready.serverCapabilities.includes(WORKBENCH_MARKDOWN_CAPABILITY), workbenchHostCopyAvailable: ready.serverCapabilities.includes(WORKBENCH_HOST_COPY_CAPABILITY), historyAvailable: ready.serverCapabilities.includes(CONVERSATION_HISTORY_CAPABILITY), sideAvailable: ready.serverCapabilities.includes("conversations.side.v1"), engineTasksAvailable: ready.serverCapabilities.includes("conversations.tasks.v1"), engineTaskDetailsAvailable: ready.serverCapabilities.includes(ENGINE_TASK_DETAILS_CAPABILITY), botCommsAvailable: ready.serverCapabilities.includes(CONVERSATION_BOT_COMMS_CAPABILITY), piSessionAvailable: ready.serverCapabilities.includes("pi.session.v1"), speedSettingsAvailable: ready.serverCapabilities.includes(SPEED_SETTINGS_CAPABILITY),
             screenQhdAvailable: ready.serverCapabilities.includes(REMOTE_SCREEN_QHD_CAPABILITY),
             screenUdpBoostAvailable: ready.serverCapabilities.includes(REMOTE_SCREEN_UDP_BOOST_CAPABILITY),
-            screenAdaptiveAvailable: ready.serverCapabilities.includes(REMOTE_SCREEN_ADAPTIVE_CAPABILITY) });
+            screenAdaptiveAvailable: ready.serverCapabilities.includes(REMOTE_SCREEN_ADAPTIVE_CAPABILITY),
+            screenAudioAvailable: ready.serverCapabilities.includes(REMOTE_SCREEN_AUDIO_CAPABILITY) });
           this.pendingSync = new Set(ready.conversations.map(c => c.id));
           this.update({ syncProgress: { completed: 0, total: ready.conversations.length, indeterminate: !this.independentSync } }); handshakeState = "ready";
           // Identity metadata is also needed while draining received read events
@@ -804,15 +1030,18 @@ export class HubConnection {
           // Close can race either cache write. Draining accepted frames must not
           // restore a dead socket's token, timers, route health or online state.
           if (generation !== this.generation || this.closed || ws.readyState !== WebSocket.OPEN) return;
-          this.token = ready.sessionToken; this.authenticatedSessionEpoch++; this.retry = 0; this.browserPeerFailures = 0; this.failedRoutes.delete(chosen.route.url);
+          this.authenticatedConversations = new Set(ready.conversations.map(chat => chat.id));
+          this.token = ready.sessionToken; this.authenticatedSessionEpoch++; this.retry = 0; this.authRejected = false; this.authRejectedCode = undefined; this.authRejectedRoutes.clear(); this.browserPeerFailures = 0; this.failedRoutes.delete(chosen.route.url);
           this.routePerformance.connected(chosen.route.url, performance.now() - handshakeStarted - signingWait);
           const reason = !this.lastConnectedUrl ? "initial" : this.lastConnectedUrl === chosen.route.url ? "reconnected" : handoff?.route.url === chosen.route.url ? "quality" : "failover";
           if (this.lastConnectedUrl !== chosen.route.url) this.lastRouteChange = Date.now();
           this.lastConnectedUrl = chosen.route.url;
           this.update({ routeSelection: { reason, changedAt: Date.now() } });
           this.teamworkAvailable = ready.serverCapabilities.includes(TEAMWORK_CAPABILITY);
-          this.update({ codexPickerAvailable: ready.serverCapabilities.includes(CODEX_PICKER_CATALOG_CAPABILITY), requestLocalesAvailable: ready.serverCapabilities.includes(REQUEST_LOCALES_CAPABILITY), customAgentsAvailable: ready.serverCapabilities.includes(CUSTOM_ACP_AGENTS_CAPABILITY), hostResourcesAvailable: ready.serverCapabilities.includes(HOST_RESOURCES_CAPABILITY),hostTerminalAvailable: ready.serverCapabilities.includes(HOST_TERMINAL_CAPABILITY), audioRecordingMarkerAvailable: ready.serverCapabilities.includes(AUDIO_RECORDING_CAPABILITY), dispatchAvailable: ready.serverCapabilities.includes(DISPATCH_CAPABILITY), crossHostDispatchAvailable: ready.serverCapabilities.includes(DISPATCH_CROSS_HOST_CAPABILITY), screenAvailable: ready.serverCapabilities.includes("desktop.screen.v1"), pairingInvitesAvailable: ready.serverCapabilities.includes(PAIRING_INVITES_CAPABILITY), conversationBatchAvailable: ready.serverCapabilities.includes(CONVERSATION_BATCH_CAPABILITY), conversationEffortAvailable: ready.serverCapabilities.includes(CONVERSATION_EFFORT_CAPABILITY), conversationModelAvailable: ready.serverCapabilities.includes(CONVERSATION_MODEL_CAPABILITY), groupReplyGuardAvailable: ready.serverCapabilities.includes("groups.reply-guard.v1"), groupDiscussionAvailable: ready.serverCapabilities.includes("groups.discussion.v1"), groupDiscussionComposerAvailable: ready.serverCapabilities.includes("groups.discussion.composer.v1"), groupDiscussionRecoveryAvailable: ready.serverCapabilities.includes("groups.discussion.recovery.v1"), groupParallelAvailable: ready.serverCapabilities.includes("groups.parallel.v1"), crossHostGroupsAvailable: ready.serverCapabilities.includes(CROSS_HOST_GROUPS_CAPABILITY), crossHostForwardAvailable: ready.serverCapabilities.includes(CROSS_HOST_FORWARD_CAPABILITY), groupRecipientKeysAvailable: ready.serverCapabilities.includes(GROUP_RECIPIENT_KEYS_CAPABILITY), groupRecipientRetryAvailable: ready.serverCapabilities.includes(GROUP_RECIPIENT_RETRY_CAPABILITY), voiceSettingsAvailable: ready.serverCapabilities.includes("integrations.voice.v2"), widgetSettingsAvailable: ready.serverCapabilities.includes("widgets.settings.v1"), engineSettingsAvailable: ready.serverCapabilities.includes("engines.settings.v1"), engineQuotaAvailable: ready.serverCapabilities.includes(ENGINE_QUOTA_CAPABILITY), engineQuotaCurrencyAvailable: ready.serverCapabilities.includes(ENGINE_QUOTA_CURRENCY_CAPABILITY), contextUsageAvailable: ready.serverCapabilities.includes(CONTEXT_USAGE_CAPABILITY), backupSettingsAvailable: ready.serverCapabilities.includes("backups.settings.v1"), hostRoutesAvailable: ready.serverCapabilities.includes("host-routes.v1"), hostBalanceResourcesAvailable: ready.serverCapabilities.includes(HOST_BALANCE_RESOURCES_CAPABILITY), hostLanSelectionAvailable: ready.serverCapabilities.includes("host-routes.select-lan.v1"), hostSharedDirectAvailable: ready.serverCapabilities.includes("host-routes.share-direct.v1"), cloudflareRoutesAvailable: ready.serverCapabilities.includes(HOST_CLOUDFLARE_CAPABILITY), attachmentAdminAvailable: ready.serverCapabilities.includes("attachments.admin.v1"), asrSetupAvailable: ready.serverCapabilities.includes("integrations.asr.v1"), workspaceDiffAvailable: ready.serverCapabilities.includes("workspace.diff.v1"), workspaceFilesAvailable: ready.serverCapabilities.includes(WORKSPACE_FILES_CAPABILITY), workspaceFilesDisplayPathAvailable: ready.serverCapabilities.includes(WORKSPACE_FILES_DISPLAY_PATH_CAPABILITY), workspaceFilesDownloadAvailable: ready.serverCapabilities.includes(WORKSPACE_FILES_DOWNLOAD_CAPABILITY), runChangesAvailable: ready.serverCapabilities.includes("runs.changes.v1"), runScopesAvailable: ready.serverCapabilities.includes(RUN_SCOPES_CAPABILITY), runGroupsAvailable: ready.serverCapabilities.includes(BACKGROUND_TASK_GROUP_CAPABILITY), runTailAvailable: ready.serverCapabilities.includes(RUN_TAIL_CAPABILITY), serverTimeOffset, networkAvailable: ready.serverCapabilities.includes(PRIVATE_NETWORK_CAPABILITY), networkRecoveryAvailable: ready.serverCapabilities.includes(PRIVATE_NETWORK_RECOVERY_CAPABILITY), folderReorderAvailable: ready.serverCapabilities.includes("conversation-folders.reorder.v1"), folderPinAvailable: ready.serverCapabilities.includes("conversation-folders.pin.v1"), conversationAvatarsAvailable: ready.serverCapabilities.includes("conversation-avatars.v1"), foldersAvailable: !!ready.conversationFolders, pinsAvailable: ready.serverCapabilities.includes(CONVERSATION_PINS_CAPABILITY) && !!ready.conversationPins, crossHostFolderOrderAvailable: ready.serverCapabilities.includes(CROSS_HOST_FOLDER_ORDER_CAPABILITY) && !!ready.crossHostFolderOrder, user: ready.user, avatars: ready.avatars, status: "online", bots: ready.bots.filter(bot => !bot.deletedAt && bot.role !== "worker"), deletedBots: ready.bots.filter(bot => !!bot.deletedAt && bot.role !== "worker"), dispatchWorkers: ready.bots.filter(bot => !bot.deletedAt && bot.role === "worker"), botDeletionAvailable: ready.serverCapabilities.includes("bots.delete.v1"), promptQueueAvailable: ready.serverCapabilities.includes("prompt-queue.v1"), messageDeletionAvailable: ready.serverCapabilities.includes(MESSAGE_DELETE_CAPABILITY), messageClearAvailable: ready.serverCapabilities.includes(MESSAGE_CLEAR_CAPABILITY), maxFileBytes: ready.uploadLimits?.maxFileBytes ?? MAX_FILE_BYTES, error: undefined, routeDiagnosis: undefined }, true); void rememberGroupReplyCapabilities(this).catch(() => undefined); void syncShareUploadLimit(this.state.maxFileBytes ?? MAX_FILE_BYTES).catch(() => console.warn("share_limit_cache_failed")); this.lastPong = performance.now(); this.presence(); void this.refreshNotificationPreferences().catch(() => undefined); if (canvasAgentAvailable && this.canvasAgentSessions.size > 0) void this.reattachCanvasAgentSessions();
+          this.update({ codexPickerAvailable: ready.serverCapabilities.includes(CODEX_PICKER_CATALOG_CAPABILITY), requestLocalesAvailable: ready.serverCapabilities.includes(REQUEST_LOCALES_CAPABILITY), customAgentsAvailable: ready.serverCapabilities.includes(CUSTOM_ACP_AGENTS_CAPABILITY), hostResourcesAvailable: ready.serverCapabilities.includes(HOST_RESOURCES_CAPABILITY),hostTerminalAvailable: ready.serverCapabilities.includes(HOST_TERMINAL_CAPABILITY), audioRecordingMarkerAvailable: ready.serverCapabilities.includes(AUDIO_RECORDING_CAPABILITY), dispatchAvailable: ready.serverCapabilities.includes(DISPATCH_CAPABILITY), crossHostDispatchAvailable: ready.serverCapabilities.includes(DISPATCH_CROSS_HOST_CAPABILITY), screenAvailable: ready.serverCapabilities.includes("desktop.screen.v1"), pairingInvitesAvailable: ready.serverCapabilities.includes(PAIRING_INVITES_CAPABILITY), conversationBatchAvailable: ready.serverCapabilities.includes(CONVERSATION_BATCH_CAPABILITY), conversationEffortAvailable: ready.serverCapabilities.includes(CONVERSATION_EFFORT_CAPABILITY), conversationModelAvailable: ready.serverCapabilities.includes(CONVERSATION_MODEL_CAPABILITY), groupReplyGuardAvailable: ready.serverCapabilities.includes("groups.reply-guard.v1"), groupDiscussionAvailable: ready.serverCapabilities.includes("groups.discussion.v1"), groupDiscussionComposerAvailable: ready.serverCapabilities.includes("groups.discussion.composer.v1"), groupDiscussionRecoveryAvailable: ready.serverCapabilities.includes("groups.discussion.recovery.v1"), groupParallelAvailable: ready.serverCapabilities.includes("groups.parallel.v1"), crossHostGroupsAvailable: ready.serverCapabilities.includes(CROSS_HOST_GROUPS_CAPABILITY), crossHostForwardAvailable: ready.serverCapabilities.includes(CROSS_HOST_FORWARD_CAPABILITY), groupRecipientKeysAvailable: ready.serverCapabilities.includes(GROUP_RECIPIENT_KEYS_CAPABILITY), groupRecipientRetryAvailable: ready.serverCapabilities.includes(GROUP_RECIPIENT_RETRY_CAPABILITY), voiceSettingsAvailable: ready.serverCapabilities.includes("integrations.voice.v2"), widgetSettingsAvailable: ready.serverCapabilities.includes("widgets.settings.v1"), engineSettingsAvailable: ready.serverCapabilities.includes("engines.settings.v1"), cliUpdatesAvailable: ready.serverCapabilities.includes("engines.updates.v1"), engineQuotaAvailable: ready.serverCapabilities.includes(ENGINE_QUOTA_CAPABILITY), engineQuotaCurrencyAvailable: ready.serverCapabilities.includes(ENGINE_QUOTA_CURRENCY_CAPABILITY), contextUsageAvailable: ready.serverCapabilities.includes(CONTEXT_USAGE_CAPABILITY), backupSettingsAvailable: ready.serverCapabilities.includes("backups.settings.v1"), hostRoutesAvailable: ready.serverCapabilities.includes("host-routes.v1"), hostBalanceResourcesAvailable: ready.serverCapabilities.includes(HOST_BALANCE_RESOURCES_CAPABILITY), hostLanSelectionAvailable: ready.serverCapabilities.includes("host-routes.select-lan.v1"), hostSharedDirectAvailable: ready.serverCapabilities.includes("host-routes.share-direct.v1"), hostRouteSelfCheckAvailable: ready.serverCapabilities.includes("host-routes.self-check.v1"), relayCertAlertsAvailable: ready.serverCapabilities.includes(RELAY_CERT_ALERTS_CAPABILITY), cloudflareRoutesAvailable: ready.serverCapabilities.includes(HOST_CLOUDFLARE_CAPABILITY), attachmentAdminAvailable: ready.serverCapabilities.includes("attachments.admin.v1"), asrSetupAvailable: ready.serverCapabilities.includes("integrations.asr.v1"), workspaceDiffAvailable: ready.serverCapabilities.includes("workspace.diff.v1"), workspaceFilesAvailable: ready.serverCapabilities.includes(WORKSPACE_FILES_CAPABILITY), workspaceFilesDisplayPathAvailable: ready.serverCapabilities.includes(WORKSPACE_FILES_DISPLAY_PATH_CAPABILITY), workspaceFilesDownloadAvailable: ready.serverCapabilities.includes(WORKSPACE_FILES_DOWNLOAD_CAPABILITY), runChangesAvailable: ready.serverCapabilities.includes("runs.changes.v1"), runScopesAvailable: ready.serverCapabilities.includes(RUN_SCOPES_CAPABILITY), runGroupsAvailable: ready.serverCapabilities.includes(BACKGROUND_TASK_GROUP_CAPABILITY), runTailAvailable: ready.serverCapabilities.includes(RUN_TAIL_CAPABILITY), serverTimeOffset, networkAvailable: ready.serverCapabilities.includes(PRIVATE_NETWORK_CAPABILITY), networkRecoveryAvailable: ready.serverCapabilities.includes(PRIVATE_NETWORK_RECOVERY_CAPABILITY), folderReorderAvailable: ready.serverCapabilities.includes("conversation-folders.reorder.v1"), folderPinAvailable: ready.serverCapabilities.includes("conversation-folders.pin.v1"), conversationAvatarsAvailable: ready.serverCapabilities.includes("conversation-avatars.v1"), foldersAvailable: !!ready.conversationFolders, pinsAvailable: ready.serverCapabilities.includes(CONVERSATION_PINS_CAPABILITY) && !!ready.conversationPins, crossHostFolderOrderAvailable: ready.serverCapabilities.includes(CROSS_HOST_FOLDER_ORDER_CAPABILITY) && !!ready.crossHostFolderOrder, user: ready.user, avatars: ready.avatars, status: "online", bots: ready.bots.filter(bot => !bot.deletedAt && bot.role !== "worker"), deletedBots: ready.bots.filter(bot => !!bot.deletedAt && bot.role !== "worker"), dispatchWorkers: ready.bots.filter(bot => !bot.deletedAt && bot.role === "worker"), botDeletionAvailable: ready.serverCapabilities.includes("bots.delete.v1"), promptQueueAvailable: ready.serverCapabilities.includes("prompt-queue.v1"), messageDeletionAvailable: ready.serverCapabilities.includes(MESSAGE_DELETE_CAPABILITY), messageClearAvailable: ready.serverCapabilities.includes(MESSAGE_CLEAR_CAPABILITY), maxFileBytes: ready.uploadLimits?.maxFileBytes ?? MAX_FILE_BYTES, error: undefined, routeDiagnosis: undefined }, true); void rememberGroupReplyCapabilities(this).catch(() => undefined); void syncShareUploadLimit(this.state.maxFileBytes ?? MAX_FILE_BYTES).catch(() => console.warn("share_limit_cache_failed")); this.lastPong = performance.now(); this.presence(); this.sendPing(ws, true); void this.refreshNotificationPreferences().catch(() => undefined); if (canvasAgentAvailable && this.canvasAgentSessions.size > 0) void this.reattachCanvasAgentSessions();
+          if (pluginAgentAvailable && this.pluginAgentSessions.size > 0) void this.reattachPluginAgentSessions();
           if (ready.conversationPins && ready.serverCapabilities.includes(CONVERSATION_PINS_CAPABILITY)) void this.syncPinsWithHost(generation);
+          if (ready.relayCertAlerts !== undefined) this.acceptRelayCertAlerts(parseRelayCertAlertsLenient(ready.relayCertAlerts));
           let heartbeatAt = performance.now();
           this.heartbeat = setInterval(() => {
             if (generation !== this.generation || this.closed || ws.readyState !== WebSocket.OPEN) return;
@@ -820,10 +1049,13 @@ export class HubConnection {
             // A paused UI cannot receive socket events either. After missing
             // two ticks, send a fresh probe before treating queued replies as
             // network loss. Only the loopback desktop path uses a short deadline.
-            if (now - heartbeatAt > timing.heartbeatMs * 2 && !this.awaitingForegroundProbe) this.lastPong = now;
+            if (now - heartbeatAt > timing.heartbeatMs * 2 && !this.awaitingForegroundProbe) {
+              this.invalidatePendingPings();
+              this.lastPong = now;
+            }
             heartbeatAt = now;
             if (now - this.lastPong > timing.staleMs) this.abandon(ws, generation);
-            else if (ws.readyState === WebSocket.OPEN) ws.send('{"v":1,"type":"ping"}');
+            else this.sendPing(ws, true);
           }, timing.heartbeatMs);
           this.probeTimer = setInterval(() => { void this.pollPreferredRoute(generation); }, 1500);
           this.renewal = setTimeout(() => { renewing = true; ws.close(1000, "session_renewal"); }, Math.max(1000, ready.expiresAt - (ready.serverTime ?? Date.now()) - 30_000)); return;
@@ -834,7 +1066,23 @@ export class HubConnection {
         // above can persist a pre-ready revocation. Unknown frames stay ignorable.
         if (handshakeState !== "ready") {
           if (frame.type === "error" && frame.code === "untrusted_device" && this.identity.pendingPairing) { this.update({ awaitingApproval: true }); ws.close(); return; }
-          if (frame.type === "error") throw new Error(frame.code === "rate_limited" ? t("连接尝试过于频繁，稍后会自动重连。配对信息仍保留。") : t("Hub 未能确认设备身份，请检查配对授权。"));
+          if (frame.type === "error") {
+            if (!this.identity.pendingPairing && (frame.code === "untrusted_device" || frame.code === "signature_invalid")) {
+              // Unsigned error frames never persist permanent revocation in IndexedDB
+              // (an untrusted route could forge them), but in-memory tracking surfaces
+              // re-pair guidance and prevents tight retry loops into rate_limited.
+              newlyAuthRejectedRoute = !this.authRejectedRoutes.has(chosen.route.url);
+              this.authRejectedRoutes.add(chosen.route.url);
+              this.authRejected = true;
+              this.authRejectedCode = frame.code;
+              throw new Error(frame.code);
+            }
+            if (frame.code === "rate_limited") {
+              if (this.authRejected) throw new Error(this.authRejectedCode ?? "untrusted_device");
+              throw new Error(t("连接尝试过于频繁，稍后会自动重连。配对信息仍保留。"));
+            }
+            throw new Error(t("Hub 未能确认设备身份，请检查配对授权。"));
+          }
           return;
         }
         if (frame.type === "design.share.result") { this.emitDesignShareFrame(designShareResultFrameSchema.parse(frame)); return; }
@@ -873,27 +1121,60 @@ export class HubConnection {
           }
           return;
         }
+        if (frame.type === "plugin.agent.event") {
+          const incoming = pluginAgentEventFrameSchema.parse(frame);
+          const session = this.pluginAgentSessions.get(incoming.clientId);
+          if (incoming.event === "closed" && incoming.data?.reason === "PLUGIN_AGENT_TOKEN_REPLACED") return;
+          const waiter = this.pluginAgentHelloWaiters.get(incoming.clientId);
+          if (waiter) {
+            if (incoming.event === "hello") {
+              clearTimeout(waiter.timer);
+              this.pluginAgentHelloWaiters.delete(incoming.clientId);
+              waiter.resolve();
+            } else if (incoming.event === "closed") {
+              clearTimeout(waiter.timer);
+              this.pluginAgentHelloWaiters.delete(incoming.clientId);
+              waiter.reject(new Error("plugin_agent_closed"));
+            }
+          }
+          if (session && !session.closed) {
+            if (incoming.event === "closed") {
+              session.closed = true;
+              clearTimeout(session.renewTimer);
+              this.pluginAgentSessions.delete(incoming.clientId);
+            }
+            session.onEvent(incoming);
+          }
+          return;
+        }
         if (frame.type === "event") {
           const event = eventSchema.parse(frame); const message = await this.cache.apply(event, this.userId, { lineage: receivedLineages[event.conversationId] }); this.lastTraffic = Date.now();
           if (message) { if (message.status === "streaming" || message.status === "pending") this.activeMessages.add(message.id); else this.activeMessages.delete(message.id);
             const preferences = this.state.notifications?.preferences;
-            // Topic and preview choices are the same device preferences the Hub applies to phone pushes.
-            const notice = preferences?.enabled ? desktopNotice(message, preferences) : undefined;
-            if ((!this.syncing || this.independentSync && !this.pendingSync.has(message.conversationId)) && preferences && notice && !quietNow(preferences, Date.now()) && !this.state.notifications?.mutedConversations?.includes(message.conversationId) && (document.visibilityState !== "visible" || !document.hasFocus()) && ["macos", "windows"].includes(nativePlatform()) && (notifiesWhileHidden(message) || !(await this.cache.conversation(message.conversationId).catch(() => undefined))?.hidden) && await this.cache.claimNotification(message.id)) {
-              const title = notice.preview ? (await this.cache.conversation(message.conversationId).catch(() => undefined))?.title : undefined;
-              const resolve = () => {
-                const current = this.state.notifications;
-                if (this.closed || generation !== this.generation || !current?.preferences.enabled || quietNow(current.preferences, Date.now()) || current.mutedConversations?.includes(message.conversationId) || document.visibilityState === "visible" && document.hasFocus()) return;
-                // Re-check after cache reads and again after native queue waits.
-                // A notice admitted without detail stays private if previews are
-                // enabled while it waits, matching already-redacted phone pushes.
-                const latest = desktopNotice(message, { ...current.preferences, showPreview: notice.preview && current.preferences.showPreview !== false });
-                if (!latest) return;
-                const body = latest.body({ title, botName: this.state.bots.find(bot => bot.id === message.authorId)?.name, locale: desktopNotificationLocale(document.documentElement?.lang, getLocale()) });
-                return { hostId: runtimeHostId(this.identity.hubPublicKey!), id: message.id, title: "TaroCub" as const, body, conversationId: message.conversationId, messageId: message.id, kind: latest.kind, at: Date.now() };
-              };
-              const payload = resolve();
-              if (payload) void desktopNotification(payload, resolve).catch(() => undefined);
+            const mutedBots = this.state.notifications?.mutedBots;
+            const isRemoteBot = !!message.botSource;
+            // Topic, preview and per-Bot choices are the same device settings the Hub applies to phone pushes.
+            const notice = preferences?.enabled ? desktopNotice(message, preferences, mutedBots) : undefined;
+            if ((!this.syncing || this.independentSync && !this.pendingSync.has(message.conversationId)) && preferences && notice && !quietNow(preferences, Date.now()) && !this.state.notifications?.mutedConversations?.includes(message.conversationId) && botNotificationAllowed(mutedBots, message.authorType, message.authorId, isRemoteBot) && (document.visibilityState !== "visible" || !document.hasFocus()) && ["macos", "windows", "linux"].includes(nativePlatform())) {
+              const conversation = await this.cache.conversation(message.conversationId).catch(() => undefined);
+              const ownerDispatcherId = localDispatcherOwnerForWorker(message, this.state.dispatchWorkers, conversation);
+              const currentMuted = this.state.notifications?.mutedBots;
+              if ((notifiesWhileHidden(message) || !conversation?.hidden) && botNotificationAllowed(currentMuted, message.authorType, message.authorId, isRemoteBot) && (!ownerDispatcherId || botNotificationAllowed(currentMuted, message.authorType, ownerDispatcherId, isRemoteBot)) && await this.cache.claimNotification(message.id)) {
+                const title = notice.preview ? conversation?.title : undefined;
+                const resolve = () => {
+                  const current = this.state.notifications;
+                  if (this.closed || generation !== this.generation || !current?.preferences.enabled || quietNow(current.preferences, Date.now()) || current.mutedConversations?.includes(message.conversationId) || !botNotificationAllowed(current.mutedBots, message.authorType, message.authorId, isRemoteBot) || (ownerDispatcherId && !botNotificationAllowed(current.mutedBots, message.authorType, ownerDispatcherId, isRemoteBot)) || document.visibilityState === "visible" && document.hasFocus()) return;
+                  // Re-check after cache reads and again after native queue waits.
+                  // A notice admitted without detail stays private if previews are
+                  // enabled while it waits, matching already-redacted phone pushes.
+                  const latest = desktopNotice(message, { ...current.preferences, showPreview: notice.preview && current.preferences.showPreview !== false }, current.mutedBots, ownerDispatcherId);
+                  if (!latest) return;
+                  const body = latest.body({ title, botName: this.state.bots.find(bot => bot.id === message.authorId)?.name, locale: desktopNotificationLocale(document.documentElement?.lang, getLocale()) });
+                  return { hostId: runtimeHostId(this.identity.hubPublicKey!), id: message.id, title: "TaroCub" as const, body, conversationId: message.conversationId, messageId: message.id, kind: latest.kind, at: Date.now() };
+                };
+                const payload = resolve();
+                if (payload) void desktopNotification(payload, resolve).catch(() => undefined);
+              }
             }
           }
           if (event.kind === "turn.state" && typeof event.payload === "object" && event.payload && !Array.isArray(event.payload) && "result" in event.payload) { const result = z.object({ ok: z.boolean() }).safeParse(event.payload.result); if (result.success && !result.data.ok) this.update({ error: t("卡片操作未完成，请检查结果后重试") }); }
@@ -952,7 +1233,15 @@ export class HubConnection {
         if (frame.type === "conversation-folders.updated") { await this.acceptConversationFolders(conversationFoldersSchema.parse(frame.folders), generation); return; }
         if (frame.type === "conversation-pins.updated") { await this.acceptConversationPins(conversationPinsSchema.parse(frame.pins), generation); return; }
         if (frame.type === "cross-host-folder-order.updated") { await this.acceptCrossHostFolderOrder(crossHostFolderOrderSchema.parse(frame.order), generation); return; }
-        if (frame.type === "conversation.updated") { this.groupDiscussionRevision++; await this.cache.saveConversations([conversationSchema.parse(frame.conversation)]); if (typeof frame.clientActionId === "string") await this.ack(frame.clientActionId); this.update({}, true); return; }
+        if (frame.type === "conversation.updated") {
+          const conversation = conversationSchema.parse(frame.conversation);
+          this.groupDiscussionRevision++;
+          await this.cache.saveConversations([conversation]);
+          if (generation === this.generation) this.authenticatedConversations.add(conversation.id);
+          if (typeof frame.clientActionId === "string") await this.ack(frame.clientActionId);
+          this.update({}, true);
+          return;
+        }
         if (frame.type === "message.ack" && typeof frame.clientMsgId === "string") {
           // An earlier event/parse/cache failure invalidates the local-history
           // watermark for this socket. Keep the durable item until reconnect
@@ -968,6 +1257,7 @@ export class HubConnection {
         }
         if (frame.type === "interaction.ack" && typeof frame.clientActionId === "string") { if (!receiveFailed) await this.ack(frame.clientActionId); return; }
         if (frame.type === "notifications.changed") { void this.refreshNotificationPreferences().catch(() => undefined); return; }
+        if (frame.type === "relay.cert-alerts.updated") { this.acceptRelayCertAlerts(parseRelayCertAlertsLenient(frame.alerts)); return; }
         if (frame.type === "avatar.updated") { this.acceptAvatar(avatarSchema.parse(frame.avatar)); return; }
         if (frame.type === "codex.catalogChanged") {
           const botId = frame.botId;
@@ -1006,19 +1296,22 @@ export class HubConnection {
             // This is a local installation boundary, not a signed Host revocation
             // or network outage. Keep cached drafts/history, stop automatic retry
             // and never drain this identity's outbox into a fresh pairing.
-            this.pairingRequired = true; this.close(); this.update({ error: connectionErrorMessage(error), routeDiagnosis: undefined }); return;
+            this.pairingRequired = true; this.authRejected = false; this.authRejectedCode = undefined; this.authRejectedRoutes.clear(); this.close(); this.update({ error: connectionErrorMessage(error), routeDiagnosis: undefined }); return;
           }
           if (this.cache.isClosed) { this.cacheUnavailable(); return; }
-          this.cacheFull = error instanceof Error && error.name === "QuotaExceededError";
+          this.cacheFull = isQuotaExceededError(error);
           localFailure = this.cacheFull || error instanceof Error && ["local_reset_in_progress", "sync_lineage_mismatch", "snapshot_lineage_mismatch"].includes(error.message)
             || preparation === "signature";
           this.update({ error: connectionErrorMessage(error), routeDiagnosis: undefined });
         }
         ws.close();
       }).finally(() => { pendingFrames--; }); };
+      let socketClosed = false;
       ws.onclose = (event) => {
-        if (generation !== this.generation) { reader.clear(); return; }
-        if (!this.closed && event.code !== 1000 && !localFailure) this.failRoute();
+        if (socketClosed || generation !== this.generation) { reader.clear(); return; }
+        socketClosed = true;
+        const routeFailed = !this.closed && event.code !== 1000 && !localFailure;
+        if (routeFailed) this.failRoute();
         // Stop sending immediately, but finish frames already received before
         // reconnecting. A queued, authenticated revocation must not be discarded
         // merely because its socket closed before IndexedDB finished a write.
@@ -1028,18 +1321,47 @@ export class HubConnection {
         const drained = () => {
           reader.clear(); if (this.closingReceive === closing) this.closingReceive = undefined;
           if (generation !== this.generation || this.closed) return;
+          if (!routeFailed && receiveFailed && this.authRejected && !localFailure) this.failRoute();
           // A wake that waited for the receive queue must not inherit an old
           // reconnect backoff once those frames have committed.
           if (closing.resume) this.retry = 0;
-          this.offline(true, preserveHttp);
+          this.offline(true, preserveHttp, newlyAuthRejectedRoute);
         };
         void chain.then(drained, drained);
       };
-      ws.onerror = (event) => { if (generation === this.generation && !this.closed) this.update({ error: connectionErrorMessage(event instanceof ErrorEvent ? event.message : undefined), routeDiagnosis: undefined }); this.abandon(ws, generation); };
+      ws.onerror = (event) => {
+        if (generation === this.generation && !this.closed) {
+          const detail = typeof ErrorEvent !== "undefined" && event instanceof ErrorEvent ? event.message : undefined;
+          const actionable = Boolean(connectionVerificationFailure(detail) || nativeLifecycleErrorCode(detail));
+          if (!this.authRejected || actionable) {
+            this.update({ error: connectionErrorMessage(detail), routeDiagnosis: undefined });
+          } else if (!this.state.error || (this.state.routeDiagnosis && !this.state.routeDiagnosis.actionRequired)) {
+            this.update({ error: connectionErrorMessage(this.authRejectedCode ?? "untrusted_device"), routeDiagnosis: undefined });
+          }
+        }
+        this.abandon(ws, generation);
+      };
     } catch (error) {
       if (generation !== this.generation || this.closed) return;
-      if (error instanceof RouteDiagnosisError) this.update({ error: error.diagnosis.message, routeDiagnosis: error.diagnosis });
-      else this.update({ error: connectionErrorMessage(error), routeDiagnosis: undefined });
+      if (error instanceof RouteDiagnosisError) {
+        if (!this.authRejected || error.diagnosis.actionRequired) {
+          this.update({ error: error.diagnosis.message, routeDiagnosis: error.diagnosis });
+        } else if (!this.state.error || (this.state.routeDiagnosis && !this.state.routeDiagnosis.actionRequired)) {
+          this.update({ error: connectionErrorMessage(this.authRejectedCode ?? "untrusted_device"), routeDiagnosis: undefined });
+        }
+      } else {
+        const actionable = Boolean(
+          connectionVerificationFailure(error)
+          || nativeLifecycleErrorCode(error)
+          || deviceStorageErrorMessage(error)
+          || isQuotaExceededError(error),
+        );
+        if (!this.authRejected || actionable) {
+          this.update({ error: connectionErrorMessage(error), routeDiagnosis: undefined });
+        } else if (!this.state.error || (this.state.routeDiagnosis && !this.state.routeDiagnosis.actionRequired)) {
+          this.update({ error: connectionErrorMessage(this.authRejectedCode ?? "untrusted_device"), routeDiagnosis: undefined });
+        }
+      }
       this.offline();
     }
   }
@@ -1049,7 +1371,7 @@ export class HubConnection {
     // Retire it immediately and ignore every late callback from that socket.
     if (failed) this.failRoute(); ++this.generation; this.probeAbort?.abort(); ws.close(); this.offline();
   }
-  private offline(scheduleReconnect = true, preserveHttp = false): void {
+  private offline(scheduleReconnect = true, preserveHttp = false, newlyAuthRejectedRoute = false): void {
     this.awaitingForegroundProbe = false;
     this.clearForegroundProbe();
     this.livePinChanges.clear();
@@ -1059,12 +1381,30 @@ export class HubConnection {
     if (this.heartbeat) clearInterval(this.heartbeat); if (this.renewal) clearTimeout(this.renewal); if (this.probeTimer) clearInterval(this.probeTimer); if (this.handshake) clearTimeout(this.handshake); this.token = undefined;
     for (const session of this.canvasAgentSessions.values()) { clearTimeout(session.renewTimer); session.renewTimer = undefined; }
     for (const [cid, waiter] of this.canvasAgentHelloWaiters) { clearTimeout(waiter.timer); waiter.reject(new Error("canvas_agent_offline")); this.canvasAgentHelloWaiters.delete(cid); }
-    this.update({ status: "offline", syncProgress: undefined });
+    for (const session of this.pluginAgentSessions.values()) { clearTimeout(session.renewTimer); session.renewTimer = undefined; }
+    for (const [clientId, waiter] of this.pluginAgentHelloWaiters) {
+      clearTimeout(waiter.timer);
+      this.pluginAgentHelloWaiters.delete(clientId);
+      waiter.reject(new Error("plugin_agent_offline"));
+    }
+    this.resetLatencyMeasurement();
+    this.update({ status: "offline", latency: undefined, syncProgress: undefined });
     if (this.closed || !scheduleReconnect || this.cacheFull) return;
     const browserPeerUnavailable = this.state.routeDiagnosis?.code === "browser-peer-route-unavailable";
     if (!browserPeerUnavailable) this.browserPeerFailures = 0;
+    const now = Date.now();
+    const hasUntriedRoute = this.authRejected && newlyAuthRejectedRoute && this.identity.routes.some(route => {
+      if (route.url === this.state.route?.url) return false;
+      if (this.authRejectedRoutes.has(route.url)) return false;
+      if ((this.failedRoutes.get(route.url)?.until ?? 0) > now) return false;
+      const health = this.state.routeHealth?.find(probe => probe.url === route.url);
+      return !health || health.status === "reachable";
+    });
+    const identityMismatch = this.state.routeDiagnosis?.code === "identity-mismatch";
     const delay = browserPeerUnavailable ? browserPeerRetryDelay(++this.browserPeerFailures)
-      : this.identity.pendingPairing ? 5500 : this.retry++ === 0 ? 0 : Math.min(10_000, 250 * 2 ** Math.min(this.retry - 2, 5));
+      : this.identity.pendingPairing ? 5500
+      : (this.authRejected && !hasUntriedRoute) || identityMismatch ? Math.min(60_000, 15_000 * 2 ** Math.min(this.retry++, 2))
+      : this.retry++ === 0 ? 0 : Math.min(10_000, 250 * 2 ** Math.min(this.retry - 2, 5));
     this.reconnect = setTimeout(() => { void this.connect(); }, delay);
   }
   private async pollPreferredRoute(generation: number, wake = false): Promise<void> {
@@ -1091,7 +1431,7 @@ export class HubConnection {
     try {
       const chosen = await this.selectRoute(); if (!currentProbe()) return;
       const active = this.state.routeHealth?.find(probe => probe.url === this.state.route?.url);
-      if (active?.latency !== undefined) this.update({ latency: active.latency });
+      if (this.wsLatency === undefined && active?.latency !== undefined) this.update({ latency: active.latency });
       const candidate = this.state.routeHealth?.find(probe => probe.url === chosen.route.url);
       if (chosen.route.url === this.state.route?.url || !candidate || !this.routePerformance.promising(candidate, active, Date.now())) { this.preferred = undefined; return; }
       const previous = this.preferred;
@@ -1437,12 +1777,12 @@ export class HubConnection {
     this.refreshCache();
   }
   async readEngineQuotas(signal?: AbortSignal) {
-    const query = this.state.engineQuotaCurrencyAvailable ? "?includeOmp=1&balances=currency" : "?includeOmp=1";
+    const query = this.state.engineQuotaCurrencyAvailable ? "?includeOmp=1&includeOpenCode=1&balances=currency" : "?includeOmp=1&includeOpenCode=1";
     return quotaDirectorySchema.parse(await this.http(`/api/engine-quotas${query}`, { signal }));
   }
   /** One Bot's quota as the Host holds it now; nothing is asked of the engine. */
   async readEngineQuota(botId: string, signal?: AbortSignal) {
-    const query = this.state.engineQuotaCurrencyAvailable ? "?includeOmp=1&balances=currency" : "?includeOmp=1";
+    const query = this.state.engineQuotaCurrencyAvailable ? "?includeOmp=1&includeOpenCode=1&balances=currency" : "?includeOmp=1&includeOpenCode=1";
     const value = quotaScopeSchema.parse(await this.http(`/api/engine-quotas/${encodeURIComponent(botId)}${query}`, { signal }));
     if (value.id !== botId) throw new Error("quota_scope_mismatch");
     return value;
@@ -1452,7 +1792,7 @@ export class HubConnection {
     return contextUsageSchema.parse(await this.http(`/api/conversations/${encodeURIComponent(conversationId)}/context-usage?botId=${encodeURIComponent(botId)}`, { signal }));
   }
   async refreshEngineQuota(scope: Pick<QuotaScope, "id" | "revision">, signal?: AbortSignal) {
-    const query = new URLSearchParams({ refresh: "1", revision: scope.revision, includeOmp: "1" });
+    const query = new URLSearchParams({ refresh: "1", revision: scope.revision, includeOmp: "1", includeOpenCode: "1" });
     if (this.state.engineQuotaCurrencyAvailable) query.set("balances", "currency");
     const value = quotaScopeSchema.parse(await this.http(`/api/engine-quotas/${encodeURIComponent(scope.id)}?${query}`, { signal }));
     if (value.id !== scope.id) throw new Error("quota_scope_mismatch");
@@ -1689,6 +2029,10 @@ export class HubConnection {
         this.identity.pendingPairing = options.pairing.next;
       } else await this.cache.saveIdentityRoutes({ ...this.identity }, routes, deployment);
       this.identity.routes = routes; this.identity.deployment = deployment;
+      const wasAuthRejected = this.authRejected;
+      this.authRejected = false;
+      this.authRejectedCode = undefined;
+      this.authRejectedRoutes.clear();
       this.browserPeerFailures = 0;
       // A replaced route can be stalled until the probe deadline. Release
       // its transport slot so the new configuration is checked promptly.
@@ -1702,7 +2046,7 @@ export class HubConnection {
       const previous = this.state.route;
       const current = routes.find(route => route.url === previous?.url);
       const trustChanged = !!previous && !!current && (isEdgeTlsRoute(current) !== isEdgeTlsRoute(previous) || current.certificateAuthority !== previous.certificateAuthority);
-      this.update({ routeSync: undefined, route: current ?? this.state.route, routeHealth: this.state.routeHealth?.filter(health => routes.some(route => route.url === health.url)), routeDiagnosis: undefined, ...(this.state.routeDiagnosis ? { error: undefined } : {}) });
+      this.update({ routeSync: undefined, route: current ?? this.state.route, routeHealth: this.state.routeHealth?.filter(health => routes.some(route => route.url === health.url)), routeDiagnosis: undefined, ...(this.state.routeDiagnosis || wasAuthRejected ? { error: undefined } : {}) });
       if (this.state.status !== "online" || !current || trustChanged) this.resume(true);
       else void this.pollPreferredRoute(this.generation, true);
     });
@@ -1724,6 +2068,13 @@ export class HubConnection {
     if (this.closed || !this.state.notifications) return;
     ++this.notificationRequest;
     this.update({ notifications: { ...this.state.notifications, preferences } });
+    if (this.state.relayCertAlerts?.length) this.notifyRelayCertAlerts(this.state.relayCertAlerts);
+  }
+  /** Acknowledged per-Bot filter writes supersede earlier HTTP reads and WS refresh hints. */
+  acceptNotificationMutedBots(mutedBots: string[]): void {
+    if (this.closed || !this.state.notifications) return;
+    ++this.notificationRequest;
+    this.update({ notifications: { ...this.state.notifications, mutedBots: [...new Set(mutedBots)].sort() } });
   }
   /** Acknowledged mute writes supersede earlier HTTP reads and WS refresh hints. */
   acceptConversationMute(conversationId: string, muted: boolean): void {
@@ -1736,7 +2087,10 @@ export class HubConnection {
   async refreshNotificationPreferences(signal?: AbortSignal): Promise<NotificationState> {
     const request = ++this.notificationRequest, generation = this.generation;
     const state = await this.http<NotificationState>("/api/notifications", { signal });
-    if (!this.closed && generation === this.generation && request === this.notificationRequest) this.update({ notifications: state });
+    if (!this.closed && generation === this.generation && request === this.notificationRequest) {
+      this.update({ notifications: state });
+      if (this.state.relayCertAlerts?.length) this.notifyRelayCertAlerts(this.state.relayCertAlerts);
+    }
     return state;
   }
   private async duringMutation<T>(work: () => Promise<T>): Promise<T> {
@@ -1950,7 +2304,13 @@ export class HubConnection {
     await this.httpRequest(`${HOST_TERMINALS_PATH}/${encodeURIComponent(id)}`, { method: "DELETE" }, { ms: 10_000, code: "terminal_request_timeout" });
   }
   async screenStatus() {
-    return screenStatusSchema.parse(await this.screenRequest(this.state.screenUdpBoostAvailable ? "/api/screens/status?includeWindows=1&includeUdpStatus=1&screenRtc=1&includeScreenUdpRoute=1" : "/api/screens/status?includeWindows=1"));
+    const query = [
+      "includeWindows=1",
+      "includeLinux=1",
+      ...(this.state.screenUdpBoostAvailable ? ["includeUdpStatus=1", "screenRtc=1", "includeScreenUdpRoute=1"] : []),
+      ...(this.state.screenAudioAvailable ? ["includeAudio=1"] : []),
+    ].join("&");
+    return screenStatusSchema.parse(await this.screenRequest(`/api/screens/status?${query}`));
   }
   async screenConfigure(raw: ScreenConfigure) {
     return this.duringMutation(async () => {
@@ -1961,7 +2321,8 @@ export class HubConnection {
       const statement = boundDeviceActionStatement(await this.httpRequest("/api/devices/challenge", { method: "POST", body: JSON.stringify(action) }),
         { action, hubPublicKey: this.identity.hubPublicKey ?? "", deviceId: this.identity.deviceId, sessionHash: bytesToHex(sha256(new TextEncoder().encode(token!))) });
       current(); const signature = await signDeviceAction(this.identity, statement); current();
-      const result = await this.httpRequest(this.state.screenUdpBoostAvailable ? "/api/screens/configure?includeUdpStatus=1" : "/api/screens/configure", { method: "POST", body: JSON.stringify({ command, proof: { nonce: statement.nonce, signature } }) });
+      const query = [this.state.screenUdpBoostAvailable ? "includeUdpStatus=1" : "", this.state.screenAudioAvailable ? "includeAudio=1" : ""].filter(Boolean).join("&");
+      const result = await this.httpRequest(query ? `/api/screens/configure?${query}` : "/api/screens/configure", { method: "POST", body: JSON.stringify({ command, proof: { nonce: statement.nonce, signature } }) });
       current(); return screenPolicySchema.parse(result);
     });
   }
@@ -1976,7 +2337,7 @@ export class HubConnection {
     // the actual dimensions after the first TCP picture, and only if the
     // Host enabled UDP for this session. Old Hosts ignore the query flag.
     const join = screenJoinSchema.parse(await this.screenRequest(
-      `/api/screens/sessions?includeWindows=1${localCursor ? "&screenCursor=1" : ""}${rtcHd ? "&screenRtcHd=1" : ""}${rtc ? "&screenRtc=1&screenRtcRelayFirst=1&screenRtcH264=1&screenRtcInput=1" : ""}`,
+      `/api/screens/sessions?includeWindows=1&includeLinux=1${localCursor ? "&screenCursor=1" : ""}${rtcHd ? "&screenRtcHd=1" : ""}${rtc ? "&screenRtc=1&screenRtcRelayFirst=1&screenRtcH264=1&screenRtcInput=1&screenRtcHandover=1" : ""}${rtc && this.state.screenAudioAvailable ? "&screenRtcAudio=1" : ""}`,
       { method: "POST", body: JSON.stringify(input) }));
     const openEndMs = Date.now(), openMonoRtt = Math.max(0, performance.now() - openMonoStart);
     const serverTimeOffsetMs = estimateServerTimeOffset(join.serverTime, openStartMs, openEndMs, openMonoRtt);
@@ -2032,6 +2393,9 @@ export class HubConnection {
   async saveCrossHostMessageGrants(raw: CrossHostMessageGrantsCommand, signal?: AbortSignal, submitting?: () => void) {
     return this.duringMutation(async () => crossHostMessageGrantsSnapshotSchema.parse(await this.performMessageGrantRequest("/api/bot-messages/cross-host-grants", crossHostMessageGrantsCommandSchema.parse(raw), signal, submitting)));
   }
+  async saveCrossHostPairGrant(raw: CrossHostPairGrantCommand, signal?: AbortSignal) {
+    return this.duringMutation(async () => crossHostMessageGrantsSnapshotSchema.parse(await this.performMessageGrantRequest("/api/bot-messages/cross-host-grants", crossHostPairGrantCommandSchema.parse(raw), signal)));
+  }
   async saveCrossHostDispatchGrants(raw: CrossHostDispatchGrantCommand, signal?: AbortSignal, submitting?: () => void) {
     return this.duringMutation(async () => crossHostDispatchGrantsSnapshotSchema.parse(await this.performMessageGrantRequest("/api/dispatch/cross-host-grants", crossHostDispatchGrantCommandSchema.parse(raw), signal, submitting)));
   }
@@ -2040,7 +2404,7 @@ export class HubConnection {
     const command = botMessageSteeringCommandSchema.parse(raw);
     return this.duringMutation(async () => botMessageSteeringSnapshotSchema.parse(await this.performMessageGrantRequest("/api/bot-messages/steering", command, signal, undefined, botMessageSteeringProofPayload(command))));
   }
-  private async performMessageGrantRequest(route: string, command: BotMessageGrantsCommand | CrossHostMessageGrantsCommand | CrossHostDispatchGrantCommand | BotMessageSteeringCommand, signal?: AbortSignal, submitting?: () => void, payload = networkCanonical(command)) {
+  private async performMessageGrantRequest(route: string, command: BotMessageGrantsCommand | CrossHostMessageGrantsCommand | CrossHostPairGrantCommand | CrossHostDispatchGrantCommand | BotMessageSteeringCommand, signal?: AbortSignal, submitting?: () => void, payload = networkCanonical(command)) {
     const token = this.token, epoch = this.httpEpoch;
     const current = () => { if (!token || this.closed || this.token !== token || this.httpEpoch !== epoch || epoch.signal.aborted || signal?.aborted) throw new HubHttpError(409, "device_action_cancelled"); };
     current();
@@ -2356,17 +2720,23 @@ export class HubConnection {
   private async renewCanvasAgentSession(clientId: string): Promise<void> {
     const session = this.canvasAgentSessions.get(clientId), ws = this.ws;
     if (!session || session.closed || session.renewing || this.closed || !this.state.canvasAgentAvailable || this.state.status !== "online" || ws?.readyState !== WebSocket.OPEN) return;
+    const ownerId = this.state.user?.id;
     session.renewing = true;
     try {
       const issued = await this.issueCanvasAgentToken(session.conversationId, session.windowId, session.tabId, clientId, session.token);
-      if (this.canvasAgentSessions.get(clientId) !== session || session.closed || this.closed || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+      if (this.canvasAgentSessions.get(clientId) !== session || session.closed || this.closed || this.state.user?.id !== ownerId || this.state.user?.role !== "owner" || this.isReadOnly) {
         await this.revokeCanvasAgentToken(session.conversationId, clientId, issued.token).catch(() => undefined);
         return;
       }
       session.token = issued.token;
       session.expiresAt = issued.expiresAt;
       session.protocolVersion = issued.protocolVersion;
-      ws.send(JSON.stringify({ v: 1, type: "canvas.agent.attach", token: issued.token, clientId }));
+      // A planned route change preserves the token request but replaces
+      // its socket. Attach to the current authenticated connection, or let
+      // the next ready event renew the rotated token if still offline.
+      const current = this.ws;
+      if (this.state.status !== "online" || current?.readyState !== WebSocket.OPEN) return;
+      current.send(JSON.stringify({ v: 1, type: "canvas.agent.attach", token: issued.token, clientId }));
       this.scheduleCanvasAgentRenewal(clientId);
     } catch (error) {
       if (this.canvasAgentSessions.get(clientId) === session && !session.closed && !this.closed && this.state.status === "online") {
@@ -2492,6 +2862,9 @@ export class HubConnection {
   }
   private async acceptRevocation(): Promise<void> {
     this.deviceRevoked = true;
+    this.authRejected = false;
+    this.authRejectedCode = undefined;
+    this.authRejectedRoutes.clear();
     if (this.networkPin) this.networkBlocked = true;
     this.close(true); this.update({ error: t("此设备已被吊销，请重新配对"), routeDiagnosis: undefined });
     await this.cache.markIdentityRevoked(this.identity).catch(() => console.warn("device_revocation_cache_failed"));
@@ -2507,8 +2880,218 @@ export class HubConnection {
       try { session.onEvent({ v: 1, type: "canvas.agent.event", clientId: session.clientId, event: "closed" }); } catch { /* ignore */ }
     }
   }
+  issuePluginAgentToken(input: {
+    pluginId: string;
+    pluginTitle?: string;
+    conversationId: string;
+    windowId: string;
+    tabId: string;
+    clientId: string;
+    tools: PluginAgentToolDefinition[];
+    state?: PluginAgentState | null;
+    renewToken?: string;
+  }): Promise<{ token: string; expiresAt: number; protocolVersion: number; pluginId: string; clientId: string; conversationId: string; windowId: string; tabId: string }> {
+    return this.httpRequest("/api/plugin-agent/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+  }
+  revokePluginAgentToken(conversationId: string, pluginId: string, clientId: string, token: string): Promise<{ ok: boolean }> {
+    return this.httpRequest("/api/plugin-agent/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ conversationId, pluginId, clientId, token }),
+    });
+  }
+  private schedulePluginAgentRenewal(clientId: string): void {
+    const session = this.pluginAgentSessions.get(clientId);
+    if (!session || session.closed) return;
+    clearTimeout(session.renewTimer);
+    const remaining = Math.max(0, session.expiresAt - Date.now());
+    const delay = Math.max(5_000, Math.min(Math.max(5_000, remaining - 60_000), Math.floor(remaining * 0.75)));
+    session.renewTimer = setTimeout(() => {
+      void this.renewPluginAgentSession(clientId);
+    }, delay);
+  }
+  private async renewPluginAgentSession(clientId: string): Promise<void> {
+    const session = this.pluginAgentSessions.get(clientId), ws = this.ws;
+    if (!session || session.closed || session.renewing || this.closed || !this.state.pluginAgentAvailable || this.state.status !== "online" || ws?.readyState !== WebSocket.OPEN) return;
+    const ownerId = this.state.user?.id;
+    session.renewing = true;
+    try {
+      const issued = await this.issuePluginAgentToken({
+        pluginId: session.pluginId,
+        ...(session.pluginTitle ? { pluginTitle: session.pluginTitle } : {}),
+        conversationId: session.conversationId,
+        windowId: session.windowId,
+        tabId: session.tabId,
+        clientId,
+        tools: session.tools,
+        renewToken: session.token,
+      });
+      if (this.pluginAgentSessions.get(clientId) !== session || session.closed || this.closed || this.state.user?.id !== ownerId || this.state.user?.role !== "owner" || this.isReadOnly) {
+        await this.revokePluginAgentToken(session.conversationId, session.pluginId, clientId, issued.token).catch(() => undefined);
+        return;
+      }
+      session.token = issued.token;
+      session.expiresAt = issued.expiresAt;
+      session.protocolVersion = issued.protocolVersion;
+      // A planned route change preserves the token request but replaces
+      // its socket. Attach to the current authenticated connection, or let
+      // the next ready event renew the rotated token if still offline.
+      const current = this.ws;
+      if (this.state.status !== "online" || current?.readyState !== WebSocket.OPEN) return;
+      current.send(JSON.stringify({ v: 1, type: "plugin.agent.attach", token: issued.token, clientId }));
+      this.schedulePluginAgentRenewal(clientId);
+    } catch (error) {
+      if (this.pluginAgentSessions.get(clientId) === session && !session.closed && !this.closed && this.state.status === "online") {
+        if (error instanceof HubHttpError && (error.status === 404 || error.code === "plugin_agent_unauthorized")) {
+          session.closed = true;
+          clearTimeout(session.renewTimer);
+          this.pluginAgentSessions.delete(clientId);
+          session.onEvent({ v: 1, type: "plugin.agent.event", clientId, event: "closed" });
+        } else {
+          session.renewTimer = setTimeout(() => { void this.renewPluginAgentSession(clientId); }, 10_000);
+        }
+      }
+    } finally { session.renewing = false; }
+  }
+  private async reattachPluginAgentSessions(): Promise<void> {
+    for (const clientId of [...this.pluginAgentSessions.keys()]) {
+      await this.renewPluginAgentSession(clientId);
+    }
+  }
+  async pluginAgentAttach(input: {
+    pluginId: string;
+    pluginTitle?: string;
+    conversationId: string;
+    windowId: string;
+    tabId: string;
+    clientId: string;
+    tools: PluginAgentToolDefinition[];
+    state?: PluginAgentState | null;
+    onEvent: (event: PluginAgentEventFrame) => void;
+  }): Promise<{ protocolVersion: number; conversationId: string; pluginId: string; clientId: string; tabId: string }> {
+    const { pluginId, pluginTitle, conversationId, windowId, tabId, clientId, tools, state, onEvent } = input;
+    const ws = this.ws;
+    const ownerId = this.state.user?.role === "owner" ? this.state.user.id : undefined;
+    if (!ownerId || this.isReadOnly || this.closed || this.state.status !== "online" || !this.token || !this.state.route || ws?.readyState !== WebSocket.OPEN) {
+      throw new Error("plugin_agent_offline");
+    }
+    if (!this.state.pluginAgentAvailable) throw new Error("plugin_agent_unavailable");
+    if (this.pluginAgentStarts.has(clientId) || this.pluginAgentSessions.has(clientId)) throw new Error("plugin_agent_already_attached");
+    const start = { cancelled: false };
+    this.pluginAgentStarts.set(clientId, start);
+    let issued: Awaited<ReturnType<HubConnection["issuePluginAgentToken"]>>;
+    try {
+      issued = await this.issuePluginAgentToken({ pluginId, ...(pluginTitle ? { pluginTitle } : {}), conversationId, windowId, tabId, clientId, tools, ...(state !== undefined ? { state } : {}) });
+      if (start.cancelled || this.closed || this.isReadOnly || this.state.user?.id !== ownerId
+        || this.state.status !== "online" || this.ws !== ws || ws.readyState !== WebSocket.OPEN
+        || issued.pluginId !== pluginId || issued.conversationId !== conversationId
+        || issued.windowId !== windowId || issued.tabId !== tabId || issued.clientId !== clientId) {
+        await this.revokePluginAgentToken(conversationId, pluginId, clientId, issued.token).catch(() => undefined);
+        throw new Error("plugin_agent_offline");
+      }
+    } catch (error) {
+      if (error instanceof HubHttpError && error.status === 404) throw new Error("plugin_agent_unavailable");
+      throw error;
+    } finally { this.pluginAgentStarts.delete(clientId); }
+    const session = {
+      pluginId,
+      ...(pluginTitle ? { pluginTitle } : {}),
+      conversationId,
+      windowId,
+      tabId,
+      clientId,
+      tools,
+      token: issued.token,
+      expiresAt: issued.expiresAt,
+      protocolVersion: issued.protocolVersion,
+      onEvent,
+      renewTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+      closed: false,
+    };
+    this.pluginAgentSessions.set(clientId, session);
+    const oldWaiter = this.pluginAgentHelloWaiters.get(clientId);
+    if (oldWaiter) {
+      clearTimeout(oldWaiter.timer);
+      oldWaiter.reject(new Error("plugin_agent_superseded"));
+      this.pluginAgentHelloWaiters.delete(clientId);
+    }
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pluginAgentHelloWaiters.delete(clientId);
+          reject(new Error("plugin_agent_attach_timeout"));
+        }, 10_000);
+        this.pluginAgentHelloWaiters.set(clientId, { resolve, reject, timer });
+        ws.send(JSON.stringify({ v: 1, type: "plugin.agent.attach", token: issued.token, clientId }));
+      });
+    } catch (error) {
+      if (this.pluginAgentSessions.get(clientId) === session) {
+        session.closed = true;
+        clearTimeout(session.renewTimer);
+        this.pluginAgentSessions.delete(clientId);
+      }
+      await this.revokePluginAgentToken(conversationId, pluginId, clientId, issued.token).catch(() => undefined);
+      throw error;
+    }
+    this.schedulePluginAgentRenewal(clientId);
+    return { protocolVersion: issued.protocolVersion, conversationId, pluginId, clientId, tabId };
+  }
+  async pluginAgentDetach(clientId: string, revoke = true): Promise<boolean> {
+    const start = this.pluginAgentStarts.get(clientId);
+    if (start) start.cancelled = true;
+    const session = this.pluginAgentSessions.get(clientId);
+    if (session) {
+      session.closed = true;
+      clearTimeout(session.renewTimer);
+      this.pluginAgentSessions.delete(clientId);
+    }
+    const waiter = this.pluginAgentHelloWaiters.get(clientId);
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error("plugin_agent_detached"));
+      this.pluginAgentHelloWaiters.delete(clientId);
+    }
+    if (session && !this.closed && this.state.pluginAgentAvailable && this.ws?.readyState === WebSocket.OPEN) {
+      try { this.ws.send(JSON.stringify({ v: 1, type: "plugin.agent.detach", clientId, token: session.token })); } catch { /* ignore */ }
+    }
+    if (revoke && session && !this.closed && this.state.pluginAgentAvailable && this.token && this.state.route) {
+      await this.revokePluginAgentToken(session.conversationId, session.pluginId, clientId, session.token).catch(() => undefined);
+    }
+    return true;
+  }
+  async pluginAgentRequest(clientId: string, operation: "state" | "activate" | "result", init: RequestInit = {}): Promise<Response> {
+    if (!this.state.pluginAgentAvailable) throw new Error("plugin_agent_unavailable");
+    const session = this.pluginAgentSessions.get(clientId);
+    if (!session || session.closed || this.closed || this.isReadOnly || this.state.status !== "online" || !this.state.route) {
+      throw new Error("plugin_agent_offline");
+    }
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `PluginAgent ${session.token}`);
+    const route = `/api/plugin-agent/${operation}?clientId=${encodeURIComponent(clientId)}`;
+    return hubFetch(this.state.route.url, route, this.identity.hubPublicKey, {
+      ...init,
+      headers,
+      signal: init.signal ?? this.httpEpoch.signal,
+    });
+  }
+  private closePluginAgentSessions(reason: string): void {
+    for (const start of this.pluginAgentStarts.values()) start.cancelled = true;
+    for (const [cid, waiter] of this.pluginAgentHelloWaiters) { clearTimeout(waiter.timer); waiter.reject(new Error(reason)); this.pluginAgentHelloWaiters.delete(cid); }
+    const sessions = [...this.pluginAgentSessions.values()];
+    this.pluginAgentSessions.clear();
+    for (const session of sessions) {
+      clearTimeout(session.renewTimer);
+      session.closed = true;
+      try { session.onEvent({ v: 1, type: "plugin.agent.event", clientId: session.clientId, event: "closed" }); } catch { /* ignore */ }
+    }
+  }
   close(preserveDeparture = false): void {
     this.closeCanvasAgentSessions("canvas_agent_closed");
+    this.closePluginAgentSessions("plugin_agent_closed");
     clearRememberedPendingPreviews(this); this.clearForegroundProbe(); this.livePinChanges.clear(); this.probeAbort?.abort(); if (!preserveDeparture) this.departureRequest?.abort(); this.inflightEntry = undefined; this.globalCleanups.forEach(fn => fn()); this.globalCleanups = []; window.removeEventListener(NATIVE_ACTIVE_EVENT, this.presence); this.started = false; this.starting = undefined; ++this.lifecycle; this.closed = true; this.passiveAttachments.cancelAll(new Error(t("连接已关闭，下载已停止。"))); if (this.outboxRetry) clearTimeout(this.outboxRetry); this.httpEpoch.abort(); this.update({ status: "offline", syncProgress: undefined, routeSync: undefined }); ++this.generation; if (this.reconnect) clearTimeout(this.reconnect); if (this.heartbeat) clearInterval(this.heartbeat); if (this.renewal) clearTimeout(this.renewal); if (this.probeTimer) clearInterval(this.probeTimer); if (this.handshake) clearTimeout(this.handshake); this.ws?.close();
   }
 }

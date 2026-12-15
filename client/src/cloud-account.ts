@@ -30,7 +30,7 @@ type CloudRequest = { operation: "start" }
   | { operation: "cancelCheckout" | "pendingCheckout"; input: { accessToken: string; checkoutId: string } }
   | { operation: "me" | "refresh" | "logout"; input: Pick<CloudSession, "accessToken"> };
 interface CloudAccountBridge {
-  capabilities(): Promise<{ available: boolean }>;
+  capabilities(): Promise<{ available: boolean; vaultUnavailableReason?: string }>;
   request(input: CloudRequest): Promise<Response>;
   loadSession(): Promise<{ session: unknown }>;
   saveSession(input: CloudSession): Promise<void>;
@@ -61,12 +61,15 @@ interface CloudStoreBridge {
   clear(): Promise<void>;
 }
 const nativeStore = registerPlugin<CloudStoreBridge>("CloudStore");
-export type CloudAccountSurface = { account: CloudAccountBridge; store?: { name: CloudStoreName; bridge: CloudStoreBridge } };
+export type CloudAccountSurface = { account: CloudAccountBridge; vaultUnavailableReason?: string; store?: { name: CloudStoreName; bridge: CloudStoreBridge } };
 
 let ready: Promise<CloudAccountSurface | undefined> | undefined;
 export function cloudAccountSurface(): Promise<CloudAccountSurface | undefined> {
   return ready ??= (async () => {
-    if (isElectron()) return (await desktopAccount.capabilities()).available ? { account: desktopAccount } : undefined;
+    if (isElectron()) {
+      const capabilities = await desktopAccount.capabilities();
+      return capabilities.available ? { account: desktopAccount, ...(capabilities.vaultUnavailableReason ? { vaultUnavailableReason: capabilities.vaultUnavailableReason } : {}) } : undefined;
+    }
     if (!Capacitor.isNativePlatform() || !Capacitor.isPluginAvailable("CloudAccount") || !(await nativeAccount.capabilities()).available) return undefined;
     if (!Capacitor.isPluginAvailable("CloudStore")) return { account: nativeAccount };
     const { available, store } = await nativeStore.capabilities().catch(() => ({ available: false, store: undefined }));

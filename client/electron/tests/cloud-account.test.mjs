@@ -13,6 +13,7 @@ test('desktop Cloud API keeps an exact origin, protected session and no billing 
   t.after(() => rm(profile, { recursive: true, force: true }));
   const opened = [], requests = [];
   const safeStorage = { isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret',
     encryptString: raw => Buffer.from(Buffer.from(raw).toString('base64')),
     decryptString: bytes => Buffer.from(bytes.toString(), 'base64').toString() };
   const bridge = new DesktopCloudAccount({ origin, profile, safeStorage, shell: { openExternal: async url => { opened.push(url); } },

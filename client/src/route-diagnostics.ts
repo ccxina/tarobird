@@ -28,7 +28,7 @@ export type RouteDiagnosisSnapshot = {
   hostName?: string;
   online: boolean;
   verificationFailure?: ConnectionVerificationFailure;
-  attempts: ReadonlyArray<{ kind: RouteKind; reason: RouteTransportFailure; missingPrivateCa?: boolean }>;
+  attempts: ReadonlyArray<{ kind: RouteKind; reason: RouteTransportFailure; missingPrivateCa?: boolean; port?: number }>;
   unprobedTailscale: boolean;
   unprobedVps: boolean;
 };
@@ -56,6 +56,19 @@ function parseHostname(url: string): string {
     return new URL(url).hostname.toLowerCase();
   } catch {
     return "";
+  }
+}
+
+function parsePort(url: string): number | undefined {
+  try {
+    const parsed = new URL(url);
+    if (parsed.port) {
+      const value = Number(parsed.port);
+      return Number.isInteger(value) && value >= 1 && value <= 65_535 ? value : undefined;
+    }
+    return parsed.protocol === "https:" ? 443 : parsed.protocol === "http:" ? 80 : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -226,19 +239,24 @@ function lanUnreachableMessage(
 }
 
 function tlsUntrustedMessage(
-  untrusted: ReadonlyArray<{ kind: RouteKind; missingPrivateCa?: boolean }>,
+  untrusted: ReadonlyArray<{ kind: RouteKind; missingPrivateCa?: boolean; port?: number }>,
   context: "pairing" | "paired",
 ): string {
   const tailscaleUntrusted = untrusted.filter((entry) => entry.kind === "tailscale");
   if (tailscaleUntrusted.length > 0) {
     const missingCa = tailscaleUntrusted.some((entry) => entry.missingPrivateCa);
+    const port = tailscaleUntrusted.find((entry) => entry.port !== undefined)?.port;
     const tailscaleGuidance = context === "pairing"
       ? (missingCa
         ? t("主机证书不受信任：手动输入或修改 Tailscale IP 不会携带主机的私有 TLS 证书。请在主机「添加设备」中选择「Tailscale」生成二维码，并直接扫码或粘贴完整连接信息。")
-        : t("主机证书不受信任：这条 Tailscale 线路与主机当前提供的 TLS 证书不匹配。请确认主机已开启 Tailscale 访问且端口无其他服务占用，在主机重新生成新的 Tailscale 二维码后再试。"))
+        : port !== undefined
+          ? t("主机证书不受信任：这条 Tailscale 线路（端口 {0}）与主机当前提供的 TLS 证书不匹配。常见原因是主机上 Tailscale Serve 或其他服务占用了端口 {0} 并返回了不同证书，或主机证书已更新。请先停用或调整冲突服务的端口，确认主机已开启 Tailscale 访问后，在主机重新生成新的 Tailscale 二维码再试。", port)
+          : t("主机证书不受信任：这条 Tailscale 线路与主机当前提供的 TLS 证书不匹配。常见原因是主机上 Tailscale Serve 或其他服务占用了同一端口并返回了不同证书，或主机证书已更新。请先停用或调整冲突服务的端口，确认主机已开启 Tailscale 访问后，在主机重新生成新的 Tailscale 二维码再试。"))
       : (missingCa
         ? t("主机证书不受信任：手动填写或修改的 Tailscale IP 不包含主机私有 TLS 证书。请在主机开启 Tailscale，并在「添加设备」中切换到「Tailscale」生成二维码后，用「扫描二维码更新连接」导入；仅当主机支持自动线路同步且此设备具有所有者权限时，才可通过局域网重连自动同步（普通成员设备请直接扫码更新）。")
-        : t("主机证书不受信任：已保存的 Tailscale 线路证书与主机当前证书不匹配。请确认主机已开启 Tailscale 访问，在主机「添加设备」中切换到「Tailscale」重新生成二维码，并用「扫描二维码更新连接」更新线路。"));
+        : port !== undefined
+          ? t("主机证书不受信任：已保存的 Tailscale 线路（端口 {0}）证书与主机当前证书不匹配。可能是主机上 Tailscale Serve 或其他服务占用了端口 {0}，或主机证书已更新。请检查端口冲突并确认主机已开启 Tailscale 访问，然后在主机「添加设备」中切换到「Tailscale」重新生成二维码，并用「扫描二维码更新连接」更新线路。", port)
+          : t("主机证书不受信任：已保存的 Tailscale 线路证书与主机当前证书不匹配。可能是主机上 Tailscale Serve 或其他服务占用了同一端口，或主机证书已更新。请检查端口冲突并确认主机已开启 Tailscale 访问，然后在主机「添加设备」中切换到「Tailscale」重新生成二维码，并用「扫描二维码更新连接」更新线路。"));
     const otherUntrusted = untrusted.filter((entry) => entry.kind !== "tailscale");
     if (!otherUntrusted.length) return tailscaleGuidance;
     const hasOtherLan = otherUntrusted.some((entry) => entry.kind === "lan" || entry.kind === "loopback");
@@ -433,11 +451,13 @@ export function diagnoseRouteFailures(
   const verificationFailure = preferredVerificationFailure(attempts.map((attempt) => connectionVerificationFailure(attempt.error)));
   const parsed = attempts.map((attempt) => {
     const host = parseHostname(attempt.route.url);
+    const port = parsePort(attempt.route.url);
     const missingPrivateCa = (isTailscaleIp(host) || isPrivateLanHost(host)) && !attempt.route.certificateAuthority;
     return {
       kind: classifyRouteKind(attempt.route),
       reason: classifyRouteTransportFailure(attempt.error, attempt.route),
       ...(missingPrivateCa ? { missingPrivateCa: true } : {}),
+      ...(port !== undefined ? { port } : {}),
     };
   });
   const attemptedUrls = new Set(attempts.map((attempt) => attempt.route.url));

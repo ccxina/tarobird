@@ -130,7 +130,7 @@ test("desktop Resource Manager is reachable from WelcomeHome and rail, separates
     expect(stopPayloads[0]).toEqual({ botId: "bot_alpha", conversationId: conv.id });
 
     // Retry conversation stop -> succeeds cleanly without killing any PID
-    await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+    await expect(workspace(page).locator(".connection-pill.online")).toBeAttached();
     await convConfirm.getByRole("button", { name: "确认停止", exact: true }).click();
     await expect(convConfirm).toBeHidden();
     await expect(dialog.locator(".resources-notice")).toContainText("已请求停止「Alpha Refactor」中的运行。");
@@ -138,7 +138,7 @@ test("desktop Resource Manager is reachable from WelcomeHome and rail, separates
     expect(killedPids).toEqual([]);
 
     // 3. Per-process Stop inside multi-process conversation sends `{ botId, pid }` ONLY (never `conversationId`)
-    await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+    await expect(workspace(page).locator(".connection-pill.online")).toBeAttached();
     await dialog.getByRole("button", { name: "停止进程 7102", exact: true }).click();
     const procConfirm = page.getByRole("dialog", { name: "确认终止进程？", exact: true });
     await expect(procConfirm).toBeVisible();

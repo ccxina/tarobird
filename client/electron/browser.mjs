@@ -165,11 +165,11 @@ export class WorkbenchBrowser {
         if (args.targetRequestId) return this.#cancelTarget(args, tab, key);
         return this.#receipt(args, tab, 'ok', { cancelled: this.#interrupt(tab, 'cancelled', 'cancelled', false) });
       case 'takeover':
-        tab.control = 'user'; this.#interrupt(tab, 'user_control', 'paused', true);
+        tab.control = 'user'; tab.actor = 'user'; tab.botOpener = undefined; this.#interrupt(tab, 'user_control', 'paused', true);
         this.#emit({ kind: 'control', tab: tab.id, control: 'user' }); return this.#receipt(args, tab, 'ok');
       case 'resume':
         if (tab.revoked) throw new BrowserError('scope_revoked');
-        tab.control = 'bot'; tab.epoch++;
+        tab.control = 'bot'; tab.botOpener = undefined; tab.epoch++;
         this.#emit({ kind: 'control', tab: tab.id, control: 'bot' }); return this.#receipt(args, tab, 'ok', { observeRequired: true });
       case 'close': {
         const result = await this.#close(tab, { prompt: source === 'user', force: args.force === true && source === 'user', reason: source });
@@ -186,7 +186,7 @@ export class WorkbenchBrowser {
     if (args.action !== 'wake' && tab.state === 'sleeping') throw new BrowserError('tab_sleeping');
     const task = { args, source, active, tab, generation: this.#generation, dispatched: false, cancelled: null };
     if (source === 'user') {
-      if (MUTATING.has(args.action)) this.#interrupt(tab, 'user_input', 'paused', true);
+      if (MUTATING.has(args.action)) { tab.actor = 'user'; tab.botOpener = undefined; this.#interrupt(tab, 'user_input', 'paused', true); }
       return this.#execute(tab, task);
     }
     return new Promise(resolve => {
@@ -202,6 +202,8 @@ export class WorkbenchBrowser {
     if (task.queued) { tab.current = task; this.#activity(tab); }
     try {
       this.#check(tab, task);
+      // The tab's last driver decides who started a later Google sign-in.
+      if (task.source === 'bot' && MUTATING.has(task.args.action)) tab.actor = 'bot';
       // A late page reply after the deadline must not dispatch input anymore.
       const timeout = new Promise((_, reject) => { timer = setTimeout(() => { task.cancelled ??= { code: 'timeout', status: 'failed' }; reject(new BrowserError('timeout', task.dispatched ? 'unknown' : 'failed')); }, ms); });
       // A timed-out Bot input step may still be finishing on the page. The next
@@ -234,6 +236,10 @@ export class WorkbenchBrowser {
     if (!this.#live(tab)) throw new BrowserError(tab.state === 'sleeping' ? 'tab_sleeping' : 'tab_closed');
     if (task.source === 'bot' && tab.revoked) throw new BrowserError('scope_revoked');
     if (task.source === 'bot' && tab.control === 'user') throw new BrowserError('user_control', 'paused');
+    if (task.source === 'bot' && isGoogleSignInURL(tab.contents?.getURL() || tab.url)) {
+      this.#pauseBotForGoogleSignIn(tab, tab.contents?.getURL() || tab.url);
+      throw new BrowserError('google_sign_in_requires_user', 'needs_user');
+    }
     if (task.source === 'bot' && tab.tool) throw new BrowserError('page_tool_active', 'paused');
     if (tab.crashed && !['reload', 'navigate'].includes(task.args.action)) throw new BrowserError('page_unavailable');
     if (task.source === 'bot' && this.#hidden()) throw new BrowserError('window_hidden', 'paused');
@@ -303,7 +309,7 @@ export class WorkbenchBrowser {
       case 'wake': return this.#wake(args, tab, task);
       case 'navigate': {
         const url = navigationURL(args.url);
-        if (isGoogleSignInURL(url)) return this.#googleNavigate(args, tab, task, url);
+        if (task.source === 'bot' && isGoogleSignInURL(url)) return this.#pauseBotNavigateForGoogleSignIn(args, tab, task, url);
         return this.#navigate(args, tab, task, () => contents.loadURL(url));
       }
       case 'back': case 'forward': {
@@ -373,6 +379,7 @@ export class WorkbenchBrowser {
     });
     if (outcome.committed) return this.#receipt(args, tab, 'ok', { evidence: { committed: true, sameDocument: !!outcome.sameDocument } });
     if (outcome.error) return this.#receipt(args, tab, 'failed', { error: 'navigation_failed', detail: { code: outcome.error, description: String(outcome.description).slice(0, 200) } });
+    if (tab.blockedDuring === 'google_sign_in_requires_user') return this.#receipt(args, tab, 'needs_user', { error: 'google_sign_in_requires_user', evidence: { committed: false } });
     if (tab.blockedDuring) return this.#receipt(args, tab, 'failed', { error: 'navigation_blocked', detail: { reason: tab.blockedDuring } });
     if (outcome.thrown) return this.#receipt(args, tab, 'failed', { error: /^[a-z_]{3,64}$/.test(outcome.thrown) ? outcome.thrown : 'navigation_failed' });
     if (outcome.gone) return this.#receipt(args, tab, 'unknown', { error: 'tab_closed' });
@@ -401,6 +408,7 @@ export class WorkbenchBrowser {
     this.#ref(tab, args.ref);
     const token = randomUUID(), target = await this.#page(tab, 'prepare', { op: 'click', ref: args.ref, token }, task);
     this.#check(tab, task);
+    if (isGoogleSignInURL(target.frameOrigin)) await this.#refuseGoogleFrame(tab, token, target.frameOrigin);
     const contents = tab.contents, zoom = contents.getZoomFactor(), x = Math.round(target.x * zoom), y = Math.round(target.y * zoom);
     const before = { url: contents.getURL(), navigation: tab.navigation, starts: tab.starts };
     task.dispatched = true; this.#mark(tab);
@@ -415,6 +423,7 @@ export class WorkbenchBrowser {
     const token = randomUUID(), target = await this.#page(tab, 'pointTarget', { x: args.point.x, y: args.point.y, token }, task);
     if (target.scroll.x !== snapshot.scroll?.x || target.scroll.y !== snapshot.scroll?.y) { await this.#page(tab, 'settle', { token }).catch(() => {}); throw new BrowserError('stale_snapshot'); }
     this.#check(tab, task);
+    if (target.frame && isGoogleSignInURL(target.frameOrigin)) await this.#refuseGoogleFrame(tab, token, target.frameOrigin);
     const contents = tab.contents, zoom = contents.getZoomFactor(), x = Math.round(args.point.x * zoom), y = Math.round(args.point.y * zoom);
     const before = { url: contents.getURL(), navigation: tab.navigation, starts: tab.starts };
     task.dispatched = true; this.#mark(tab);
@@ -422,6 +431,13 @@ export class WorkbenchBrowser {
     contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
     contents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
     return this.#settle(args, tab, task, token, before, { target: target.target, frame: target.frame });
+  }
+  /** A Bot click landing in a Google Accounts frame (One Tap, account chooser)
+   * could sign in without a navigation or popup: refuse it, hand over. */
+  async #refuseGoogleFrame(tab, token, origin) {
+    await this.#page(tab, 'settle', { token }).catch(() => {});
+    this.#pauseBotForGoogleSignIn(tab, origin);
+    throw new BrowserError('google_sign_in_requires_user', 'needs_user');
   }
   /** Success needs evidence: the page saw a trusted event on the target, or a
    * navigation started. Otherwise the side effect is reported as unknown. */
@@ -431,6 +447,9 @@ export class WorkbenchBrowser {
     if (this.#live(tab) && tab.navigation === before.navigation) mark = await this.#page(tab, 'settle', { token }).catch(() => null);
     const navigationStarted = tab.starts !== before.starts || tab.navigation !== before.navigation;
     const evidence = { delivered: !!mark?.delivered, navigationStarted, urlBefore: before.url, ...extra };
+    if (task.cancelled?.code === 'google_sign_in_requires_user') {
+      return this.#receipt(args, tab, 'needs_user', { error: 'google_sign_in_requires_user', evidence });
+    }
     return this.#receipt(args, tab, evidence.delivered || navigationStarted ? 'ok' : 'unknown', { evidence });
   }
   async #type(args, tab, task) {
@@ -484,7 +503,7 @@ export class WorkbenchBrowser {
     if (resetting.has(args.scope.host)) throw new BrowserError('scope_resetting', 'cancelled');
     if (this.#tabs.size >= this.limits.tabs) throw new BrowserError('tab_limit', 'needs_user');
     const url = args.url ? navigationURL(args.url) : 'about:blank';
-    const tab = this.#newTab({ id: args.tab, scope: args.scope, key, url, title: args.title ?? '' });
+    const tab = this.#newTab({ id: args.tab, scope: args.scope, key, url, title: args.title ?? '', actor: args.source === 'user' ? 'user' : 'bot' });
     if (args.restore) { this.#emitState(tab); return this.#receipt(args, tab, 'ok', { restored: true }); }
     const task = { args: { ...args, action: 'wake' }, source: args.source ?? 'bot', active, tab, generation: this.#generation, dispatched: false, cancelled: null };
     // Until its page exists a Bot open may wait for a background page to
@@ -500,13 +519,19 @@ export class WorkbenchBrowser {
     if (task.cancelled && !task.dispatched && !this.#live(tab)) { this.#forget(tab, 'cancelled'); result = { ...result, ...this.#state(tab) }; }
     return { ...result, action: 'open' };
   }
-  #newTab({ id, scope, key, url, title, opener }) {
-    const tab = { id, scope: { ...scope }, key, url, title, opener, state: 'sleeping', navigation: 0, epoch: 0, snapshot: 0, starts: 0, control: 'bot',
-      visible: false, edited: false, crashed: false, audible: false, tasks: [], queue: Promise.resolve(), downloads: new Set(), popups: new Set(), uploads: new Set(), shownAt: 0, wakeOnShow: true };
+  #newTab({ id, scope, key, url, title, opener, popup = false, actor }) {
+    const tab = { id, scope: { ...scope }, key, url, title, opener, popup, actor, state: 'sleeping', navigation: 0, epoch: 0, snapshot: 0, starts: 0, control: 'bot',
+      visible: false, edited: false, crashed: false, audible: false, tasks: [], queue: Promise.resolve(), downloads: new Set(), uploads: new Set(), shownAt: 0, wakeOnShow: true };
     this.#tabs.set(id, tab);
     return tab;
   }
   async #wake(args, tab, task) {
+    if (task.source === 'bot' && isGoogleSignInURL(tab.contents?.getURL() || tab.url)) {
+      if (!this.#live(tab)) tab.wakeOnShow = false;
+      const result = this.#pauseBotNavigateForGoogleSignIn(args, tab, task, tab.contents?.getURL() || tab.url);
+      this.#emitState(tab);
+      return result;
+    }
     if (!this.#live(tab)) {
       // One install per tab: a layout reveal, an open and a Bot wake can race
       // while capacity is being freed. Later wakers reuse the installed page.
@@ -531,11 +556,6 @@ export class WorkbenchBrowser {
       if (this.#live(tab)) return this.#receipt(args, tab, 'ok', { existing: true });
       this.#install(tab, new this.electron.WebContentsView({ webPreferences: this.#preferences(this.#session(tab.scope)) }));
       tab.wakeOnShow = false;
-      if (isGoogleSignInURL(tab.url)) {
-        const url = tab.url; tab.url = 'about:blank';
-        const result = await this.#googleNavigate(args, tab, task, url);
-        this.#apply(); return result;
-      }
       const reloaded = tab.navigation > 0, result = await this.#navigate(args, tab, task, () => tab.contents.loadURL(tab.url));
       this.#apply();
       return { ...result, evidence: { ...result.evidence, reloaded } };
@@ -572,6 +592,9 @@ export class WorkbenchBrowser {
     }
     throw new BrowserError('live_limit', 'needs_user');
   }
+  #liveChildren(tab, popupOnly = false) {
+    return [...this.#tabs.values()].filter(other => other !== tab && other.opener === tab.id && (!popupOnly || other.popup) && this.#live(other));
+  }
   #sleepable(tab) {
     const reasons = [];
     if (tab.visible) reasons.push('visible');
@@ -579,7 +602,7 @@ export class WorkbenchBrowser {
     if ([...tab.downloads].some(id => this.#downloads.get(id)?.state === 'progressing')) reasons.push('download');
     if (this.#live(tab) && tab.contents.isCurrentlyAudible()) reasons.push('media');
     if (tab.edited) reasons.push('edited');
-    if (tab.popups.size) reasons.push('popup');
+    if (this.#liveChildren(tab).length) reasons.push('popup');
     if (tab.control === 'user') reasons.push('user_control');
     if (tab.tool) reasons.push('page_tool');
     return reasons;
@@ -599,11 +622,40 @@ export class WorkbenchBrowser {
     try { contents.setZoomMode('isolated'); } catch { /* not supported */ }
     this.#applyZoom(tab);
   }
+  /** Who started a main-frame Google sign-in or popup: the tab's last driver.
+   * A tab the Bot drove stays Bot-driven until trusted user input there. */
+  #isBotDriven(tab) {
+    return tab.current?.source === 'bot' || tab.actor === 'bot';
+  }
+  /** Subframes (e.g. RotateCookiesPage) are held only during a Bot step. */
+  #inBotStep(tab) {
+    return tab.current?.source === 'bot' || this.now() < (tab.syntheticUntil ?? 0);
+  }
+  #pauseBotForGoogleSignIn(tab, url) {
+    tab.control = 'user';
+    this.#emit({ kind: 'control', tab: tab.id, control: 'user' });
+    this.blocked(tab, 'navigation', 'google_sign_in_requires_user', url);
+  }
+  #pauseBotForGoogleSignInChain(tab, url) {
+    const visited = new Set();
+    for (let current = tab; current && !visited.has(current.id);) {
+      visited.add(current.id);
+      const nextId = current.botOpener;
+      current.botOpener = undefined;
+      this.#pauseBotForGoogleSignIn(current, url);
+      this.#interrupt(current, 'google_sign_in_requires_user', 'needs_user', true);
+      current = nextId ? this.#tabs.get(nextId) : undefined;
+    }
+  }
+  #pauseBotNavigateForGoogleSignIn(args, tab, task, url) {
+    this.#check(tab, task);
+    this.#pauseBotForGoogleSignIn(tab, url);
+    return this.#receipt(args, tab, 'needs_user', { error: 'google_sign_in_requires_user', evidence: { committed: false } });
+  }
   #guard(tab, event, url, main) {
-    if (isGoogleSignInURL(url)) {
+    if (isGoogleSignInURL(url) && (main ? this.#isBotDriven(tab) : this.#inBotStep(tab))) {
       event.preventDefault();
-      this.blocked(tab, 'navigation', 'google_sign_in_external', url);
-      if (main) void this.#openGoogleSignIn(tab, url);
+      if (main) this.#pauseBotForGoogleSignInChain(tab, url);
       return;
     }
     const result = classifyURL(url);
@@ -615,7 +667,6 @@ export class WorkbenchBrowser {
   #wire(tab, contents) {
     const id = contents.id, state = () => this.#emitState(tab);
     contents.setWindowOpenHandler(details => this.#windowOpen(tab, details));
-    contents.on('did-create-window', child => this.#popup(tab, child));
     contents.on('will-frame-navigate', event => this.#guard(tab, event, event.url, event.isMainFrame));
     contents.on('will-redirect', event => this.#guard(tab, event, event.url, event.isMainFrame));
     contents.on('did-start-navigation', event => { if (event.isMainFrame && !event.isSameDocument) tab.starts++; });
@@ -654,6 +705,7 @@ export class WorkbenchBrowser {
   }
   #userInput(tab, input) {
     if (!USER_INPUT.has(input.type) || this.now() < (tab.syntheticUntil ?? 0)) return;
+    tab.actor = 'user'; tab.botOpener = undefined;
     if (KEYBOARD.has(input.type)) tab.edited = true;
     // Counted for a compatibility switch: any input while it asks cancels it.
     tab.inputs = (tab.inputs ?? 0) + 1;
@@ -678,47 +730,45 @@ export class WorkbenchBrowser {
   }
 
   #windowOpen(tab, details) {
-    if (isGoogleSignInURL(details.url)) { void this.#openGoogleSignIn(tab, details.url); return { action: 'deny' }; }
+    const botInitiated = this.#isBotDriven(tab);
+    if (isGoogleSignInURL(details.url) && botInitiated) {
+      this.#pauseBotForGoogleSignInChain(tab, details.url);
+      return { action: 'deny' };
+    }
     const target = classifyURL(details.url || 'about:blank');
     if (target.kind === 'external') { void this.openExternal(tab, details.url, true); return { action: 'deny' }; }
     if (target.kind !== 'web' || this.#quitting || tab.revoked || resetting.has(tab.scope.host) || compatGates.has(tab.contents?.session)) { this.blocked(tab, 'window', target.reason ?? 'unavailable', details.url); return { action: 'deny' }; }
-    if (details.disposition === 'new-window' || details.features) {
-      if (tab.popups.size >= 4) { this.blocked(tab, 'window', 'popup_limit', details.url); return { action: 'deny' }; }
-      const feature = name => { const match = new RegExp(`(?:^|,)\\s*${name}\\s*=\\s*(\\d+)`, 'i').exec(details.features ?? ''); return match ? Number(match[1]) : undefined; };
-      const size = (value, fallback) => Math.min(1400, Math.max(240, value ?? fallback));
-      // Login popups keep opener semantics in this tab's session. They are not
-      // App windows: no preload, no native IPC, closed with their tab.
-      return { action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: { parent: this.window, width: size(feature('width'), 520), height: size(feature('height'), 680),
-        show: false, autoHideMenuBar: true, fullscreenable: false, backgroundColor: '#ffffff', webPreferences: this.#preferences(tab.contents.session) } };
-    }
-    if (this.#tabs.size >= this.limits.tabs || this.#occupiedPages() >= this.limits.liveTabs) {
+    const isPopup = details.disposition === 'new-window' || !!details.features;
+    const maxPopups = this.limits.popups ?? 4;
+    if (isPopup) {
+      if (this.#liveChildren(tab, true).length >= maxPopups) {
+        this.blocked(tab, 'window', 'popup_limit', details.url);
+        return { action: 'deny' };
+      }
+      if (this.#tabs.size >= this.limits.tabs || this.#occupiedPages() >= this.limits.liveTabs + maxPopups) {
+        this.blocked(tab, 'window', 'live_limit', details.url); this.#emit({ kind: 'tab-request', tab: tab.id, url: target.url }); return { action: 'deny' };
+      }
+    } else if (this.#tabs.size >= this.limits.tabs || this.#occupiedPages() >= this.limits.liveTabs) {
       this.blocked(tab, 'window', 'live_limit', details.url); this.#emit({ kind: 'tab-request', tab: tab.id, url: target.url }); return { action: 'deny' };
     }
-    return { action: 'allow', outlivesOpener: true, createWindow: options => {
-      const child = this.#newTab({ id: `w${randomUUID().replace(/-/g, '').slice(0, 24)}`, scope: tab.scope, key: tab.key, url: target.url, title: '', opener: tab.id });
-      this.#install(child, new this.electron.WebContentsView({ webContents: options.webContents, webPreferences: options.webPreferences }));
-      void this.#defaultZoom(child).then(() => { this.#applyZoom(child); this.#emitState(child); });
-      this.#emit({ kind: 'opened', tab: child.id, opener: tab.id, url: target.url });
-      return child.contents;
-    } };
-  }
-  #popup(tab, child) {
-    const contents = child.webContents, id = contents.id;
-    tab.popups.add(child); routes.set(id, { manager: this, tab, popup: true });
-    contents.setWindowOpenHandler(details => {
-      if (isGoogleSignInURL(details.url)) { void this.#openGoogleSignIn(tab, details.url); return { action: 'deny' }; }
-      const target = classifyURL(details.url || '');
-      if (target.kind === 'web' && target.url !== 'about:blank') void this.#spawn(tab, target.url);
-      else if (target.kind === 'external') void this.openExternal(tab, details.url, true);
-      return { action: 'deny' };
-    });
-    contents.on('will-frame-navigate', event => this.#guard(tab, event, event.url, event.isMainFrame));
-    contents.on('will-redirect', event => this.#guard(tab, event, event.url, event.isMainFrame));
-    contents.on('select-client-certificate', (event, _url, _list, callback) => { event.preventDefault(); callback(); });
-    child.once('closed', () => { tab.popups.delete(child); routes.delete(id); this.#emit({ kind: 'popup', tab: tab.id, state: 'closed' }); });
-    // A popup opened by a Bot step must not take keyboard focus from chat.
-    if (this.now() < (tab.syntheticUntil ?? 0) + 1000) child.showInactive(); else child.show();
-    this.#emit({ kind: 'popup', tab: tab.id, state: 'opened' });
+    // Open links and OAuth popups (including `new-window` / `features`) as real
+    // managed tabs in the same session with `window.opener` preserved so
+    // third-party "Continue with Google" popups can post back to their opener.
+    const preferences = this.#preferences(tab.contents.session);
+    return {
+      action: 'allow',
+      outlivesOpener: true,
+      overrideBrowserWindowOptions: { webPreferences: preferences },
+      createWindow: options => {
+        const child = this.#newTab({ id: `w${randomUUID().replace(/-/g, '').slice(0, 24)}`, scope: tab.scope, key: tab.key, url: target.url, title: '', opener: tab.id, popup: isPopup, actor: botInitiated ? 'bot' : 'user' });
+        if (isGoogleSignInURL(target.url)) child.control = 'user';
+        else if (botInitiated) child.botOpener = tab.id;
+        this.#install(child, new this.electron.WebContentsView({ webContents: options.webContents, webPreferences: options.webPreferences ?? preferences }));
+        void this.#defaultZoom(child).then(() => { this.#applyZoom(child); this.#emitState(child); });
+        this.#emit({ kind: 'opened', tab: child.id, opener: tab.id, url: target.url, control: child.control });
+        return child.contents;
+      },
+    };
   }
   async #spawn(opener, url) {
     if (this.#disposed || this.#quitting || !this.#live(opener) || opener.revoked || resetting.has(opener.scope.host) || compatGates.has(opener.contents?.session)) return;
@@ -730,7 +780,7 @@ export class WorkbenchBrowser {
     const result = await this.#open({ action: 'open', scope: opener.scope, tab: id, url, source: 'user' }, opener.key)
       .catch(error => this.#failure({ action: 'open', tab: id }, error)).finally(() => this.#spawning.delete(id));
     const tab = this.#tabs.get(id);
-    if (tab) { tab.opener = opener.id; this.#emit({ kind: 'opened', tab: id, opener: opener.id, url, status: result.status }); }
+    if (tab) { tab.opener = opener.id; this.#emit({ kind: 'opened', tab: id, opener: opener.id, url, control: tab.control, status: result.status }); }
     return tab;
   }
   #occupiedPages() { return [...this.#tabs.values()].filter(tab => this.#live(tab) || tab.installing || this.#spawning.has(tab.id)).length; }
@@ -777,7 +827,7 @@ export class WorkbenchBrowser {
     const livePages = () => owners.flatMap(owner => [...owner.#tabs.values()].filter(tab => owner.#live(tab) && tab.contents.session === session).map(tab => ({ owner, tab })));
     const inUse = ({ owner, tab }) => owner.#fullscreen === tab || owner.#sleepable(tab).some(reason => ['bot_task', 'download', 'media', 'user_control', 'page_tool'].includes(reason));
     // Document identity and input state, compared after every wait.
-    const snapshot = () => new Map(livePages().map(page => [page.tab, { page, contents: page.tab.contents, navigation: page.tab.navigation, edited: page.tab.edited, inputs: page.tab.inputs ?? 0, popups: page.tab.popups.size }]));
+    const snapshot = () => new Map(livePages().map(page => [page.tab, { page, contents: page.tab.contents, navigation: page.tab.navigation, edited: page.tab.edited, inputs: page.tab.inputs ?? 0, popups: page.owner.#liveChildren(page.tab).length }]));
     const same = (before, after) => before.size === after.size && [...after].every(([tab, now]) => {
       const was = before.get(tab);
       return !!was && was.contents === now.contents && was.navigation === now.navigation && was.edited === now.edited && was.inputs === now.inputs && was.popups === now.popups;
@@ -791,7 +841,7 @@ export class WorkbenchBrowser {
         if (!mine.length) continue;
         const probed = await owner.#unloadRisks(mine);
         for (const tab of mine) {
-          const result = probed.find(item => item.tab === tab)?.result ?? (tab.edited ? 'edited' : tab.popups.size ? 'popup' : undefined);
+          const result = probed.find(item => item.tab === tab)?.result ?? (tab.edited ? 'edited' : owner.#liveChildren(tab).length ? 'popup' : undefined);
           if (result) risky.push({ owner, tab, result });
         }
       }
@@ -812,10 +862,7 @@ export class WorkbenchBrowser {
       // navigation or new page can slip in between.
       const now = snapshot();
       if (!same(state.pages, now) || [...now.values()].some(({ page }) => inUse(page))) return stop('changed');
-      const closing = [...now.values()].map(({ page: { owner, tab } }) => {
-        for (const child of tab.popups) try { child.destroy(); } catch { /* already closed */ }
-        return owner.#close(tab, { prompt: false, force: true, reason: 'compatibility', sleep: true });
-      });
+      const closing = [...now.values()].map(({ page: { owner, tab } }) => owner.#close(tab, { prompt: false, force: true, reason: 'compatibility', sleep: true }));
       let timer;
       const results = await Promise.race([Promise.all(closing), new Promise(resolve => { timer = setTimeout(resolve, 10000, 'timeout'); })]).finally(() => clearTimeout(timer));
       if (results === 'timeout' || results.some(result => result !== 'closed')) return stop('pages_busy');
@@ -1010,9 +1057,8 @@ export class WorkbenchBrowser {
     try { this.window.contentView.removeChildView(tab.view); } catch { /* window destroyed */ }
     // The page closed itself while fullscreen: no leave event will follow.
     if (this.#fullscreen === tab) this.#releaseFullscreen(tab);
-    for (const child of tab.popups) try { child.close(); } catch { /* already closed */ }
     const late = !!tab.lateSleep && tab.lateSleep === tab.contents;
-    tab.popups.clear(); tab.view = undefined; tab.contents = undefined; tab.visible = false; tab.closing = undefined; tab.lateSleep = undefined;
+    tab.view = undefined; tab.contents = undefined; tab.visible = false; tab.closing = undefined; tab.lateSleep = undefined;
     tab.find?.settle?.('gone'); tab.find = undefined; tab.visited = undefined;
     tab.navigation++; this.#discardUploads(tab);
     this.#interrupt(tab, 'tab_closed', 'cancelled', true);
@@ -1209,47 +1255,6 @@ export class WorkbenchBrowser {
     return true;
   }
   /** mailto/tel/sms only, after the person confirms in a native dialog. */
-  async #googleNavigate(args, tab, task, url) {
-    this.#check(tab, task);
-    const opened = await this.#openGoogleSignIn(tab, url, () => { this.#check(tab, task); }, () => { task.dispatched = true; });
-    this.#check(tab, task);
-    return this.#receipt(args, tab, 'needs_user', { error: 'google_sign_in_external', evidence: { externalOpened: opened, committed: false } });
-  }
-
-  async #openGoogleSignIn(tab, url, check = () => {}, dispatch = () => {}) {
-    this.blocked(tab, 'navigation', 'google_sign_in_external', url);
-    const contents = tab.contents, navigation = tab.navigation, generation = this.#generation;
-    const current = () => !this.#disposed && !this.#quitting && generation === this.#generation && this.#tabs.get(tab.id) === tab
-      && this.#live(tab) && tab.contents === contents && tab.navigation === navigation && !tab.revoked
-      && !resetting.has(tab.scope.host) && !compatGates.has(contents?.session) && !this.window.isDestroyed() && this.window.isVisible();
-    if (!isGoogleSignInURL(url) || !current() || this.now() - (tab.googleSignInAt ?? 0) < 3000) return false;
-    tab.googleSignInAt = this.now();
-    const loc = this.locale;
-    const ask = this.#prompts.then(async () => {
-      if (!current()) return false;
-      check();
-      const { response } = await this.electron.dialog.showMessageBox(this.window, { type: 'question', title: 'TaroBird',
-        message: pickElectronCopy(loc, {
-          zh: '在默认浏览器中继续 Google 登录？',
-          en: 'Continue Google sign-in in your default browser?',
-          ja: '既定のブラウザで Google ログインを続行しますか？',
-        }),
-        detail: pickElectronCopy(loc, {
-          zh: 'Google 要求在外部浏览器中完成此登录。请在那里继续使用网页；网页登录状态不会复制回 TaroBird。应用授权会通过对应的回调完成。',
-          en: 'Google requires an external browser for this sign-in. Continue using the website there; its sign-in session will not be copied into TaroBird. App authorization returns through its own callback.',
-          ja: 'Google のログインには外部ブラウザが必要です。そちらでログインを続行してください（ブラウザのログイン状態は TaroBird にはコピーされません。アプリ連携の認証は専用コールバックで完了します）。',
-        }),
-        buttons: pickElectronCopy(loc, { zh: ['取消', '打开浏览器'], en: ['Cancel', 'Open browser'], ja: ['キャンセル', 'ブラウザを開く'] }), defaultId: 0, cancelId: 0, noLink: true });
-      if (response !== 1 || !current()) return false;
-      check();
-      dispatch();
-      await this.electron.shell.openExternal(url);
-      return true;
-    });
-    this.#prompts = ask.catch(() => false);
-    return ask.catch(() => false);
-  }
-
   async openExternal(tab, raw, openHere = false) {
     const target = classifyURL(raw ?? '');
     if (target.kind !== 'external' || this.#quitting || !this.window.isVisible()) { this.blocked(tab, 'external', target.reason ?? 'unavailable', raw); return false; }
@@ -1713,7 +1718,7 @@ export class WorkbenchBrowser {
   stats() {
     const tabs = [...this.#tabs.values()];
     return { tabs: tabs.length, live: tabs.filter(tab => this.#live(tab)).length, visible: tabs.filter(tab => tab.visible).length, routes: [...routes.values()].filter(owner => owner.manager === this).length,
-      receipts: this.#receipts.size, downloads: this.#downloads.size, uploads: this.#uploads.size, popups: tabs.reduce((sum, tab) => sum + tab.popups.size, 0),
+      receipts: this.#receipts.size, downloads: this.#downloads.size, uploads: this.#uploads.size, popups: tabs.filter(tab => tab.popup && this.#live(tab)).length,
       tasks: tabs.reduce((sum, tab) => sum + tab.tasks.length, 0), fullscreen: this.#fullscreen?.id ?? null, fullscreenOwnsWindow: this.#fullscreenOwnsWindow };
   }
   dispose() {
@@ -1723,7 +1728,6 @@ export class WorkbenchBrowser {
     this.retire(); this.#disposed = true;
     this.window.removeListener?.('hide', this.onHidden); this.window.removeListener?.('minimize', this.onHidden); this.window.removeListener?.('resize', this.onResize);
     for (const tab of this.#tabs.values()) {
-      for (const child of tab.popups) try { child.destroy(); } catch { /* closed */ }
       if (this.#live(tab)) { const contents = tab.contents; routes.delete(contents.id); try { this.window.contentView?.removeChildView(tab.view); } catch { /* destroyed */ } contents.close(); }
     }
     this.#tabs.clear(); this.#receipts.clear();

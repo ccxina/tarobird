@@ -9,6 +9,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 [features]
 default = ["addon"]
+# Restrict the isolated benchmark to one of its own windows.
+screen-lab = ["addon"]
 addon = ["dep:napi", "dep:napi-derive"]
 [build-dependencies]
 napi-build = "=2.6.0"
@@ -16,7 +18,7 @@ napi-build = "=2.6.0"
 napi = { version = "=3.16.1", optional = true, default-features = false, features = ["napi8", "tokio_rt"] }
 napi-derive = { version = "=3.7.0", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 uuid = { version = "1.29.2", features = ["v4"] }
 tokio = { version = "1.54.1", features = ["sync", "rt", "time", "macros"] }
 base64 = "0.23.1"
@@ -33,10 +35,18 @@ dirs = "=7.0.0"
 auto-launch = "=0.6.0"
 # Native toast status, protocol activation, scoped history and shortcut identity.
 # Registry: read-only check of the notification profile key for diagnostics.
-windows = { version = "=0.62.2", features = ["Data_Xml_Dom", "Foundation_Metadata", "UI_Notifications", "Win32_System_WinRT", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading",
+windows = { version = "=0.62.2", features = ["Data_Xml_Dom", "Foundation_Metadata", "UI_Notifications", "Win32_System_WinRT", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_Devices_Display",
+  "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
+  "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading",
   # Remote-screen target: session and lock state, the input desktop, token integrity.
   "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_Security"] }
 png = "=0.18.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Blocking D-Bus client reusing the existing tokio runtime (no async-io) for
+# systemd-logind Session.LockedHint/Active and org.freedesktop.ScreenSaver lock
+# detection on Linux remote-screen targets.
+zbus = { version = "=5.19.0", default-features = false, features = ["blocking-api", "tokio"] }
 
 [profile.release]
 lto = true

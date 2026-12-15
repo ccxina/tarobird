@@ -1,7 +1,7 @@
 use tauri::Url;
 
 fn is_sandbox_path(path: &str) -> bool {
-    matches!(path, "/widget-sandbox.html" | "/plugin-sandbox.html")
+    matches!(path, "/widget-sandbox.html" | "/plugin-sandbox.html" | "/html-preview-sandbox.html")
 }
 
 /// Wry invokes this for frames as well as the main document. Local preview
@@ -30,7 +30,7 @@ mod tests {
 
     #[test]
     fn app_origins_and_local_preview_documents_remain_available() {
-        for value in ["tauri://localhost", "tauri://localhost/index.html#chat", "http://tauri.localhost/", "https://tauri.localhost/index.html", "widget://localhost/widget-sandbox.html", "widget://localhost/plugin-sandbox.html", "http://widget.localhost/widget-sandbox.html", "http://widget.localhost/plugin-sandbox.html", "blob:tauri://localhost/preview", "blob:https://tauri.localhost/preview", "about:blank", "about:srcdoc"] {
+        for value in ["tauri://localhost", "tauri://localhost/index.html#chat", "http://tauri.localhost/", "https://tauri.localhost/index.html", "widget://localhost/widget-sandbox.html", "widget://localhost/plugin-sandbox.html", "widget://localhost/html-preview-sandbox.html", "http://widget.localhost/widget-sandbox.html", "http://widget.localhost/plugin-sandbox.html", "http://widget.localhost/html-preview-sandbox.html", "blob:tauri://localhost/preview", "blob:https://tauri.localhost/preview", "about:blank", "about:srcdoc"] {
             assert!(allowed(&url(value), None), "{value}");
         }
     }

@@ -5,7 +5,7 @@ import { DesignSession } from "./workbench-design-session.js";
 import { existingDesignShareManager } from "./workbench-design-collaboration.js";
 import { emptyDesignDocument, validateDesignDocument, type DesignDocument } from "./workbench-design.js";
 import { importPptxToSlides } from "./workbench-slides-pptx-import.js";
-import { currentWhiteboardCopy, workbenchHostCopyId, workbenchHostCopyListSchema, workbenchHostCopySchema, workbenchHostCopySummarySchema, type WorkbenchHostCopyLink, type WorkbenchHostCopyWrite } from "../../src/client-protocol/workbench-host-copy.js";
+import { boardRasterMime, currentWhiteboardCopy, workbenchHostCopyId, workbenchHostCopyListSchema, workbenchHostCopySchema, workbenchHostCopySummarySchema, type WorkbenchHostCopyLink, type WorkbenchHostCopyWrite } from "../../src/client-protocol/workbench-host-copy.js";
 import { designCreateSchema, designFormatSchema, designFormatTitle, DESIGN_DOCUMENT_BYTES, type DesignFormat } from "../../src/client-protocol/workbench-design.js";
 import { readBrowserDevicePreview } from "./workbench-browser-tools.js";
 import { noteRecoveryKey, readNoteRecovery, rememberNoteRecovery } from "./workbench-note-recovery.js";
@@ -22,12 +22,13 @@ import { canonicalBoardJson, type BoardController, type BoardResult, type BoardI
 import { designEditorLocks, exportStoredDesign, workbenchEditorLock, type WorkbenchLibraryTarget } from "./workbench-library.js";
 import { WorkbenchBrowserClient, BrowserDispatchRejected, browserAddress, browserPayload, scheduleBrowserLayout, type BrowserEvent, type BrowserTabState, type PreparedBrowserAction } from "./workbench-browser.js";
 
-export type WorkbenchSnapshot = { layout: WorkbenchLayout; ready: boolean; error?: string; browser: boolean; windowId: string; generation: string; boards: ReadonlyMap<string, BoardDocument>; notes: ReadonlyMap<string, MarkdownDocument>; browserTabs: ReadonlyMap<string, BrowserTabState>; chartVersion: number };
+export type WorkbenchSnapshot = { startPage?: boolean; layout: WorkbenchLayout; ready: boolean; error?: string; browser: boolean; windowId: string; generation: string; boards: ReadonlyMap<string, BoardDocument>; notes: ReadonlyMap<string, MarkdownDocument>; browserTabs: ReadonlyMap<string, BrowserTabState>; chartVersion: number };
 const fingerprint = (value: unknown) => bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
 const stableId = (kind: string, requestId?: string) => `${kind}_${requestId ? fingerprint(requestId).slice(0, 40) : crypto.randomUUID().replaceAll("-", "")}`;
 const errorCode = (error: unknown) => error instanceof Error ? error.message.slice(0, 256) : "workbench_failed";
 const json = (value: unknown): Json => JSON.parse(JSON.stringify(value)) as Json;
 class ChartRenderRejected extends Error {}
+class PopupClosedBeforeOpen extends Error {}
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid_workbench_payload");
   return value as Record<string, unknown>;
@@ -72,6 +73,9 @@ export class WorkbenchController {
   private browserMetaTimer?: ReturnType<typeof setTimeout>;
   private browserMetaDue = Infinity;
   private browserMetaWritten = 0;
+  // Native-opened tabs whose async layout open has not finished committing yet.
+  private pendingBrowserOpens = new Set<string>();
+  private closedBeforeOpen = new Set<string>();
   private chartApplying = false;
   private committedChartLayout?: WorkbenchLayout;
   private snapshot: WorkbenchSnapshot;
@@ -88,6 +92,10 @@ export class WorkbenchController {
   getSnapshot = (): WorkbenchSnapshot => this.snapshot;
   private publish(changes: Partial<WorkbenchSnapshot> = {}): void {
     this.snapshot = { ...this.snapshot, ...changes }; this.listeners.forEach(listener => listener()); scheduleBrowserLayout();
+  }
+  // Transient, per conversation. Showing Home must not rewrite the stored split or close tabs.
+  setStartPage(startPage: boolean): void {
+    if (!this.disposed && !!this.snapshot.startPage !== startPage) this.publish({ startPage });
   }
   setError(error?: string): void { this.publish({ error }); }
   private check(): void {
@@ -219,9 +227,10 @@ export class WorkbenchController {
     return { windowId: this.snapshot.windowId, conversationId: this.conversationId, generation: this.snapshot.generation,
       capabilities: [...(this.connection.state.workbenchDesignCommentsAvailable ? ["design.comments.v1" as const] : []), ...(this.connection.state.workbenchDesignHistoryAvailable ? ["design.history.v1" as const] : []), ...(this.connection.state.workbenchSlidesAvailable ? ["design.slides.v1" as const] : []), ...(this.connection.state.workbenchDesignAvailable && this.connection.state.workbenchSlidesAvailable ? ["design.v1" as const] : []), "whiteboard.v1", "charts.v1", ...(this.connection.state.workbenchMarkdownAvailable ? ["markdown.v1" as const] : []), ...(this.snapshot.browser ? ["browser.v1" as const] : [])],
       tabs: layout.tabs.filter((tab): tab is WorkbenchTab & { kind: Exclude<WorkbenchTab["kind"], "plugin"> } => Boolean(tab.kind !== "plugin" && (tab.kind !== "design" || tab.designFormat === "slides" && this.connection.state.workbenchSlidesAvailable) && (tab.kind !== "markdown" || this.connection.state.workbenchMarkdownAvailable))).map(tab => ({ id: tab.id, kind: tab.kind, title: tab.title, ...(tab.designFormat && this.connection.state.workbenchSlidesAvailable ? {designFormat: tab.designFormat} : {}), ...(tab.source ? { source: tab.source } : {}), ...(tab.kind === "design" && this.designSessions.has(tab.id) ? { revision: this.designSessions.get(tab.id)!.document.revision } : {}), ...(tab.kind === "markdown" && this.snapshot.notes.has(tab.id) ? { revision: this.snapshot.notes.get(tab.id)!.revision, readOnly: this.noteSessions.get(tab.id)?.readOnly } : {}), ...(tab.kind === "whiteboard" && this.snapshot.boards.has(tab.id) ? { revision: this.snapshot.boards.get(tab.id)!.revision } : {}) })),
-      ...(layout.active && layout.tabs.find(tab => tab.id === layout.active)?.kind !== "plugin" && (layout.tabs.find(tab => tab.id === layout.active)?.kind !== "design" || layout.tabs.find(tab => tab.id === layout.active)?.designFormat === "slides" && this.connection.state.workbenchSlidesAvailable) && (this.connection.state.workbenchMarkdownAvailable || layout.tabs.find(tab => tab.id === layout.active)?.kind !== "markdown") ? { activeTabId: layout.active } : {}), visible: this.isVisible };
+      ...(!this.snapshot.startPage && layout.active && layout.tabs.find(tab => tab.id === layout.active)?.kind !== "plugin" && (layout.tabs.find(tab => tab.id === layout.active)?.kind !== "design" || layout.tabs.find(tab => tab.id === layout.active)?.designFormat === "slides" && this.connection.state.workbenchSlidesAvailable) && (this.connection.state.workbenchMarkdownAvailable || layout.tabs.find(tab => tab.id === layout.active)?.kind !== "markdown") ? { activeTabId: layout.active } : {}), visible: this.isVisible };
   }
   async context(): Promise<WorkbenchContext | undefined> {
+    if (this.snapshot.startPage) return;
     if (this.chartApplying) throw new Error("workbench_chart_updating");
     this.check(); const tab = this.snapshot.layout.tabs.find(tab => tab.id === this.snapshot.layout.active);
     if (!tab || !this.isVisible || tab.kind === "plugin" || tab.kind === "design" && (tab.designFormat !== "slides" || !this.connection.state.workbenchSlidesAvailable)) return;
@@ -234,6 +243,7 @@ export class WorkbenchController {
     if (tab.kind === "markdown") { if (!this.connection.state.workbenchMarkdownAvailable) return; try { const note = await this.ensureMarkdown(tab.id); const current = await note.read(); revision = current.document.revision; }
       catch { this.setError("markdown_context_not_saved"); return; } }
     this.check();
+    if (!this.isVisible || this.snapshot.startPage || this.snapshot.layout.active !== tab.id) return;
     return { target: { deviceId: this.connection.identity.deviceId, windowId: this.snapshot.windowId, tabId: tab.id }, kind: tab.kind, title: tab.title,
       ...(revision !== undefined ? { revision } : {}), ...(selection ? { selection } : {}), ...(tab.source ? { source: structuredClone(tab.source) } : {}) };
   }
@@ -344,7 +354,8 @@ export class WorkbenchController {
       if (this.hasPendingHostCopyEdits(copyToReuse.id, copyToReuse.kind, copyToReuse.revision)) throw new Error("workbench_host_copy_local_changed");
       await this.connection.cache.saveWorkbench(this.scope, old.revision, next, copyToReuse);
     } else await this.connection.cache.saveWorkbench(this.scope, old.revision, next);
-    this.check(); this.publish({ layout: next, error: undefined }); assertActive?.();
+    const showTab = ["open", "select", "reopen", "set-visible", "split", "single", "tile", "maximize"].includes(action.type);
+    this.check(); this.publish({ layout: next, error: undefined, ...(showTab && { startPage: false }) }); assertActive?.();
     this.pruneBoards(); this.pruneMarkdown();
   }
   async closeTab(id: string): Promise<void> {
@@ -453,7 +464,7 @@ export class WorkbenchController {
       const old = this.snapshot.layout, layout = changeWorkbench(old, { type: "open", tab: { id, kind: "design", title, designFormat: "slides" } });
       await this.flushLeavingEditors(layout, assertActive); this.check(); assertActive?.();
       await this.connection.cache.createWorkbenchDesignAndLayout(this.scope, document, old.revision, layout, importedBackup);
-      this.check(); this.publish({ layout }); assertActive?.(); await this.ensureDesign(id);
+      this.check(); this.publish({ layout, startPage: false }); assertActive?.(); await this.ensureDesign(id);
     });
     return id;
   }
@@ -660,7 +671,7 @@ export class WorkbenchController {
     await this.flushLeavingEditors(layout, assertActive);
     if (hostLink) await this.connection.cache.createWorkbenchBoardAndLayout(this.scope, document, old.revision, layout, hostLink);
     else await this.connection.cache.createWorkbenchBoardAndLayout(this.scope, document, old.revision, layout);
-    this.check(); this.savedBoards.set(document.id, document.revision); this.boardDocument(document); this.publish({ layout, error: undefined }); assertActive?.();
+    this.check(); this.savedBoards.set(document.id, document.revision); this.boardDocument(document); this.publish({ layout, error: undefined, startPage: false }); assertActive?.();
     this.pruneBoards(); this.pruneMarkdown();
   }
   private async openMarkdownDocument(document: MarkdownDocument, title: string, { existing, assertActive, hostLink }: {
@@ -672,7 +683,7 @@ export class WorkbenchController {
     if (existing) await this.connection.cache.saveWorkbench(this.scope, old.revision, layout);
     else if (hostLink) await this.connection.cache.createWorkbenchMarkdownAndLayout(this.scope, document, old.revision, layout, hostLink);
     else await this.connection.cache.createWorkbenchMarkdownAndLayout(this.scope, document, old.revision, layout);
-    this.check(); this.markdownDocument(document); this.publish({ layout }); assertActive?.(); this.pruneBoards();
+    this.check(); this.markdownDocument(document); this.publish({ layout, startPage: false }); assertActive?.(); this.pruneBoards();
   }
   async createMarkdown(title = "笔记.md", content = "", requestId?: string, assertActive?: () => void): Promise<string> {
     await this.initialize(); assertActive?.(); this.check();
@@ -828,6 +839,7 @@ export class WorkbenchController {
     if (boards.size !== this.snapshot.boards.size) this.publish({ boards });
   }
   async openImage(file: File, options: { attachmentId?: string; tabId?: string } = {}): Promise<BoardResult> {
+    if (!boardRasterMime.test(file.type) || !file.size || file.size > 16 * 1024 * 1024) throw new Error("whiteboard_image_limit");
     const id = options.tabId ?? (this.snapshot.layout.tabs.find(tab => tab.id === this.snapshot.layout.active)?.kind === "whiteboard" ? this.snapshot.layout.active! : await this.createBoard());
     this.tab(id, "whiteboard"); await this.change({ type: "select", id });
     const board = await this.waitBoard(id), current = await board.read();
@@ -840,7 +852,7 @@ export class WorkbenchController {
       check(); const old = this.snapshot.layout, current = this.tab(id, "chart");
       if (JSON.stringify(current.source) === JSON.stringify(source)) return;
       const candidate = changeWorkbench(old, { type: "chart", id, source, previous });
-      this.chartApplying = true; this.committedChartLayout = old; this.chartRenders.delete(id); this.publish({ layout: candidate });
+      this.chartApplying = true; this.committedChartLayout = old; this.chartRenders.delete(id); this.publish({ layout: candidate, startPage: false });
       try {
         await this.waitChart(id, source, signal); await this.source(source); check();
         await this.connection.cache.saveWorkbench(this.scope, old.revision, candidate); this.publish({ layout: candidate });
@@ -894,13 +906,81 @@ export class WorkbenchController {
   }
   private browserEvent(event: BrowserEvent): void {
     if (this.disposed || !event.tab || !this.snapshot.ready) return;
-    if (event.kind === "opened" && !this.snapshot.layout.tabs.some(tab => tab.id === event.tab) && typeof event.opener === "string" && this.snapshot.layout.tabs.some(tab => tab.id === event.opener && tab.kind === "browser")) {
-      void this.change({ type: "open", tab: { id: event.tab, kind: "browser", title: "网页", url: typeof event.url === "string" ? event.url : "about:blank" } }).catch(error => this.setError(errorCode(error))); return;
+    const tabId = event.tab;
+    if (event.kind === "opened") {
+      if (this.snapshot.layout.tabs.some(tab => tab.id === tabId) || this.pendingBrowserOpens.has(tabId)) return;
+      if (typeof event.opener !== "string") return;
+      const opener = event.opener;
+      if (!this.snapshot.layout.tabs.some(tab => tab.id === opener && tab.kind === "browser") && !this.pendingBrowserOpens.has(opener)) return;
+      const initialUrl = typeof event.url === "string" ? event.url.slice(0, 8192) : "about:blank";
+      this.pendingBrowserOpens.add(tabId);
+      this.closedBeforeOpen.delete(tabId);
+      const browserTabs = new Map(this.snapshot.browserTabs);
+      browserTabs.set(tabId, {
+        ...browserTabs.get(tabId),
+        tab: tabId,
+        opener,
+        url: typeof event.url === "string" ? event.url : undefined,
+        ...(typeof event.control === "string" ? { takeover: event.control === "user" } : {}),
+      });
+      this.publish({ browserTabs });
+      void this.serial(async () => {
+        const dropPendingState = () => {
+          this.browserMeta.delete(tabId);
+          if (this.snapshot.browserTabs.has(tabId)) {
+            const cleaned = new Map(this.snapshot.browserTabs);
+            cleaned.delete(tabId);
+            this.publish({ browserTabs: cleaned });
+          }
+        };
+        try {
+          if (this.closedBeforeOpen.delete(tabId)) { dropPendingState(); return; }
+          const live = this.snapshot.browserTabs.get(tabId);
+          const title = live?.title?.trim().slice(0, 128) || "网页";
+          const url = (live?.url || initialUrl).slice(0, 8192);
+          try {
+            await this.changeNow({ type: "open", tab: { id: tabId, kind: "browser", title, url } }, () => {
+              if (this.closedBeforeOpen.has(tabId)) throw new PopupClosedBeforeOpen();
+            });
+          } catch (error) {
+            if (!(error instanceof PopupClosedBeforeOpen)) throw error;
+            this.closedBeforeOpen.delete(tabId);
+            if (this.snapshot.layout.tabs.some(value => value.id === tabId)) {
+              await this.changeNow({ type: "delete", id: tabId, restoreId: opener });
+            }
+            dropPendingState();
+            return;
+          }
+          if (this.closedBeforeOpen.delete(tabId)) {
+            if (this.snapshot.layout.tabs.some(value => value.id === tabId)) {
+              await this.changeNow({ type: "delete", id: tabId, restoreId: opener });
+            }
+            dropPendingState();
+            return;
+          }
+          const latest = this.snapshot.browserTabs.get(tabId);
+          if (latest?.url) this.queueBrowserMeta(tabId, latest.url, latest.title);
+        } finally {
+          this.pendingBrowserOpens.delete(tabId);
+        }
+      }).catch(error => {
+        this.closedBeforeOpen.delete(tabId);
+        if (!this.snapshot.layout.tabs.some(value => value.id === tabId) && this.snapshot.browserTabs.has(tabId)) {
+          const cleaned = new Map(this.snapshot.browserTabs);
+          cleaned.delete(tabId);
+          this.publish({ browserTabs: cleaned });
+        }
+        if (!this.disposed) this.setError(errorCode(error));
+      });
+      return;
     }
-    const tab = this.snapshot.layout.tabs.find(tab => tab.id === event.tab && tab.kind === "browser"); if (!tab) return;
-    const previous = this.snapshot.browserTabs.get(tab.id), state: BrowserTabState = { ...previous, tab: tab.id };
+    const pending = this.pendingBrowserOpens.has(tabId);
+    const tab = this.snapshot.layout.tabs.find(value => value.id === tabId && value.kind === "browser");
+    if (!tab && !pending) return;
+    if (pending && this.closedBeforeOpen.has(tabId)) return;
+    const previous = this.snapshot.browserTabs.get(tabId), state: BrowserTabState = { ...previous, tab: tabId };
     if (event.kind === "state") {
-      for (const name of ["url", "title"] as const) if (typeof event[name] === "string") state[name] = event[name];
+      for (const name of ["url", "title", "opener"] as const) if (typeof event[name] === "string") state[name] = event[name];
       for (const name of ["loading", "canGoBack", "canGoForward"] as const) if (typeof event[name] === "boolean") state[name] = event[name];
       if (typeof event.navigation === "number") state.navigation = event.navigation;
       if (typeof event.zoomFactor === "number" && Number.isFinite(event.zoomFactor)) state.zoomFactor = event.zoomFactor;
@@ -908,7 +988,7 @@ export class WorkbenchController {
       if (typeof event.state === "string") state.sleeping = event.state === "sleeping";
       if (typeof event.control === "string") state.takeover = event.control === "user";
       if (event.responsive === true || event.crashed === false && (event.loading === false || typeof event.navigation === "number" && event.navigation !== previous?.navigation)) { state.error = undefined; state.notice = undefined; }
-      if (state.url) this.queueBrowserMeta(tab.id, state.url, state.title);
+      if (tab && state.url) this.queueBrowserMeta(tab.id, state.url, state.title);
     } else if (event.kind === "control") state.takeover = event.control === "user";
     else if (event.kind === "fullscreen") state.fullscreen = event.enabled === true;
     else if (event.kind === "popup") state.popup = event.state === "opened";
@@ -916,8 +996,26 @@ export class WorkbenchController {
     else if (event.kind === "activity") state.activity = event.bot ? String(event.current ?? "pending") : undefined;
     else if (event.kind === "gone") state.error = String(event.reason ?? "page_unavailable");
     else if (event.kind === "blocked" && event.what === "navigation") state.notice = String(event.reason ?? "unsupported_scheme");
-    else if (event.kind === "closed") { void this.serial(async () => { if (this.snapshot.layout.tabs.some(value => value.id === tab.id)) await this.changeNow({ type: "close", id: tab.id }); }).catch(error => this.setError(errorCode(error))); return; }
-    const browserTabs = new Map(this.snapshot.browserTabs); browserTabs.set(tab.id, state); this.publish({ browserTabs });
+    else if (event.kind === "closed") {
+      const opener = previous?.opener, reason = event.reason;
+      this.browserMeta.delete(tabId);
+      if (this.snapshot.browserTabs.has(tabId)) {
+        const browserTabs = new Map(this.snapshot.browserTabs);
+        browserTabs.delete(tabId);
+        this.publish({ browserTabs });
+      }
+      if (pending) {
+        this.closedBeforeOpen.add(tabId);
+        return;
+      }
+      void this.serial(async () => {
+        if (!this.snapshot.layout.tabs.some(value => value.id === tabId)) return;
+        if (reason === "page") await this.changeNow({ type: "delete", id: tabId, restoreId: opener });
+        else await this.changeNow({ type: "close", id: tabId, restoreId: opener });
+      }).catch(error => { if (!this.disposed) this.setError(errorCode(error)); });
+      return;
+    }
+    const browserTabs = new Map(this.snapshot.browserTabs); browserTabs.set(tabId, state); this.publish({ browserTabs });
   }
   cancel(frame: WorkbenchCancelFrame): void {
     const abort = this.pending.get(frame.dispatchId), target = this.pendingTargets.get(frame.dispatchId);
@@ -1088,6 +1186,7 @@ export class WorkbenchController {
             if (abort.signal.aborted || !this.isVisible || Date.now() >= frame.deadline) await this.rememberNativeTab(tab);
             throw error;
           }
+          this.browserEvent({ ...receipt, url: tab.url, title: tab.title, kind: "state", tab: tabId! });
         }
         const status = receipt.status === "ok" ? "success" : receipt.status === "unknown" ? "unknown" : receipt.status === "cancelled" ? "cancelled" : receipt.status === "failed" ? "failed" : "not_executed";
         const outcome = workbenchReceiptSchema.safeParse({ ...base, status, result: json({ ...receipt, ...(tabId ? { tabId } : {}) }), ...(receipt.error ? { error: receipt.error } : {}) });
@@ -1117,6 +1216,7 @@ export class WorkbenchController {
     // Queue the last page address before teardown; its write may finish after it.
     void this.flushBrowserMeta();
     this.disposed = true; this.visible = false;
+    this.pendingBrowserOpens.clear(); this.closedBeforeOpen.clear();
     for (const dispatchId of this.pending.keys()) this.cancel({ v: 1, type: "workbench.cancel", dispatchId, reason: "workbench_disposed" }); this.pending.clear(); this.pendingTargets.clear();
     // Retain emergency text before asynchronous teardown. Release ownership even
     // if the cache has closed; a reconstructed controller can offer recovery.

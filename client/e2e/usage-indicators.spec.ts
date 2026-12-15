@@ -249,7 +249,12 @@ test("phone: nothing beside the composer and no context; quota in the more sheet
     await expect(row).toBeVisible(); await expect(row.locator(".action-value")).toHaveText("80%");
     await expect(page.locator(".usage-indicators")).toHaveCount(0);
     const rows = await page.locator(".mobile-chat-action-list").filter({ has: row }).locator("button").evaluateAll(nodes => nodes.map(node => ({ text: node.querySelector(".action-label")?.textContent, height: node.getBoundingClientRect().height, overflow: node.scrollWidth - node.clientWidth })));
-    expect(rows[0]!.text).toBe("额度"); expect(rows[1]!.text).toBe("连接状态与线路"); expect(rows[0]!.height).toBeCloseTo(rows[1]!.height, 0); expect(rows[0]!.overflow).toBeLessThanOrEqual(1);
+    // The browser has no native screen tools. Check the quota row relative to the connection action.
+    const quotaIndex = rows.findIndex(item => item.text === "额度");
+    expect(quotaIndex).toBeGreaterThanOrEqual(0);
+    expect(rows[quotaIndex + 1]?.text).toBe("连接状态与线路");
+    expect(rows[quotaIndex]!.height).toBeCloseTo(rows[quotaIndex + 1]!.height, 0);
+    expect(rows[quotaIndex]!.overflow).toBeLessThanOrEqual(1);
     await page.screenshot({ path: info.outputPath("phone-more.png"), animations: "disabled" });
     await row.click();
     const details = page.getByRole("dialog", { name: "额度", exact: true });
@@ -300,9 +305,19 @@ test("phone: nothing beside the composer and no context; quota in the more sheet
   } finally { await f.dispose(); }
 });
 
-test("phone with two computers: the battery sits under the computer's name", async ({ page }, info) => {
+for (const platform of ["ios", "android"] as const) test(`${platform} phone with two computers: name and quota share a row next to More`, async ({ page }, info) => {
+  test.setTimeout(120_000);
   const root = await mkdtemp(path.join(os.tmpdir(), "usage-two-hosts-"));
-  const vite = await createServer({ server: { host: "127.0.0.1", port: 0, hmr: false } }); await vite.listen();
+  // Use the native phone header with real pairing and quota requests over the web transport.
+  const vite = await createServer({
+    plugins: [{ name: "phone-host-quota", enforce: "pre", transform(code, id) {
+      if (id.endsWith("/src/mobile-screen-viewer-transport.ts") || id.endsWith("/src/appearance.ts")) {
+        return code.replaceAll("Capacitor.getPlatform()", JSON.stringify(platform));
+      }
+    } }],
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+  });
+  await vite.listen();
   const origin = vite.resolvedUrls!.local[0]!;
   const a = await HubServer.start({ stateDir: path.join(root, "a"), origins: [new URL(origin).origin] }), b = await HubServer.start({ stateDir: path.join(root, "b"), origins: [new URL(origin).origin] });
   const readings = { value: nearlyGone(), quota: true, asked: [] as boolean[] };
@@ -314,38 +329,85 @@ test("phone with two computers: the battery sits under the computer's name", asy
     await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
     await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-    await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+    if (!add) await waitForClientOnline(page);
   }
   try {
-    await a.store.createConversation("owner", ["alpha"], "有读数", "both");
-    await pair(a, "办公室电脑"); await pair(b, "家里电脑", true);
+    const hostName = platform === "ios" ? "办公室电脑" : "办公室的开发电脑与测试工作台";
+    const conversation = await a.store.createConversation("owner", ["alpha"], "有读数", "both");
+    await pair(a, hostName); await pair(b, "家里电脑", true);
+    const hosts = page.getByRole("combobox", { name: "筛选运行主机", exact: true });
+    await expect(hosts.getByRole("option")).toHaveText(["全部主机", hostName, "家里电脑"]);
     await page.setViewportSize({ width: 390, height: 844 });
-    await workspace(page).getByRole("button", { name: "打开会话列表", exact: true }).click();
-    await workspace(page).locator(".mobile-home .mh-row").filter({ hasText: "有读数" }).click();
-    const header = workspace(page).locator(".conversation-header"), low = header.getByRole("button", { name: "运行于 办公室电脑，额度快用完了，查看额度", exact: true });
-    for (const width of [390, 320]) {
-      await page.setViewportSize({ width, height: 844 });
+    await selectConversation(page, conversation.title);
+    const header = workspace(page).locator(".conversation-header"), low = header.getByRole("button", { name: `运行于 ${hostName}，额度快用完了，查看额度`, exact: true });
+    await expect(page.locator("html")).toHaveAttribute("data-platform", platform);
+    await expect(header.locator(".screen-trigger")).toHaveCount(0);
+    for (const viewport of [{ width: 430, height: 932 }, { width: 390, height: 844 }, { width: 360, height: 792 }, { width: 320, height: 669 }]) {
+      await page.setViewportSize(viewport);
       await expect(low).toBeVisible();
-      const layout = await header.evaluate(node => { const item = node.querySelector(".header-host-usage")!, chip = item.querySelector(".host-source-badge")!.getBoundingClientRect(), battery = item.querySelector(".usage-battery")!.getBoundingClientRect(), box = item.getBoundingClientRect(), title = node.querySelector(".header-title")!.getBoundingClientRect();
-        return { chipBottom: chip.bottom, batteryTop: battery.top, chipMiddle: chip.left + chip.width / 2, batteryMiddle: battery.left + battery.width / 2, left: box.left, right: box.right, headerRight: node.getBoundingClientRect().right, titleRight: title.right, titleWidth: title.width, top: box.top, bottom: box.bottom, headerTop: node.getBoundingClientRect().top, headerBottom: node.getBoundingClientRect().bottom, overflow: node.scrollWidth - node.clientWidth, page: document.documentElement.scrollWidth - innerWidth }; });
-      expect(layout.batteryTop).toBeGreaterThanOrEqual(layout.chipBottom - 1);
-      expect(Math.abs(layout.batteryMiddle - layout.chipMiddle)).toBeLessThan(2);
-      expect(layout.left).toBeGreaterThanOrEqual(layout.titleRight - 1); expect(layout.right).toBeLessThanOrEqual(layout.headerRight + 1);
-      expect(layout.top).toBeGreaterThanOrEqual(layout.headerTop - 1); expect(layout.bottom).toBeLessThanOrEqual(layout.headerBottom + 1);
-      expect(layout.titleWidth).toBeGreaterThan(88); expect(layout.overflow).toBeLessThanOrEqual(1); expect(layout.page).toBeLessThanOrEqual(0);
-      await header.screenshot({ path: info.outputPath(`phone-two-hosts-low-${width}.png`), animations: "disabled" });
+      const layout = await header.evaluate(node => {
+        const item = node.querySelector(".header-host-usage")!;
+        const more = node.querySelector(".mobile-chat-more")!;
+        const chipText = item.querySelector<HTMLElement>(".host-source-badge > span")!;
+        const chip = item.querySelector(".host-source-badge")!.getBoundingClientRect();
+        const battery = item.querySelector(".usage-battery")!.getBoundingClientRect();
+        const box = item.getBoundingClientRect(), moreBox = more.getBoundingClientRect();
+        const bounds = node.getBoundingClientRect();
+        const title = node.querySelector<HTMLElement>(".chat-identity > span[title]")!;
+        const hit = (x: number, y: number) => document.elementFromPoint(x, y)?.closest("button");
+        return {
+          gap: battery.left - chip.right,
+          offset: Math.abs(chip.top + chip.height / 2 - battery.top - battery.height / 2),
+          nameTruncated: chipText.scrollWidth > chipText.clientWidth,
+          nameWidth: chipText.clientWidth,
+          batteryVisible: battery.width > 0 && battery.right <= box.right + 1,
+          withinHeader: box.left >= bounds.left && box.right <= bounds.right && box.top >= bounds.top && box.bottom <= bounds.bottom,
+          height: box.height,
+          overlap: box.right - moreBox.left,
+          quotaEdgeHit: hit(box.right - 1, box.top + box.height / 2) === item,
+          moreEdgeHit: hit(moreBox.left + 1, moreBox.top + moreBox.height / 2) === more,
+          titleOverflow: title.scrollWidth - title.clientWidth,
+          overflow: node.scrollWidth - node.clientWidth,
+          pageOverflow: document.documentElement.scrollWidth - innerWidth,
+        };
+      });
+      expect(layout.overlap).toBeLessThanOrEqual(0);
+      expect(layout.quotaEdgeHit).toBe(true);
+      expect(layout.moreEdgeHit).toBe(true);
+      expect(layout.height).toBeGreaterThanOrEqual(44);
+      expect(layout.withinHeader).toBe(true);
+      expect(layout.gap).toBeGreaterThanOrEqual(4);
+      expect(layout.offset).toBeLessThan(2);
+      expect(layout.batteryVisible).toBe(true);
+      expect(layout.nameWidth).toBeGreaterThan(20);
+      if (platform === "android" && viewport.width === 320) expect(layout.nameTruncated).toBe(true);
+      if (platform === "ios" && viewport.width === 430) expect(layout.nameTruncated).toBe(false);
+      expect(layout.titleOverflow).toBeLessThanOrEqual(1);
+      expect(layout.overflow).toBeLessThanOrEqual(1);
+      expect(layout.pageOverflow).toBeLessThanOrEqual(0);
+      await header.screenshot({ path: info.outputPath(`phone-two-hosts-low-${viewport.width}.png`), animations: "disabled" });
     }
     // While a reply runs, a narrow phone shows only a dot at the end of the title row. The name with its battery
     // keeps clear of it (the dot's ring reaches 3px further) and does not run into the button after it.
-    const conversationId = (await a.store.db.get<{ id: string }>("SELECT id FROM conversations WHERE title=?", ["有读数"]))!.id;
+    const conversationId = conversation.id;
     const reply = await a.store.publishBotMessage("alpha", { conversationId, blocks: [{ type: "text", text: "正在整理" }], status: "streaming" });
     for (const width of [360, 320]) {
       await page.setViewportSize({ width, height: 844 });
       await expect(header.locator(".header-activity .activity-dot")).toBeVisible();
-      const spacing = await header.evaluate(node => { const dot = node.querySelector(".activity-dot")!.getBoundingClientRect(), group = node.querySelector(".header-host-usage")!, box = group.getBoundingClientRect(), next = group.nextElementSibling!, glyph = (next.querySelector("svg") ?? next).getBoundingClientRect();
-        return { fromDot: box.left - dot.right, toNextGlyph: glyph.left - box.right, title: node.querySelector(".header-title")!.getBoundingClientRect().width, overflow: node.scrollWidth - node.clientWidth }; });
-      expect(spacing.fromDot).toBeGreaterThanOrEqual(11); expect(spacing.toNextGlyph).toBeGreaterThanOrEqual(4);
-      expect(spacing.title).toBeGreaterThan(88); expect(spacing.overflow).toBeLessThanOrEqual(1);
+      const spacing = await header.evaluate(node => {
+        const dot = node.querySelector(".activity-dot")!.getBoundingClientRect();
+        const box = node.querySelector(".header-host-usage")!.getBoundingClientRect();
+        const glyph = node.querySelector(".mobile-chat-more svg")!.getBoundingClientRect();
+        const title = node.querySelector<HTMLElement>(".chat-identity > span[title]")!;
+        return {
+          fromDot: box.left - dot.right,
+          toNextGlyph: glyph.left - box.right,
+          titleOverflow: title.scrollWidth - title.clientWidth,
+          overflow: node.scrollWidth - node.clientWidth,
+        };
+      });
+      expect(spacing.fromDot).toBeGreaterThan(3); expect(spacing.toNextGlyph).toBeGreaterThanOrEqual(4);
+      expect(spacing.titleOverflow).toBeLessThanOrEqual(1); expect(spacing.overflow).toBeLessThanOrEqual(1);
     }
     await a.store.publishBotMessage("alpha", { id: reply.id, conversationId, blocks: [{ type: "text", text: "整理好了" }], status: "complete" });
     await page.setViewportSize({ width: 320, height: 844 });
@@ -353,17 +415,22 @@ test("phone with two computers: the battery sits under the computer's name", asy
     await expect(page.getByRole("dialog", { name: "额度", exact: true })).toContainText("1%");
     await page.getByRole("dialog", { name: "额度", exact: true }).getByRole("button", { name: "关闭额度", exact: true }).click();
     await expect(header.locator(".header-host-usage .usage-battery")).toHaveAttribute("data-tone", "empty");
-    // With quota to spare the battery stays under the name, charged to what is left, in the quiet tone and without a number.
+    // With quota to spare the battery stays beside the name, charged to what is left, in the quiet tone and without a number.
     readings.value = plenty();
     await workspace(page).getByRole("button", { name: "打开会话列表", exact: true }).click();
     await workspace(page).locator(".mobile-home .mh-row").filter({ hasText: "有读数" }).click();
-    const spare = header.getByRole("button", { name: "运行于 办公室电脑，额度可用 80%", exact: true });
+    const spare = header.getByRole("button", { name: `运行于 ${hostName}，额度可用 80%`, exact: true });
     await expect(spare).toBeVisible();
     await expect(spare.locator(".usage-battery")).toHaveAttribute("data-tone", "ok");
     expect(Number(await spare.locator(".usage-battery-left").getAttribute("width"))).toBeCloseTo(13 * 0.8, 3);
-    expect(await spare.innerText()).toContain("办公室电脑"); expect(await spare.innerText()).not.toMatch(/[0-9%]/);
-    const under = await spare.evaluate(node => { const chip = node.querySelector(".host-source-badge")!.getBoundingClientRect(), battery = node.querySelector(".usage-battery")!.getBoundingClientRect(); return { chipBottom: chip.bottom, batteryTop: battery.top, middle: Math.abs(chip.left + chip.width / 2 - battery.left - battery.width / 2) }; });
-    expect(under.batteryTop).toBeGreaterThanOrEqual(under.chipBottom - 1); expect(under.middle).toBeLessThan(2);
+    expect(await spare.innerText()).toContain(hostName); expect(await spare.innerText()).not.toMatch(/[0-9%]/);
+    const spacing = await spare.evaluate(node => {
+      const chip = node.querySelector(".host-source-badge")!.getBoundingClientRect();
+      const battery = node.querySelector(".usage-battery")!.getBoundingClientRect();
+      return { gap: battery.left - chip.right, offset: Math.abs(chip.top + chip.height / 2 - battery.top - battery.height / 2) };
+    });
+    expect(spacing.gap).toBeGreaterThanOrEqual(4);
+    expect(spacing.offset).toBeLessThan(2);
     await header.screenshot({ path: info.outputPath("phone-two-hosts-plenty.png"), animations: "disabled" });
   } finally { await page.close(); await gateway.disconnect(); await a.close(); await b.close(); await vite.close(); await rm(root, { recursive: true, force: true }); }
 });

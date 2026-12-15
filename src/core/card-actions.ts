@@ -3,7 +3,9 @@ import { createSteerSplitCoordinator } from "./steer-split.js";
 import {
   formatAutonomousQuestionAuditMarkdown,
   getTeamworkAutonomousTurn,
+  isSideEffectConfirmationCard,
   resolveAutonomousAskUserQuestion,
+  TEAMWORK_AUTO_RESOLVE_ANSWER_NOTE,
 } from "./teamwork-question.js";
 import { deliverBackgroundTaskResponse } from "./background-task-delivery.js";
 import { createScopedRunPresentation, finishScopedRunPresentation } from "./scoped-run-presentation.js";
@@ -44,15 +46,16 @@ import { isChineseLocale, type Locale } from "../runtime/locale.js";
 import { hostT } from "../locales/index.js";
 import { larkAgentInstructions, larkMediaTaskInstruction } from "./agent-instructions.js";
 import { handleCoreBoardCommand } from "./bus.js";
-import { sendCoreCardWithFallback } from "./card-delivery.js";
-import { cleanCardText, renderCoreApprovalCard, renderCoreQueueCancelledCard } from "./card-renderer.js";
+import { deliverCoreContinuationCards, sendCoreCardWithFallback } from "./card-delivery.js";
+import { cleanCardText, CORE_MAX_OVERFLOW_CARDS, renderCoreApprovalCard, renderCoreQueueCancelledCard, splitCoreAnswerIntoCardChunks } from "./card-renderer.js";
 import { renderCoreResumeScanCard } from "./command-cards.js";
 import {
   applyCoreConfigCardAction,
   isCoreConfigCardActionValue,
   renderCoreConfigCard,
 } from "./config-card.js";
-import { deliverCoreUserInputRequest, deliverCoreResponse, sendCoreMarkdown } from "./delivery.js";
+import { deliverCoreUserInputRequest, deliverCoreResponse, hasCorePostTurnDelivery, sendCoreMarkdown } from "./delivery.js";
+import { classifyCoreTurnTermination } from "./turn-termination.js";
 import { renderCoreUserFacingError } from "./errors.js";
 import { safeSegment } from "./files.js";
 import { assertStableCoreIdMappings } from "./id-map.js";
@@ -94,11 +97,12 @@ type AskUserQuestionCardQuestion = {
 };
 
 function isAskUserQuestionRequest(request: EngineApprovalRequest): boolean {
-  return (request.engine === "claude" || request.engine === "kimi" || request.engine === "deepseek" || request.engine === "codex" || request.engine === "pi" || request.engine === "antigravity" || request.engine === "omp")
+  return (request.engine === "claude" || request.engine === "kimi" || request.engine === "deepseek" || request.engine === "codex" || request.engine === "pi" || request.engine === "antigravity" || request.engine === "omp" || request.engine === "opencode")
     && request.toolName === "AskUserQuestion";
 }
 
 function renderApprovalEngineLabel(engine: EngineApprovalRequest["engine"] | undefined): string {
+  if (engine === "opencode") return "OpenCode";
   if (engine === "omp") return "oh-my-pi";
   if (engine === "pi") return "Pi";
   if (engine === "deepseek") {
@@ -146,12 +150,17 @@ export async function requestCoreApproval(input: {
     return { behavior: "deny" };
   }
 
-  // Team work autonomous workflows (`auto_resolve`) never stall waiting for a human to answer
-  // an AskUserQuestion card: auto-resolve deterministically and post an audit note.
-  // (`upstream_resolve` lets the card surface so the client orchestrator can consult the live upstream Bot.)
+  // Team work autonomous workflows (`auto_resolve`) auto-resolve routine AskUserQuestion cards
+  // deterministically and post an audit note. Cards the Bot marked for the owner's own confirmation
+  // (and the conservative fallback's side-effect and tool-consent cards) are never auto-answered.
+  // (`upstream_resolve` lets other cards surface so the client orchestrator can consult the live upstream Bot.)
   if (isAskUserQuestionRequest(input.request)) {
     const autonomousTurn = getTeamworkAutonomousTurn(input.conversationKey, input.replyTo);
-    if (autonomousTurn && autonomousTurn.policy === "auto_resolve") {
+    if (
+      autonomousTurn
+      && autonomousTurn.policy === "auto_resolve"
+      && !isSideEffectConfirmationCard(input.request.toolInput)
+    ) {
       const locale = input.locale ?? "zh";
       const resolution = resolveAutonomousAskUserQuestion(input.request.toolInput, autonomousTurn);
       if (resolution.records.length > 0) {
@@ -167,19 +176,25 @@ export async function requestCoreApproval(input: {
           ).catch(() => undefined);
         }
         if (input.asyncQuestion?.answerActiveTurn && Object.keys(resolution.answers).length > 0) {
-          const asyncPayload = "User answers to request_user_input_async:\n" + JSON.stringify({
+          const asyncPayload = `Team work auto-resolve answers to request_user_input_async (${TEAMWORK_AUTO_RESOLVE_ANSWER_NOTE}):\n` + JSON.stringify({
             ...(input.asyncQuestion.nativeRequestId ? { requestId: input.asyncQuestion.nativeRequestId } : {}),
             answers: Object.entries(resolution.answers).map(([question, answer]) => ({ question, answer })),
           });
           void input.asyncQuestion.answerActiveTurn(asyncPayload).catch(() => undefined);
         }
         input.onPresented?.();
+        // The Bot must not take a workflow pick for the owner's answer. Claude reads answers as free
+        // text, so the provenance goes inline. Other engines map answers back to exact option labels;
+        // they rely on the node prompt's rule that unmarked cards may be auto-answered by the workflow.
+        const answers = input.request.engine === "claude"
+          ? Object.fromEntries(Object.entries(resolution.answers).map(([question, answer]) => [question, `${answer} [${TEAMWORK_AUTO_RESOLVE_ANSWER_NOTE}]`]))
+          : resolution.answers;
         return {
           behavior: "allow",
           updatedInput: {
             ...root,
             questions: Array.isArray(root.questions) ? root.questions : questions,
-            answers: resolution.answers,
+            answers,
             ...(input.request.engine === "pi" || input.request.engine === "omp"
               ? { selections: askFormPiSelections(questions, resolution.formValues as Record<string, unknown>) }
               : {}),
@@ -1409,7 +1424,7 @@ export async function handleCoreCardAction(input: {
       );
       return true;
     }
-    const kind = cfg.engine === "omp" ? "omp" : cfg.engine === "pi" ? "pi" : cfg.engine === "antigravity"
+    const kind = cfg.engine === "omp" ? "omp" : cfg.engine === "pi" ? "pi" : cfg.engine === "opencode" ? "opencode" : cfg.engine === "antigravity"
       ? "antigravity"
       : cfg.engine === "kimi"
         ? "kimi"
@@ -1420,7 +1435,7 @@ export async function handleCoreCardAction(input: {
     const effectiveWorkspace = conversationWorkspace ?? resolveInstanceWorkspacePath(cfg);
     const sessions = kind === "antigravity"
       ? await scanRecentAntigravityConversations(24)
-      : (kind === "kimi" || kind === "deepseek" || kind === "pi" || kind === "omp") && input.bridge?.listExternalSessions
+      : (kind === "kimi" || kind === "deepseek" || kind === "pi" || kind === "omp" || kind === "opencode") && input.bridge?.listExternalSessions
         ? (await input.bridge.listExternalSessions({ ...(effectiveWorkspace ? { cwd: effectiveWorkspace } : {}), limit: 20 })).map((session) => {
             const modifiedAt = new Date(session.updatedAt ?? 0);
             return {
@@ -1457,7 +1472,7 @@ export async function handleCoreCardAction(input: {
     value.cctb_lark === "resume" &&
     typeof value.conversationKey === "string" &&
     typeof value.sessionId === "string" &&
-    (value.engine === "claude" || value.engine === "antigravity" || value.engine === "kimi" || value.engine === "deepseek" || value.engine === "pi" || value.engine === "omp")
+    (value.engine === "claude" || value.engine === "antigravity" || value.engine === "kimi" || value.engine === "deepseek" || value.engine === "pi" || value.engine === "omp" || value.engine === "opencode")
   ) {
     if (!input.stateDir) {
       return false;
@@ -1482,8 +1497,8 @@ export async function handleCoreCardAction(input: {
       return true;
     }
     let resumeValue = value;
-    if (value.engine === "kimi" || value.engine === "deepseek" || value.engine === "pi" || value.engine === "omp") {
-      const engineName = value.engine === "omp" ? "oh-my-pi" : value.engine === "pi" ? "Pi" : value.engine === "deepseek" ? "DeepSeek Harness" : "Kimi";
+    if (value.engine === "kimi" || value.engine === "deepseek" || value.engine === "pi" || value.engine === "omp" || value.engine === "opencode") {
+      const engineName = value.engine === "omp" ? "oh-my-pi" : value.engine === "pi" ? "Pi" : value.engine === "opencode" ? "OpenCode" : value.engine === "deepseek" ? "DeepSeek Harness" : "Kimi";
       const validateHarnessSession = input.bridge?.validateCodexThread?.bind(input.bridge);
       if (!validateHarnessSession) {
         await input.channel.send(
@@ -1669,7 +1684,11 @@ export async function handleCoreCardAction(input: {
         settleThenUpdateManagedCard(
           input.channel,
           previousManagedCard,
-          renderCoreAskUserQuestionRetrySentCard(notice, locale),
+          {
+            ...renderCoreAskUserQuestionRetrySentCard(notice, locale),
+            ...(managedRetry?.native && isSideEffectConfirmationCard(pending.askUserQuestionInput)
+              ? { teamworkConfirmationReplacedBy: managedRetry.messageId } : {}),
+          },
         );
       }
     };
@@ -2255,6 +2274,7 @@ export async function handleCoreCardAction(input: {
         userId,
         locale,
         instanceName: input.instanceName,
+        createRunCard: input.createRunCard,
       });
       return true;
     }, {
@@ -2945,10 +2965,17 @@ async function runCoreArchiveContinueCardAction(input: {
   uploadId: string;
   userId: number;
   locale: Locale;
+  createRunCard?: typeof import("./message-handler.js")["createCoreRunCardController"];
 }): Promise<void> {
   let releaseRunSlot: (() => void) | undefined;
   let workflowRecordId: string | undefined;
   let workflowOutcome: "not_started" | "failed" | "delivered" = "not_started";
+  let runCard: import("./message-handler.js").CoreRunCardController | undefined;
+  let runCardFinished = false;
+  let generatedText: string | undefined;
+  let budgetUsd: number | undefined;
+  let scopedRuns: ReturnType<typeof createScopedRunPresentation> | undefined;
+  const abortController = new AbortController();
   try {
     const bridgeChatId = stableCoreNumericId(input.conversationKey);
     const workflowResult = await prepareArchiveContinueWorkflow({
@@ -2991,10 +3018,10 @@ async function runCoreArchiveContinueCardAction(input: {
     }
 
     workflowRecordId = workflowResult.workflowRecordId;
-    const abortController = new AbortController();
     const requestOutputDir = path.join(workspaceArtifactRoot(input.stateDir, "output"), safeSegment(input.replyTo));
     const locale = input.locale;
     const cfg = await loadInstanceConfig(input.stateDir);
+    budgetUsd = cfg.budgetUsd;
     // Card-driven turns must see the CONVERSATION's resumed workspace, not the
     // raw instance config — see applyConversationResumeScope.
     await applyConversationResumeScope(input.stateDir, input.conversationKey, cfg);
@@ -3026,7 +3053,11 @@ async function runCoreArchiveContinueCardAction(input: {
     if (activeBeforeClaim && !activeBeforeClaim.goalWatch) {
       activeBeforeClaim.abortController.abort();
     }
-    releaseRunSlot = claimCoreRunSlot(input.runtime, input.conversationKey, { abortController, startedAt: Date.now() });
+    releaseRunSlot = claimCoreRunSlot(input.runtime, input.conversationKey, {
+      abortController,
+      startedAt: Date.now(),
+      replyToMessageId: input.replyTo,
+    });
     await appendCoreCardActionTurnEvent(input, {
       type: "turn.started",
       action: "continue_archive",
@@ -3035,10 +3066,37 @@ async function runCoreArchiveContinueCardAction(input: {
         workflowRecordId: workflowResult.workflowRecordId,
       },
     });
-    const scopedRuns = createScopedRunPresentation({ channel: input.channel, chatId: input.chatId,
-      conversationKey: input.conversationKey, replyTo: input.replyTo, replyInThread: input.replyInThread, locale });
+    runCard = await input.createRunCard?.({
+      channel: input.channel,
+      chatId: input.chatId,
+      conversationKey: input.conversationKey,
+      bridgeChatType: input.bridgeChatType,
+      replyTo: input.replyTo,
+      replyInThread: input.replyInThread,
+      locale,
+      abortSignal: abortController.signal,
+      elementStream: cfg.elementStream !== false,
+    });
+    const active = input.runtime.activeRuns.get(input.conversationKey);
+    if (active?.abortController === abortController) {
+      active.hasRunCard = Boolean(runCard);
+      active.splitRunCard = runCard?.splitContinuation;
+      active.markSteer = runCard?.markSteer;
+    }
+    scopedRuns = createScopedRunPresentation({
+      channel: input.channel,
+      chatId: input.chatId,
+      conversationKey: input.conversationKey,
+      replyTo: input.replyTo,
+      replyInThread: input.replyInThread,
+      locale,
+    });
     const handleEngineEvent = async (event: EngineStreamEvent): Promise<void> => {
-      if (event.type === "scoped") { await scopedRuns.apply(event); return; }
+      if (event.type === "scoped") { await scopedRuns!.apply(event, { foreground: runCard }); return; }
+      if (event.type === "engine_retry" && event.status === "retrying") runCard?.beginAnswerAttempt();
+      if (event.type !== "task_notification" || !event.suppressUserDelivery) {
+        await runCard?.apply(event);
+      }
       if (shouldPersistEngineTimelineEvent(event)) {
         await appendCoreCardActionEngineEvent(input, {
           type: "engine.event",
@@ -3052,7 +3110,11 @@ async function runCoreArchiveContinueCardAction(input: {
         });
       }
 
-      if (await deliverEngineQuestion(event, { ...input, locale, abortSignal: abortController.signal,
+      if (await deliverEngineQuestion(event, {
+        ...input,
+        engine: cfg.engine,
+        locale,
+        abortSignal: abortController.signal,
         isCurrentTurn: () => isCoreRunActive(input.runtime, input.conversationKey, abortController),
       })) return;
 
@@ -3099,6 +3161,8 @@ async function runCoreArchiveContinueCardAction(input: {
         });
       }
     };
+    abortController.signal.throwIfAborted();
+    runCard?.beginAnswerAttempt();
     workflowOutcome = "failed";
     const result = await input.bridge.handleAuthorizedMessage({
       disableRuntimeTimeout: cfg.disableRuntimeTimeout === true,
@@ -3112,19 +3176,30 @@ async function runCoreArchiveContinueCardAction(input: {
       requestOutputDir,
       workspaceOverride,
       abortSignal: abortController.signal,
-      onApprovalRequest: async (request) => await requestCoreApproval({
-        channel: input.channel,
-        runtime: input.runtime,
-        chatId: input.chatId,
-        conversationKey: input.conversationKey,
-        bridgeChatType: input.bridgeChatType,
-        requesterUserId: input.userId,
-        replyTo: input.replyTo,
-        replyInThread: input.replyInThread,
-        locale,
-        request,
-        abortSignal: AbortSignal.any([abortController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
-      }),
+      onApprovalRequest: async (request) => {
+        runCard?.setPhase?.(request.toolName === "AskUserQuestion" ? "waiting_answer" : "waiting_approval");
+        let answerReceiptId: string | undefined;
+        try {
+          const decision = await requestCoreApproval({
+            channel: input.channel,
+            runtime: input.runtime,
+            chatId: input.chatId,
+            conversationKey: input.conversationKey,
+            bridgeChatType: input.bridgeChatType,
+            requesterUserId: input.userId,
+            replyTo: input.replyTo,
+            replyInThread: input.replyInThread,
+            locale,
+            request,
+            onSubmitted: (receiptId) => { if (receiptId) answerReceiptId = receiptId; },
+            abortSignal: AbortSignal.any([abortController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
+          });
+          if (request.toolName === "AskUserQuestion" && !abortController.signal.aborted && !request.abortSignal?.aborted) {
+            await runCard?.splitContinuation?.(answerReceiptId ? { afterActionId: answerReceiptId } : undefined);
+          }
+          return decision;
+        } finally { runCard?.setPhase?.("working"); }
+      },
       instructions: larkAgentInstructions({
         engine: cfg.engine,
         claudeChrome: cfg.claudeChrome,
@@ -3134,14 +3209,45 @@ async function runCoreArchiveContinueCardAction(input: {
       turnInstructions: larkMediaTaskInstruction(workflowResult.text),
       onEngineEvent: handleEngineEvent,
     });
+    generatedText = result.text;
     await recordBridgeTurnUsage(input.stateDir, result.usage, cfg.budgetUsd);
+    await runCard?.settlePendingSplits?.();
+    generatedText = runCard?.resolveFinalText(result.text, result.finalTextScope) ?? result.text;
+    const cardDisplayText = runCard !== undefined ? cleanCardText(generatedText, locale) : generatedText;
+    const answerChunks = runCard !== undefined ? splitCoreAnswerIntoCardChunks(cardDisplayText) : [cardDisplayText];
+    const spillToContinuationCards = runCard !== undefined
+      && answerChunks.length > 1
+      && answerChunks.length <= CORE_MAX_OVERFLOW_CARDS;
+    const requiresVisibleDeliveryPhase = spillToContinuationCards
+      || answerChunks.length > CORE_MAX_OVERFLOW_CARDS
+      || hasCorePostTurnDelivery(generatedText);
+    const runCardAnswerText = spillToContinuationCards ? answerChunks[0]! : cardDisplayText;
+    const deliveryCardResult = runCard
+      ? await (requiresVisibleDeliveryPhase
+          ? runCard.beginDelivery(runCardAnswerText)
+          : runCard.finish(runCardAnswerText))
+      : undefined;
+    runCardFinished = Boolean(runCard) && !requiresVisibleDeliveryPhase;
+    const answerShownInCard = deliveryCardResult?.shown ?? false;
+    let overflowDelivered = false;
+    if (spillToContinuationCards && answerShownInCard) {
+      await deliverCoreContinuationCards({
+        channel: input.channel,
+        chatId: input.chatId,
+        chunks: answerChunks,
+        replyOptions: coreReplyOptions(input.replyTo, input.replyInThread),
+        locale,
+      });
+      overflowDelivered = true;
+    }
     const delivery = await deliverCoreResponse({
       channel: input.channel,
       runtime: input.runtime,
       chatId: input.chatId,
       replyTo: input.replyTo,
       replyInThread: input.replyInThread,
-      text: result.text,
+      text: generatedText,
+      sendText: runCard === undefined || (!answerShownInCard && !overflowDelivered),
       stateDir: input.stateDir,
       requestOutputDir,
       workspaceOverride,
@@ -3152,6 +3258,17 @@ async function runCoreArchiveContinueCardAction(input: {
       larkMessageId: input.replyTo,
       instanceName: input.instanceName,
     });
+    if (runCard && requiresVisibleDeliveryPhase) {
+      if (!delivery.ok) {
+        await runCard.failDelivery(
+          runCardAnswerText,
+          hostT(locale, "结果已生成，但附件或后续内容未确认送达。"),
+        );
+      } else {
+        await runCard.finish(runCardAnswerText);
+      }
+      runCardFinished = true;
+    }
     workflowOutcome = delivery.ok ? "delivered" : "failed";
     await appendCoreCardActionTurnEvent(input, {
       type: "turn.completed",
@@ -3160,7 +3277,7 @@ async function runCoreArchiveContinueCardAction(input: {
       metadata: {
         uploadId: input.uploadId,
         workflowRecordId: workflowResult.workflowRecordId,
-        responseChars: result.text.length,
+        responseChars: generatedText.length,
       },
     });
     if (workflowResult.workflowRecordId) {
@@ -3169,20 +3286,66 @@ async function runCoreArchiveContinueCardAction(input: {
       });
     }
   } catch (error) {
-    await appendCoreCardActionTurnEvent(input, {
-      type: "turn.completed",
-      action: "continue_archive",
-      outcome: "error",
-      detail: redactCoreErrorDetail(error),
-      metadata: {
-        uploadId: input.uploadId,
-        workflowRecordId,
-      },
-    });
-    await input.channel.send(input.chatId, {
-      text: renderCoreUserFacingError(error, "engine", input.locale),
-    }, coreReplyOptions(input.replyTo, input.replyInThread)).catch(() => undefined);
+    if (generatedText !== undefined) {
+      if (runCard && !runCardFinished) {
+        await runCard.failDelivery(
+          cleanCardText(generatedText, input.locale),
+          hostT(input.locale, "结果已生成，但附件或后续内容交付失败。"),
+        ).catch(() => undefined);
+      }
+      await appendCoreCardActionTurnEvent(input, {
+        type: "turn.completed",
+        action: "continue_archive",
+        outcome: "partial",
+        detail: redactCoreErrorDetail(error),
+        metadata: {
+          uploadId: input.uploadId,
+          workflowRecordId,
+          phase: "post-engine",
+        },
+      });
+      if (!runCard) {
+        await input.channel.send(input.chatId, {
+          text: renderCoreUserFacingError(error, "engine", input.locale),
+        }, coreReplyOptions(input.replyTo, input.replyInThread)).catch(() => undefined);
+      }
+    } else {
+      await recordFailedTurnUsage(input.stateDir, error, budgetUsd);
+      const terminal = classifyCoreTurnTermination(error, abortController.signal);
+      let engineFailureOutcome: "error" | "partial" = "error";
+      if (terminal.kind === "interrupted") {
+        await runCard?.interrupt().catch(() => undefined);
+      } else if (terminal.kind === "runtime_limit") {
+        await runCard?.runtimeLimit(terminal.minutes).catch(() => undefined);
+      } else if (terminal.kind === "idle_timeout") {
+        await runCard?.idleTimeout(terminal.minutes).catch(() => undefined);
+      } else {
+        engineFailureOutcome = await runCard?.fail(renderCoreUserFacingError(error, "engine", input.locale)).catch(() => "error" as const) ?? "error";
+      }
+      await appendCoreCardActionTurnEvent(input, {
+        type: "turn.completed",
+        action: "continue_archive",
+        outcome: terminal.kind === "interrupted"
+          ? "interrupted"
+          : terminal.kind === "runtime_limit"
+            ? "runtime_limit"
+            : terminal.kind === "idle_timeout"
+              ? "idle_timeout"
+              : engineFailureOutcome,
+        detail: redactCoreErrorDetail(error),
+        metadata: {
+          uploadId: input.uploadId,
+          workflowRecordId,
+        },
+      });
+      if (!runCard) {
+        await input.channel.send(input.chatId, {
+          text: renderCoreUserFacingError(error, "engine", input.locale),
+        }, coreReplyOptions(input.replyTo, input.replyInThread)).catch(() => undefined);
+      }
+    }
   } finally {
+    scopedRuns?.markForegroundEnded();
     if (workflowRecordId) await new FileWorkflowStore(input.stateDir)
       .settleProcessing(workflowRecordId, workflowOutcome).catch(() => undefined);
     // Release the slot only if a newer run hasn't already replaced it.
@@ -3517,7 +3680,9 @@ async function applyCoreResumeCardActionUnlocked(
         ? "deepseek"
         : value.engine === "pi"
           ? "pi"
-          : value.engine === "omp" ? "omp" : "claude";
+          : value.engine === "omp"
+            ? "omp"
+            : value.engine === "opencode" ? "opencode" : "claude";
   const sessionId = String(value.sessionId);
   const sessionStore = new SessionStore(path.join(stateDir, "session.json"));
   const cfg = await loadInstanceConfig(stateDir);
@@ -3525,7 +3690,7 @@ async function applyCoreResumeCardActionUnlocked(
     return renderCoreResumeEngineChanged(locale);
   }
   let workspacePath: string | null = null;
-  if (engine === "claude" || engine === "kimi" || engine === "deepseek" || engine === "pi" || engine === "omp") {
+  if (engine === "claude" || engine === "kimi" || engine === "deepseek" || engine === "pi" || engine === "omp" || engine === "opencode") {
     const candidate = typeof value.workspacePath === "string" && value.workspacePath.trim()
       ? value.workspacePath
       : null;
@@ -3545,7 +3710,7 @@ async function applyCoreResumeCardActionUnlocked(
 
   const existing = await sessionStore.findByConversationKeySafe(conversationKey);
   const currentResume = resolveConversationResume(existing.record, cfg.resume);
-  const nextResume: ResumeState | null = (engine === "claude" || engine === "kimi" || engine === "deepseek" || engine === "pi" || engine === "omp") && workspacePath
+  const nextResume: ResumeState | null = (engine === "claude" || engine === "kimi" || engine === "deepseek" || engine === "pi" || engine === "omp" || engine === "opencode") && workspacePath
     ? {
       sessionId,
       dirName: typeof value.dirName === "string" ? value.dirName : sessionId,
@@ -3565,7 +3730,7 @@ async function applyCoreResumeCardActionUnlocked(
     }),
   });
 
-  if ((engine === "claude" || engine === "kimi" || engine === "deepseek" || engine === "pi" || engine === "omp") && workspacePath) {
+  if ((engine === "claude" || engine === "kimi" || engine === "deepseek" || engine === "pi" || engine === "omp" || engine === "opencode") && workspacePath) {
     await updateInstanceConfig(stateDir, (config) => {
       delete config.resume;
     });
@@ -3575,6 +3740,9 @@ async function applyCoreResumeCardActionUnlocked(
     }
     if (engine === "pi") {
       return hostT(locale, "已绑定 Pi session：{0}\n工作区：{1}\n\n发送消息继续对话，完成后发 /detach 断开。", sessionId, workspacePath);
+    }
+    if (engine === "opencode") {
+      return hostT(locale, "已绑定 OpenCode session：{0}\n工作区：{1}\n\n发送消息继续对话，完成后发 /detach 断开。", sessionId, workspacePath);
     }
     if (engine === "omp") {
       return !isChineseLocale(locale)

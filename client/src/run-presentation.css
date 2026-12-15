@@ -90,47 +90,103 @@
  .run-details-tools>button[aria-label]{min-width:44px;padding:4px}
 }
 
-:root{--run-plan-complete-accent:#16a34a;--run-plan-complete-ink:#15803d;--run-plan-complete-card-bg:color-mix(in srgb,#16a34a 3%,var(--bg));--run-plan-complete-count-bg:color-mix(in srgb,#16a34a 13%,transparent);--run-plan-complete-marker-bg:color-mix(in srgb,#16a34a 15%,transparent)}
-:root[data-theme="dark"]{--run-plan-complete-accent:#4ade80;--run-plan-complete-ink:#86efac;--run-plan-complete-card-bg:color-mix(in srgb,#4ade80 5%,var(--bg));--run-plan-complete-count-bg:color-mix(in srgb,#4ade80 16%,transparent);--run-plan-complete-marker-bg:color-mix(in srgb,#4ade80 18%,transparent)}
-@media(prefers-color-scheme:dark){:root[data-theme="system"]{--run-plan-complete-accent:#4ade80;--run-plan-complete-ink:#86efac;--run-plan-complete-card-bg:color-mix(in srgb,#4ade80 5%,var(--bg));--run-plan-complete-count-bg:color-mix(in srgb,#4ade80 16%,transparent);--run-plan-complete-marker-bg:color-mix(in srgb,#4ade80 18%,transparent)}}
+/* The task list follows the theme accent (Monochrome: the chosen 点缀色, the same
+   tone as other working signals) instead of a fixed green; mixes adapt to dark mode. */
+:root{--run-plan-accent:var(--accent)}
+:root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]){--run-plan-accent:var(--mono-signal)}
+:root{--run-plan-complete-accent:var(--run-plan-accent);--run-plan-complete-ink:color-mix(in srgb,var(--run-plan-accent) 78%,var(--text));--run-plan-complete-card-bg:color-mix(in srgb,var(--run-plan-accent) 3%,var(--bg));--run-plan-complete-count-bg:color-mix(in srgb,var(--run-plan-accent) 13%,transparent);--run-plan-complete-marker-bg:color-mix(in srgb,var(--run-plan-accent) 15%,transparent)}
 .run-plan{list-style:none;padding:0}.run-plan li{display:flex;gap:8px;align-items:baseline;margin:8px 0}.run-plan li>span:nth-child(2){flex:1}.run-plan small{color:var(--muted);white-space:nowrap}
 .run-plan-card{margin:10px 0 8px;border:1px solid var(--border);border-radius:10px;background:color-mix(in srgb,var(--hover) 38%,var(--bg));overflow:hidden}
 .run-plan-card.is-complete{border-color:color-mix(in srgb,var(--run-plan-complete-accent) 24%,var(--border));background:var(--run-plan-complete-card-bg)}
 .run-plan-header{width:100%;display:flex;align-items:center;gap:8px;padding:9px 12px;border:0;background:transparent;color:var(--text);font-size:12.5px;line-height:1.4;text-align:left;cursor:pointer;transition:background .15s ease}
 .run-plan-header:hover{background:color-mix(in srgb,var(--hover) 65%,transparent)}
 .run-plan-header:focus-visible{outline:2px solid var(--focus);outline-offset:-2px;border-radius:9px}
-.run-plan-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;color:var(--accent)}
+.run-plan-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;color:var(--run-plan-accent)}
 .run-plan-card.is-complete .run-plan-icon{color:var(--run-plan-complete-accent)}
+.run-plan-icon.is-failed{color:var(--red)}
+.run-plan-icon.is-just-all-done-a{animation:run-plan-done-pop-a .52s cubic-bezier(.22,1,.36,1) both}
+.run-plan-icon.is-just-all-done-b{animation:run-plan-done-pop-b .52s cubic-bezier(.22,1,.36,1) both}
 .run-plan-heading{flex:1;min-width:0;display:flex;align-items:baseline;gap:8px}
 .run-plan-title{font-weight:600;color:var(--text);flex:none}
 .run-plan-subtitle{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted);font-weight:400}
 .run-plan-count{flex:none;padding:1px 7px;border-radius:999px;background:color-mix(in srgb,var(--border) 55%,transparent);color:var(--muted);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.6}
-.run-plan-card.is-complete .run-plan-count{background:var(--run-plan-complete-count-bg);color:var(--run-plan-complete-ink)}
+.run-plan-count.is-pulsing-a{animation:run-plan-count-bump-a .44s cubic-bezier(.22,1,.36,1) both}
+.run-plan-count.is-pulsing-b{animation:run-plan-count-bump-b .44s cubic-bezier(.22,1,.36,1) both}
+.run-plan-card.is-complete .run-plan-count,.run-plan-dock.is-complete .run-plan-count{background:var(--run-plan-complete-count-bg);color:var(--run-plan-complete-ink)}
 .run-plan-chevron{flex:none;color:var(--muted);transition:transform .16s ease}
-.run-plan-card.is-collapsed .run-plan-chevron{transform:rotate(-90deg)}
-.run-plan-track{height:2px;background:color-mix(in srgb,var(--border) 68%,transparent);overflow:hidden}
-.run-plan-fill{height:100%;background:color-mix(in srgb,var(--accent) 82%,transparent);transition:width .24s ease}
-.run-plan-card.is-complete .run-plan-fill{background:var(--run-plan-complete-accent)}
+.run-plan-card.is-collapsed .run-plan-chevron,.run-plan-dock.is-collapsed .run-plan-chevron{transform:rotate(-90deg)}
+.run-plan-track{height:3px;background:color-mix(in srgb,var(--border) 68%,transparent);overflow:hidden}
+.run-plan-fill{height:100%;background:color-mix(in srgb,var(--run-plan-complete-accent) 82%,transparent);transition:width .32s cubic-bezier(.22,1,.36,1)}
+.run-plan-card.is-complete .run-plan-fill,.run-plan-dock.is-complete .run-plan-fill{background:var(--run-plan-complete-accent)}
 .run-plan-body{padding:6px 8px 8px}
 .run-plan-inline{margin:8px 0 4px}
 .run-plan-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:3px}
 .run-plan-item{display:flex;align-items:flex-start;gap:9px;padding:6px 8px;border-radius:8px;border:1px solid transparent;font-size:12.5px;line-height:1.5;color:var(--text);transition:background .15s ease,border-color .15s ease}
-.run-plan-item.is-in-progress{background:color-mix(in srgb,var(--accent) 6%,var(--bg));border-color:color-mix(in srgb,var(--accent) 12%,var(--border))}
-.run-plan-item.is-completed{color:var(--muted)}
+.run-plan-item.is-in-progress{background:color-mix(in srgb,var(--run-plan-accent) 6%,var(--bg));border-color:color-mix(in srgb,var(--run-plan-accent) 12%,var(--border))}
+.run-plan-item.is-completed,.run-plan-item.is-skipped{color:var(--muted)}
+.run-plan-item.is-failed{background:color-mix(in srgb,var(--red) 4%,var(--bg));border-color:color-mix(in srgb,var(--red) 16%,var(--border))}
+.run-plan-item.is-just-completed-a{animation:run-plan-row-complete-a .62s cubic-bezier(.22,1,.36,1) var(--plan-complete-delay,0ms) both}
+.run-plan-item.is-just-completed-b{animation:run-plan-row-complete-b .62s cubic-bezier(.22,1,.36,1) var(--plan-complete-delay,0ms) both}
 .run-plan-marker{width:16px;height:16px;margin-top:2px;flex:none;border-radius:50%;display:inline-flex;align-items:center;justify-content:center}
 .run-plan-item.is-completed .run-plan-marker{background:var(--run-plan-complete-marker-bg);color:var(--run-plan-complete-ink)}
-.run-plan-item.is-in-progress .run-plan-marker{background:color-mix(in srgb,var(--accent) 11%,transparent);color:var(--accent)}
+.run-plan-item.is-just-completed-a .run-plan-marker{animation:run-plan-check-pop-a .44s cubic-bezier(.22,1,.36,1) var(--plan-complete-delay,0ms) both}
+.run-plan-item.is-just-completed-b .run-plan-marker{animation:run-plan-check-pop-b .44s cubic-bezier(.22,1,.36,1) var(--plan-complete-delay,0ms) both}
+.run-plan-item.is-just-completed-a .run-plan-check-icon path{stroke-dasharray:24 24;animation:run-plan-check-draw-a .32s ease-out var(--plan-complete-delay,0ms) both}
+.run-plan-item.is-just-completed-b .run-plan-check-icon path{stroke-dasharray:24 24;animation:run-plan-check-draw-b .32s ease-out var(--plan-complete-delay,0ms) both}
+.run-plan-item.is-skipped .run-plan-marker{background:color-mix(in srgb,var(--muted) 15%,transparent);color:var(--muted)}
+.run-plan-item.is-failed .run-plan-marker{background:color-mix(in srgb,var(--red) 14%,transparent);color:var(--red)}
+.run-plan-item.is-in-progress .run-plan-marker{background:color-mix(in srgb,var(--run-plan-accent) 11%,transparent);color:var(--run-plan-accent)}
 .run-plan-ring{width:13px;height:13px;border-radius:50%;border:1.5px solid color-mix(in srgb,var(--muted) 52%,transparent);box-sizing:border-box}
 .run-plan-text{flex:1;min-width:0;overflow-wrap:anywhere}
 .run-plan-item.is-in-progress .run-plan-text{font-weight:550;color:var(--text)}
-.run-plan-item.is-completed .run-plan-text{text-decoration:line-through;text-decoration-color:color-mix(in srgb,var(--muted) 48%,transparent)}
-.run-plan-badge{flex:none;margin-top:1px;padding:1px 7px;border-radius:999px;background:color-mix(in srgb,var(--accent) 10%,transparent);color:var(--text);font-size:10.5px;font-weight:550;line-height:1.5;white-space:nowrap}
+.run-plan-item.is-completed .run-plan-text,.run-plan-item.is-skipped .run-plan-text{text-decoration:line-through;text-decoration-color:color-mix(in srgb,var(--muted) 48%,transparent)}
+.run-plan-badge{flex:none;margin-top:1px;padding:1px 7px;border-radius:999px;background:color-mix(in srgb,var(--run-plan-accent) 10%,transparent);color:var(--text);font-size:10.5px;font-weight:550;line-height:1.5;white-space:nowrap}
+.run-plan-item.is-failed .run-plan-badge{background:color-mix(in srgb,var(--red) 12%,transparent);color:var(--red)}
+.run-plan-item.is-skipped .run-plan-badge{background:var(--hover);color:var(--muted)}
 .run-plan-item.is-awaiting-confirmation .run-plan-badge{max-width:45%;background:var(--hover);color:var(--muted);white-space:normal}
 .run-plan-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);clip-path:inset(50%);white-space:nowrap;border:0}
+/* Compact collapsible live to-do dock pinned above the composer while a turn is active. */
+.run-plan-dock{flex:none;min-width:0;margin:0 0 4px;border:1px solid var(--border);border-radius:9px;background:var(--raised);overflow:hidden}
+.run-plan-dock.is-complete{border-color:color-mix(in srgb,var(--run-plan-complete-accent) 26%,var(--border))}
+.run-plan-dock.is-complete .run-plan-icon{color:var(--run-plan-complete-accent)}
+:root[data-palette=cli] .run-plan-dock{border-radius:0}
+.run-plan-dock-header{width:100%;display:flex;align-items:center;gap:7px;min-height:32px;padding:5px 10px;border:0;background:transparent;color:var(--text);font-size:12px;line-height:1.4;text-align:left;cursor:pointer;transition:background .15s ease}
+.run-plan-dock-header:hover{background:var(--hover)}
+.run-plan-dock-header:focus-visible{outline:2px solid var(--focus);outline-offset:-2px;border-radius:8px}
+.run-plan-dock .run-plan-heading{gap:6px}
+.run-plan-dock .run-plan-subtitle{font-size:11.5px}
+.run-plan-dock-body{padding:5px 6px 6px;border-top:1px solid var(--border);max-height:min(220px,32dvh);overflow-y:auto;overscroll-behavior-y:contain;background:color-mix(in srgb,var(--bg) 55%,var(--raised))}
+.run-plan-dock-body .run-plan-item{padding:4px 7px;font-size:12px;gap:8px}
+/* Desktop: the live task list and the live subagent strip line up with the Bot
+   reply column (avatar + gap inset, 760px row => 720px body) instead of the
+   whole composer. The right margin keeps each on its own row in the composer's
+   flex/grid accessories. ADHD panes and phones keep the full width. */
+@media(min-width:761px){
+  :root{--bot-reply-inset:40px;--bot-reply-max:720px}
+  :root[data-palette=cli]{--bot-reply-inset:30px;--bot-reply-max:730px}
+  .app-shell:not(.conversation-pane) :is(.run-plan-dock,.composer-accessories .engine-tasks-live-strip){box-sizing:border-box;max-width:min(var(--bot-reply-max),calc(100% - var(--bot-reply-inset)));margin-left:var(--bot-reply-inset);margin-right:calc(100% - var(--bot-reply-inset) - min(var(--bot-reply-max),calc(100% - var(--bot-reply-inset))))}
+}
+@keyframes run-plan-check-pop-a{0%{transform:scale(.55);opacity:.45;box-shadow:0 0 0 0 color-mix(in srgb,var(--run-plan-complete-accent) 44%,transparent)}55%{transform:scale(1.18);opacity:1;box-shadow:0 0 0 5px color-mix(in srgb,var(--run-plan-complete-accent) 16%,transparent)}100%{transform:scale(1);opacity:1;box-shadow:0 0 0 8px transparent}}
+@keyframes run-plan-check-pop-b{0%{transform:scale(.55);opacity:.45;box-shadow:0 0 0 0 color-mix(in srgb,var(--run-plan-complete-accent) 44%,transparent)}55%{transform:scale(1.18);opacity:1;box-shadow:0 0 0 5px color-mix(in srgb,var(--run-plan-complete-accent) 16%,transparent)}100%{transform:scale(1);opacity:1;box-shadow:0 0 0 8px transparent}}
+@keyframes run-plan-check-draw-a{0%{stroke-dashoffset:-24}100%{stroke-dashoffset:0}}
+@keyframes run-plan-check-draw-b{0%{stroke-dashoffset:-24}100%{stroke-dashoffset:0}}
+@keyframes run-plan-row-complete-a{0%{background:color-mix(in srgb,var(--run-plan-complete-accent) 13%,var(--bg));border-color:color-mix(in srgb,var(--run-plan-complete-accent) 30%,var(--border))}100%{background:transparent;border-color:transparent}}
+@keyframes run-plan-row-complete-b{0%{background:color-mix(in srgb,var(--run-plan-complete-accent) 13%,var(--bg));border-color:color-mix(in srgb,var(--run-plan-complete-accent) 30%,var(--border))}100%{background:transparent;border-color:transparent}}
+@keyframes run-plan-count-bump-a{0%{transform:scale(1)}40%{transform:scale(1.13);background:var(--run-plan-complete-count-bg);color:var(--run-plan-complete-ink)}100%{transform:scale(1)}}
+@keyframes run-plan-count-bump-b{0%{transform:scale(1)}40%{transform:scale(1.13);background:var(--run-plan-complete-count-bg);color:var(--run-plan-complete-ink)}100%{transform:scale(1)}}
+@keyframes run-plan-done-pop-a{0%{transform:scale(.72);opacity:.5}60%{transform:scale(1.18);opacity:1}100%{transform:scale(1);opacity:1}}
+@keyframes run-plan-done-pop-b{0%{transform:scale(.72);opacity:.5}60%{transform:scale(1.18);opacity:1}100%{transform:scale(1);opacity:1}}
+@media (prefers-reduced-motion:reduce){
+ .run-plan-chevron,.run-plan-fill,.run-plan-item{transition:none}
+ .run-plan-item.is-just-completed-a,.run-plan-item.is-just-completed-b,.run-plan-item.is-just-completed-a .run-plan-marker,.run-plan-item.is-just-completed-b .run-plan-marker,.run-plan-item.is-just-completed-a .run-plan-check-icon path,.run-plan-item.is-just-completed-b .run-plan-check-icon path,.run-plan-count.is-pulsing-a,.run-plan-count.is-pulsing-b,.run-plan-icon.is-just-all-done-a,.run-plan-icon.is-just-all-done-b{animation:none}
+}
 @media(max-width:760px),(hover:none) and (pointer:coarse){
  .run-plan-header{min-height:42px;padding:9px 11px}
  .run-plan-body{padding:6px 6px 8px}
  .run-plan-item{padding:6px 7px;font-size:13px}
+ .run-plan-dock-header{min-height:38px;padding:6px 10px}
+ .run-plan-dock-body{max-height:min(176px,26dvh)}
+ .run-plan-dock-body .run-plan-item{padding:5px 7px;font-size:12.5px}
 }
 
 /* Secondary reports stay visible without expanding their full transcript into
@@ -207,7 +263,7 @@
    palette's accent (点缀色) when one is set, else the theme's accent. */
 .run-steers{list-style:none;margin:8px 0;padding:0;display:grid;gap:8px}
 .run-steer{display:grid;justify-items:stretch;gap:2px;min-width:0}
-.run-steer-meta{display:flex;align-items:center;gap:4px;padding-left:15px;font-size:11px;color:var(--muted)}
+.run-steer-meta{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--muted)}
 .run-steer-meta time{font-variant-numeric:tabular-nums}
 /* Beats the Bot reply's own bubble reset (.message.bot .message-blocks:has(>.markdown)). */
 .message .run-steer>.message-blocks,.message .run-steer>.message-blocks:has(>.markdown){width:auto;max-width:100%;padding:7px 12px 8px;border:0;border-left:3px solid var(--mono-mark,var(--accent,var(--blue)));border-radius:0 10px 10px 0;background-color:color-mix(in srgb,var(--accent,var(--blue)) 4%,transparent);color:var(--text);overflow-wrap:anywhere}

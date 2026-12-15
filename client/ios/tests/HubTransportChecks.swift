@@ -187,18 +187,118 @@ extension HubTLSChecks {
         try check(events.get(byteLimited, kind: "message").count == 2, "managerByteAcknowledgmentResumesOneMessage")
         _ = try await call(manager, "cancel", ["id": byteLimited])
 
+        // Native background presence flush must notify Hubs for foreground
+        // sockets only, stay silent on non-foreground / unauthenticated sockets,
+        // remain idempotent on repeat calls, and re-arm after returning foreground.
+        let fgSocket = try await socket(), bgSocket = try await socket(), unauthSocket = try await socket()
+        let fgFrame = "{\"v\":1,\"type\":\"presence\",\"foreground\":true}"
+        let bgFrame = "{\"v\":1,\"type\":\"presence\",\"foreground\":false}"
+        _ = try await call(manager, "socketSend", ["id": fgSocket, "text": fgFrame])
+        _ = try await events.wait(fgSocket, kind: "message", count: 1)
+        _ = try await call(manager, "socketSend", ["id": bgSocket, "text": fgFrame])
+        _ = try await call(manager, "socketSend", ["id": bgSocket, "text": bgFrame])
+        _ = try await events.wait(bgSocket, kind: "message", count: 2)
+        _ = try await call(manager, "socketSend", ["id": unauthSocket, "text": "{\"v\":1,\"type\":\"hello\",\"deviceId\":\"unauth\"}"])
+        _ = try await events.wait(unauthSocket, kind: "message", count: 1)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.flushBackgroundPresence { continuation.resume() }
+        }
+        let flushed = try await events.wait(fgSocket, kind: "message", count: 2)
+        try check(flushed[1]["data"] as? String == bgFrame, "managerFlushBackgroundPresenceSendsOnForegroundSocket")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try check(events.get(bgSocket, kind: "message").count == 2, "managerFlushBackgroundPresenceSkipsBackgroundSocket")
+        try check(events.get(unauthSocket, kind: "message").count == 1, "managerFlushBackgroundPresenceSkipsUnauthenticatedSocket")
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.flushBackgroundPresence { continuation.resume() }
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try check(events.get(fgSocket, kind: "message").count == 2, "managerFlushBackgroundPresenceIdempotent")
+        _ = try await call(manager, "socketSend", ["id": fgSocket, "text": fgFrame])
+        _ = try await events.wait(fgSocket, kind: "message", count: 3)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.flushBackgroundPresence { continuation.resume() }
+        }
+        let flushedAgain = try await events.wait(fgSocket, kind: "message", count: 4)
+        try check(flushedAgain[3]["data"] as? String == bgFrame, "managerFlushBackgroundPresenceRearmsOnForeground")
+        _ = try await call(manager, "cancel", ["id": fgSocket])
+        _ = try await call(manager, "cancel", ["id": bgSocket])
+        _ = try await call(manager, "cancel", ["id": unauthSocket])
+
         // Suspended WebKit JavaScript cannot acknowledge, and iOS then suspends
         // the App process with its dispatch timers. After foreground, the first
         // acknowledgement must resume the healthy socket rather than meet an
         // overdue native cancellation. Credit and byte bounds stay unchanged.
-        func creditBlocked() async throws -> String {
+        func creditBlocked(foreground: Bool = false) async throws -> String {
             let id = try await socket()
+            var base = 0
+            if foreground {
+                _ = try await call(manager, "socketSend", ["id": id, "text": fgFrame])
+                _ = try await events.wait(id, kind: "message", count: 1)
+                _ = try await call(manager, "socketAck", ["id": id, "sequence": 1])
+                base = 1
+            }
             _ = try await call(manager, "socketSend", ["id": id, "text": "$audit:burst"])
-            _ = try await events.wait(id, kind: "message", count: 8)
+            _ = try await events.wait(id, kind: "message", count: base + 8)
             try await Task.sleep(nanoseconds: 150_000_000)
-            guard events.get(id, kind: "message").count == 8 else { throw HubNetworkError("managerCreditBlockNotReached") }
+            guard events.get(id, kind: "message").count == base + 8 else { throw HubNetworkError("managerCreditBlockNotReached") }
             return id
         }
+        // Background presence flush must still deliver on credit-paused (.suspended)
+        // foreground sockets without breaking the 8-message / 1 MiB credit bound
+        // or subsequent socketAck resume.
+        let blockedFg = try await creditBlocked(foreground: true)
+        let pausedBeforeFlush = manager.auditState().first { $0["kind"] as? String == "socket" }?["state"] as? Int
+        try check(pausedBeforeFlush == URLSessionTask.State.suspended.rawValue, "managerCreditBlockedForegroundSocketSuspended")
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.flushBackgroundPresence { continuation.resume() }
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try check(events.get(blockedFg, kind: "message").count == 9, "managerFlushBackgroundPresencePreservesCreditBound")
+        let pausedAfterFlush = manager.auditState().first { $0["kind"] as? String == "socket" }?["state"] as? Int
+        try check(pausedAfterFlush == URLSessionTask.State.suspended.rawValue, "managerFlushBackgroundPresenceRestoresSuspendedState")
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.flushBackgroundPresence { continuation.resume() }
+        }
+        _ = try await call(manager, "socketAck", ["id": blockedFg, "sequence": 9])
+        let blockedFgResumed = try await events.wait(blockedFg, kind: "message", count: 11)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let blockedFgMessages = events.get(blockedFg, kind: "message")
+        try check(blockedFgMessages.count == 11
+                  && blockedFgResumed[9]["sequence"] as? Int == 10
+                  && blockedFgResumed[9]["data"] as? String == "receipt-8"
+                  && blockedFgResumed[10]["sequence"] as? Int == 11
+                  && blockedFgResumed[10]["data"] as? String == bgFrame
+                  && events.get(blockedFg, kind: "close").isEmpty, "managerFlushBackgroundPresenceDeliversOnCreditPausedSocket")
+        _ = try await call(manager, "cancel", ["id": blockedFg])
+
+        // Byte-credit-paused foreground sockets (holding pendingText) must also
+        // flush background presence, re-pause while unacknowledged, and resume cleanly.
+        let blockedByteFg = try await socket()
+        _ = try await call(manager, "socketSend", ["id": blockedByteFg, "text": fgFrame])
+        _ = try await events.wait(blockedByteFg, kind: "message", count: 1)
+        _ = try await call(manager, "socketAck", ["id": blockedByteFg, "sequence": 1])
+        _ = try await call(manager, "socketSend", ["id": blockedByteFg, "text": "$audit:byte-burst"])
+        _ = try await events.wait(blockedByteFg, kind: "message", count: 2)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try check(events.get(blockedByteFg, kind: "message").count == 2, "managerByteCreditBlockedForegroundReached")
+        let bytePausedBefore = manager.auditState().first { $0["kind"] as? String == "socket" }?["state"] as? Int
+        try check(bytePausedBefore == URLSessionTask.State.suspended.rawValue, "managerByteCreditBlockedForegroundSuspended")
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.flushBackgroundPresence { continuation.resume() }
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try check(events.get(blockedByteFg, kind: "message").count == 2, "managerFlushBackgroundPresencePreservesByteCreditBound")
+        let bytePausedAfter = manager.auditState().first { $0["kind"] as? String == "socket" }?["state"] as? Int
+        try check(bytePausedAfter == URLSessionTask.State.suspended.rawValue, "managerFlushBackgroundPresenceRestoresBytePausedState")
+        _ = try await call(manager, "socketAck", ["id": blockedByteFg, "sequence": 2])
+        _ = try await events.wait(blockedByteFg, kind: "message", count: 3)
+        _ = try await call(manager, "socketAck", ["id": blockedByteFg, "sequence": 3])
+        _ = try await events.wait(blockedByteFg, kind: "message", count: 4)
+        _ = try await call(manager, "socketAck", ["id": blockedByteFg, "sequence": 4])
+        let byteFgResumed = try await events.wait(blockedByteFg, kind: "message", count: 5)
+        try check(byteFgResumed[4]["data"] as? String == bgFrame
+                  && events.get(blockedByteFg, kind: "close").isEmpty, "managerFlushBackgroundPresenceDeliversOnBytePausedSocket")
+        _ = try await call(manager, "cancel", ["id": blockedByteFg])
         let suspended = try await creditBlocked()
         results["creditProcessSuspension"] = try suspendProcess(11)
         let resumedAck = await outcome { _ = try await call(manager, "socketAck", ["id": suspended, "sequence": 8]) }

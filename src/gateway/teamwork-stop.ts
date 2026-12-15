@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { EngineTask, EngineTaskSnapshot } from "../client-protocol/engine-tasks.js";
+import { isSideEffectConfirmationCard } from "../client-protocol/teamwork-question.js";
 import type { TeamworkInputStatus } from "../client-protocol/teamwork-progress.js";
 import { teamworkStopInputSchema, type TeamworkWorkerStop, type TeamworkWorkOutcome, type TeamworkTaskStopReceipt } from "../client-protocol/teamwork-stop.js";
 import { stopCoreRunForMessage } from "../core/card-actions.js";
@@ -25,6 +26,10 @@ export async function gatewayTeamworkInputStatus(bridge: CoreBridgeLike, channel
   const cancelled = () => controller?.signal.aborted || runtime.chatQueue.isCancelled(coreKey, messageId);
   if (cancelled()) return "inactive";
   if (active && channel.isInputProcessing(conversationId, messageId)) return "running";
+  if ([...runtime.pendingApprovals.values()].some(pending => pending.asyncQuestion && !pending.cancelled &&
+    pending.conversationKey === coreKey && pending.replyTo === messageId && isSideEffectConfirmationCard(pending.askUserQuestionInput))) {
+    return "running";
+  }
   if (channel.isInputQueued(conversationId, messageId)) return "queued";
   const conversationKey = channel.teamworkEngineSession(conversationId, messageId) ?? coreKey;
   const snapshot = await bridge.listTasks?.({ conversationKey, chatId: stableCoreNumericId(conversationKey) });

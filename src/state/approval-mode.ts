@@ -19,9 +19,9 @@ export function resolveApprovalModeForEngine(
   kimiAutoNeverAskAcknowledged: unknown = false,
 ): ApprovalMode {
   const mode = normalizeApprovalMode(value);
-  // Pi and omp have no workspace sandbox. A legacy "full-auto" selection must not
+  // Pi, omp, and OpenCode have no workspace sandbox. A legacy "full-auto" selection must not
   // silently turn into unattended unrestricted execution.
-  if (engine === "pi" || engine === "omp" || engine === "custom-acp") return mode === "full-auto" ? "normal" : mode ?? (engine === "custom-acp" ? "normal" : DEFAULT_APPROVAL_MODE);
+  if (engine === "pi" || engine === "omp" || engine === "opencode" || engine === "custom-acp") return mode === "full-auto" ? "normal" : mode ?? (engine === "custom-acp" ? "normal" : DEFAULT_APPROVAL_MODE);
   if (engine === "kimi") {
     if (mode === "bypass" && kimiAutoNeverAskAcknowledged !== true) {
       return "full-auto";
@@ -43,6 +43,9 @@ export function renderApprovalModeStatus(
   }
   if (engine === "omp") {
     return hostT(locale, mode === "normal" ? "omp：主机工具审批；无 OS 沙箱" : "omp 原生访问；无 OS 沙箱");
+  }
+  if (engine === "opencode") {
+    return hostT(locale, mode === "normal" ? "OpenCode：工具审批；无 OS 沙箱" : "OpenCode 自动允许；无 OS 沙箱");
   }
   if (engine === "kimi") {
     if (mode === "full-auto") {

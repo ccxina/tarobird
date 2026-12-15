@@ -1,6 +1,6 @@
 import { useConversationBulk } from './ConversationBulkSelection.js';
-import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
-import { ArrowDown, ArrowUp, ArrowUpToLine, Check, ChevronDown, ChevronRight, Folder, Pencil, Pin, PinOff, Plus } from 'lucide-react';
+import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
+import { ArrowDown, ArrowUp, ArrowUpToLine, Check, ChevronDown, ChevronRight, Folder, FolderInput, Pencil, Pin, PinOff, Plus, X } from 'lucide-react';
 import { conversationFolderOrder, emptyConversationFolders, isFolderPinned, type FolderEdit } from '../../src/client-protocol/conversation-folders.js';
 import { RENAME_UNFILED_CAPABILITY, type Conversation } from '../../src/client-protocol/index.js';
 import type { ConnectionState, HubConnection } from './connection.js';
@@ -29,6 +29,7 @@ import { DesktopMenu } from './DesktopMenu.js';
 import { RuntimeHostContext } from './RuntimeHost.js';
 import { SidebarListOptions, SidebarListSettings } from './SidebarListOptions.js';
 import { createPortal } from 'react-dom';
+import { clampDragPreviewPosition, folderDropHint, useConversationFolderDrag } from './conversation-folder-drag.js';
 import { useConversationHold } from './useConversationHold.js';
 import { t, useLocale } from './i18n.js';
 import './conversation-folders.css';
@@ -69,6 +70,7 @@ function hasUnfiledConversations(state: ConnectionState, conversations: readonly
 }
 
 const UnfiledRenameContext = createContext<((connection: HubConnection, heading: HTMLElement | null) => void) | undefined>(undefined);
+const FolderHostIdContext = createContext<((connection: HubConnection) => string | undefined) | undefined>(undefined);
 
 /** Keep confirmation mounted if another device moves the last conversation,
  * or if a committed update removes the heading before the HTTP reply. */
@@ -99,13 +101,25 @@ export function UnfiledRenameProvider({ hosts, visible, scope, children }: {
     </RuntimeHostContext.Provider>, document.body)}
   </UnfiledRenameContext.Provider>;
 }
-export function FolderListOptions({ children, options, hosts, defaultConnection, visible, scope, combined = false }: {
-  children: ReactNode; options: ReactNode; hosts: FolderHost[]; defaultConnection?: HubConnection; visible: boolean; scope: string; combined?: boolean;
+export function FolderListOptions({ children, options, hosts, defaultConnection, visible, scope, combined = false, conversationDrag = false }: {
+  children: ReactNode; options: ReactNode; hosts: FolderHost[]; defaultConnection?: HubConnection; visible: boolean; scope: string; combined?: boolean; conversationDrag?: boolean;
 }) {
+  useLocale();
   const bulk = useConversationBulk();
   const trigger = useRef<HTMLElement | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
   const [manager, setManager] = useState<{ mode: 'single'; host: FolderHost } | { mode: 'cross'; defaultHostId?: string }>();
   const current = manager?.mode === 'single' ? hosts.find(host => host.connection === manager.host.connection) : undefined;
+  const resolveHostId = useMemo(() => {
+    const byConnection = new Map(hosts.map(host => [host.connection, host.id]));
+    return (connection: HubConnection) => byConnection.get(connection);
+  }, [hosts]);
+  const { activeDrag, previewRef, error: dragError, clearError: clearDragError, announcement } = useConversationFolderDrag({
+    root: listContainerRef,
+    hosts,
+    enabled: visible && conversationDrag && !bulk?.active,
+    scope: `${scope}:${combined}`,
+  });
   useEffect(() => { setManager(undefined); }, [visible, scope, bulk?.active, combined]);
   useEffect(() => { if (manager?.mode === 'single' && !current) setManager(undefined); }, [manager, current]);
   useEffect(() => { if (manager?.mode === 'cross' && !hosts.length) setManager(undefined); }, [manager, hosts.length]);
@@ -128,10 +142,23 @@ export function FolderListOptions({ children, options, hosts, defaultConnection,
     if (!host) return;
     setManager({ mode: 'single', host });
   } : undefined;
-  return <UnfiledRenameProvider hosts={hosts} visible={visible} scope={scope}><SidebarListOptions options={options} visible={visible} disabled={bulk?.active} scope={scope} manageFolders={manageFolders}>{children}</SidebarListOptions>
+  const dragHint = activeDrag ? folderDropHint(activeDrag.target) : undefined;
+  const previewInitialPos = activeDrag ? clampDragPreviewPosition(activeDrag.initialX, activeDrag.initialY) : undefined;
+  return <FolderHostIdContext.Provider value={resolveHostId}><UnfiledRenameProvider hosts={hosts} visible={visible} scope={scope}><SidebarListOptions containerRef={listContainerRef} options={options} visible={visible} disabled={bulk?.active} scope={scope} manageFolders={manageFolders}>
+    {children}
+    {activeDrag?.showTempUnfiled && <div className="folder-unfiled-dropzone" data-folder-drop-target="true" data-folder-temp-unfiled="true" data-host-id={activeDrag.hostId} data-folder-id="">
+      <Folder size={14} aria-hidden="true"/><span>{t('移至「未分组」')}</span>{hosts.length > 1 && activeDrag.sourceHostName && <HostSourceBadge name={activeDrag.sourceHostName} platform={hosts.find(host => host.id === activeDrag.hostId)?.connection.state.hostPlatform}/>}
+    </div>}
+    {dragError && <div className="folder-drag-error" role="alert"><span>{dragError}</span><button type="button" className="icon-button" aria-label={t('关闭提示')} onClick={clearDragError}><X size={14}/></button></div>}
+    <div className="folder-order-announcement" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>
+  </SidebarListOptions>
+    {activeDrag && dragHint && previewInitialPos && createPortal(<div ref={previewRef} className="folder-drag-preview" data-status={dragHint.status} aria-hidden="true" style={{ transform: `translate3d(${previewInitialPos.left}px, ${previewInitialPos.top}px, 0)` }}>
+      <div className="folder-drag-preview-title"><FolderInput size={14} aria-hidden="true"/><strong>{activeDrag.title}</strong></div>
+      <span className="folder-drag-status" data-status={dragHint.status}>{dragHint.label}</span>
+    </div>, document.body)}
     {visible && !bulk?.active && manager?.mode === 'single' && current && createPortal(<RuntimeHostContext.Provider value={current.name}><FolderManager connection={current.connection} conversations={current.conversations} initialView="manage" returnFocus={trigger} close={() => setManager(undefined)}/></RuntimeHostContext.Provider>, document.body)}
     {visible && !bulk?.active && manager?.mode === 'cross' && hosts.length > 0 && createPortal(<CrossHostFolderManager hosts={hosts} defaultHostId={manager.defaultHostId} returnFocus={trigger} close={() => setManager(undefined)}/>, document.body)}
-  </UnfiledRenameProvider>;
+  </UnfiledRenameProvider></FolderHostIdContext.Provider>;
 }
 
 type RenameFolder = { id: string | null; name: string; revision?: number };
@@ -165,6 +192,8 @@ export function FolderSections({ connection, hostId, conversations, rows, render
   connection: HubConnection; hostId?: string; conversations?: readonly Conversation[]; rows: InboxRow[]; renderRow: (row: InboxRow) => ReactNode; filtered?: boolean; holdActions?: boolean; visible: boolean; hostName?: string; showHostBadge?: boolean; folderFilter?: string | null; crossHost?: CrossHostFolderActionsContext;
 }) {
   useLocale(); const bulk = useConversationBulk(); const state = useFolders(connection), prefix = useId();
+  const resolveHostId = useContext(FolderHostIdContext);
+  const effectiveHostId = hostId ?? resolveHostId?.(connection) ?? '';
   const collapseHost = connection.identity.hubPublicKey ?? "";
   const collapsed = useSyncExternalStore(subscribeCollapsedFolders, () => readCollapsedFolders()[collapseHost] ?? noCollapsedFolders);
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLElement | null>(null);
@@ -207,11 +236,11 @@ export function FolderSections({ connection, hostId, conversations, rows, render
     const unread = children.reduce((sum, row) => sum + row.unread, 0);
     const attention = children.some(row => row.attention.length > 0);
     const pinned = isFolderPinned(state.conversationFolders ?? emptyConversationFolders(), id);
-    return <section className="conversation-folder" data-folder-id={folder.id} data-pinned={pinned || undefined} key={sectionKey}>
-      <button type="button" className="folder-heading" data-host-id={hostId} data-rename-folder-id={folder.id} aria-expanded={!folded} aria-controls={`${prefix}_${collapseKey}`} onClick={() => setFolderCollapsed(collapseHost, collapseKey, !folded)}
+    return <section className="conversation-folder" data-host-id={effectiveHostId} data-folder-id={folder.id} data-pinned={pinned || undefined} key={sectionKey}>
+      <button type="button" className="folder-heading" data-host-id={effectiveHostId || undefined} data-rename-folder-id={folder.id} aria-expanded={!folded} aria-controls={`${prefix}_${collapseKey}`} onClick={() => setFolderCollapsed(collapseHost, collapseKey, !folded)}
         onContextMenu={event => { event.preventDefault(); event.stopPropagation(); const rect = event.currentTarget.getBoundingClientRect(); openActions(event.currentTarget, id, { x: event.clientX || rect.left, y: event.clientY || rect.bottom }); }}
         onKeyDown={event => { if (event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) { event.preventDefault(); event.stopPropagation(); const rect = event.currentTarget.getBoundingClientRect(); openActions(event.currentTarget, id, { x: rect.left, y: rect.bottom }); } }}>
-        {folded ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}<span className="folder-label"><span className="folder-name">{folder.name}</span><span className="folder-count">{children.length}</span>{pinned && <Pin size={12} className="folder-pin" role="img" aria-label={t('已置顶')}/>}</span>{showHostBadge && hostName && <HostSourceBadge name={hostName}/>}{folded && unread > 0 && <b className="unread-badge" role="img" aria-label={t("{0} 条新消息", unread)} title={t("{0} 条新消息", unread)}>{unread}</b>}{folded && attention && <span className="folder-attention" role="img" aria-label={t('需要处理')}/>}
+        {folded ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}<span className="folder-label"><span className="folder-name">{folder.name}</span><span className="folder-count">{children.length}</span>{pinned && <Pin size={12} className="folder-pin" role="img" aria-label={t('已置顶')}/>}</span>{showHostBadge && hostName && <HostSourceBadge name={hostName} platform={state.hostPlatform}/>}{folded && unread > 0 && <b className="unread-badge" role="img" aria-label={t("{0} 条新消息", unread)} title={t("{0} 条新消息", unread)}>{unread}</b>}{folded && attention && <span className="folder-attention" role="img" aria-label={t('需要处理')}/>}
       </button>
       <div id={`${prefix}_${collapseKey}`} hidden={folded}>{children.length ? children.map(row => <div key={row.key}>{renderRow(row)}</div>) : <p className="folder-empty">{t('暂无对话')}</p>}</div>
     </section>;
@@ -314,7 +343,7 @@ function FolderActions({ connection, folderId, hostName, showHostBadge = false, 
     : folderId === null && supportsUnfiledRename(state) ? { id: null, name: '' } : undefined;
   const contents = <>
     {showHostBadge && hostName
-      ? <div className="folder-action-header"><p className="folder-action-name">{name}</p><HostSourceBadge name={hostName}/></div>
+      ? <div className="folder-action-header"><p className="folder-action-name">{name}</p><HostSourceBadge name={hostName} platform={state.hostPlatform}/></div>
       : <p className="folder-action-name">{name}</p>}
     <button type="button" data-menu-keep disabled={!allowed || !state.folderPinAvailable || busy} onClick={togglePin}>{pinned ? <PinOff size={18}/> : <Pin size={18}/>}<span>{pinned ? t('取消置顶') : t('置顶分组')}</span></button>
     <button type="button" data-menu-keep disabled={!canReorder || busy || index === first} onClick={() => move('up')}><ArrowUp size={18}/><span>{t('上移一位')}</span></button>
@@ -513,6 +542,7 @@ export function CrossHostFolderManager({ hosts, defaultHostId, returnFocus, clos
       folderId: item.folderId,
       name: item.folderId === null ? t('未分组') : item.name ?? '',
       hostName: item.hostName,
+      hostPlatform: state?.hostPlatform,
       pinned: item.pinned,
       canEdit: allowed && !busy,
       renameUnfiled: item.folderId === null && !!host && !!state && supportsUnfiledRename(state) && hasUnfiledConversations(state, host.conversations),

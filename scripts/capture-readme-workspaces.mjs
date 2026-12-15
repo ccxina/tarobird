@@ -53,7 +53,7 @@ try {
    await readmePreferences(page, locale, 'conversations'); await page.reload();
    await page.locator('.app-shell').filter({ visible: true }).waitFor();
    await page.locator(`.conversation-row[data-conversation-id="${design.id}"]`).filter({ visible: true }).click();
-   await page.getByRole('button', { name: label('工作台'), exact: true }).click();
+   await page.getByRole('button', { name: label('侧边栏'), exact: true }).filter({ visible: true }).click(); // 1.10: Workbench opens from the unified side panel button.
    const panel = page.getByRole('complementary', { name: label('工作台'), exact: true });
    await expect(panel).toBeVisible();
    const actor = { userId: 'owner', conversationId: design.id, validate: async () => undefined };

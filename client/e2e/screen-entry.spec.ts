@@ -1,6 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { ViteDevServer } from "vite";
 import { createServer } from "./fixtures/vite.js";
+import { closeSidePanel, openSideConversation } from "./fixtures/side-panel.js";
 let server: ViteDevServer;
 test.beforeAll(async()=>{server=await createServer({server:{host:"127.0.0.1",port:0}});await server.listen();});
 test.afterAll(async()=>{await server?.close();});
@@ -11,6 +12,10 @@ test("toolbar opens the current Host without capture; close/reopen and Host swit
  await page.goto(server.resolvedUrls!.local[0]+"e2e/fixtures/screen-entry.html");
  const draft=page.getByRole("textbox",{name:"消息",exact:true});await draft.fill("保留主聊天草稿");
  await expect(entry(page)).toBeVisible();await expect(entry(page)).toHaveAttribute("aria-expanded","false");
+ const icon = entry(page).locator("svg");
+ await expect(icon).toHaveAttribute("aria-hidden","true");
+ await expect(icon).toHaveCSS("width","18px");
+ await expect(icon.locator("path[fill=currentColor]")).toHaveCount(1);
  const toolbar=page.locator(".conversation-header");await toolbar.screenshot({path:info.outputPath("screen-shortcut-header.png")});
  await entry(page).click();await expect(panel(page)).toBeVisible();await expect(entry(page)).toHaveAttribute("aria-expanded","true");
  await expect(panel(page).getByRole("button",{name:"连接屏幕",exact:true})).toBeEnabled();
@@ -54,16 +59,17 @@ test("an open viewer follows the Host into its other conversations until it is c
 test("a side conversation opened in a conversation takes the column there; closing it shows the Host viewer again",async({page})=>{
  await page.goto(server.resolvedUrls!.local[0]+"e2e/fixtures/screen-entry.html?two");
  const conv=async(title:string)=>{await page.locator(".conversation-row").filter({has:page.getByText(title,{exact:true})}).first().click();await expect(page.getByRole("heading",{name:title,exact:true,level:1})).toBeVisible();};
- const side=page.locator(".conversation-header").getByRole("button",{name:"侧边对话",exact:true});
+ const side=page.getByRole("complementary",{name:"侧边对话",exact:true});
  await entry(page).click();await expect(panel(page)).toBeVisible();
  await conv("主机 A 的第二个对话");await expect(panel(page)).toBeVisible();
- await side.click();await expect(side).toHaveAttribute("aria-expanded","true");await expect(panel(page)).toBeHidden();
+ await openSideConversation(page);await expect(side).toBeVisible();await expect(panel(page)).toBeHidden();
  await conv("主机 A 的工作对话");await expect(panel(page)).toBeVisible();
- await conv("主机 A 的第二个对话");await expect(side).toHaveAttribute("aria-expanded","true");await expect(panel(page)).toBeHidden();
+ await conv("主机 A 的第二个对话");await expect(side).toBeVisible();await expect(panel(page)).toBeHidden();
  // The viewer button brings the viewer in front of the side conversation, which stays open underneath.
- await entry(page).click();await expect(panel(page)).toBeVisible();await expect(side).toHaveAttribute("aria-expanded","false");
- await side.click();await expect(side).toHaveAttribute("aria-expanded","true");await expect(panel(page)).toBeHidden();
- await side.click();await expect(side).toHaveAttribute("aria-expanded","false");await expect(panel(page)).toBeVisible();
+ await entry(page).click();await expect(panel(page)).toBeVisible();await expect(side).toBeHidden();
+ await openSideConversation(page);await expect(side).toBeVisible();await expect(panel(page)).toBeHidden();
+ // Closing the side panel leaves the side conversation alive behind it and shows the Host viewer again.
+ await closeSidePanel(page);await expect(side).toBeHidden();await expect(panel(page)).toBeVisible();
 });
 
 test("unready shortcut stays discoverable, explains readiness and opens settings without granting access",async({page})=>{
@@ -82,19 +88,27 @@ test("unready shortcut stays discoverable, explains readiness and opens settings
  await expect(panel(page).getByRole("button",{name:"连接屏幕",exact:true})).toBeDisabled();
 });
 
-test("the workspace menu offers Screen control right after Connection status and routes",async({page},info)=>{
+test("screen control and connection routes live together in settings without duplicate workspace entries",async({page},info)=>{
  await page.goto(server.resolvedUrls!.local[0]+"e2e/fixtures/screen-entry.html");
  // The fixture's host switch is pinned over the footer: open the menu from the keyboard.
  const trigger=page.getByRole("button",{name:/^工作台：/}).filter({visible:true}),openMenu=async()=>{await trigger.focus();await page.keyboard.press("Enter");};
  await openMenu();
- const menu=page.getByRole("group",{name:"工作台",exact:true}),entry=menu.getByRole("button",{name:"屏幕控制设置",exact:true});await expect(entry).toBeVisible();
- expect(await entry.evaluate(node=>node.previousElementSibling?.textContent)).toBe("连接状态与线路");
- await menu.screenshot({path:info.outputPath("workspace-menu-screen-control.png")});
+ const menu=page.getByRole("group",{name:"工作台",exact:true});
+ await expect(menu).toBeVisible();
+ await expect(menu.getByRole("button",{name:/屏幕控制设置|连接状态与线路|插件市场|设备与网络|连接另一台主机|ADHD/})).toHaveCount(0);
+ await page.keyboard.press("Escape");
+ await page.locator('.sidebar-footer [data-settings-entry="settings"]').filter({visible:true}).focus();
+ await page.keyboard.press("Enter");
+ await page.locator('.settings-navigation [data-section="network"]').click();
+ const network=page.locator(".network-settings"),entry=network.getByRole("button",{name:/^屏幕控制设置/});
+ await expect(entry).toBeVisible();
+ expect(await entry.evaluate(node=>node.previousElementSibling?.querySelector("strong")?.textContent)).toBe("连接状态与线路");
+ await network.screenshot({path:info.outputPath("network-screen-control.png")});
  await entry.click();const dialog=page.getByRole("dialog",{name:"屏幕控制设置",exact:true});
  await expect(dialog.getByRole("region",{name:"远程屏幕",exact:true})).toBeVisible();await expect(dialog.getByRole("button",{name:"查看屏幕",exact:true})).toBeVisible();
- await page.getByRole("button",{name:"关闭屏幕控制设置",exact:true}).click();await expect(dialog).toHaveCount(0);
+ await dialog.getByRole("button",{name:"返回网络与连接",exact:true}).click();await expect(dialog).toHaveCount(0);
  // The connection page keeps a row that leads here instead of repeating the section.
- await openMenu();await menu.getByRole("button",{name:"连接状态与线路",exact:true}).click();
+ await network.getByRole("button",{name:/^连接状态与线路/}).click();
  const connection=page.getByRole("dialog",{name:"连接状态与线路",exact:true});await expect(connection.locator(".screen-settings")).toHaveCount(0);
  await expect(connection.getByRole("button",{name:/^屏幕控制设置/})).toBeVisible();
  expect(await page.evaluate(()=>(window as any).screenEntryFixture.calls.filter((v:string)=>/^(open|configure):/.test(v)))).toEqual([]);

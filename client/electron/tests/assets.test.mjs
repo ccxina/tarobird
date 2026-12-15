@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, symlink, rm, access, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { assetPath, assetHandler, APP_CSP, PLUGIN_CSP } from '../assets.mjs';
+import { assetPath, assetHandler, APP_CSP, HTML_PREVIEW_CSP, PLUGIN_CSP } from '../assets.mjs';
 import { developmentPaths, isolatedRoot } from '../isolation.mjs';
 import { internalResource, pluginNetworkRequest, secureContents, secureSession, secureWebPreferences, widgetNetworkRequest } from '../security.mjs';
 import { EventEmitter } from 'node:events';
@@ -15,6 +15,7 @@ async function fixture(t) {
   await mkdir(path.join(root, 'dist')); await writeFile(path.join(root, 'dist/index.html'), 'app');
   await writeFile(path.join(root, 'dist/widget-sandbox.html'), 'widget');
   await writeFile(path.join(root, 'dist/plugin-sandbox.html'), 'plugin');
+  await writeFile(path.join(root, 'dist/html-preview-sandbox.html'), 'html-preview');
   await writeFile(path.join(root, 'dist/design-loader.html'), 'trusted design trampoline');
   await writeFile(path.join(root, 'outside.txt'), 'outside');
   return { root, dist: path.join(root, 'dist') };
@@ -195,4 +196,52 @@ test('plugin sandbox stays off the App origin and is permitted on the sandbox sc
   assert.equal(blocked(guest.url, nested, guest), true);
   assert.equal(blocked(guest.url, guest, guest), true);
   assert.equal(blocked('tarobot://app/plugin-sandbox.html', relay, app), true);
+});
+
+test('html preview sandbox stays off the App origin, offline and confined on the sandbox scheme', async t => {
+  const { dist } = await fixture(t);
+  await assert.rejects(assetPath(dist, 'tarobot://app/html-preview-sandbox.html'));
+  await assert.rejects(assetPath(dist, 'tarobot-widget://sandbox/html-preview-sandbox.html?x=1', { widget: true }));
+  assert.equal(await assetPath(dist, 'tarobot-widget://sandbox/html-preview-sandbox.html', { widget: true }), await realpath(path.join(dist, 'html-preview-sandbox.html')));
+  assert.equal(internalResource('tarobot-widget://sandbox/html-preview-sandbox.html'), true);
+  const response = await assetHandler(dist, async () => new Response('html-preview'), { widget: true })({
+    url: 'tarobot-widget://sandbox/html-preview-sandbox.html',
+    method: 'GET',
+    initiatorOrigin: 'tarobot://app',
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Content-Security-Policy'), HTML_PREVIEW_CSP);
+  assert.ok(HTML_PREVIEW_CSP.includes("connect-src 'none'"));
+  assert.ok(HTML_PREVIEW_CSP.includes("object-src 'none'"));
+  assert.ok(HTML_PREVIEW_CSP.includes("worker-src 'none'"));
+  assert.ok(!/https?:|wss?:|\*/.test(HTML_PREVIEW_CSP));
+  assert.equal(response.headers.get('X-DNS-Prefetch-Control'), 'off');
+
+  const app = { url: 'tarobot://app/index.html', parent: null };
+  const relay = { url: 'tarobot-widget://sandbox/html-preview-sandbox.html', parent: app };
+  const guest = { url: 'about:srcdoc', parent: relay };
+  const nested = { url: 'about:blank', parent: guest };
+  assert.equal(pluginNetworkRequest({ url: 'https://api.example.com/', resourceType: 'xhr', frame: guest }), false);
+
+  const session = new EventEmitter(); Object.assign(session, {
+    setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, setDevicePermissionHandler() {},
+    webRequest: { onBeforeRequest: fn => session.network = fn, onBeforeSendHeaders() {}, onHeadersReceived() {} },
+  });
+  secureSession(session);
+  session.network({ url: 'https://api.example.com/', resourceType: 'xhr', frame: guest }, result => assert.deepEqual(result, { cancel: true }));
+
+  const contents = new EventEmitter();
+  contents.setWindowOpenHandler = () => ({ action: 'deny' });
+  secureContents(contents);
+  const blocked = (url, frame, initiator) => {
+    let prevented = false;
+    contents.emit('will-frame-navigate', { isMainFrame: false, url, frame, initiator, preventDefault: () => { prevented = true; } });
+    return prevented;
+  };
+  assert.equal(blocked(relay.url, relay, app), false);
+  assert.equal(blocked(guest.url, guest, relay), false);
+  assert.equal(blocked(relay.url, nested, guest), true);
+  assert.equal(blocked(guest.url, nested, guest), true);
+  assert.equal(blocked(guest.url, guest, guest), true);
+  assert.equal(blocked('tarobot://app/html-preview-sandbox.html', relay, app), true);
 });

@@ -25,7 +25,8 @@ test('entry rejects credentials, ports and query documents; hash navigation rema
 test('view cannot call process controls, choose native channels or control Host from a secondary view', () => {
   const controller = { controller: true };
   for (const command of ['helper_info', 'net_reset', 'exec', 'readFile']) assert.throws(() => validateViewRequest({ command, args: {} }, controller));
-  for (const command of ['device_create', 'device_sign', 'device_forget', 'desktop_host']) assert.throws(() => validateViewRequest({ command, args: {} }), /controller/);
+  for (const command of ['device_create', 'device_sign', 'device_forget', 'desktop_host', 'desktop_pick_workspace']) assert.throws(() => validateViewRequest({ command, args: {} }), /controller/);
+  assert.doesNotThrow(() => validateViewRequest({ command: 'desktop_pick_workspace', args: {} }, controller));
   assert.doesNotThrow(() => validateViewRequest({ command: 'device_create', args: {} }, controller));
   for (const args of [{ channel: 'chosen' }, { events: {} }]) assert.throws(() => validateViewRequest({ command: 'net_socket_open', args, subscription: 1 }, controller));
   for (const subscription of [-1, 0, 0.5, Number.MAX_SAFE_INTEGER + 1, '1']) assert.throws(() => validateViewRequest({ command: 'net_socket_open', args: {}, subscription }, controller));

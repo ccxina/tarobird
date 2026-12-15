@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { devicePlatformSchema } from "./device-platform.js";
 
 // Self-contained on purpose: index.ts may import the capability from here, so
 // this module must not import index.ts (an import cycle would leave schemas in
@@ -71,7 +72,7 @@ export type PairingInviteList = z.infer<typeof pairingInviteListSchema>;
 export const pairRequestSchema = z.object({
   deviceId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
   name: z.string().min(1).max(100),
-  platform: z.enum(["web", "macos", "windows", "ios", "android"]),
+  platform: devicePlatformSchema,
   publicKey: z.string().min(32).max(256),
   invite: pairingInviteTokenSchema.optional(),
   requestId: pairingRequestIdSchema.optional(),

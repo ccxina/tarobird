@@ -7,7 +7,9 @@ import { localRoutesSchema, MAX_LOCAL_ROUTES, routeSchema, type Route } from "./
 export const HOST_ROUTES_CAPABILITY = "host-routes.v1";
 export const HOST_LAN_SELECTION_CAPABILITY = "host-routes.select-lan.v1";
 export const HOST_SHARED_DIRECT_CAPABILITY = "host-routes.share-direct.v1";
+export const HOST_ROUTE_SELF_CHECK_CAPABILITY = "host-routes.self-check.v1";
 export const HOST_LAN_SELECTION_PATH = "/api/network/host-routes/select-lan";
+export const HOST_ROUTE_SELF_CHECK_PATH = "/api/network/host-routes/self-check";
 export const managedLanSelectionSchema = z.object({ route: routeSchema }).strict();
 export const HOST_ROUTES_PATH = "/api/network/host-routes";
 
@@ -39,3 +41,52 @@ export const hostRoutesViewSchema = z.object({
 });
 export type HostRoutesView = z.infer<typeof hostRoutesViewSchema>;
 export function hostRoutesOf(view: HostRoutesView): Route[] { return view.routes.map(entry => entry.route); }
+
+/** Outcome of a bounded, non-destructive Host TLS self-check on a direct route
+ * before issuing or displaying a pairing QR. */
+export const hostRouteSelfCheckReasonSchema = z.enum([
+  "ok",
+  "tailscale_serve_conflict",
+  "foreign_certificate",
+  "host_ca_mismatch",
+  "certificate_san_mismatch",
+  "certificate_expired",
+  "wrong_host_identity",
+  "unexpected_service",
+  "connection_refused",
+  "timeout",
+  "unreachable",
+]);
+export type HostRouteSelfCheckReason = z.infer<typeof hostRouteSelfCheckReasonSchema>;
+
+const CONFLICT_REASONS: ReadonlySet<HostRouteSelfCheckReason> = new Set([
+  "tailscale_serve_conflict",
+  "foreign_certificate",
+  "host_ca_mismatch",
+  "certificate_san_mismatch",
+  "certificate_expired",
+  "wrong_host_identity",
+  "unexpected_service",
+]);
+
+export function isHostRouteSelfCheckConflict(reason: HostRouteSelfCheckReason): boolean {
+  return CONFLICT_REASONS.has(reason);
+}
+
+export const hostRouteSelfCheckEntrySchema = z.object({
+  url: z.string(),
+  name: z.enum(["Direct", "Tailscale"]),
+  port: z.number().int().min(1).max(65_535),
+  ok: z.boolean(),
+  reason: hostRouteSelfCheckReasonSchema,
+  conflict: z.boolean(),
+}).strict();
+export type HostRouteSelfCheckEntry = z.infer<typeof hostRouteSelfCheckEntrySchema>;
+
+export const hostRouteSelfCheckViewSchema = z.object({
+  v: z.literal(1),
+  hostPublicKey: z.string().min(1).max(128),
+  checkedAt: z.number().int().nonnegative().safe(),
+  results: z.array(hostRouteSelfCheckEntrySchema).max(MAX_LOCAL_ROUTES),
+}).strict();
+export type HostRouteSelfCheckView = z.infer<typeof hostRouteSelfCheckViewSchema>;

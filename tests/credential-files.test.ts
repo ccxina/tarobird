@@ -7,6 +7,7 @@ import { preflightCoreDeliveryPath } from "../src/core/delivery-preflight.js";
 
 test.each([
   "/home/example/.codex/auth.json", "C:\\Users\\example\\.codex\\auth.json",
+  "/home/example/.local/share/opencode/auth.json", "C:\\Users\\example\\AppData\\Local\\opencode\\auth.json",
   "/home/example/.claude/.credentials.json", "/home/example/.aws/credentials",
   "/home/example/.kimi-code/credentials/kimi-code.json", "C:\\Users\\example\\.kimi-code\\credentials\\kimi-code.json",
   "/home/example/.kimi-code/config.toml", "/private/bot/dsh-home/.credentials.yaml", "/private/shared/.credentials.yml",
@@ -28,7 +29,7 @@ test.each([
   "/workspace/config.toml", "/workspace/credentials.yaml",
 ])("keeps ordinary outputs deliverable %s", file => expect(isCredentialStylePath(file)).toBe(false));
 
-test.each([".codex/auth.json", ".kimi-code/config.toml", ".kimi-code/credentials/kimi-code.json", "dsh-home/.credentials.yaml"])("full access still rejects credential targets hidden behind a harmless symlink: %s", async relative => {
+test.each([".codex/auth.json", ".local/share/opencode/auth.json", ".kimi-code/config.toml", ".kimi-code/credentials/kimi-code.json", "dsh-home/.credentials.yaml"])("full access still rejects credential targets hidden behind a harmless symlink: %s", async relative => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "credential-delivery-"));
   try {
     const target = path.join(dir, relative);

@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { HubServer } from "../../src/hub/server.js";
 import { readRegistry } from "../../src/bus/bus-registry.js";
+import { readCollaboration, saveCollaboration } from "../../src/hub/collaboration.js";
 import { blocksText } from "../../src/client-protocol/index.js";
 import { CrewRunRecordSchema } from "../../src/state/crew-run-schema.js";
 import { archiveAcceptanceThreads } from "../../tests/helpers/codex-acceptance.js";
@@ -40,24 +41,13 @@ test("five native engines complete a configured group Crew after phone cancellat
     const main = bots[0]!, researcher = bots[1]!;
     await expect.poll(async () => (await hub.store.bots("owner")).filter((bot) => bot.online).length, { timeout: 20_000 }).toBe(5);
     await pair(page);
+    // 运行状态 no longer offers 协作设置 (#847); configure the fixture Bots on the Host.
     for (const bot of bots) {
-      await clickAppAction(page, "运行状态", page.getByRole("button", { name: "运行状态", exact: true }));
-      await page.locator(".operation-bot").filter({ hasText: bot.name }).getByRole("button", { name: "协作设置", exact: true }).click();
-      await page.getByLabel("启用多 Bot 协作", { exact: true }).check();
+      const current = await readCollaboration(hub.botManager!, "owner", bot.id);
       // Only coordinator<->specialist grants are necessary for this workflow.
-      for (const peer of bot.id === main.id ? bots.slice(1) : [main]) await page.getByRole("checkbox", { name: peer.name, exact: true }).check();
-      if (bot.id === main.id) {
-        await page.getByText("研究团队与高级设置", { exact: true }).click();
-        await page.getByLabel("启用 Crew 研究团队", { exact: true }).check();
-        for (const [index, role] of ["研究员", "分析员", "撰写者", "审阅者"].entries()) await page.getByRole("combobox", { name: role, exact: true }).selectOption(bots[index + 1]!.id);
-        await page.getByLabel("最多研究问题数", { exact: true }).fill("1");
-        await page.getByLabel("最多修订轮数", { exact: true }).fill("1");
-      }
-      await page.getByRole("button", { name: "保存协作设置", exact: true }).click();
-      await expect(page.getByRole("status")).toContainText("协作设置已保存");
-      await page.getByRole("button", { name: "空闲后重启并应用", exact: true }).click();
-      await expect(page.getByRole("status")).toContainText("已安排空闲后重启");
-      await page.getByRole("button", { name: "关闭运行状态", exact: true }).click();
+      await saveCollaboration(hub.botManager!, "owner", bot.id, { revision: current.revision, settings: { ...current.settings, enabled: true, peers: (bot.id === main.id ? bots.slice(1) : [main]).map((peer) => peer.id),
+        crew: bot.id === main.id ? { enabled: true, workflow: "research-report", coordinator: main.id, roles: { researcher: bots[1]!.id, analyst: bots[2]!.id, writer: bots[3]!.id, reviewer: bots[4]!.id }, maxResearchQuestions: 1, maxRevisionRounds: 1 } : current.settings.crew } });
+      expect((await hub.botManager!.restart(bot.id)).ok).toBe(true);
     }
     await expect.poll(async () => Object.keys((await readRegistry(path.join(root, "hub", "bots"))).instances).length, { timeout: 20_000 }).toBe(5);
     await clickAppAction(page, "新建群组", page.getByRole("button", { name: "新建群组", exact: true }));

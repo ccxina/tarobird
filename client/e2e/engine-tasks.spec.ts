@@ -169,3 +169,36 @@ test("ended swarm keeps member outcomes and localized fallback in the App", asyn
   await expect(dialog).toContainText("Checking token signature");
   await expect(dialog).toContainText("Stopped early");
 });
+
+test("task detail shows explicit offline notice (never parent task or false not-found) and auto-retries after transient refresh errors", async ({ page }) => {
+  await page.clock.install();
+  await page.goto(server.resolvedUrls!.local[0] + "e2e/fixtures/engine-tasks.html?shape=agy-detail");
+  await page.getByRole("button", { name: "子代理与后台任务", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "子代理与后台任务", exact: true });
+
+  // 1. Open workflow detail online, then go offline and click child agent: must NOT keep showing parent detail or false "not found".
+  await dialog.getByRole("button", { name: "查看工作流日志与脚本", exact: true }).click();
+  await expect(dialog).toContainText("Parallel audit workflow");
+  await page.evaluate(() => (window as any).taskFixture.setOnline(false));
+  await expect(dialog).toContainText("连接中断，任务详情暂停实时刷新。");
+  await dialog.getByRole("button", { name: /Auth auditor/ }).click();
+  await expect(dialog).toContainText("连接中断，无法加载任务详情，恢复连接后自动刷新。");
+  await expect(dialog).not.toContainText("Parallel audit workflow");
+  await expect(dialog).not.toContainText("未找到该任务的详情记录");
+
+  // Coming back online loads the child detail automatically.
+  await page.evaluate(() => (window as any).taskFixture.setOnline(true));
+  await expect(dialog).toContainText("Auth auditor");
+  await expect(dialog).toContainText("Child poll #");
+
+  // 2. Transient refresh error on a running task shows a non-blocking alert while keeping detail visible, then recovers on retry.
+  await page.evaluate(() => (window as any).taskFixture.failDetailOnce());
+  await page.clock.runFor(2100);
+  await expect(dialog.getByRole("alert")).toContainText("刷新任务详情失败，正在重试…");
+  await expect(dialog).toContainText("Auth auditor");
+
+  // Retry succeeds after 4s backoff and clears the alert with fresh poll content.
+  await page.clock.runFor(4100);
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expect(dialog).toContainText("Child poll #3");
+});

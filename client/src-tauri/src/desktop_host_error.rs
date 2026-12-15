@@ -76,6 +76,18 @@ pub fn operation_error(exit: Option<i32>, stderr: &[u8]) -> String {
         "control_response_invalid"
     } else if text.contains("EBUSY") || text.contains("EADDRINUSE") {
         "resource_busy"
+    } else if text.contains("desktop_host_tailscale_serve_conflict") {
+        "tailscale_serve_conflict"
+    } else if text.contains("desktop_host_tls_foreign_cert") {
+        "tls_foreign_cert"
+    } else if text.contains("desktop_host_tls_ca_mismatch") {
+        "tls_ca_mismatch"
+    } else if text.contains("desktop_host_tls_wrong_host") {
+        "tls_wrong_host"
+    } else if text.contains("desktop_host_tls_unexpected_service") {
+        "tls_unexpected_service"
+    } else if text.contains("desktop_host_tls_cert_invalid") {
+        "tls_cert_invalid"
     } else if text.contains("desktop_host_start_failed") || text.contains("Hub did not become ready") {
         "host_not_ready"
     } else if text.contains("desktop_host_selected_runtime_failed") {
@@ -106,7 +118,7 @@ mod tests {
             ("host_control_operation_unsupported: private key", "runtime_update_required"),
             ("desktop_controller_proof_invalid: private proof", "controller_proof_rejected"),
             ("desktop_controller_identity_invalid: private key", "controller_proof_rejected"),
-            ("Cannot find package 'private-name' imported from C:\\Users\\private", "module_missing"),
+            ("Cannot find package 'private-name' imported from C:\\Users\\example", "module_missing"),
             ("ERR_DLOPEN_FAILED: private path", "native_module_failed"),
             ("EACCES: secret path", "permission_denied"),
             ("SQLITE_CANTOPEN: private path", "database_unavailable"),
@@ -121,6 +133,12 @@ mod tests {
             ("invalid_hub_control", "control_response_invalid"),
             ("EBUSY private path", "resource_busy"),
             ("EADDRINUSE private address", "resource_busy"),
+            ("desktop_host_tailscale_serve_conflict", "tailscale_serve_conflict"),
+            ("desktop_host_tls_foreign_cert", "tls_foreign_cert"),
+            ("desktop_host_tls_ca_mismatch", "tls_ca_mismatch"),
+            ("desktop_host_tls_wrong_host", "tls_wrong_host"),
+            ("desktop_host_tls_unexpected_service", "tls_unexpected_service"),
+            ("desktop_host_tls_cert_invalid", "tls_cert_invalid"),
             ("Hub did not become ready. Inspect hub service logs.", "host_not_ready"),
             ("desktop_host_selected_runtime_failed", "selected_runtime_failed"),
             ("Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. Received protocol 'c:'", "module_url_invalid"),
@@ -133,7 +151,7 @@ mod tests {
 
     #[test]
     fn bootstrap_codes_survive_localized_messages_without_disclosing_them() {
-        let stderr = "TAROBOT_STARTUP_V1|phase=desktop_module|error=ERR_DLOPEN_FAILED|kind=Error\r\n找不到指定的模块。C:\\Users\\private\\secret.node\r\n";
+        let stderr = "TAROBOT_STARTUP_V1|phase=desktop_module|error=ERR_DLOPEN_FAILED|kind=Error\r\n找不到指定的模块。C:\\Users\\example\\secret.node\r\n";
         assert_eq!(operation_error(Some(1), stderr.as_bytes()), "desktop_host_operation_failed|exit=1|reason=native_module_failed|error=ERR_DLOPEN_FAILED|phase=desktop_module|kind=Error");
         let stderr = "TAROBOT_STARTUP_V1|phase=desktop_command|error=private-code|kind=private-name\nprivate data";
         assert_eq!(operation_error(Some(1), stderr.as_bytes()), "desktop_host_operation_failed|exit=1|reason=unknown|phase=desktop_command");

@@ -530,3 +530,7 @@ function baseFakeChannel() {
     downloadResource: vi.fn(async () => Buffer.from("")),
   };
 }
+
+it.each(["office_render", "document_render", "document_convert", "document_recalculate"])("reports a %s wait separately from the turn limit", tool => {
+  expect(classifyCoreTurnTermination(new Error(`DeepSeek turn timed out after 5 minutes waiting for ${tool}; approval pending`), undefined)).toEqual({ kind: "error" });
+});

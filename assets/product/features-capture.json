@@ -1,272 +1,15 @@
 {
-  "clientVersion": "1.7.0",
-  "sourceRevision": "7bd0ee3aef58a8eb93941a153a26b8ce0e2ef6d5",
+  "clientVersion": "1.10.0",
+  "sourceRevision": "f6e49f62ff214760b8336b2a770b9f7e62501db5",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-CtIkm6k5.js",
-    "sha256": "9ced2f6b289513cdc71b3de1a2ce900528fcb7c3efa9d2d42fa9b1b671603bb4",
-    "indexSha256": "db3c2af5cbc6050910bb7c3326dbfa460c047c8e8d35478f0c2898c90af0ce41"
+    "file": "assets/index-DnyN24TW.js",
+    "sha256": "f0abf6b963e61c1042b2ebafada7d90cf630690f51718263a086f4aabff70733",
+    "indexSha256": "8a424f4e5332d659efb95f3c9f0ec993bdde015b9493339b21fdafbff49ebbf3"
   },
-  "captured": "2026-11-29T14:18:19.168Z",
+  "captured": "2026-12-13T09:16:47.539Z",
   "source": "Built shared client; disposable Hub; synthetic conversations, report, recorded-diff HTTP responses and ASR readiness. Actual group settings and temporary voice policy. No model or cloud call. Not native-device acceptance.",
   "images": [
-    {
-      "file": "feature-groups-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1240,
-        "height": 740
-      },
-      "scale": 2,
-      "crop": ".conversation-main",
-      "bounds": {
-        "x": 272,
-        "y": 0,
-        "width": 968,
-        "height": 740
-      },
-      "palette": "mono",
-      "monoAccent": "warm-gray",
-      "theme": "light",
-      "accentFill": "#e7e2dc",
-      "layoutSwitches": [
-        {
-          "width": 247,
-          "buttons": [
-            {
-              "label": "按 Bot",
-              "width": 61.171875,
-              "fits": true
-            },
-            {
-              "label": "按对话",
-              "width": 62.46875,
-              "fits": true
-            },
-            {
-              "label": "ADHD",
-              "width": 60.890625,
-              "fits": true
-            },
-            {
-              "label": "全览",
-              "width": 50.46875,
-              "fits": true
-            }
-          ]
-        }
-      ],
-      "visibleAvatars": [
-        "pastel-fox",
-        "peach-patch-cat",
-        "cream-bunny"
-      ],
-      "firstBotAvatar": {
-        "botId": "demo-codex",
-        "avatar": "pastel-fox"
-      },
-      "sha256": "a6c34c72a8b1dfdf7a4ac2b0cb979138ffb1e9c52916e124a3db65c846ab3301"
-    },
-    {
-      "file": "feature-group-modes-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1240,
-        "height": 1400
-      },
-      "scale": 2,
-      "crop": ".group-discussion-options",
-      "bounds": {
-        "x": 377.69000244140625,
-        "y": 364.2350158691406,
-        "width": 484.6199951171875,
-        "height": 642.1738586425781
-      },
-      "palette": "mono",
-      "monoAccent": "warm-gray",
-      "theme": "light",
-      "accentFill": "#e7e2dc",
-      "layoutSwitches": [
-        {
-          "width": 247,
-          "buttons": [
-            {
-              "label": "按 Bot",
-              "width": 61.171875,
-              "fits": true
-            },
-            {
-              "label": "按对话",
-              "width": 62.46875,
-              "fits": true
-            },
-            {
-              "label": "ADHD",
-              "width": 60.890625,
-              "fits": true
-            },
-            {
-              "label": "全览",
-              "width": 50.46875,
-              "fits": true
-            }
-          ]
-        }
-      ],
-      "visibleAvatars": [
-        "pastel-fox",
-        "peach-patch-cat",
-        "cream-bunny"
-      ],
-      "firstBotAvatar": {
-        "botId": "demo-codex",
-        "avatar": "pastel-fox"
-      },
-      "sha256": "9b56e89c235d62d3437f836dca50ed6b9b6ac5ca69dd8af452993e3b160198b4"
-    },
-    {
-      "file": "feature-visual-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1240,
-        "height": 740
-      },
-      "scale": 2,
-      "crop": ".inline-widget",
-      "bounds": {
-        "x": 341,
-        "y": 46,
-        "width": 720,
-        "height": 519
-      },
-      "palette": "mono",
-      "monoAccent": "warm-gray",
-      "theme": "light",
-      "accentFill": "#e7e2dc",
-      "layoutSwitches": [
-        {
-          "width": 247,
-          "buttons": [
-            {
-              "label": "按 Bot",
-              "width": 61.171875,
-              "fits": true
-            },
-            {
-              "label": "按对话",
-              "width": 62.46875,
-              "fits": true
-            },
-            {
-              "label": "ADHD",
-              "width": 60.890625,
-              "fits": true
-            },
-            {
-              "label": "全览",
-              "width": 50.46875,
-              "fits": true
-            }
-          ]
-        }
-      ],
-      "visibleAvatars": [
-        "pastel-fox",
-        "peach-patch-cat",
-        "cream-bunny"
-      ],
-      "firstBotAvatar": {
-        "botId": "demo-codex",
-        "avatar": "pastel-fox"
-      },
-      "sha256": "1c49813e59af857ed45f795ecddf2a9332945c5b835d466ea81e685264909e78"
-    },
-    {
-      "file": "feature-changes-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1240,
-        "height": 700
-      },
-      "scale": 2,
-      "crop": ".diff-viewer",
-      "bounds": {
-        "x": 24.796875,
-        "y": 42,
-        "width": 1190.390625,
-        "height": 616
-      },
-      "palette": "mono",
-      "monoAccent": "warm-gray",
-      "theme": "light",
-      "accentFill": "#e7e2dc",
-      "layoutSwitches": [
-        {
-          "width": 247,
-          "buttons": [
-            {
-              "label": "按 Bot",
-              "width": 61.171875,
-              "fits": true
-            },
-            {
-              "label": "按对话",
-              "width": 62.46875,
-              "fits": true
-            },
-            {
-              "label": "ADHD",
-              "width": 60.890625,
-              "fits": true
-            },
-            {
-              "label": "全览",
-              "width": 50.46875,
-              "fits": true
-            }
-          ]
-        }
-      ],
-      "visibleAvatars": [
-        "pastel-fox",
-        "peach-patch-cat",
-        "cream-bunny"
-      ],
-      "firstBotAvatar": {
-        "botId": "demo-codex",
-        "avatar": "pastel-fox"
-      },
-      "sha256": "5f7d638e012cb458689b4cc92f3e031b417233567ab8775b5b0316e9eab37605"
-    },
-    {
-      "file": "feature-voice-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 740,
-        "height": 1040
-      },
-      "scale": 2,
-      "crop": ".voice-cloud",
-      "bounds": {
-        "x": 16,
-        "y": 148.046875,
-        "width": 708,
-        "height": 613.5625
-      },
-      "palette": "mono",
-      "monoAccent": "warm-gray",
-      "theme": "light",
-      "accentFill": "#e7e2dc",
-      "layoutSwitches": [],
-      "visibleAvatars": [
-        "pastel-fox"
-      ],
-      "firstBotAvatar": {
-        "botId": "demo-codex",
-        "avatar": "pastel-fox"
-      },
-      "sha256": "3937a31a2793ed211a7408ce2e48a88a2ef07d6d5015f0779b37a6550d35f466"
-    },
     {
       "file": "feature-groups-en.png",
       "locale": "en",
@@ -292,22 +35,27 @@
           "buttons": [
             {
               "label": "Bots",
-              "width": 47.484375,
+              "width": 34.796875,
               "fits": true
             },
             {
               "label": "Chats",
-              "width": 56.4375,
+              "width": 43.75,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 56.4375,
+              "width": 43.734375,
               "fits": true
             },
             {
               "label": "Overview",
-              "width": 74.640625,
+              "width": 61.953125,
+              "fits": true
+            },
+            {
+              "label": "Recent",
+              "width": 48.765625,
               "fits": true
             }
           ]
@@ -322,7 +70,7 @@
         "botId": "demo-codex",
         "avatar": "pastel-fox"
       },
-      "sha256": "2d1da036fbf831d6a51bf8ca1ce9894d4e46eed91090fc777a2958fa89b7c74e"
+      "sha256": "f10968f0099a0a03b2fc47c7745e9827681df085ce2a713098d818e9018e296c"
     },
     {
       "file": "feature-group-modes-en.png",
@@ -334,10 +82,10 @@
       "scale": 2,
       "crop": ".group-discussion-options",
       "bounds": {
-        "x": 377.69000244140625,
-        "y": 359.3100280761719,
-        "width": 484.6199951171875,
-        "height": 695.5331115722656
+        "x": 376.2138977050781,
+        "y": 385.6976623535156,
+        "width": 487.5722351074219,
+        "height": 462.2087707519531
       },
       "palette": "mono",
       "monoAccent": "warm-gray",
@@ -349,22 +97,27 @@
           "buttons": [
             {
               "label": "Bots",
-              "width": 47.484375,
+              "width": 34.796875,
               "fits": true
             },
             {
               "label": "Chats",
-              "width": 56.4375,
+              "width": 43.75,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 56.4375,
+              "width": 43.734375,
               "fits": true
             },
             {
               "label": "Overview",
-              "width": 74.640625,
+              "width": 61.953125,
+              "fits": true
+            },
+            {
+              "label": "Recent",
+              "width": 48.765625,
               "fits": true
             }
           ]
@@ -379,7 +132,7 @@
         "botId": "demo-codex",
         "avatar": "pastel-fox"
       },
-      "sha256": "47c6019444ad2a098b4475a31dad9eee2d0c30c6fa5a16cbdd877179220ee1dd"
+      "sha256": "6aa74c588f39f96b398216cadb701e86c0e1477d1d38f86c80d0149f7b1721cc"
     },
     {
       "file": "feature-visual-en.png",
@@ -406,22 +159,27 @@
           "buttons": [
             {
               "label": "Bots",
-              "width": 47.484375,
+              "width": 34.796875,
               "fits": true
             },
             {
               "label": "Chats",
-              "width": 56.4375,
+              "width": 43.75,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 56.4375,
+              "width": 43.734375,
               "fits": true
             },
             {
               "label": "Overview",
-              "width": 74.640625,
+              "width": 61.953125,
+              "fits": true
+            },
+            {
+              "label": "Recent",
+              "width": 48.765625,
               "fits": true
             }
           ]
@@ -463,22 +221,27 @@
           "buttons": [
             {
               "label": "Bots",
-              "width": 47.484375,
+              "width": 34.796875,
               "fits": true
             },
             {
               "label": "Chats",
-              "width": 56.4375,
+              "width": 43.75,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 56.4375,
+              "width": 43.734375,
               "fits": true
             },
             {
               "label": "Overview",
-              "width": 74.640625,
+              "width": 61.953125,
+              "fits": true
+            },
+            {
+              "label": "Recent",
+              "width": 48.765625,
               "fits": true
             }
           ]
@@ -493,7 +256,7 @@
         "botId": "demo-codex",
         "avatar": "pastel-fox"
       },
-      "sha256": "d55bd2c68c7014833c076d06477db7d2eda985e8ff4787844b7b84c884d3b5c0"
+      "sha256": "1fdda5781eff8128e632bc68f2a36d41d06c61c3fc7b3eb4a25021b0b159f68e"
     },
     {
       "file": "feature-voice-en.png",
@@ -506,7 +269,7 @@
       "crop": ".voice-cloud",
       "bounds": {
         "x": 16,
-        "y": 148.046875,
+        "y": 141.046875,
         "width": 708,
         "height": 620.75
       },
@@ -523,6 +286,283 @@
         "avatar": "pastel-fox"
       },
       "sha256": "c0e13263bbdd341d0373965b3e1caae5a1385701cde7e1e7eecc82c964ec166e"
+    },
+    {
+      "file": "feature-groups-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1240,
+        "height": 740
+      },
+      "scale": 2,
+      "crop": ".conversation-main",
+      "bounds": {
+        "x": 272,
+        "y": 0,
+        "width": 968,
+        "height": 740
+      },
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 247,
+          "buttons": [
+            {
+              "label": "按 Bot",
+              "width": 50.6875,
+              "fits": true
+            },
+            {
+              "label": "按对话",
+              "width": 51.96875,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 50.40625,
+              "fits": true
+            },
+            {
+              "label": "全览",
+              "width": 39.96875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 39.96875,
+              "fits": true
+            }
+          ]
+        }
+      ],
+      "visibleAvatars": [
+        "pastel-fox",
+        "peach-patch-cat",
+        "cream-bunny"
+      ],
+      "firstBotAvatar": {
+        "botId": "demo-codex",
+        "avatar": "pastel-fox"
+      },
+      "sha256": "a982988f779c45c867a3b1f27bfbde9b596266c3456422ae19ec153c8fd5c324"
+    },
+    {
+      "file": "feature-group-modes-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1240,
+        "height": 1400
+      },
+      "scale": 2,
+      "crop": ".group-discussion-options",
+      "bounds": {
+        "x": 376.21405029296875,
+        "y": 390.6531677246094,
+        "width": 487.5718994140625,
+        "height": 421.2368469238281
+      },
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 247,
+          "buttons": [
+            {
+              "label": "按 Bot",
+              "width": 50.6875,
+              "fits": true
+            },
+            {
+              "label": "按对话",
+              "width": 51.96875,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 50.40625,
+              "fits": true
+            },
+            {
+              "label": "全览",
+              "width": 39.96875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 39.96875,
+              "fits": true
+            }
+          ]
+        }
+      ],
+      "visibleAvatars": [
+        "pastel-fox",
+        "peach-patch-cat",
+        "cream-bunny"
+      ],
+      "firstBotAvatar": {
+        "botId": "demo-codex",
+        "avatar": "pastel-fox"
+      },
+      "sha256": "71da8805d2cf8e4c8e8e56567a2569d8ba9d413d2d1c5a0093e0500fe2d6b648"
+    },
+    {
+      "file": "feature-visual-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1240,
+        "height": 740
+      },
+      "scale": 2,
+      "crop": ".inline-widget",
+      "bounds": {
+        "x": 341,
+        "y": 46,
+        "width": 720,
+        "height": 519
+      },
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 247,
+          "buttons": [
+            {
+              "label": "按 Bot",
+              "width": 50.6875,
+              "fits": true
+            },
+            {
+              "label": "按对话",
+              "width": 51.96875,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 50.40625,
+              "fits": true
+            },
+            {
+              "label": "全览",
+              "width": 39.96875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 39.96875,
+              "fits": true
+            }
+          ]
+        }
+      ],
+      "visibleAvatars": [
+        "pastel-fox",
+        "peach-patch-cat",
+        "cream-bunny"
+      ],
+      "firstBotAvatar": {
+        "botId": "demo-codex",
+        "avatar": "pastel-fox"
+      },
+      "sha256": "1c49813e59af857ed45f795ecddf2a9332945c5b835d466ea81e685264909e78"
+    },
+    {
+      "file": "feature-changes-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1240,
+        "height": 700
+      },
+      "scale": 2,
+      "crop": ".diff-viewer",
+      "bounds": {
+        "x": 24.796875,
+        "y": 42,
+        "width": 1190.390625,
+        "height": 616
+      },
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 247,
+          "buttons": [
+            {
+              "label": "按 Bot",
+              "width": 50.6875,
+              "fits": true
+            },
+            {
+              "label": "按对话",
+              "width": 51.96875,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 50.40625,
+              "fits": true
+            },
+            {
+              "label": "全览",
+              "width": 39.96875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 39.96875,
+              "fits": true
+            }
+          ]
+        }
+      ],
+      "visibleAvatars": [
+        "pastel-fox",
+        "peach-patch-cat",
+        "cream-bunny"
+      ],
+      "firstBotAvatar": {
+        "botId": "demo-codex",
+        "avatar": "pastel-fox"
+      },
+      "sha256": "d8dba65b5419fb139d1932226e6040e77b3b849483da850839155c149c26dd1f"
+    },
+    {
+      "file": "feature-voice-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 740,
+        "height": 1040
+      },
+      "scale": 2,
+      "crop": ".voice-cloud",
+      "bounds": {
+        "x": 16,
+        "y": 141.046875,
+        "width": 708,
+        "height": 613.5625
+      },
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [],
+      "visibleAvatars": [
+        "pastel-fox"
+      ],
+      "firstBotAvatar": {
+        "botId": "demo-codex",
+        "avatar": "pastel-fox"
+      },
+      "sha256": "3937a31a2793ed211a7408ce2e48a88a2ef07d6d5015f0779b37a6550d35f466"
     },
     {
       "file": "feature-groups-ja.png",
@@ -549,22 +589,27 @@
           "buttons": [
             {
               "label": "Bot 別",
-              "width": 55.171875,
+              "width": 45.875,
               "fits": true
             },
             {
               "label": "チャット別",
-              "width": 80.46875,
+              "width": 71.171875,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 54.890625,
+              "width": 45.609375,
               "fits": true
             },
             {
               "label": "全体",
-              "width": 44.46875,
+              "width": 35.171875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 35.171875,
               "fits": true
             }
           ]
@@ -579,7 +624,7 @@
         "botId": "demo-codex",
         "avatar": "pastel-fox"
       },
-      "sha256": "a4b563948eeabfef688e349aed7ec2230884988f64062210805c976a762761a5"
+      "sha256": "cf5409d48ddefdc759ba35c1475e33679497cc90ded39b8af9912e88146427fc"
     },
     {
       "file": "feature-group-modes-ja.png",
@@ -591,10 +636,10 @@
       "scale": 2,
       "crop": ".group-discussion-options",
       "bounds": {
-        "x": 376.21636962890625,
-        "y": 361.9225769042969,
-        "width": 487.56719970703125,
-        "height": 744.3575744628906
+        "x": 376.2156982421875,
+        "y": 393.6318054199219,
+        "width": 487.568603515625,
+        "height": 489.4576721191406
       },
       "palette": "mono",
       "monoAccent": "warm-gray",
@@ -606,22 +651,27 @@
           "buttons": [
             {
               "label": "Bot 別",
-              "width": 55.171875,
+              "width": 45.875,
               "fits": true
             },
             {
               "label": "チャット別",
-              "width": 80.46875,
+              "width": 71.171875,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 54.890625,
+              "width": 45.609375,
               "fits": true
             },
             {
               "label": "全体",
-              "width": 44.46875,
+              "width": 35.171875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 35.171875,
               "fits": true
             }
           ]
@@ -636,7 +686,7 @@
         "botId": "demo-codex",
         "avatar": "pastel-fox"
       },
-      "sha256": "ceb373f8179fb2358f3f38e14ecb292c7f69a4cfc641fea304c37b1c25beb28b"
+      "sha256": "81b9a358bfd1c4539c9469c29163a708ffb01710c1764941b64e0c15a220c954"
     },
     {
       "file": "feature-visual-ja.png",
@@ -663,22 +713,27 @@
           "buttons": [
             {
               "label": "Bot 別",
-              "width": 55.171875,
+              "width": 45.875,
               "fits": true
             },
             {
               "label": "チャット別",
-              "width": 80.46875,
+              "width": 71.171875,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 54.890625,
+              "width": 45.609375,
               "fits": true
             },
             {
               "label": "全体",
-              "width": 44.46875,
+              "width": 35.171875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 35.171875,
               "fits": true
             }
           ]
@@ -720,22 +775,27 @@
           "buttons": [
             {
               "label": "Bot 別",
-              "width": 55.171875,
+              "width": 45.875,
               "fits": true
             },
             {
               "label": "チャット別",
-              "width": 80.46875,
+              "width": 71.171875,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 54.890625,
+              "width": 45.609375,
               "fits": true
             },
             {
               "label": "全体",
-              "width": 44.46875,
+              "width": 35.171875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 35.171875,
               "fits": true
             }
           ]
@@ -750,7 +810,7 @@
         "botId": "demo-codex",
         "avatar": "pastel-fox"
       },
-      "sha256": "811bf91d65aba5786854c260d56e7dca67f8b9db50a8fc7908382039fcab8715"
+      "sha256": "9b1b0596bde144be741307487889cfe390d3d30fe77db93f540cd16494ce8382"
     },
     {
       "file": "feature-voice-ja.png",
@@ -763,7 +823,7 @@
       "crop": ".voice-cloud",
       "bounds": {
         "x": 16,
-        "y": 168.84375,
+        "y": 161.84375,
         "width": 708,
         "height": 625.9375
       },

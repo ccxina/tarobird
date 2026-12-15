@@ -6,7 +6,7 @@ export const ELECTRON_UPDATE_EVENT = "github-update-progress";
 const events = new Set(["Started", "Progress", "Finished", "WaitingForHost", "Installing", "RestartingHost"]);
 
 type Bridge = Pick<ReturnType<typeof electronBridge>, "invoke" | "on">;
-interface RawOffer { offerId: string; version: string; body?: string; staged?: boolean }
+interface RawOffer { offerId: string; version: string; body?: string; staged?: boolean; noticeOnly?: boolean; releaseUrl?: string }
 interface RawInfo extends Omit<UpdateInfo, "stagedOffer"> { staged?: RawOffer }
 interface Progress { offerId: string; event: UpdateEvent }
 function progress(value: unknown): value is Progress {
@@ -17,9 +17,19 @@ function progress(value: unknown): value is Progress {
 
 /** Electron main relays a native updater that owns credentials, downloads and
  * bundle replacement. GitHub and public releases use the same commands; the
- * renderer only ever holds opaque offer IDs. */
+ * renderer only ever holds opaque offer IDs. On Linux (Phase 1), offers are
+ * notice-only and never expose download/install actions. */
 export function createElectronUpdateBackend(bridge: () => Bridge = electronBridge): UpdateBackend {
   const wrapOffer = (offer: RawOffer): UpdateOffer => {
+    if (offer.noticeOnly) {
+      return {
+        version: offer.version,
+        body: offer.body,
+        noticeOnly: true,
+        releaseUrl: offer.releaseUrl,
+        close: async () => { await bridge().invoke("github_update_close", { offerId: offer.offerId }); },
+      };
+    }
     const runWithProgress = async (command: "github_update_download" | "github_update_install", receive: (event: UpdateEvent) => void) => {
       const native = bridge();
       const stop = native.on(ELECTRON_UPDATE_EVENT as DesktopEvent, payload => {

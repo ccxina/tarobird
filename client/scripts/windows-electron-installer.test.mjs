@@ -134,7 +134,7 @@ test('makensis compiles the installer; the payload holds the App, helper and rec
   const result = await buildWindowsInstaller({ appDir, helper, version: '1.2.3', outFile, pluginsDir }, { makensis, workDir: path.join(root, 'nsis-work') });
   assert.equal(result.host, 'host');
   assert.equal((await readFile(outFile)).subarray(0, 2).toString(), 'MZ');
-  for (const forbidden of [/installer-diagnostics\.nsh/i, /installer-notes\.nsh/i, /installer-language\.nsh/i, /installer-hooks\.nsh/i, /utils\.nsh/i, /English\.nsh/i, /SimpChinese\.nsh/i, /LangString/i, /function .* not referenced/i, /unknown variable\/constant/i, /warning 6000\b/i]) {
+  for (const forbidden of [/installer-diagnostics\.nsh/i, /installer-notes\.nsh/i, /installer-language\.nsh/i, /installer-hooks\.nsh/i, /utils\.nsh/i, /English\.nsh/i, /SimpChinese\.nsh/i, /Japanese\.nsh/i, /LangString/i, /function .* not referenced/i, /unknown variable\/constant/i, /warning 6000\b/i]) {
     assert.doesNotMatch(result.log, forbidden, `makensis emitted unexpected warning matching ${forbidden}:\n${result.log}`);
   }
   if (!sevenZip) return;
@@ -211,16 +211,16 @@ test('after a Tauri upgrade the installer asks the helper, by fixed flag only, t
 
 test('backup exit codes have localized, path-free diagnostics in both NSIS programs', async () => {
   const read = file => readFile(path.join(TEMPLATE_DIR, file), 'utf8');
-  const [rust, dialog, hooks, utils, en, zh] = await Promise.all([
+  const [rust, dialog, hooks, utils, en, zh, ja] = await Promise.all([
     readFile(path.join(client, 'src-tauri/src/fresh_install.rs'), 'utf8'),
-    ...['installer-diagnostics.nsh', 'installer-hooks.nsh', 'utils.nsh', 'English.nsh', 'SimpChinese.nsh'].map(read),
+    ...['installer-diagnostics.nsh', 'installer-hooks.nsh', 'utils.nsh', 'English.nsh', 'SimpChinese.nsh', 'Japanese.nsh'].map(read),
   ]);
   const reasons = rust.match(/pub enum Reason \{([^}]+)\}/)[1];
   const exitCodes = [...reasons.matchAll(/= (\d+),/g)].map(match => Number(match[1]));
   const handled = [...dialog.matchAll(/\$\{Case\} (\d+)/g)].map(match => Number(match[1]));
   assert.deepEqual([...handled, 60], exitCodes, '60 is handled separately as incomplete finalization');
   const required = new Set([...(dialog + hooks + utils).matchAll(/\$\((bird\w+)\)/g)].map(match => match[1]));
-  for (const language of [en, zh]) {
+  for (const language of [en, zh, ja]) {
     const strings = new Map([...language.matchAll(/^LangString (bird\w+) \S+ "(.+)"$/gm)].map(match => [match[1], match[2]]));
     for (const key of required) {
       assert.ok(strings.has(key), key);
@@ -270,8 +270,8 @@ test('reset requires consent and safe backup states; later retries stay in their
 
 test('running-app shutdown targets only this exe via Restart Manager, guides Task Manager recovery, and never blocks /S or /P', async () => {
   const read = file => readFile(path.join(TEMPLATE_DIR, file), 'utf8');
-  const [nsi, hooks, diag, utils, en, zh] = await Promise.all(
-    ['installer.nsi', 'installer-hooks.nsh', 'installer-diagnostics.nsh', 'utils.nsh', 'English.nsh', 'SimpChinese.nsh'].map(read),
+  const [nsi, hooks, diag, utils, en, zh, ja] = await Promise.all(
+    ['installer.nsi', 'installer-hooks.nsh', 'installer-diagnostics.nsh', 'utils.nsh', 'English.nsh', 'SimpChinese.nsh', 'Japanese.nsh'].map(read),
   );
 
   // Never kill processes by name anywhere in the installer templates.
@@ -300,7 +300,13 @@ test('running-app shutdown targets only this exe via Restart Manager, guides Tas
   const parse = (src, lang) => new Map([...src.replace(/^\uFEFF/, '').matchAll(new RegExp(`^LangString (\\S+) \\$\\{${lang}\\} "([^"]*)"$`, 'gm'))].map(m => [m[1], m[2]]));
   const enMap = parse(en, 'LANG_ENGLISH');
   const zhMap = parse(zh, 'LANG_SIMPCHINESE');
+  const jaMap = parse(ja, 'LANG_JAPANESE');
   assert.deepEqual([...enMap.keys()].sort(), [...zhMap.keys()].sort(), 'English.nsh and SimpChinese.nsh have identical LangString keys');
+  assert.deepEqual([...jaMap.keys()].sort(), [...enMap.keys()].sort(), 'Japanese.nsh has the same LangString keys as English.nsh');
+  // Every LangString line of Japanese.nsh parsed (no stray quote cut a value short).
+  assert.equal(jaMap.size, ja.replace(/^\uFEFF/, '').split('\n').filter(line => line.startsWith('LangString ')).length);
+  assert.match(jaMap.get('birdCloseApp'), /タスク マネージャー/);
+  assert.match(jaMap.get('birdCloseApp'), /再試行/);
   assert.match(enMap.get('birdAppCloseFailed'), /background/i);
   assert.match(enMap.get('birdCloseApp'), /Task Manager/i);
   assert.match(enMap.get('birdCloseApp'), /Retry/i);
@@ -318,7 +324,7 @@ test('running-app shutdown targets only this exe via Restart Manager, guides Tas
   assert.match(nsi, /\$\{IfNot\} \$\{Silent\}\n\s+\$\{AndIf\} \$PassiveMode != 1\n\s+MessageBox MB_ICONEXCLAMATION "\$\(unableToUninstall\)" \/SD IDOK/);
 
   // Worst-case assembled BirdMessage stays comfortably below NSIS_MAX_STRLEN (1024) in both languages.
-  for (const [label, map] of [['EN', enMap], ['ZH', zhMap]]) {
+  for (const [label, map] of [['EN', enMap], ['ZH', zhMap], ['JA', jaMap]]) {
     const maxLen = keys => Math.max(...keys.map(k => map.get(k).length));
     const dialogKeys = [...map.keys()].filter(k => k.startsWith('bird') && !k.endsWith('Consent') && !k.startsWith('birdNote'));
     const worstNotice = maxLen(['birdNoticeCleared', 'birdNoticeClearedEarlier', 'birdNoticeNone', 'birdNoticeNoneEarlier', 'birdNoticeNotCleared', 'birdNoticeSkipped']);
@@ -461,11 +467,11 @@ test('a Host runtime without its stopper is never treated as stopped', async () 
   assert.doesNotMatch(stop, /taskkill|KillProcess|nsProcess/i);
 });
 
-test('new #50 diagnostics are localized and path-free in both languages', async () => {
-  const [nsi, hooks, en, zh] = await templates('installer.nsi', 'installer-hooks.nsh', 'English.nsh', 'SimpChinese.nsh');
+test('new #50 diagnostics are localized and path-free in every language', async () => {
+  const [nsi, hooks, en, zh, ja] = await templates('installer.nsi', 'installer-hooks.nsh', 'English.nsh', 'SimpChinese.nsh', 'Japanese.nsh');
   const keys = ['birdNoticeClearedEarlier', 'birdNoticeMissing', 'birdNoStopper', 'birdRepairThenUninstall', 'birdSelfKept'];
   for (const key of keys) assert.ok((nsi + hooks).includes(`$(${key})`), key + ' is used');
-  for (const language of [en, zh]) {
+  for (const language of [en, zh, ja]) {
     const strings = new Map([...language.matchAll(/^LangString (bird\w+) \S+ "(.+)"$/gm)].map(match => [match[1], match[2]]));
     for (const key of keys) { assert.ok(strings.has(key), key); assert.doesNotMatch(strings.get(key), /\$|[\\/]/, key); }
   }
@@ -494,7 +500,7 @@ test('a stopped step lists stage, reason, next step and code in Details one row 
 // #50: the only record left after setup closes. Real writes, the limit and
 // concurrent writers need Windows (acceptance probe); these pin the script.
 test('local setup notes hold only allowlisted stage text, stay bounded and never block setup', async () => {
-  const [notes, diagnostics, nsi, hooks, en, zh] = await templates('installer-notes.nsh', 'installer-diagnostics.nsh', 'installer.nsi', 'installer-hooks.nsh', 'English.nsh', 'SimpChinese.nsh');
+  const [notes, diagnostics, nsi, hooks, en, zh, ja] = await templates('installer-notes.nsh', 'installer-diagnostics.nsh', 'installer.nsi', 'installer-hooks.nsh', 'English.nsh', 'SimpChinese.nsh', 'Japanese.nsh');
   const code = notes.split('\n').filter(line => !line.trim().startsWith(';')).join('\n');
   const define = name => code.match(new RegExp(`^!define ${name} "?([^"\\n]*)"?$`, 'm'))?.[1];
   // Where: this Windows user's Local AppData, apart from the install and the data the backup moves.
@@ -546,7 +552,7 @@ test('local setup notes hold only allowlisted stage text, stay bounded and never
   assert.match(between(nsi, 'Function .onInstSuccess', 'FunctionEnd'), /!insertmacro BirdNoteDone/);
   assert.match(between(nsi, 'Function un.onUninstSuccess', 'FunctionEnd'), /!insertmacro BirdNoteDone/);
   // Copy: how to find the notes, in both languages, without a literal path.
-  for (const [language, keyword] of [[en, /Win\+R/], [zh, /Win\+R/]]) {
+  for (const [language, keyword] of [[en, /Win\+R/], [zh, /Win\+R/], [ja, /Win\+R/]]) {
     const strings = new Map([...language.matchAll(/^LangString (bird\w+) \S+ "(.+)"$/gm)].map(match => [match[1], match[2]]));
     for (const key of ['birdNoteKept', 'birdNoteDone']) assert.doesNotMatch(strings.get(key), /\$|[\\/]|[A-Za-z]:/, key);
     assert.match(strings.get('birdNoteKept'), keyword);
@@ -572,13 +578,13 @@ function checkPassiveLanguage(nsi, language) {
     '${If} ${Errors}', 'StrCpy $BirdLanguageFound 0', '${Else}', 'StrCpy $BirdLanguageFound 1', 'StrCpy $BirdLanguageValue $1',
     "System::Call 'kernel32::GetUserDefaultUILanguage() i .r0'", '!insertmacro BirdPassiveLanguagePick', '${If} $0 != $1', 'StrCpy $BirdLanguageRestore 1', '${EndIf}', 'StrCpy $LANGUAGE $0', 'Pop $1', 'Pop $0');
   assert.equal(passive.match(/StrCpy \$LANGUAGE/g).length, 1);
-  // A saved language of this setup wins; else Chinese (primary language 0x04) -> Simplified Chinese, anything else -> English.
+  // A saved language of this setup wins; else Chinese (primary language 0x04) -> Simplified Chinese, Japanese (0x11) -> Japanese, anything else -> English.
   const pick = between(lang, '!macro BirdPassiveLanguagePick', '!macroend');
   const accepted = [...pick.matchAll(/\$\{(?:If|OrIf)\} \$1 == \$\{LANG_(\w+)\}/g)].map(match => match[1]).sort();
   const compiled = [...code.matchAll(/^!insertmacro MUI_LANGUAGE "(\w+)"$/gm)].map(match => match[1].toUpperCase()).sort();
   assert.deepEqual(accepted, compiled, 'a saved language is used only when this setup has it');
-  ordered(pick, '${If} $1 == ${LANG_', 'StrCpy $0 $1', '${Else}', 'IntOp $0 $0 & 0x3FF', '${If} $0 = 4', 'StrCpy $0 ${LANG_SIMPCHINESE}', '${Else}', 'StrCpy $0 ${LANG_ENGLISH}', '${EndIf}', '${EndIf}');
-  assert.equal(pick.match(/StrCpy \$0 /g).length, 3);
+  ordered(pick, '${If} $1 == ${LANG_', 'StrCpy $0 $1', '${Else}', 'IntOp $0 $0 & 0x3FF', '${If} $0 = 4', 'StrCpy $0 ${LANG_SIMPCHINESE}', '${ElseIf} $0 = 0x11', 'StrCpy $0 ${LANG_JAPANESE}', '${Else}', 'StrCpy $0 ${LANG_ENGLISH}', '${EndIf}', '${EndIf}');
+  assert.equal(pick.match(/StrCpy \$0 /g).length, 4);
   assert.doesNotMatch(pick, /\$LANGUAGE|ReadReg|WriteReg|System::/, 'the pick only maps its two inputs, so a probe can drive it');
   // A /P run leaves the saved language as it found it: it never saves a language nobody chose.
   const keep = between(lang, '!macro BirdKeepSavedLanguage', '!macroend');
@@ -617,6 +623,8 @@ test('a /P run never stops at the language dialog, never saves a language nobody
     'a compiled language is not accepted': [nsi, language.replace('  ${OrIf} $1 == ${LANG_ENGLISH}\n', '')],
     'no valid saved language falls back to the first language (8a86382)': [nsi, language.replace("  System::Call 'kernel32::GetUserDefaultUILanguage() i .r0'\n  !insertmacro BirdPassiveLanguagePick\n", '')],
     'every other language falls back to Simplified Chinese': [nsi, language.replace(pick, pick.replace('StrCpy $0 ${LANG_ENGLISH}', 'StrCpy $0 ${LANG_SIMPCHINESE}'))],
+    'Japanese Windows falls back to English': [nsi, language.replace(pick, pick.replace('    ${ElseIf} $0 = 0x11\n      StrCpy $0 ${LANG_JAPANESE}\n', ''))],
+    'a saved Japanese choice is not accepted': [nsi, language.replace('  ${OrIf} $1 == ${LANG_JAPANESE}\n', '')],
     'the primary language is not used': [nsi, language.replace('IntOp $0 $0 & 0x3FF', 'IntOp $0 $0 + 0')],
     'an unchosen language is saved (8a86382)': [nsi.replace(/^\s*!insertmacro BirdKeepSavedLanguage\n/m, ''), language],
     'an unknown saved value is overwritten': [nsi, language.replace(/    WriteRegStr \$\{MUI_LANGDLL_REGISTRY_ROOT\}[^\n]*\n/, '')],

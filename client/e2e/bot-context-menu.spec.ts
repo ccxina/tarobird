@@ -19,7 +19,7 @@ async function pair(page: Page, hub: HubServer, name: string, add = false) {
   await page.getByLabel("主机名称",{exact:true}).fill(name);await page.getByLabel("Hub 地址",{exact:true}).fill(hub.url);
   await preparePairing(page, hub); await page.getByRole("button",{name:"配对此设备",exact:true}).click();
   await hub.auth.approve(await page.getByLabel("配对码",{exact:true}).innerText(),"local-owner");
-  await page.getByLabel("配对码",{exact:true}).waitFor({state:"hidden"});await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+  await page.getByLabel("配对码",{exact:true}).waitFor({state:"hidden"});await expect(workspace(page).locator(".connection-pill.online")).toBeAttached();
 }
 async function seed(hub: HubServer, root: string, name: string) {
   const stateDir=path.join(root,"bot");await mkdir(stateDir,{recursive:true});await mkdir(path.join(stateDir,"workspace"));

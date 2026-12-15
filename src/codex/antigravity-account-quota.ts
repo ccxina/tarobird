@@ -1,7 +1,7 @@
 import { StringDecoder } from "node:string_decoder";
 import { ENGINE_QUOTA_REFRESH_MS, type QuotaReason } from "../client-protocol/engine-quota.js";
 import {
-  isAntigravityQuotaSupportedVersion,
+  antigravityQuotaArgs,
   parseAntigravityQuota,
   withAntigravityModelIds,
   QuotaReadError,
@@ -14,6 +14,7 @@ import {
   type EngineQuotaReadResult,
 } from "./adapter-account-quota.js";
 import { probeAntigravityLocalServerQuota, type AntigravityLocalProbeDeps } from "./antigravity-local-server.js";
+import { applyAntigravityChildEnv } from "./antigravity-acp-support.js";
 import { killProcessTree } from "./process-tree.js";
 
 export type AntigravityQuotaSpawnOptions = {
@@ -118,7 +119,7 @@ async function runBoundedQuotaCommand(input: {
     child = input.spawn(invocation.command, invocation.args, {
       stdio: ["pipe", "pipe", "pipe"],
       shell: invocation.shell,
-      env: input.env,
+      env: applyAntigravityChildEnv(input.env),
       cwd: input.cwd,
       windowsHide: true,
     });
@@ -221,15 +222,21 @@ async function runBoundedQuotaCommand(input: {
   return { code: exitCode, stdout, stderr, overflow, loginRequired, didClose, didStop, errorCode };
 }
 
-/** The model catalog, if it answers within 3 s. A slow or failed `agy models` only means no ids are added. */
-async function catalogFor(read: (() => Promise<readonly { id: string; label?: string }[]>) | undefined, signal: AbortSignal): Promise<readonly { id: string; label?: string }[]> {
-  if (!read || signal.aborted) return [];
+/** Optional enrichment must finish before the quota timeout, even after a slow usage read. */
+async function catalogFor(
+  read: (() => Promise<readonly { id: string; label?: string }[]>) | undefined,
+  signal: AbortSignal,
+  remainingMs: number,
+): Promise<readonly { id: string; label?: string }[]> {
+  // A cold model list can take several seconds. Reserve time to recheck the account and publish.
+  const budgetMs = Math.min(7_000, Math.floor(remainingMs) - 250);
+  if (!read || signal.aborted || budgetMs <= 0) return [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   try {
     const deadline = new Promise<[]>(resolve => {
       onAbort = () => resolve([]);
-      timer = setTimeout(onAbort, 3000);
+      timer = setTimeout(onAbort, budgetMs);
       signal.addEventListener("abort", onAbort, { once: true });
     });
     return await Promise.race([Promise.resolve().then(read).catch(() => []), deadline]);
@@ -240,8 +247,8 @@ async function catalogFor(read: (() => Promise<readonly { id: string; label?: st
 }
 
 /** Dedicated reader: queries a running `agy acp` / local Antigravity language server
- * over loopback first (no new `agy` process), falling back to `agy --version` (>= 1.1.11)
- * + `agy -p /usage --output-format json` when no local server answers. */
+ * over loopback first (no new `agy` process). Otherwise choose exactly one
+ * quota command for the installed version. A failed read never sends a prompt. */
 export async function readOwnedAntigravityQuota(input: {
   executable: string;
   cwd: string;
@@ -262,6 +269,7 @@ export async function readOwnedAntigravityQuota(input: {
   if (input.options.signal?.aborted) return input.cache.failure(input.scope, "cancelled");
   const now = input.now ?? Date.now;
   const timeoutMs = Math.max(1, Math.min(ENGINE_QUOTA_REFRESH_MS, input.options.timeoutMs ?? ENGINE_QUOTA_REFRESH_MS));
+  const deadline = performance.now() + timeoutMs;
   const abort = new AbortController();
   let timedOut = false;
   let closedResolve!: () => void;
@@ -283,7 +291,7 @@ export async function readOwnedAntigravityQuota(input: {
   };
 
   const publish = async (snapshot: ReturnType<typeof parseAntigravityQuota>) => {
-    const catalog = await catalogFor(input.modelCatalog, abort.signal);
+    const catalog = await catalogFor(input.modelCatalog, abort.signal, deadline - performance.now());
     if (abort.signal.aborted) return fail(timedOut ? "timeout" : "cancelled");
     const after = input.captureScope();
     if (after.revision !== input.scope.revision) return input.cache.failure(after, "auth_changed");
@@ -324,7 +332,8 @@ export async function readOwnedAntigravityQuota(input: {
     if (abort.signal.aborted) return fail(timedOut ? "timeout" : "cancelled");
     if (!versionRun.didClose || !versionRun.didStop) return fail("native_error");
     if (versionRun.errorCode === "ENOENT") return fail("cli_unavailable");
-    if (versionRun.errorCode || versionRun.overflow || versionRun.code !== 0 || !isAntigravityQuotaSupportedVersion(versionRun.stdout)) {
+    const args = antigravityQuotaArgs(versionRun.stdout);
+    if (versionRun.errorCode || versionRun.overflow || versionRun.code !== 0 || !args) {
       return fail("native_unverified");
     }
     if (input.captureScope().revision !== input.scope.revision) {
@@ -333,7 +342,7 @@ export async function readOwnedAntigravityQuota(input: {
 
     const usageRun = await runBoundedQuotaCommand({
       executable: input.executable,
-      args: ["-p", "/usage", "--output-format", "json"],
+      args,
       cwd: input.cwd,
       env: input.env,
       spawn: input.spawn,

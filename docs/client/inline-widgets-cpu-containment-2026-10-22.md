@@ -106,11 +106,18 @@ EventSource and WebSocket are back as https/wss-only wrappers; see "Widget
 network access" in [security boundaries](../security-boundaries.md). These are presence checks in Chromium and
 WebKit, not WKWebView, WebView2 or Android acceptance.
 
-Worker DOM snapshots are limited to 2,048 elements and 128K authored characters
-plus up to 32 annotation characters per element; transport
-messages to 256K characters, with a total Worker outbound budget of 128 messages
-and 2M characters per second. These runtime string caps count JavaScript UTF-16
-units (K = 1,024), not UTF-8 bytes. Exceeding either closes that transport and emits one terminal limit
+Worker DOM snapshots allow 2,048 elements and 512K characters plus up to
+32 annotation characters per element. Each snapshot sends identical inline
+base64 image sources once and charges eight characters per additional reference.
+The viewer checks references before joining up to 2M expanded characters,
+then applies the existing sanitizer and image policy. Reuse is local to a
+single snapshot, so coalescing frames never drops a required image.
+
+Each render message has a 768K character budget including JSON escaping
+and control state. Other messages keep their 256K limit. The total outbound
+budget remains 128 messages and 2M characters per second. Runtime limits count
+JavaScript UTF-16 units (K = 1,024). Exceeding a transport bound stops the
+transfer and emits one terminal limit
 notice, so an infinite focus/scroll loop cannot build an unbounded message queue. Background snapshots are coalesced to at most four per second,
 interactive updates to roughly 25 per second; unchanged snapshots are omitted.
 Script-free markup and the initial static rendering have no element cap beyond

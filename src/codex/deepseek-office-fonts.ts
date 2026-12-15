@@ -13,7 +13,7 @@ export function readDeepSeekOfficeConfig(executable: string, home: string, cwd: 
   return new Promise((resolve, reject) => {
     execFile(executable, ["--profile", "web", "--dump-config"], {
       cwd, env: { ...env, DSH_HOME: home }, timeout: 15_000,
-      killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024, encoding: "utf8",
+      killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024, encoding: "utf8", windowsHide: true,
     }, (error, stdout) => {
       // execFile errors can embed stdout/stderr (and hence user secrets).
       if (error) reject(new Error("DeepSeek Office config inspection was unavailable"));

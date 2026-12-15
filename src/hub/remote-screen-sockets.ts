@@ -105,6 +105,7 @@ export class RemoteScreenSockets {
           else if (event.type === "frame-confirmed") this.authority.serviceFrameConfirmed(epoch, event.sessionId, event.frameSequence, event.captureMs, event.streamGeneration);
           else if (event.type === "rtc-answer" || event.type === "rtc-failed") this.authority.rtcAnswer(epoch, event.sessionId, event.nonce, event.type === "rtc-answer" ? event.sdp : undefined);
           else if (event.type === "rtc-frame") this.authority.rtcFrame(epoch, event);
+          else if (event.type === "audio-state") this.authority.serviceAudioState(epoch, event.sessionId, event.active, event.reason, event.seq);
           else this.authority.serviceStop(epoch, event.sessionId, event.reason);
         } else if (route === "/screen/v1/control") this.authority.viewerCommand(sessionId, value);
         else throw new HubError("screen_media_direction", 400);

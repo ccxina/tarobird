@@ -294,7 +294,10 @@ export function gatewaySteering(bridge: ReviewTargetBridge, runtime: CoreService
       const stored = z.object({ conversationId: idSchema, targetId: idSchema, text: z.string(), result: steerResultSchema }).parse(receipt.result);
       return stored.conversationId === p.conversationId && stored.targetId === p.targetId && stored.text === p.text ? stored.result : { outcome: "rejected", reason: "stale" };
     }
-    const receipt = await receipts.run(`steer:${p.userId}:${p.requestId}`, send);
+    // Marks and application receipts refer to the original message. A fresh
+    // promotion after a refusal needs its own at-most-once delivery receipt.
+    const key = p.queueAttemptId ? `queue-steer:${p.userId}:${p.queueAttemptId}` : `steer:${p.userId}:${p.requestId}`;
+    const receipt = await receipts.run(key, send);
     return receipt.ok ? receipt.result! : { outcome: "unknown", reason: "uncertain" };
   };
 }

@@ -430,7 +430,7 @@ androidLandscapeTest('short Android landscape keeps the draft line and touch Sen
       && element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
   });
 
-  await expect(page.getByRole('button', { name: '工作台', exact: true })).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('button', { name: '侧边栏', exact: true })).toHaveAttribute('aria-expanded', 'false');
   await expect(model).toBeVisible();
   await input.tap();
   await showKeyboard(212);
@@ -490,7 +490,7 @@ const landscapeGroupViewports = [
 ];
 
 const landscapeToolbarLabels = [
-  '工作台', '文件', '会话工作区', '打开插件市场', '搜索当前对话', '打开连接设置', '更多聊天操作',
+  '会话工作区', '侧边栏', '更多聊天操作',
 ];
 
 for (const groupTitle of landscapeGroups) {
@@ -540,7 +540,7 @@ for (const groupTitle of landscapeGroups) {
     const checkToolbar = async () => {
       await expect(toolbar.getByRole('button')).toHaveCount(landscapeToolbarLabels.length);
       expect((await scroll()).start).toBe(0);
-      expect(await centerHit(action('工作台'))).toBe(true);
+      expect(await centerHit(action('会话工作区'))).toBe(true);
       for (const label of landscapeToolbarLabels) {
         const button = action(label);
         // Focusing a button should bring it inside the strip without scrolling the chat.
@@ -554,7 +554,7 @@ for (const groupTitle of landscapeGroups) {
         }), { message: label }).toBe(true);
       }
       expect((await scroll()).end).toBeLessThanOrEqual(1);
-      const first = action('工作台');
+      const first = action('会话工作区');
       await first.focus();
       await expect(first).toBeFocused();
       await expect.poll(() => centerHit(first)).toBe(true);
@@ -586,7 +586,7 @@ for (const groupTitle of landscapeGroups) {
 
     await page.setViewportSize(landscapeGroupViewports[0]!);
     await openChat(group.title);
-    await expect(shell.getByRole('button', { name: '工作台', exact: true })).toHaveAttribute('aria-expanded', 'false');
+    await expect(shell.getByRole('button', { name: '侧边栏', exact: true })).toHaveAttribute('aria-expanded', 'false');
     await input.tap();
     await page.keyboard.insertText(draft);
     await checkBands(group.title, '默认讨论');
@@ -639,7 +639,7 @@ for (const groupTitle of landscapeGroups) {
         await expect(input).toBeFocused();
         await swipe(false);
         await expect.poll(async () => (await scroll()).start).toBeLessThanOrEqual(1);
-        expect(await centerHit(action('工作台'))).toBe(true);
+        expect(await centerHit(action('会话工作区'))).toBe(true);
         await expect(input).toBeFocused();
       } finally {
         await session.detach();
@@ -651,7 +651,7 @@ for (const groupTitle of landscapeGroups) {
         await expect(shell).toHaveCSS('height', '82px');
         await expect(input).toHaveValue(draft);
       };
-      for (const label of ['工作台', '文件', '会话工作区']) {
+      for (const label of ['侧边栏', '会话工作区']) {
         const button = action(label);
         await button.tap();
         await expect(button).toHaveAttribute('aria-expanded', 'true');
@@ -662,26 +662,12 @@ for (const groupTitle of landscapeGroups) {
         await restoreIme();
       }
 
-      await action('打开插件市场').tap();
-      const market = page.getByRole('dialog', { name: '插件市场', exact: true });
-      await expect(market).toBeVisible();
-      await showKeyboard(0);
-      await market.getByRole('button', { name: '关闭插件页', exact: true }).tap();
-      await expect(market).toHaveCount(0);
-      await restoreIme();
-
-      await action('搜索当前对话').tap();
+      // 搜索当前对话 lives in the ⋯ menu on desktop widths.
+      await action('更多聊天操作').tap();
+      await page.locator('.chat-menu').getByRole('button', { name: /^搜索当前对话/ }).tap();
       await expect(page.locator('.history-search-header')).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(page.locator('.history-search-header')).toHaveCount(0);
-      await restoreIme();
-
-      await action('打开连接设置').tap();
-      const settings = page.getByRole('dialog', { name: '连接状态与线路', exact: true });
-      await expect(settings).toBeVisible();
-      await showKeyboard(0);
-      await page.keyboard.press('Escape');
-      await expect(settings).toHaveCount(0);
       await restoreIme();
 
       const more = action('更多聊天操作');
@@ -696,7 +682,7 @@ for (const groupTitle of landscapeGroups) {
       await expect(shell).toHaveCSS('height', '360px');
       await restoreIme();
       expect((await scroll()).start).toBe(0);
-      expect(await centerHit(action('工作台'))).toBe(true);
+      expect(await centerHit(action('会话工作区'))).toBe(true);
       await checkHeader(topic.title, group.title);
     }
 
@@ -760,7 +746,7 @@ androidLandscapeTest('short Android landscape keeps group input reachable throug
       await expect(dialog).toHaveCount(0);
       await input.tap();
     };
-    await expect(shell.getByRole('button', { name: '工作台', exact: true })).toHaveAttribute('aria-expanded', 'false');
+    await expect(shell.getByRole('button', { name: '侧边栏', exact: true })).toHaveAttribute('aria-expanded', 'false');
     await expect(historyStatus).toHaveCount(0);
     await input.tap();
     await page.keyboard.insertText(draft);

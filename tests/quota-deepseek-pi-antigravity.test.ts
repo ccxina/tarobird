@@ -485,12 +485,12 @@ describe("Antigravity local language server quota without spawning agy (#78)", (
     ["unrelated engine", { ...windowsWrappedInspection, owners: [{ lineage: [wrapperProcess, unrelatedAgy] }], current: [wrapperProcess, unrelatedAgy], listeners: [unrelatedListener] }],
     ["non-loopback listener", { ...windowsWrappedInspection, listeners: [{ ...wrappedListener, address: "192.0.2.1" }] }],
     ["no listeners", { ...windowsWrappedInspection, listeners: [] }],
-  ])("uses the existing usage fallback with %s", async (_name, inspection) => {
+  ])("uses the standalone usage fallback with %s", async (_name, inspection) => {
     const f = await windowsAcpQuotaFixture(inspection);
     const quota = await f.adapter.getAccountQuota({ refresh: true });
     expect(quota.snapshot).toMatchObject({ state: "ready", pools: [{ label: "Fixture fallback" }] });
     expect(f.request).not.toHaveBeenCalled();
-    expect(f.quotaSpawnFn.mock.calls.map(([, args]) => args)).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+    expect(f.quotaSpawnFn.mock.calls.map(([, args]) => args)).toEqual([["--version"], ["usage", "--json"]]);
   });
 
   it("does not probe a Windows child after its owned wrapper exits during discovery", async () => {
@@ -519,7 +519,7 @@ describe("Antigravity local language server quota without spawning agy (#78)", (
     expect(lookupSignal?.aborted).toBe(true);
     expect(quota.snapshot).toMatchObject({ state: "ready", pools: [{ label: "Fixture fallback" }] });
     expect(f.request).not.toHaveBeenCalled();
-    expect(f.quotaSpawnFn.mock.calls.map(([, args]) => args)).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+    expect(f.quotaSpawnFn.mock.calls.map(([, args]) => args)).toEqual([["--version"], ["usage", "--json"]]);
   });
 
   it("discards a Windows local reading if the account changes while the request is in flight", async () => {

@@ -121,7 +121,7 @@ layout.describe("touch Workspace navigation", () => {
     await expect(restored.sidebar).toBeVisible();
   });
 
-  layout("Workspace close stays in the safe rectangle while the toolbar can still dismiss it", async ({ page }) => {
+  layout("Workspace refresh and the chat toggle stay in the safe rectangle", async ({ page }) => {
     await page.setViewportSize({ width: 961, height: 640 });
     await page.evaluate(() => {
       const style = document.documentElement.style;
@@ -132,7 +132,8 @@ layout.describe("touch Workspace navigation", () => {
     await page.locator(".conversation-row").filter({ has: page.getByText(firstTitle, { exact: true }) }).tap();
     const sidebar = page.locator(".app-shell > .sidebar");
     const toggle = page.getByRole("button", { name: "会话工作区", exact: true });
-    const close = page.getByRole("button", { name: "关闭工作区", exact: true });
+    const header = page.locator(".workspace-rail-header");
+    const refresh = header.getByRole("button", { name: "刷新工作区", exact: true });
 
     await toggle.tap();
     await expect(sidebar).toBeHidden();
@@ -142,12 +143,20 @@ layout.describe("touch Workspace navigation", () => {
     await expect(sidebar).toBeVisible();
     await expect.poll(() => page.evaluate(key => localStorage.getItem(key), workspaceKey)).toBe("0");
 
-    // Check the close button on both sides of the rail's 960px width breakpoint.
+    // Keep refresh next to the heading on both sides of the 960px breakpoint.
     for (const width of [961, 960, 844]) {
       await page.setViewportSize({ width, height: width === 844 ? 390 : 640 });
       await toggle.tap();
-      await insideSafeArea(close, { top: 32, right: width - 44 });
-      await close.tap();
+      await expect(header.getByRole("button")).toHaveCount(1);
+      await insideSafeArea(refresh, { top: 32, right: width - 44 });
+      const title = (await header.getByRole("heading").boundingBox())!;
+      const icon = (await refresh.boundingBox())!;
+      expect(icon.x - title.x - title.width).toBeGreaterThanOrEqual(0);
+      expect(icon.x - title.x - title.width).toBeLessThanOrEqual(8);
+      await refresh.tap();
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      await insideSafeArea(toggle, { top: 32, right: width - 44 });
+      await toggle.tap();
       await expect(toggle).toHaveAttribute("aria-expanded", "false");
       await expect(sidebar).toBeVisible();
     }
@@ -163,7 +172,7 @@ layout.describe("touch Workspace navigation", () => {
     const rail = page.getByRole("complementary", { name: "会话工作区", exact: true });
     await expect(rail).toHaveCSS("padding-top", "0px");
     await expect(rail).toHaveCSS("padding-right", "0px");
-    await close.tap();
+    await toggle.tap();
     await expect(sidebar).toBeVisible();
   });
 });
@@ -176,11 +185,18 @@ layout("desktop mouse keeps both columns above 1100px and can recover a manually
   await page.setViewportSize({ width: 1101, height: 720 });
   await toggle.click();
   await expect(sidebar).toBeVisible();
+  await expect(collapse).toHaveAttribute("aria-expanded", "true");
+  await expect(collapse.locator("svg")).toHaveCSS("width", "16px");
+  await expect(collapse.locator("svg path[fill=currentColor]")).toHaveCount(1);
   await collapse.click();
   await expect(sidebar).toBeHidden();
+  await expect(expand).toHaveAttribute("aria-expanded", "false");
+  await expect(expand.locator("svg rect")).toBeVisible();
+  await expect(expand.locator("svg path[fill=currentColor]")).toHaveCount(0);
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await page.setViewportSize({ width: 1100, height: 720 });
   await expand.click({ timeout: 4_000 });
+  await expect(collapse.locator("svg path[fill=currentColor]")).toHaveCount(1);
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await expect(sidebar).toBeVisible();
   await sidebar.locator(".conversation-row").filter({ has: page.getByText(secondTitle, { exact: true }) }).click();

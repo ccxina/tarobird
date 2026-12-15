@@ -13,6 +13,7 @@ import { attachGateway } from "../../src/gateway/service.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
 import { widgetBlock } from "../../src/client-protocol/widget.js";
 import { pairingLink } from "../src/pairing-link.js";
+import { openSideConversation } from "./fixtures/side-panel.js";
 
 // Chromium's CDP drag pipeline delivers real disk-backed Files and directory
 // entries, and withholds `drop` while the page leaves dropEffect "none". This is
@@ -444,7 +445,7 @@ test("a side panel without attachment support refuses its own drops and never fa
   } as never });
   try {
     await pair(page, env.hub); await selectConversation(page, chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true }), main = workspace(page).locator(".conversation-main");
     await expect(panel.getByRole("button", { name: "添加侧边附件", exact: true })).toBeDisabled();
     const drag = await osDrag(page), data = { files: [env.file("notes.txt")] };

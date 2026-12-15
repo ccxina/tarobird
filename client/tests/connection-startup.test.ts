@@ -1,11 +1,13 @@
+import { generateKeyPairSync } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { REMOTE_SCREEN_UDP_BOOST_CAPABILITY } from "../../src/client-protocol/remote-screen.js";
 import type { ClientCache, Identity } from "../src/storage.js";
 
-const io = vi.hoisted(() => ({ socket: vi.fn(), fetch: vi.fn(), sign: vi.fn(), verify: vi.fn() }));
+const io = vi.hoisted(() => ({ socket: vi.fn(), fetch: vi.fn(), sign: vi.fn(), verify: vi.fn(), notify: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../src/storage.js", () => ({ cache: {}, ClientCache: class {}, defaultPreferences: {} }));
 vi.mock("../src/identity.js", () => ({ randomNonce: () => "fixture-nonce", signChallenge: io.sign, verifyHub: io.verify }));
 vi.mock("../src/transport.js", () => ({ hubSocket: io.socket, hubFetch: io.fetch, usesPinnedTransport: () => false }));
+vi.mock("../src/notifications.js", () => ({ desktopNotification: io.notify }));
 import { HubConnection } from "../src/connection.js";
 
 beforeEach(() => { vi.resetAllMocks(); vi.useFakeTimers(); vi.stubGlobal("window", new EventTarget()); vi.stubGlobal("document", new EventTarget()); });
@@ -247,6 +249,110 @@ it.each([true, false])("requests UDP status and relay selection only when advert
   Reflect.set(connection, "screenRequest", request);
   await connection.screenStatus();
   expect(request).toHaveBeenCalledWith(supported
-    ? "/api/screens/status?includeWindows=1&includeUdpStatus=1&screenRtc=1&includeScreenUdpRoute=1"
-    : "/api/screens/status?includeWindows=1");
+    ? "/api/screens/status?includeWindows=1&includeLinux=1&includeUdpStatus=1&screenRtc=1&includeScreenUdpRoute=1"
+    : "/api/screens/status?includeWindows=1&includeLinux=1");
+});
+
+it("accepts ready handshake with future extra alert fields and unrecognized alert statuses without failing connect", async () => {
+  const ws = socket();
+  io.socket.mockReturnValue(ws);
+  const { connection, cache, connect } = fixture(async () => {});
+  Object.assign(cache, { saveConversations: vi.fn(), saveProfiles: vi.fn(), outbox: async () => [] });
+  const receive = async (frame: object) => {
+    ws.onmessage!({ data: JSON.stringify({ v: 1, ...frame }) });
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  await connect();
+  ws.onopen!();
+  await vi.advanceTimersByTimeAsync(0);
+  await receive({ type: "challenge", nonce: "nonce", signature: "signed", publicKey: "key" });
+  await receive({
+    type: "ready",
+    serverCapabilities: ["relay.cert-alerts.v1"],
+    relayCertAlerts: [
+      {
+        id: "cert_ok",
+        incidentId: "inc_ok",
+        routeUrl: "https://relay.example",
+        routeName: "VPS",
+        hostName: "macmini",
+        status: "expiring",
+        checkedAt: 1700000000000,
+        futureSeverity: "warn",
+      },
+      {
+        id: "cert_unknown",
+        incidentId: "inc_unknown",
+        routeUrl: "https://relay2.example",
+        routeName: "VPS",
+        hostName: "macmini",
+        status: "brand_new_future_status",
+        checkedAt: 1700000000000,
+      },
+    ],
+    sessionToken: "token",
+    expiresAt: Date.now() + 60_000,
+    user: { id: "owner", name: "Owner", role: "owner" },
+    bots: [],
+    conversations: [],
+  });
+  expect(connection.state.status).toBe("online");
+  expect(connection.state.relayCertAlerts).toHaveLength(1);
+  expect(connection.state.relayCertAlerts![0]!.id).toBe("cert_ok");
+});
+
+it("persists desktop relay-cert notification dedup across HubConnection restarts and redacts hidden previews", async () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => { store.set(key, value); },
+    removeItem: (key: string) => { store.delete(key); },
+  });
+  vi.stubGlobal("window", {
+    tarobotDesktop: { version: 1, engine: "electron", platform: "darwin", invoke: vi.fn(), openSocket: vi.fn(), on: () => () => {} },
+  });
+  io.notify.mockResolvedValue(undefined);
+  const validHubKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const { connection: first, identity: firstId } = fixture(async () => {});
+  const { connection: second, identity: secondId } = fixture(async () => {});
+  firstId.hubPublicKey = validHubKey;
+  secondId.hubPublicKey = validHubKey;
+  const alert = {
+    id: "cert_persist",
+    incidentId: "inc_persist",
+    routeUrl: "https://relay.example",
+    routeName: "VPS" as const,
+    label: "SecretRelay",
+    hostName: "PrivateHost",
+    status: "expiring" as const,
+    checkedAt: 1700000000000,
+  };
+  const accept = (conn: HubConnection, alerts: unknown[]) =>
+    (conn as unknown as { acceptRelayCertAlerts: (a: unknown[]) => void }).acceptRelayCertAlerts(alerts);
+  const loadedPrefs = {
+    preferences: { enabled: true, quietStart: "", quietEnd: "", timeZone: "UTC", showPreview: false },
+    providers: { apns: false, fcm: false, webpush: false, unifiedpush: false },
+  };
+  // Before preferences load, banner updates but desktop notification waits (no preview leak).
+  accept(first, [alert]);
+  expect(io.notify).not.toHaveBeenCalled();
+
+  // Once notification preferences load with showPreview: false, desktop notification fires once with redacted body.
+  first.state = { ...first.state, notifications: loadedPrefs };
+  first.acceptNotificationPreferences(loadedPrefs.preferences);
+  expect(io.notify).toHaveBeenCalledTimes(1);
+  const sentPayload = io.notify.mock.calls[0]![0] as { body: string; conversationId: string };
+  expect(sentPayload.conversationId).toBe("host_relay_cert");
+  expect(sentPayload.body).not.toContain("PrivateHost");
+  expect(sentPayload.body).not.toContain("SecretRelay");
+  expect([...store.values()].some(v => v.includes("inc_persist:expiring"))).toBe(true);
+
+  // Second fresh connection instance (simulating App restart) loads the persisted dedup entry and does not re-notify.
+  second.state = { ...second.state, notifications: loadedPrefs };
+  accept(second, [alert]);
+  expect(io.notify).toHaveBeenCalledTimes(1);
+
+  // Clearing active alerts prunes the stored dedup entry cleanly.
+  accept(second, []);
+  expect(store.size).toBe(0);
 });

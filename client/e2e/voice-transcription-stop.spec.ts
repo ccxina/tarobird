@@ -124,7 +124,7 @@ for (const formFactor of ["desktop", "phone"] as const) {
 
       await expect.poll(() => transcriptionAborted).toBe(true);
       await expect(page.locator(".rich-card").first()).toContainText("已停止转写");
-      await expect(page.locator(".virtual-messages")).not.toContainText("准备飞书消息时失败");
+      await expect(page.locator(".virtual-messages")).not.toContainText("准备这条消息时失败");
       await expect(page.locator(".virtual-messages")).not.toContainText("此消息未处理完成");
       await expect(page.locator(".virtual-messages").getByText("已停止。", { exact: true })).toHaveCount(0);
       await expect(stopButton).toHaveCount(0);
@@ -207,7 +207,7 @@ test("phone HoldToTalk voice mode shows composer stop right after sending a voic
     await stopButton.click();
     await expect.poll(() => transcriptionAborted).toBe(true);
     await expect(page.locator(".rich-card").first()).toContainText("已停止转写");
-    await expect(page.locator(".virtual-messages")).not.toContainText("准备飞书消息时失败");
+    await expect(page.locator(".virtual-messages")).not.toContainText("准备这条消息时失败");
     await expect(page.locator(".virtual-messages").getByText("已停止。", { exact: true })).toHaveCount(0);
     await expect(stopButton).toHaveCount(0);
     expect(engineCalls).toEqual([]);

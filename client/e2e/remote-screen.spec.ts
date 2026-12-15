@@ -71,7 +71,10 @@ test("double and triple clicks preserve counts; line and page wheel deltas becom
  const target=page.locator("canvas");await target.click({clickCount:3});
  await expect.poll(()=>page.evaluate(()=>(window as any).screenFixture.commands.filter((c:any)=>c.type==="input"&&c.event.kind==="button"&&c.event.down).map((c:any)=>c.event.clicks))).toEqual([1,2,3]);
  const wheel=await target.evaluate(el=>{const a=new WheelEvent("wheel",{deltaMode:1,deltaX:-2,deltaY:3,cancelable:true});el.dispatchEvent(a);const b=new WheelEvent("wheel",{deltaMode:2,deltaY:100,cancelable:true});el.dispatchEvent(b);return[a.defaultPrevented,b.defaultPrevented];});expect(wheel).toEqual([true,true]);
- await expect.poll(()=>page.evaluate(()=>(window as any).screenFixture.commands.filter((c:any)=>c.type==="input"&&c.event.kind==="wheel").map((c:any)=>[c.event.dx,c.event.dy]))).toEqual([[-32,2000]]);
+  // The first tick is sent immediately. The page delta follows as a separate, bounded tick.
+  await expect.poll(() => page.evaluate(() => (window as any).screenFixture.commands
+    .filter((c: any) => c.type === "input" && c.event.kind === "wheel")
+    .map((c: any) => [c.event.dx, c.event.dy]))).toEqual([[-32, 48], [0, 2000]]);
 });
 
 test("held key repeat reaches the target but IME composition keystrokes do not",async({page})=>{
@@ -118,11 +121,28 @@ test("Escape reaches the remote desktop; the explicit exit chord releases contro
  await expect(page.getByRole("button",{name:"开始控制",exact:true})).toBeEnabled();
 });
 
-test("coalesced wheel data is discarded on local release instead of leaking into a new lease",async({page})=>{
- await page.getByRole("button",{name:"开始控制",exact:true}).click();await expect(page.getByRole("button",{name:"停止控制",exact:true})).toBeVisible();
- await page.locator("canvas").evaluate(el=>{for(let i=0;i<120;i++)el.dispatchEvent(new WheelEvent("wheel",{deltaY:5,cancelable:true}));(document.querySelector('[aria-label="本地聊天草稿"]') as HTMLTextAreaElement).focus();});
- await page.waitForTimeout(60);
- expect(await page.evaluate(()=>(window as any).screenFixture.commands.filter((c:any)=>c.type==="input"&&c.event.kind==="wheel"))).toEqual([]);
+test("coalesced wheel data is discarded on local release instead of leaking into a new lease", async ({ page }) => {
+  const start = page.getByRole("button", { name: "开始控制", exact: true });
+  const canvas = page.locator("canvas");
+  const ticks = () => page.evaluate(() => (window as any).screenFixture.commands
+    .filter((c: any) => c.type === "input" && c.event.kind === "wheel")
+    .map((c: any) => c.event.dy));
+
+  await start.click();
+  await expect(page.getByRole("status")).toContainText("正在控制");
+  await canvas.evaluate(el => {
+    for (let i = 0; i < 120; i++) el.dispatchEvent(new WheelEvent("wheel", { deltaY: 5, cancelable: true }));
+    (document.querySelector('[aria-label="本地聊天草稿"]') as HTMLTextAreaElement).focus();
+  });
+  await expect(start).toBeEnabled();
+  // The first tick was already dispatched. Only the queued tail is cancelled.
+  await expect.poll(ticks).toEqual([5]);
+  await start.click();
+  await expect(page.getByRole("status")).toContainText("正在控制");
+  await canvas.evaluate(el => el.dispatchEvent(new WheelEvent("wheel", { deltaY: -7, cancelable: true })));
+  await expect.poll(ticks).toEqual([5, -7]);
+  await page.waitForTimeout(80); // More than two 34 ms TCP wheel windows.
+  expect(await ticks()).toEqual([5, -7]);
 });
 
 
@@ -417,6 +437,7 @@ test("Fit fills a large fullscreen proportionally and keeps remote pointer coord
  await expect.poll(()=>page.evaluate(()=>(window as any).screenFixture.commands.some((v:any)=>v.type==='input'&&v.event.kind==='button'&&v.event.down))).toBe(true);
  const input=await page.evaluate(()=>(window as any).screenFixture.commands.filter((v:any)=>v.type==='input'&&v.event.kind==='button'&&v.event.down).at(-1).event);
  expect(input.x).toBeCloseTo(.25,2);expect(input.y).toBeCloseTo(.75,2);
+ await page.getByRole("button",{name:"显示屏幕工具栏",exact:true}).click();
  await page.getByLabel("画面缩放",{exact:true}).selectOption('1');
  await expect.poll(()=>page.locator('canvas').evaluate(c=>c.getBoundingClientRect().width)).toBe(1280);
  await page.getByLabel("画面缩放",{exact:true}).selectOption('fit');
@@ -430,7 +451,13 @@ test("fullscreen can send an explicit remote Esc without exiting the local fulls
  await page.getByRole('button',{name:'Esc',exact:true}).click();
  await expect.poll(()=>page.evaluate(()=>(window as any).screenFixture.commands.filter((c:any)=>c.type==='input'&&c.event.code==='Escape').map((c:any)=>c.event.down))).toEqual([true,false]);
  expect(await page.evaluate(()=>!!document.fullscreenElement)).toBe(true);
- await page.keyboard.press('Escape');await expect.poll(()=>page.evaluate(()=>!!document.fullscreenElement)).toBe(false);
+ // With fullscreen shortcut forwarding enabled by default (#760), a short physical Escape forwards
+ // to the controlled computer without exiting fullscreen, while holding Escape (>= 800ms) exits locally.
+ await page.keyboard.press('Escape');
+ await expect.poll(()=>page.evaluate(()=>(window as any).screenFixture.commands.filter((c:any)=>c.type==='input'&&c.event.code==='Escape').map((c:any)=>c.event.down))).toEqual([true,false,true,false]);
+ expect(await page.evaluate(()=>!!document.fullscreenElement)).toBe(true);
+ await page.keyboard.down('Escape');await page.waitForTimeout(900);await page.keyboard.up('Escape');
+ await expect.poll(()=>page.evaluate(()=>!!document.fullscreenElement)).toBe(false);
 });
 
 test("switching Host clears remote text drafts and a failed same-Host stop remains retryable",async({page})=>{
@@ -537,15 +564,20 @@ test("controlling a Mac hides the local pointer over the picture only and shows 
  await page.screenshot({path:info.outputPath("controlling-mac.png")});
  // Stop control: back at once.
  await page.getByRole("button",{name:"停止控制",exact:true}).click();await expect(page.getByRole("button",{name:"开始控制",exact:true})).toBeVisible();expect(await cursor()).not.toBe("none");
- // Window focus leaves: control is released and the pointer returns in the same step.
+ // Window focus leaves: input pauses on the same lease and the pointer returns; clicking the canvas resumes and delivers the click.
  await start();await page.evaluate(()=>window.dispatchEvent(new Event("blur")));
- await expect(page.getByRole("button",{name:"开始控制",exact:true})).toBeVisible();expect(await cursor()).not.toBe("none");
- // The picture stops updating: the pointer returns as soon as it is stale.
+ await expect(page.getByRole("button",{name:"停止控制",exact:true})).toBeVisible();
+ await expect(page.locator(".screen-state[role=status]")).toContainText("已暂停输入，点击画面继续");
+ expect(await cursor()).not.toBe("none");
+ await canvas.click();await expect.poll(cursor).toBe("none");
+ await expect(page.locator(".screen-state[role=status]")).toContainText("正在控制");
+ await page.getByRole("button",{name:"停止控制",exact:true}).click();await expect(page.getByRole("button",{name:"开始控制",exact:true})).toBeVisible();
+ // The picture stops updating: the pointer returns as soon as it is stale while auto-resume waits.
  await start();await page.evaluate(()=>{(window as any).screenFixture.active=false;});
- await expect.poll(cursor,{timeout:4000}).not.toBe("none");await expect(page.getByRole("button",{name:"停止控制",exact:true})).toHaveCount(0);
- // The session ends while controlling: the pointer is not left hidden.
- await page.evaluate(()=>{(window as any).screenFixture.active=true;});await expect(page.getByRole("button",{name:"开始控制",exact:true})).toBeEnabled({timeout:4000});
- await start();await page.getByRole("button",{name:"断开",exact:true}).click();await expect(page.getByRole("button",{name:"连接屏幕",exact:true})).toBeVisible();expect(await cursor()).not.toBe("none");
+ await expect.poll(cursor,{timeout:4000}).not.toBe("none");await expect(page.getByRole("status")).toContainText("正在自动恢复控制…");
+ // Frames return: control auto-resumes and hides the pointer again; disconnecting restores it.
+ await page.evaluate(()=>{(window as any).screenFixture.active=true;});await expect.poll(cursor,{timeout:4000}).toBe("none");
+ await page.getByRole("button",{name:"断开",exact:true}).click();await expect(page.getByRole("button",{name:"连接屏幕",exact:true})).toBeVisible();expect(await cursor()).not.toBe("none");
 });
 test("controlling a Windows target hides the local pointer over the picture too, and only while controlling",async({page})=>{
  await page.goto(server.resolvedUrls!.local[0]+"e2e/fixtures/remote-screen.html?target=windows");await page.getByRole("button",{name:"连接屏幕",exact:true}).click();
@@ -772,32 +804,44 @@ test("Phase 3: adaptive TCP resolution update preserves control, updates HUD, an
   await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible();
   await page.screenshot({ path: info.outputPath("remote-screen-phase3-adaptive-zh.png") });
 
-  // Manual Refresh frame in More screen actions requests a fresh keyframe and recovers cleanly.
+  // Refresh advances the stream generation. The focused viewer requests a fresh
+  // control lease after the new keyframe. Only an explicit Stop should end control.
+  const before = await page.evaluate(() => (window as any).screenFixture.commands.length);
   await page.getByRole("button", { name: "屏幕更多操作", exact: true }).click();
   await page.getByRole("button", { name: "刷新画面", exact: true }).click();
-  await expect.poll(() => page.evaluate(() => (window as any).screenFixture.commands.some((c: any) => c.type === "keyframe"))).toBe(true);
+  const actions = () => page.evaluate(offset => (window as any).screenFixture.commands.slice(offset)
+    .map((c: any) => c.type)
+    .filter((type: string) => ["keyframe", "control", "release"].includes(type)), before);
+  await expect.poll(actions).toEqual(["keyframe", "control"]);
+  await expect(page.getByRole("status")).toContainText("正在控制");
+  await page.getByRole("button", { name: "停止控制", exact: true }).click();
+  await expect.poll(actions).toEqual(["keyframe", "control", "release"]);
   await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeEnabled();
 });
 
-test("pausing control on a brief frame stall explains why, preserves viewing, never auto-resumes, and resumes in one click", async ({ page }) => {
+test("pausing control on a brief frame stall auto-resumes when focused, and clicking Stop cancels auto-resume", async ({ page }) => {
   await page.getByRole("button", { name: "开始控制", exact: true }).click();
   await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible();
 
-  // Pause incoming frames past freshness + grace -> control pauses with an explicit reason, viewing stays open.
+  // Pause incoming frames past freshness + grace -> enters quiet auto-resume with Stop available to cancel.
   await page.evaluate(() => { (window as any).screenFixture.active = false; });
-  await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeDisabled({ timeout: 4500 });
-  await expect(page.getByRole("status")).toContainText("画面暂未更新，控制已停止，请等待新画面。");
+  await expect(page.getByRole("status")).toContainText("正在自动恢复控制…", { timeout: 4500 });
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeEnabled();
 
-  // Resume frames -> viewing stays connected, status explains recovery without auto-resuming control, Start control re-enables.
+  // Resume frames while focused -> control automatically comes back without another click.
+  await page.evaluate(() => { (window as any).screenFixture.active = true; });
+  await expect(page.getByRole("status")).toContainText("正在控制", { timeout: 4500 });
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible();
+
+  // Clicking Stop while auto-resuming cancels it immediately and returns to manual viewing.
+  await page.evaluate(() => { (window as any).screenFixture.active = false; });
+  await expect(page.getByRole("status")).toContainText("正在自动恢复控制…", { timeout: 4500 });
+  await page.getByRole("button", { name: "停止控制", exact: true }).click();
+  await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeDisabled();
   await page.evaluate(() => { (window as any).screenFixture.active = true; });
   await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeEnabled({ timeout: 4500 });
-  await expect(page.getByRole("status")).toContainText("画面曾短暂中断，控制已暂停。新画面已恢复，点击开始控制即可继续。");
+  await page.waitForTimeout(1300);
   await expect(page.getByRole("button", { name: "停止控制", exact: true })).toHaveCount(0);
-
-  // One click resumes control cleanly without closing or reopening the panel.
-  await page.getByRole("button", { name: "开始控制", exact: true }).click();
-  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible({ timeout: 4500 });
-  await expect(page.getByRole("status")).toContainText("正在控制");
 });
 
 test("Stop control stays enabled during the stale grace window, releases once, keeps viewing open, and never auto-resumes", async ({ page }) => {
@@ -842,15 +886,13 @@ test("pressing Stop control cannot turn into Start control if the lease ends and
   await expect(stopBtn).toBeVisible();
   const controlsBefore = await page.evaluate(() => (window as any).screenFixture.commands.filter((c: any) => c.type === "control").length);
 
-  // Press down on Stop control, then expire the lease while frames recover before releasing the pointer.
+  // Press down on Stop control, then revoke control with a non-auto-resumed denial before releasing the pointer.
   const box = await stopBtn.boundingBox();
   expect(box).not.toBeNull();
   await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
   await page.mouse.down();
 
-  await page.evaluate(() => { (window as any).screenFixture.active = false; });
-  await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeDisabled({ timeout: 4500 });
-  await page.evaluate(() => { (window as any).screenFixture.active = true; });
+  await page.evaluate(() => { (window as any).screenDenyControl("screen_input_denied"); });
   const startBtn = page.getByRole("button", { name: "开始控制", exact: true });
   await expect(startBtn).toBeEnabled({ timeout: 4500 });
 
@@ -891,3 +933,74 @@ for (const target of ["macos", "windows"]) {
     await expect(canvas).not.toHaveCSS("cursor", "text");
   });
 }
+
+test("returning focus resumes control on the same lease without forwarding the activating click; Stop and local chat still end control", async ({ page }) => {
+  const startBtn = page.getByRole("button", { name: "开始控制", exact: true });
+  const stopBtn = page.getByRole("button", { name: "停止控制", exact: true });
+  const canvas = page.locator("canvas");
+  const chat = page.getByLabel("本地聊天草稿");
+  const status = page.locator(".screen-state[role=status]");
+  const count = (type: string) => page.evaluate((t: string) => (window as any).screenFixture.commands.filter((c: any) => c.type === t).length, type);
+  const buttonsSince = (since: number) => page.evaluate((n: number) =>
+    (window as any).screenFixture.commands.filter((c: any) => c.type === "input").slice(n).filter((c: any) => c.event.kind === "button").map((c: any) => c.event.down), since);
+  // No acceptFirstMouse: AppKit keeps the activating mouse-down, so the page only sees
+  // window focus and, at most, the matching button-up.
+  const activate = async () => {
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const box = (await canvas.boundingBox())!;
+    await canvas.dispatchEvent("pointerup", { pointerId: 1, pointerType: "mouse", button: 0, clientX: box.x + box.width * 0.3, clientY: box.y + box.height * 0.4 });
+  };
+
+  await startBtn.click();
+  await expect(stopBtn).toBeVisible();
+
+  // 1. Blur pauses; activation resumes the same lease and forwards no click.
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expect(status).toContainText("已暂停输入，点击画面继续");
+  const inputsAtPause = await count("input");
+  await activate();
+  await expect(status).toContainText("正在控制");
+  expect(await buttonsSince(inputsAtPause)).toEqual([]);
+  expect(await count("control")).toBe(1);
+  // The next click is a normal click on the same lease.
+  await canvas.click({ position: { x: 40, y: 30 } });
+  await expect.poll(() => buttonsSince(inputsAtPause)).toEqual([true, false]);
+  expect(await count("control")).toBe(1);
+
+  // 2. Blur, activate, then click local chat: control ends and typing stays local.
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expect(status).toContainText("已暂停输入，点击画面继续");
+  await activate();
+  const inputsBeforeChat = await count("input");
+  await chat.click();
+  await expect(startBtn).toBeEnabled();
+  await expect(stopBtn).toHaveCount(0);
+  await page.keyboard.type("本地回复");
+  expect(await chat.inputValue()).toContain("本地回复");
+  expect(await count("input")).toBe(inputsBeforeChat);
+
+  // 3. Re-acquire, blur, activate, then click Stop: control ends and no click is forwarded.
+  await startBtn.click();
+  await expect(stopBtn).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expect(status).toContainText("已暂停输入，点击画面继续");
+  const inputsBeforeStop = await count("input");
+  await activate();
+  await stopBtn.click();
+  await expect(startBtn).toBeEnabled();
+  await expect(stopBtn).toHaveCount(0);
+  expect(await buttonsSince(inputsBeforeStop)).toEqual([]);
+});
+
+for (const firstUp of ["left", "right"] as const) test("overlapping mouse buttons release both remote buttons, first release " + firstUp, async ({ page }) => {
+  await page.getByRole("button", { name: "开始控制", exact: true }).click();
+  await expect(page.getByRole("button", { name: "停止控制", exact: true })).toBeVisible();
+  await page.locator("canvas").hover({ position: { x: 50, y: 50 } });
+  await page.mouse.down({ button: "left" });
+  await page.mouse.down({ button: "right" });
+  await page.mouse.up({ button: firstUp });
+  await page.mouse.up({ button: firstUp === "left" ? "right" : "left" });
+  await expect.poll(() => page.evaluate(() => (window as any).screenFixture.commands
+    .filter((c: any) => c.type === "input" && c.event.kind === "button")
+    .map((c: any) => [c.event.button, c.event.down]))).toEqual([[0, true], [2, true], [firstUp === "left" ? 0 : 2, false], [firstUp === "left" ? 2 : 0, false]]);
+});

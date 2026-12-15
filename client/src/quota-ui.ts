@@ -29,6 +29,7 @@ const GENERIC_POOL_LABELS: Record<QuotaEngine, ReadonlySet<string>> = {
   deepseek: new Set(["deepseek"]),
   pi: new Set(["pi"]),
   omp: new Set(["omp", "oh-my-pi", "oh-my-pi (omp)"]),
+  opencode: new Set(["opencode"]),
 };
 
 /** "Opus · 7 days", "Coding · 30 days": a scope, then the window. */

@@ -63,7 +63,7 @@ impl CanvasCredentials {
     /// The caller supplies the startup-configured installation service. The
     /// renderer cannot choose a service name or request a raw account.
     pub fn new(installation_service: String, allowed: bool) -> Self {
-        let available = allowed && cfg!(any(target_os = "macos", target_os = "windows"));
+        let available = allowed && cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
         Self {
             backend: available.then(|| Arc::new(OsVault(format!("{installation_service}.canvas-credentials.v1"))) as Arc<dyn Backend>),
         }
@@ -189,5 +189,13 @@ mod tests {
             value[field] = Value::String("foreign".into());
             assert!(serde_json::from_value::<Request>(value).is_err());
         }
+    }
+
+    #[test]
+    fn os_vault_is_enabled_on_supported_desktop_platforms_when_allowed() {
+        let enabled = CanvasCredentials::new("com.tarobot.client.device".into(), true);
+        let disabled = CanvasCredentials::new("com.tarobot.client.device".into(), false);
+        assert_eq!(enabled.backend.is_some(), cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")));
+        assert!(disabled.backend.is_none());
     }
 }

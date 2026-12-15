@@ -1,3 +1,5 @@
+import { TEAMWORK_CONTINUE_CAPABILITY } from "../../../src/client-protocol/teamwork-participant.js";
+import { teamworkContinuation } from "../../../src/client-protocol/teamwork.js";
 import { TEAMWORK_STOP_CAPABILITY } from "../../../src/client-protocol/teamwork-stop.js";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -10,6 +12,7 @@ import type { Bot, HubConnection } from "../../src/connection.js";
 import { HubHttpError } from "../../src/http-error.js";
 import { setLocale } from "../../src/i18n.js";
 import { KeyboardShortcutsSettings } from "../../src/KeyboardShortcutsSettings.js";
+import { teamworkInputClientMsgId } from "../../src/teamwork/orchestrator.js";
 import { teamworkRuntime } from "../../src/teamwork/runtime-manager.js";
 import { teamworkStorageTarget } from "../../src/teamwork/storage.js";
 import { TeamworkErrorBoundary } from "../../src/teamwork/TeamworkErrorBoundary.js";
@@ -26,11 +29,28 @@ const boundTitles = query.get("boundTitles") === "1";
 const draftFixture = query.get("draftFixture") === "1";
 const crowdedPicker = query.has("crowdedPicker");
 const watchRun = query.get("watchRun") === "1";
+const pastGoalsMode = query.get("pastGoals");
+const pastGoals = Boolean(pastGoalsMode && pastGoalsMode !== "0");
+const disconnect = query.get("disconnect");
+const failedRun = query.get("failedRun") === "1" || Boolean(disconnect);
+const groupChat = query.get("groupChat") === "1";
 const stopReceipt = query.get("stopReceipt") === "1";
 const legacyStorage = query.get("legacyStorage") === "1";
+const inlineQuestions = query.get("inlineQuestions") === "1";
+const showcaseInline = query.get("showcase") === "1";
+// The publish node ended its turn with a plain-text question instead of a card.
+const textReply = showcaseInline && query.get("textReply") === "1";
+const TEXT_REPLY_ASK = "草稿已经填好：视频已 Ready，正文是那一行原文。\n\n点 Post 会用你的账号公开发帖，发之前要你确认。**回我一个「发」我就点 Post**；要改正文就直接告诉我。";
+const multiWaiting = query.get("multiWaiting") === "1";
+const uncachedInline = query.get("uncached") === "1";
+const unboundHostRunner = query.get("unboundHostRunner") === "1";
+const readOnlyWin = query.get("readOnlyWin") === "1";
 const draftSaveError = query.get("draftSaveError");
 const nodeChats = query.get("nodeChats");
-if (query.get("lang") === "en") setLocale("en");
+const lang = query.get("lang");
+if (lang === "en" || lang === "ja" || lang === "zh") setLocale(lang);
+const langParam = lang;
+const resolvedLang = langParam === "en" || langParam === "ja" ? langParam : "zh";
 document.documentElement.dataset.theme = query.get("theme") ?? "light";
 document.documentElement.dataset.palette = query.get("palette") ?? "mono";
 document.documentElement.dataset.monoAccent = query.get("accent") ?? "warm-gray";
@@ -52,7 +72,7 @@ const hostIdSrv = botMessageHostId(pkSrv);
 let grantRev = 1;
 const revHex = (n: number) => n.toString(16).padStart(64, "0");
 const winGrants: Array<{ sourceHost: string; sourceBot: string; targetBot: string }> =
-  query.get("liveRun") === "1" || nodeChats || draftFixture
+  query.get("liveRun") === "1" || failedRun || nodeChats || draftFixture || inlineQuestions
     ? [{ sourceHost: hostIdMac, sourceBot: "bot_codex", targetBot: "bot_claude" }]
     : [];
 
@@ -105,7 +125,309 @@ function legacyClaudeRunReply(message: FixtureMessage, claudeBots: ReadonlySet<s
  * its `/run` read fails the way the Host's `run_not_found` 404 does. */
 const runJournalMissing = query.get("runJournal") === "missing";
 
-const seededWorkflows: TeamworkWorkflow[] = (watchRun || query.get("liveRun") === "1")
+const SHOWCASE_COPY = {
+  zh: {
+    workflowName: "内容制作流水线",
+    goal: "制作本周新品介绍短片，生成封面并准备发布文案",
+    n1: "需求整理",
+    n2: "视频制作",
+    n3: "封面设计",
+    n4: "发布准备",
+    edge1: "已交接",
+    edge2: "制作封面",
+    edge3: "准备发布",
+    cardTitle: "视频方案与发布确认",
+    q1Header: "成片时长",
+    q1: "成片时长与节奏选哪一档？",
+    q1Opts: ["60 秒快节奏", "3 分钟深度拆解", "先出 15 秒样片"],
+    q2Header: "[本人确认] 发布方式",
+    q2: "成片完成后是否自动进入发布？",
+    q2Opts: ["先看成片再手动确认", "确认直接发布"],
+    placeholder: "补充说明（可选，例如：开场 5 秒保留原声，字幕用白底黑字…）",
+  },
+  en: {
+    workflowName: "Content Production Pipeline",
+    goal: "Produce this week's product launch clip, design cover art, and prepare release copy",
+    n1: "Brief & Outline",
+    n2: "Video Production",
+    n3: "Cover Design",
+    n4: "Publish Prep",
+    edge1: "Handed off",
+    edge2: "Design cover",
+    edge3: "Prepare release",
+    cardTitle: "Video Format & Publish Check",
+    q1Header: "Video Length",
+    q1: "Which video length and pacing do you prefer?",
+    q1Opts: ["60s fast cut", "3-min deep dive", "15s preview first"],
+    q2Header: "[本人确认] Publish Mode",
+    q2: "Publish automatically after rendering finishes?",
+    q2Opts: ["Review final cut first", "Confirm publish now"],
+    placeholder: "Additional notes (optional, e.g. keep 5s ambient audio, white subtitle bar…)",
+  },
+  ja: {
+    workflowName: "コンテンツ制作パイプライン",
+    goal: "今週の新機能紹介ショート動画を作成し、サムネイルと公開文を準備する",
+    n1: "企画整理",
+    n2: "動画制作",
+    n3: "サムネ制作",
+    n4: "公開準備",
+    edge1: "引き継ぎ済み",
+    edge2: "サムネ作成",
+    edge3: "公開準備",
+    cardTitle: "動画構成と公開確認",
+    q1Header: "動画の長さ",
+    q1: "動画の長さとテンポはどれにしますか？",
+    q1Opts: ["60秒ショート", "3分解説版", "まず15秒サンプル"],
+    q2Header: "[本人確認] 公開方式",
+    q2: "完成後に自動で公開へ進みますか？",
+    q2Opts: ["完成品を確認してから判断", "今すぐ公開する"],
+    placeholder: "補足メモ（任意：冒頭5秒は原音を残し、白背景・黒文字の字幕にする…）",
+  },
+} as const;
+const showcaseCopy = SHOWCASE_COPY[resolvedLang];
+
+const seededWorkflows: TeamworkWorkflow[] = inlineQuestions && showcaseInline
+  ? [
+      {
+        id: "tw_inline_q",
+        revision: "rev_showcase_1",
+        name: showcaseCopy.workflowName,
+        description: showcaseCopy.goal,
+        draftGoal: showcaseCopy.goal,
+        triggerMode: "manual",
+        questionPolicy: "pause_branch",
+        layoutPreset: "horizontal",
+        createdAt: Date.now() - 20_000,
+        updatedAt: Date.now() - 5_000,
+        nodes: [
+          {
+            id: "node_brief",
+            kind: "conversation",
+            hostId: "host_mac",
+            hostPublicKey: pkMac,
+            hostName: "macmini",
+            botId: "bot_codex",
+            botName: "Codex",
+            conversationId: "conv_sum",
+            conversationTitle: showcaseCopy.n1,
+            role: "",
+            x: 40,
+            y: 90,
+          },
+          {
+            id: "node_mac_arch",
+            kind: "conversation",
+            hostId: "host_mac",
+            hostPublicKey: pkMac,
+            hostName: "macmini",
+            botId: "bot_claude",
+            botName: "Claude",
+            conversationId: "conv_arch",
+            conversationTitle: showcaseCopy.n2,
+            role: "",
+            x: 360,
+            y: 90,
+          },
+          {
+            id: "node_cover",
+            kind: "conversation",
+            hostId: "host_mac",
+            hostPublicKey: pkMac,
+            hostName: "macmini",
+            botId: "bot_kimi",
+            botName: "Kimi",
+            conversationId: "conv_cover",
+            conversationTitle: showcaseCopy.n3,
+            role: "",
+            x: 680,
+            y: 90,
+          },
+          {
+            id: "node_publish",
+            kind: "conversation",
+            hostId: "host_mac",
+            hostPublicKey: pkMac,
+            hostName: "macmini",
+            botId: "bot_codex",
+            botName: "Codex",
+            conversationId: "conv_publish",
+            conversationTitle: showcaseCopy.n4,
+            role: "",
+            x: 1000,
+            y: 90,
+          },
+        ],
+        edges: [
+          {
+            id: "edge_s1",
+            fromNodeId: "node_brief",
+            toNodeId: "node_mac_arch",
+            relation: "handoff",
+            taskPrompt: showcaseCopy.edge1,
+            mergePolicy: "all",
+            maxRounds: 2,
+            payloadMode: "full_reply",
+            curveStyle: "auto",
+          },
+          {
+            id: "edge_s2",
+            fromNodeId: "node_mac_arch",
+            toNodeId: "node_cover",
+            relation: "handoff",
+            taskPrompt: showcaseCopy.edge2,
+            mergePolicy: "all",
+            maxRounds: 2,
+            payloadMode: "full_reply",
+            curveStyle: "auto",
+          },
+          {
+            id: "edge_s3",
+            fromNodeId: "node_cover",
+            toNodeId: "node_publish",
+            relation: "handoff",
+            taskPrompt: showcaseCopy.edge3,
+            mergePolicy: "all",
+            maxRounds: 2,
+            payloadMode: "full_reply",
+            curveStyle: "auto",
+          },
+        ],
+        latestRun: {
+          id: "twr_showcase_1",
+          workflowId: "tw_inline_q",
+          goal: showcaseCopy.goal,
+          triggerMode: "manual",
+          questionPolicy: "pause_branch",
+          status: "running",
+          startedAt: Date.now() - 8_000,
+          nodeStates: textReply
+            ? {
+                node_brief: { status: "completed", roundsCompleted: 1 },
+                node_mac_arch: { status: "completed", roundsCompleted: 1 },
+                node_cover: { status: "completed", roundsCompleted: 1 },
+                node_publish: {
+                  status: "blocked",
+                  roundsCompleted: 0,
+                  pendingApproval: { messageId: "msg_text_ask", kind: "text_reply", detail: TEXT_REPLY_ASK },
+                },
+              }
+            : {
+                node_brief: { status: "completed", roundsCompleted: 1 },
+                node_mac_arch: {
+                  status: "blocked",
+                  roundsCompleted: 0,
+                  pendingApproval: {
+                    messageId: "msg_inline_q1",
+                    title: showcaseCopy.cardTitle,
+                  },
+                },
+                node_cover: { status: "idle", roundsCompleted: 0 },
+                node_publish: { status: "idle", roundsCompleted: 0 },
+              },
+          edgeStates: {
+            edge_s1: { status: "completed", transfers: 1 },
+            edge_s2: textReply ? { status: "completed", transfers: 1 } : { status: "idle", transfers: 0 },
+            edge_s3: textReply ? { status: "completed", transfers: 1 } : { status: "idle", transfers: 0 },
+          },
+          resolvedQuestions: [],
+        },
+      },
+    ]
+  : inlineQuestions
+  ? [
+      {
+        id: "tw_inline_q",
+        revision: "rev_inline_1",
+        name: "视频制作与发布流",
+        description: "视频脚本提问暂停 + 跨主机确认发布",
+        triggerMode: "manual",
+        questionPolicy: "pause_branch",
+        layoutPreset: "horizontal",
+        createdAt: Date.now() - 20_000,
+        updatedAt: Date.now() - 5_000,
+        nodes: [
+          {
+            id: "node_mac_arch",
+            kind: unboundHostRunner ? "bot" : "conversation",
+            hostId: "host_mac",
+            hostPublicKey: pkMac,
+            hostName: "Studio Mac",
+            botId: "bot_codex",
+            botName: "Codex 架构师",
+            conversationId: unboundHostRunner ? undefined : "conv_arch",
+            conversationTitle: unboundHostRunner ? "" : "架构方案评审",
+            role: "规划视频脚本与风格选项",
+            x: 100,
+            y: 180,
+          },
+          {
+            id: "node_win_build",
+            kind: "conversation",
+            hostId: "host_win",
+            hostPublicKey: pkWin,
+            hostName: "Build PC",
+            botId: "bot_claude",
+            botName: "Claude 构建审阅",
+            conversationId: "conv_build",
+            conversationTitle: "Windows 编译测试",
+            role: "确认发布与分发",
+            x: 520,
+            y: 180,
+          },
+        ],
+        edges: [
+          {
+            id: "edge_inline_1",
+            fromNodeId: "node_mac_arch",
+            toNodeId: "node_win_build",
+            relation: "handoff",
+            taskPrompt: "根据确认方案完成最终发布",
+            mergePolicy: "all",
+            maxRounds: 2,
+            payloadMode: "full_reply",
+            curveStyle: "auto",
+          },
+        ],
+        latestRun: unboundHostRunner
+          ? undefined
+          : {
+              id: "twr_inline_1",
+              workflowId: "tw_inline_q",
+              goal: "生成科普视频并在确认后发布",
+              triggerMode: "manual",
+              questionPolicy: "pause_branch",
+              status: "running",
+              startedAt: Date.now() - 8_000,
+              nodeStates: {
+                node_mac_arch: {
+                  status: "blocked",
+                  roundsCompleted: 0,
+                  pendingApproval: {
+                    messageId: "msg_inline_q1",
+                    title: "视频方案选择",
+                    detail: "请选择主视频时长与画面风格",
+                  },
+                },
+                node_win_build: multiWaiting
+                  ? {
+                      status: "blocked",
+                      roundsCompleted: 0,
+                      pendingApproval: {
+                        messageId: "msg_inline_appr2",
+                        title: "确认公开渠道发布",
+                        detail: "请确认是否立即发布成片",
+                      },
+                    }
+                  : { status: "idle", roundsCompleted: 0 },
+              },
+              edgeStates: {
+                edge_inline_1: { status: "idle", transfers: 0 },
+              },
+              resolvedQuestions: [],
+            },
+      },
+    ]
+  : (watchRun || failedRun || query.get("liveRun") === "1")
   ? [
       {
         id: "tw_live_flow",
@@ -173,7 +495,7 @@ const seededWorkflows: TeamworkWorkflow[] = (watchRun || query.get("liveRun") ==
         ],
       },
     ]
-  : query.get("seeded") === "1"
+  : query.get("seeded") === "1" || pastGoals
   ? [
       {
         id: "tw_demo_flow",
@@ -339,7 +661,7 @@ if (layoutScenario) {
     id: `edge_${fromNodeId}_${toNodeId}`, fromNodeId, toNodeId, relation: "handoff" as const, taskPrompt: "",
     mergePolicy: "all" as const, maxRounds: 2, payloadMode: "full_reply" as const, curveStyle: "auto" as const,
   });
-  const scenarios: Record<string, Pick<TeamworkWorkflow, "layoutPreset" | "nodes" | "edges">> = {
+  const scenarios: Record<string, Pick<TeamworkWorkflow, "layoutPreset" | "nodes" | "edges" | "latestRun">> = {
     cycles: {
       layoutPreset: "ring",
       nodes: [node("a", "拟定方案", 480, 60), node("b", "审查方案", 160, 420), node("c", "整理结果", 800, 420)],
@@ -376,6 +698,112 @@ if (layoutScenario) {
       nodes: [node("a", "需求拆解", 480, 60), node("b", "代码评审", 160, 420), node("c", "发布纪要", 800, 420)],
       edges: [edge("a", "b"), edge("b", "c"), edge("a", "c")],
     },
+    // Long edge (full), medium-short edge (shrunk), and very short edges (status chips)
+    // across running, completed, blocked_permission, disconnected, and stopped states.
+    short: {
+      layoutPreset: "free",
+      nodes: [
+        node("long_a", "脚本策划", 60, 40),
+        node("long_b", "成片审核", 60 + 256 + 240, 40),
+        node("shrunk_a", "分镜草稿", 60, 200),
+        node("shrunk_b", "配音合成", 60 + 256 + 160, 200),
+        node("chip_run_a", "素材整理", 60, 360),
+        node("chip_run_b", "剪辑渲染", 60 + 256 + 92, 360),
+        node("chip_done_a", "字幕校对", 60, 520),
+        node("chip_done_b", "终审发布", 60 + 256 + 92, 520),
+        node("chip_off_a", "云端采集", 860, 200),
+        {
+          ...node("chip_off_b", "离线分析", 860 + 256 + 92, 200),
+          hostId: "host_srv", hostPublicKey: pkSrv, hostName: "Cloud Server", botId: "bot_ds", botName: "DeepSeek 数据分析",
+        },
+        node("chip_stop_a", "风险抽检", 860, 360),
+        node("chip_stop_b", "归档备份", 860 + 256 + 92, 360),
+        {
+          ...node("chip_blk_a", "本地设计", 860, 520),
+          hostId: "host_mac", hostPublicKey: pkMac, hostName: "Studio Mac", botId: "bot_codex", botName: "Codex 架构师",
+        },
+        {
+          ...node("chip_blk_b", "远端构建", 860 + 256 + 92, 520),
+          hostId: "host_win", hostPublicKey: pkWin, hostName: "Build PC", botId: "bot_claude", botName: "Claude 构建审阅",
+        },
+      ],
+      edges: [
+        { ...edge("long_a", "long_b"), taskPrompt: "根据上游发送的视频制作要求生成分镜脚本与配音文案" },
+        { ...edge("shrunk_a", "shrunk_b"), taskPrompt: "根据上游发送的视频制作要求生成分镜脚本与配音文案" },
+        { ...edge("chip_run_a", "chip_run_b"), taskPrompt: "根据上游发送的视频制作要求生成分镜脚本与配音文案" },
+        { ...edge("chip_done_a", "chip_done_b"), taskPrompt: "核对成片字幕时间轴并导出最终成片" },
+        { ...edge("chip_stop_a", "chip_stop_b"), taskPrompt: "已停止的归档校验任务" },
+        { ...edge("chip_blk_a", "chip_blk_b"), taskPrompt: "跨主机发送构建产物并执行验收测试" },
+        { ...edge("chip_off_a", "chip_off_b"), taskPrompt: "同步云端离线节点的回归指标" },
+      ],
+      latestRun: {
+        id: "twr_short_1",
+        workflowId: "tw_layout",
+        goal: "短视频制作流水线",
+        triggerMode: "manual",
+        questionPolicy: "auto_resolve",
+        status: query.get("runStatus") === "stopped" ? "stopped" : "running",
+        startedAt: Date.now() - 10_000,
+        ...(query.get("runStatus") === "stopped" ? { finishedAt: Date.now() - 2_000 } : {}),
+        nodeStates: {},
+        edgeStates: {
+          edge_shrunk_a_shrunk_b: { status: "completed", transfers: 1, durationMs: 1800 },
+          edge_chip_run_a_chip_run_b: { status: "running", transfers: 1 },
+          edge_chip_done_a_chip_done_b: { status: "completed", transfers: 1, durationMs: 2400 },
+          edge_chip_stop_a_chip_stop_b: query.get("runStatus") === "stopped"
+            ? { status: "idle", transfers: 0, error: "teamwork_stopped" }
+            : { status: "failed", transfers: 1, error: "check_failed" },
+        },
+        resolvedQuestions: [],
+      },
+    },
+    // Regression fixture for tooltip clamping near the top band, uppercase/emoji/long-duration
+    // full-mode truncation detection, and non-truncated short labels.
+    short_tooltips: {
+      layoutPreset: "free",
+      nodes: [
+        {
+          ...node("top_a", "Top Source", 60, 12),
+          hostId: "host_mac", hostPublicKey: pkMac, hostName: "Studio Mac", botId: "bot_codex", botName: "Codex 架构师",
+        },
+        {
+          ...node("top_b", "Top Target", 60 + 256 + 92, 12),
+          hostId: "host_win", hostPublicKey: pkWin, hostName: "Build PC", botId: "bot_claude", botName: "Claude 构建审阅",
+        },
+        node("caps_a", "Config Prep", 60, 220),
+        node("caps_b", "Config Apply", 60 + 256 + 240, 220),
+        node("dur_a", "Build Stage", 60, 380),
+        node("dur_b", "Release Gate", 60 + 256 + 240, 380),
+        node("wide_a", "Wide Glyphs", 60, 540),
+        node("wide_b", "DOM Check", 60 + 256 + 240, 540),
+        node("plain_a", "Quick Step", 60, 700),
+        node("plain_b", "Final Check", 60 + 256 + 240, 700),
+      ],
+      edges: [
+        {
+          ...edge("top_a", "top_b"),
+          taskPrompt: "Validate every cross-host build artifact, verify release checksums, collect platform diagnostics, and publish the signed rollout report after smoke checks finish.",
+        },
+        { ...edge("caps_a", "caps_b"), taskPrompt: "UPDATE PRODUCTION CONFIG" },
+        { ...edge("dur_a", "dur_b"), taskPrompt: "Sync build artifacts" },
+        { ...edge("wide_a", "wide_b"), taskPrompt: "WWWWWWWWWWWWWWWW" },
+        { ...edge("plain_a", "plain_b"), taskPrompt: "Check" },
+      ],
+      latestRun: {
+        id: "twr_short_tips_1",
+        workflowId: "tw_layout",
+        goal: "Tooltip regression verification",
+        triggerMode: "manual",
+        questionPolicy: "auto_resolve",
+        status: "running",
+        startedAt: Date.now() - 130_000,
+        nodeStates: {},
+        edgeStates: {
+          edge_dur_a_dur_b: { status: "completed", transfers: 1, durationMs: 125_400 },
+        },
+        resolvedQuestions: [],
+      },
+    },
   };
   const scenario = scenarios[layoutScenario]!;
   seededWorkflows.splice(0, seededWorkflows.length, {
@@ -393,14 +821,76 @@ if (watchRun) {
     botId: "bot_kimi", botName: "Kimi 总结员", conversationId: "conv_sum", conversationTitle: "发布说明汇总",
   };
 }
+if (failedRun) {
+  const workflow = seededWorkflows[0]!;
+  workflow.revision = "rev_failed_1";
+  workflow.edges = [{ ...workflow.edges[0]!, relation: "handoff" }];
+  workflow.latestRun = {
+    id: "twr_failed_1",
+    workflowId: workflow.id,
+    goal: "替换失败节点后重试",
+    triggerMode: "manual",
+    questionPolicy: "auto_resolve",
+    status: "failed",
+    snapshotSequence: 2,
+    startedAt: Date.now() - 20_000,
+    finishedAt: Date.now() - 5_000,
+    error: "node_reply_timeout",
+    nodeStates: {
+      node_mac_arch: {
+        status: "completed",
+        startedAt: Date.now() - 20_000,
+        finishedAt: Date.now() - 12_000,
+        outputExcerpt: "架构方案已定稿",
+        fullOutput: "架构方案已定稿，请继续构建验证。",
+        roundsCompleted: 1,
+      },
+      node_win_build: {
+        status: "failed",
+        startedAt: Date.now() - 12_000,
+        finishedAt: Date.now() - 5_000,
+        // Sent to the original chat before the owner replaces this node's Agent.
+        lastInputClientMsgId: teamworkInputClientMsgId(workflow.nodes.find(node => node.id === "node_win_build")!, "conv_build"),
+        error: "node_reply_timeout",
+        roundsCompleted: 0,
+      },
+    },
+    edgeStates: {
+      edge_live_1: { status: "failed", transfers: 0, error: "node_reply_timeout" },
+    },
+    resolvedQuestions: [],
+  };
+  if (disconnect) {
+    const run = workflow.latestRun;
+    run.error = "node_host_disconnected";
+    const node = run.nodeStates.node_win_build!;
+    node.status = "disconnected";
+    node.error = run.error;
+    if (disconnect !== "sent") delete node.lastInputClientMsgId;
+  }
+}
 if (boundTitles) {
   // A saved automatic binding and a manually linked chat, ready for a fresh run.
   const workflow = seededWorkflows[0]!;
   workflow.nodes = [{ ...workflow.nodes[0]!, kind: "bot" }, { ...workflow.nodes[1]!, kind: "conversation" }];
   workflow.edges = [];
   workflow.latestRun = undefined;
+} else if (query.get("idle") === "1" && seededWorkflows[0]) {
+  seededWorkflows[0].latestRun = undefined;
+}
+if (query.has("longPhone")) {
+  const workflow = seededWorkflows[0]!;
+  workflow.nodes = Array.from({ length: 16 }, (_, index) => ({
+    ...workflow.nodes[index % 2]!, id: "step_" + index, conversationTitle: "制作步骤 " + (index + 1),
+    conversationId: "conv_step_" + index, x: index * 300, y: 160,
+  }));
+  workflow.edges = workflow.nodes.slice(1).map((node, index) => ({
+    id: "link_" + index, fromNodeId: workflow.nodes[index]!.id, toNodeId: node.id, relation: "handoff",
+    taskPrompt: "传递处理结果", mergePolicy: "all", maxRounds: 1, payloadMode: "full_reply", curveStyle: "auto",
+  }));
 }
 let workflowStore = [...seededWorkflows];
+let fixtureRevSeq = 1;
 let holdWinGrant: Promise<void> | undefined;
 window.addEventListener("teamwork-hold-grant", () => {
   holdWinGrant = new Promise(resolve => window.addEventListener("teamwork-release-grant", () => resolve(), { once: true }));
@@ -410,6 +900,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
   const bots = kind === "mac" ? macBots : kind === "win" ? winBots : srvBots;
   const listeners = new Set<() => void>();
   const messageMap = new Map<string, Array<Record<string, unknown>>>();
+  const draftMap = new Map<string, unknown>();
   const createdChats = new Map<string, Conversation>();
   let lostCreateReplies = kind !== "win" ? 0 : nodeChats === "archive-retry" ? 2 : nodeChats === "retry" ? 1 : 0;
   const findChat = (id: string) => hosts.find(host => host.host.id === `host_${kind}`)?.directory?.conversations.find(chat => chat.id === id);
@@ -420,6 +911,307 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
     });
   }
   const notify = () => listeners.forEach(fn => fn());
+  if (textReply && kind === "mac") {
+    messageMap.set("conv_publish", [
+      { id: "msg_text_input", conversationId: "conv_publish", authorId: "owner", authorType: "user", status: "complete",
+        version: 1, createdAt: Date.now() - 6_000, clientMsgId: "tw_text_input", blocks: [{ type: "text", text: "Team work input" }] },
+      { id: "msg_text_ask", conversationId: "conv_publish", authorId: "bot_codex", authorType: "bot", status: "complete",
+        version: 1, createdAt: Date.now() - 5_000, replyTo: "msg_text_input", blocks: [{ type: "text", text: TEXT_REPLY_ASK }] },
+    ]);
+    window.addEventListener("teamwork-text-reply", event => {
+      const detail = (event as CustomEvent<{ nodeId: string; messageId: string; text?: string }>).detail;
+      const list = messageMap.get("conv_publish")!;
+      if (detail.text) {
+        list.push({ id: `msg_text_owner_${list.length}`, conversationId: "conv_publish", authorId: "owner", authorType: "user",
+          status: "complete", version: 1, createdAt: Date.now(), clientMsgId: `tw_text_owner_${list.length}`,
+          blocks: [{ type: "text", text: detail.text }] });
+      }
+      const wf = workflowStore.find(w => w.id === "tw_inline_q");
+      if (wf?.latestRun?.nodeStates[detail.nodeId]) {
+        wf.latestRun = { ...wf.latestRun, nodeStates: { ...wf.latestRun.nodeStates,
+          [detail.nodeId]: { ...wf.latestRun.nodeStates[detail.nodeId]!, status: "running", pendingApproval: undefined } } };
+      }
+      notify();
+    });
+  }
+  if (inlineQuestions && kind === "mac") {
+    messageMap.set("conv_arch", [
+      {
+        id: "msg_inline_q1",
+        conversationId: "conv_arch",
+        authorId: showcaseInline ? "bot_claude" : "bot_codex",
+        authorType: "bot",
+        status: "complete",
+        version: 1,
+        createdAt: Date.now() - 4_000,
+        blocks: [
+          {
+            type: "card",
+            title: showcaseInline ? showcaseCopy.cardTitle : "视频方案选择",
+            elements: [
+              {
+                type: "form",
+                extra: {
+                  tarocub_questions: showcaseInline
+                    ? {
+                        version: 1,
+                        requestId: "req_showcase_q1",
+                        questions: [
+                          {
+                            header: showcaseCopy.q1Header,
+                            question: showcaseCopy.q1,
+                            multiSelect: false,
+                            required: true,
+                            allowFreeText: true,
+                            input: { kind: "text", placeholder: showcaseCopy.placeholder, ...(query.has("savedDraft") ? { prefill: "initial note" } : {}) },
+                            options: showcaseCopy.q1Opts.map(label => ({ label })),
+                          },
+                          {
+                            header: showcaseCopy.q2Header,
+                            question: showcaseCopy.q2,
+                            multiSelect: false,
+                            required: true,
+                            allowFreeText: false,
+                            options: showcaseCopy.q2Opts.map(label => ({ label })),
+                          },
+                        ],
+                      }
+                    : {
+                        version: 1,
+                        requestId: "req_inline_q1",
+                        questions: [
+                          {
+                            header: "视频时长",
+                            question: "主视频希望多长？",
+                            multiSelect: false,
+                            required: true,
+                            allowFreeText: true,
+                            options: [
+                              { label: "60 秒精剪版", description: "紧凑节奏" },
+                              { label: "3 分钟深度版", description: "完整展开" },
+                            ],
+                          },
+                          {
+                            header: "画面风格",
+                            question: "需要包含哪些画面风格？",
+                            multiSelect: true,
+                            required: true,
+                            allowFreeText: true,
+                            options: [
+                              { label: "信息图动画" },
+                              { label: "实拍穿插" },
+                              { label: "手绘分镜" },
+                            ],
+                          },
+                        ],
+                      },
+                },
+                children: [
+                  {
+                    type: "button",
+                    name: "askq_submit",
+                    text: "提交",
+                    actionId: "act_inline_submit_q1",
+                    extra: { form_action_type: "submit" },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+  }
+  if (inlineQuestions && kind === "win") {
+    messageMap.set("conv_build", [
+      {
+        id: "msg_inline_appr2",
+        conversationId: "conv_build",
+        authorId: "bot_claude",
+        authorType: "bot",
+        status: "complete",
+        version: 1,
+        createdAt: Date.now() - 3_000,
+        blocks: [
+          {
+            type: "card",
+            title: "确认公开渠道发布",
+            template: "orange",
+            elements: [
+              { type: "markdown", text: "即将发布视频成片到公开频道，请确认是否继续。" },
+              {
+                type: "buttonGroup",
+                children: [
+                  {
+                    type: "button",
+                    text: "允许此次",
+                    style: "primary",
+                    actionId: "act_inline_allow_publish",
+                    value: { cctb_lark: "approval", requestId: "req_inline_pub", decision: "allow_once" },
+                  },
+                  {
+                    type: "button",
+                    text: "拒绝",
+                    style: "danger",
+                    actionId: "act_inline_deny_publish",
+                    value: { cctb_lark: "approval", requestId: "req_inline_pub", decision: "deny" },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+  }
+  if (inlineQuestions) {
+    window.addEventListener("teamwork-inline-external-resolve", event => {
+      const detail = (event as CustomEvent<{ host: string; conversationId: string; messageId: string }>).detail;
+      if (detail.host !== kind) return;
+      const list = messageMap.get(detail.conversationId);
+      const target = list?.find(item => item.id === detail.messageId);
+      if (target) {
+        target.version = Number(target.version ?? 1) + 1;
+        target.blocks = [{ type: "card", title: "✅ 已提交", summary: "已提交", elements: [{ type: "markdown", text: "已在另一台设备处理" }] }];
+        notify();
+      }
+    });
+    window.addEventListener("teamwork-inline-stream-noise", event => {
+      const detail = (event as CustomEvent<{ host?: string }>).detail;
+      if (detail?.host && detail.host !== kind) return;
+      notify();
+    });
+    if (kind === "mac") {
+      window.addEventListener("teamwork-inline-terminate-run", event => {
+        const detail = (event as CustomEvent<{ status: "stopped" | "failed"; branchOnly?: boolean; nodeId?: string }>).detail;
+        workflowStore = workflowStore.map(wf => {
+          if (wf.id !== "tw_inline_q" || !wf.latestRun) return wf;
+          const prevRun = wf.latestRun;
+          if (detail.nodeId) {
+            const nodeState = prevRun.nodeStates[detail.nodeId];
+            return {
+              ...wf,
+              latestRun: {
+                ...prevRun,
+                ...(detail.branchOnly ? {} : { status: detail.status, finishedAt: Date.now() }),
+                nodeStates: {
+                  ...prevRun.nodeStates,
+                  [detail.nodeId]: {
+                    ...(nodeState ?? { roundsCompleted: 0 }),
+                    status: "failed",
+                    error: detail.status === "stopped" ? "teamwork_stopped" : "bot_turn_failed",
+                    pendingApproval: undefined,
+                  },
+                },
+              },
+            };
+          }
+          return {
+            ...wf,
+            latestRun: {
+              ...prevRun,
+              status: detail.status,
+              finishedAt: Date.now(),
+              error: detail.status === "failed" ? "bot_turn_failed" : undefined,
+            },
+          };
+        });
+        notify();
+      });
+    }
+    if (unboundHostRunner && kind === "mac") {
+      window.addEventListener("teamwork-host-runner-bind", () => {
+        const boundConvId = "conv_host_bound_1";
+        messageMap.set(boundConvId, [
+          {
+            id: "msg_host_bound_q1",
+            conversationId: boundConvId,
+            authorId: "bot_codex",
+            authorType: "bot",
+            status: "complete",
+            version: 1,
+            createdAt: Date.now(),
+            blocks: [
+              {
+                type: "card",
+                title: "主机端绑定节点提问",
+                elements: [
+                  {
+                    type: "form",
+                    extra: {
+                      tarocub_questions: {
+                        version: 1,
+                        requestId: "req_host_bound_q1",
+                        questions: [
+                          {
+                            header: "发布节奏",
+                            question: "主机运行时新建的对话希望采用哪种发布节奏？",
+                            multiSelect: false,
+                            required: true,
+                            allowFreeText: false,
+                            options: [
+                              { label: "立即灰度发布" },
+                              { label: "等待人工复核" },
+                            ],
+                          },
+                        ],
+                      },
+                    },
+                    children: [
+                      {
+                        type: "button",
+                        name: "askq_submit",
+                        text: "提交",
+                        actionId: "act_host_bound_submit",
+                        extra: { form_action_type: "submit" },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ]);
+        workflowStore = workflowStore.map(wf => {
+          if (wf.id !== "tw_inline_q") return wf;
+          return {
+            ...wf,
+            revision: "rev_inline_bound_2",
+            updatedAt: Date.now(),
+            nodes: wf.nodes.map(node =>
+              node.id === "node_mac_arch"
+                ? { ...node, conversationId: boundConvId, conversationTitle: "主机新建脚本会话" }
+                : node,
+            ),
+            latestRun: {
+              id: "twr_host_bound_1",
+              workflowId: wf.id,
+              goal: "主机端执行并绑定新建对话节点",
+              triggerMode: "manual",
+              questionPolicy: "pause_branch",
+              status: "running",
+              startedAt: Date.now(),
+              nodeStates: {
+                node_mac_arch: {
+                  status: "blocked",
+                  roundsCompleted: 0,
+                  pendingApproval: {
+                    messageId: "msg_host_bound_q1",
+                    title: "主机端绑定节点提问",
+                  },
+                },
+                node_win_build: { status: "idle", roundsCompleted: 0 },
+              },
+              edgeStates: {
+                edge_inline_1: { status: "idle", transfers: 0 },
+              },
+              resolvedQuestions: [],
+            },
+          };
+        });
+      });
+    }
+  }
   const claudeBots = new Set(bots.filter(bot => bot.engine === "claude").map(bot => bot.id));
   const readMessages = (conversationId: string) =>
     (messageMap.get(conversationId) ?? []).map(message => legacyClaudeRunReply(message, claudeBots));
@@ -460,9 +1252,12 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
   const connection = {
     identity: { hubPublicKey: kind === "mac" ? pkMac : kind === "win" ? pkWin : pkSrv },
     teamworkAvailable: !legacyStorage,
-    isReadOnly: false,
+    isReadOnly: readOnlyWin && kind === "win",
+    isClosed: false,
+    outboxRevision: 0,
     state: {
       ...(stopReceipt ? { hostCapabilities: [TEAMWORK_STOP_CAPABILITY] } : {}),
+      ...(disconnect && disconnect !== "old-host" ? { hostCapabilities: [TEAMWORK_CONTINUE_CAPABILITY] } : {}),
       status: online ? "online" : "offline",
       user: { id: query.get("fixtureOwner") ?? "owner", name: "Owner", role: "owner" },
       bots,
@@ -481,7 +1276,16 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
       return () => { listeners.delete(fn); };
     },
     cache: {
-      messages: async (conversationId: string) => readMessages(conversationId),
+      messages: async (conversationId: string) =>
+        uncachedInline || (unboundHostRunner && conversationId === "conv_host_bound_1")
+          ? []
+          : readMessages(conversationId),
+      questionDraft: async (_messageId: string, draftKey: string) => draftMap.get(draftKey) ??
+        (query.has("savedDraft") ? { values: { q0_other: "saved note" }, step: 0 } : undefined),
+      saveQuestionDraft: async (_messageId: string, draftKey: string, draft: unknown) => {
+        draftMap.set(draftKey, draft);
+      },
+      outbox: async () => [],
     },
     send: async (frame: Record<string, unknown>) => {
       const convId = String(frame.conversationId ?? "");
@@ -528,7 +1332,7 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
           return;
         }
         notify();
-        if (nodeChats && (convId === "conv_sum" || convId.startsWith("conv_new_"))) {
+        if ((nodeChats || failedRun) && (convId === "conv_sum" || convId.startsWith("conv_new_"))) {
           const botId = [...createdChats.values()].find(chat => chat.id === convId)?.botIds[0] ?? "bot_kimi";
           list.push({
             id: `reply_${userMsgId}`, conversationId: convId, authorId: botId, authorType: "bot",
@@ -618,26 +1422,73 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
             notify();
           }, 180);
         }
+      } else if (frame.type === "interaction.submit" && inlineQuestions) {
+        window.dispatchEvent(new CustomEvent("teamwork-inline-submit", { detail: { host: kind, frame } }));
+        const applyResolve = () => {
+          const target = list.find(m => m.id === frame.messageId);
+          if (target) {
+            target.status = "complete";
+            target.version = Number(target.version ?? 1) + 1;
+            target.blocks = [{ type: "card", title: "✅ 已提交", summary: "已提交", elements: [{ type: "markdown", text: "已收到所有者回复。" }] }];
+          }
+          const wf = workflowStore.find(w => w.id === "tw_inline_q");
+          if (wf?.latestRun) {
+            const matchedNode = wf.nodes.find(n => n.conversationId === convId && n.hostPublicKey === (kind === "mac" ? pkMac : kind === "win" ? pkWin : pkSrv));
+            if (matchedNode && wf.latestRun.nodeStates[matchedNode.id]) {
+              wf.latestRun = {
+                ...wf.latestRun,
+                nodeStates: {
+                  ...wf.latestRun.nodeStates,
+                  [matchedNode.id]: {
+                    ...wf.latestRun.nodeStates[matchedNode.id]!,
+                    status: "running",
+                    pendingApproval: undefined,
+                  },
+                },
+              };
+            }
+          }
+          notify();
+        };
+        if (uncachedInline) {
+          // Mirror real HubConnection.send(): fire conn.subscribe() immediately when outbox enqueues,
+          // before the Hub resolves the card message asynchronously.
+          notify();
+          setTimeout(applyResolve, 120);
+        } else {
+          applyResolve();
+        }
       } else if (frame.type === "interaction.submit" && convId === "conv_arch") {
-        // Mark question form resolved & emit Node 1 final answer!
+        window.dispatchEvent(new CustomEvent("teamwork-inline-submit", { detail: { host: kind, frame } }));
+        // Mirror real Core behavior: flip the question card in place to "✅ 已提交" immediately,
+        // then emit Node 1's resumed final answer asynchronously after a realistic model delay.
         if (query.get("revokeBeforeHandoff") === "1") winGrants.length = 0;
         const qMsg = list.find(m => m.id === frame.messageId);
         if (qMsg) {
           qMsg.status = "complete";
-          qMsg.blocks = [{ type: "text", text: "已收到自动代答：SQLite 持久化（推荐）" }];
+          qMsg.version = Number(qMsg.version ?? 1) + 1;
+          qMsg.blocks = [{
+            type: "card",
+            title: "✅ 已提交",
+            summary: "已提交",
+            elements: [{ type: "markdown", text: "**部署模式**: SQLite 持久化（推荐）" }],
+          }];
         }
-        list.push({
-          id: `msg_b_mac_${Date.now()}`,
-          conversationId: convId,
-          authorId: "bot_codex",
-          authorType: "bot",
-          replyTo: qMsg?.replyTo,
-          status: "complete",
-          version: 1,
-          createdAt: Date.now(),
-          blocks: [{ type: "text", text: "架构方案已定稿，已按 SQLite 持久化生成交付清单。" }],
-        });
         notify();
+        setTimeout(() => {
+          list.push({
+            id: `msg_b_mac_${Date.now()}`,
+            conversationId: convId,
+            authorId: "bot_codex",
+            authorType: "bot",
+            replyTo: qMsg?.replyTo,
+            status: "complete",
+            version: 1,
+            createdAt: Date.now(),
+            blocks: [{ type: "text", text: "架构方案已定稿，已按 SQLite 持久化生成交付清单。" }],
+          });
+          notify();
+        }, 320);
       }
     },
     createConversation: async (frame: { clientActionId: string; title: string; botIds: string[] }) => {
@@ -705,6 +1556,57 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
           }
           return { ...run, status: "stopped", cancellation: { cancelled: 2, pending: 1, unsupported: 1, unattributed: 1, settled: 0 } };
         }
+        if (inlineQuestions && route.endsWith("/stop")) {
+          const wf = workflowStore.find(w => w.id === id);
+          if (wf?.latestRun) {
+            const stopped = { ...wf.latestRun, status: "stopped" as const, finishedAt: Date.now() };
+            workflowStore = workflowStore.map(w => w.id === id ? { ...w, latestRun: stopped } : w);
+            return stopped;
+          }
+        }
+        if (route.endsWith("/retry") && init?.method === "POST") {
+          const runId = route.split("/")[5]!;
+          const body = JSON.parse(init.body ?? "{}") as {
+            revision?: string;
+            nodeId?: string;
+            claimId?: string;
+            expectedSequence?: number;
+          };
+          const wf = workflowStore.find(w => w.id === id);
+          if (!wf || wf.revision !== body.revision) throw new HubHttpError(409, "teamwork_conflict");
+          const run = wf.latestRun;
+          if (
+            !run ||
+            run.id !== runId ||
+            run.status !== "failed" ||
+            run.snapshotSequence !== body.expectedSequence ||
+            !body.nodeId ||
+            (run.nodeStates[body.nodeId]?.status !== "failed" && teamworkContinuation(wf, run, body.nodeId) !== "continue") ||
+            !wf.nodes.some(node => node.id === body.nodeId)
+          ) {
+            throw new HubHttpError(409, "teamwork_retry_conflict");
+          }
+          const claimed = {
+            ...run,
+            status: "running" as const,
+            cancellationAttempt: body.claimId,
+            finishedAt: undefined,
+            error: undefined,
+            snapshotSequence: (run.snapshotSequence ?? 0) + 1,
+          };
+          workflowStore = workflowStore.map(w => (w.id === id ? { ...w, latestRun: claimed } : w));
+          window.dispatchEvent(
+            new CustomEvent("teamwork-fixture-retry-claimed", {
+              detail: {
+                revision: body.revision,
+                nodeId: body.nodeId,
+                claimId: body.claimId,
+                savedNode: wf.nodes.find(node => node.id === body.nodeId),
+              },
+            }),
+          );
+          return claimed;
+        }
         if (route.endsWith("/runs")) {
           const body = JSON.parse(init?.body ?? "{}");
           workflowStore = workflowStore.map(w => w.id === id ? { ...w, latestRun: body.run } : w);
@@ -717,9 +1619,10 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
           const updated: TeamworkWorkflow = {
             ...body.config,
             id,
-            revision: `rev_${Date.now().toString(36)}`,
+            revision: `rev_${Date.now().toString(36)}_${++fixtureRevSeq}`,
             createdAt: existing?.createdAt ?? Date.now(),
             updatedAt: Date.now(),
+            ...(existing?.latestRun ? { latestRun: existing.latestRun } : {}),
           };
           workflowStore = [updated, ...workflowStore.filter(w => w.id !== id)];
           window.dispatchEvent(new CustomEvent("teamwork-fixture-saved", { detail: updated }));
@@ -730,6 +1633,74 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
           return { ok: true };
         }
         const wf = workflowStore.find(w => w.id === id);
+        if (pastGoals && wf) {
+          const now = Date.now();
+          const longFirstGoal = pastGoalsMode === "long"
+            ? Array.from({ length: 16 }, (_, idx) => `第 ${idx + 1} 行：核对发布说明、边界回归用例与跨主机回滚验证步骤`).join("\n")
+            : "整理本周所有发布说明，核对回归清单并生成中英文更新日志\n补充边界说明与回滚验证步骤";
+          const baseRuns = [
+            {
+              id: "run_past_1",
+              workflowId: wf.id,
+              goal: longFirstGoal,
+              triggerMode: "manual" as const,
+              questionPolicy: "auto_resolve" as const,
+              status: "completed" as const,
+              startedAt: now - 300_000,
+              finishedAt: now - 120_000,
+              nodeStates: {},
+              edgeStates: {},
+              resolvedQuestions: [],
+            },
+            {
+              id: "run_past_2",
+              workflowId: wf.id,
+              goal: "梳理跨主机权限边界测试用例",
+              triggerMode: "manual" as const,
+              questionPolicy: "auto_resolve" as const,
+              status: "failed" as const,
+              startedAt: now - 86_400_000,
+              finishedAt: now - 86_300_000,
+              nodeStates: {},
+              edgeStates: {},
+              resolvedQuestions: [],
+            },
+            {
+              id: "run_past_watch",
+              workflowId: wf.id,
+              goal: "",
+              triggerMode: "watch" as const,
+              questionPolicy: "auto_resolve" as const,
+              status: "stopped" as const,
+              startedAt: now - 172_800_000,
+              finishedAt: now - 172_000_000,
+              nodeStates: {},
+              edgeStates: {},
+              resolvedQuestions: [],
+            },
+          ];
+          const activeRuns = pastGoalsMode === "active"
+            ? [
+                {
+                  id: "run_active_now",
+                  workflowId: wf.id,
+                  goal: "正在执行当前跨主机发布回归任务",
+                  triggerMode: "manual" as const,
+                  questionPolicy: "auto_resolve" as const,
+                  status: "running" as const,
+                  startedAt: now - 10_000,
+                  nodeStates: {},
+                  edgeStates: {},
+                  resolvedQuestions: [],
+                },
+                ...baseRuns,
+              ]
+            : baseRuns;
+          return {
+            workflow: wf,
+            runs: activeRuns,
+          };
+        }
         return { workflow: wf, runs: wf?.latestRun ? [wf.latestRun] : [] };
       }
       if (route === "/api/bot-messages/cross-host-grants") {
@@ -771,6 +1742,10 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
         };
       }
       if (route === "/api/agent-buses") return { items: [] };
+      const convMsgsRoute = /^\/api\/conversations\/([^/?]+)\/messages(?:\?.*)?$/.exec(route);
+      if (convMsgsRoute) {
+        return { messages: readMessages(decodeURIComponent(convMsgsRoute[1]!)) };
+      }
       const runRoute = /^\/api\/messages\/([\w-]{1,128})\/run\?/.exec(route);
       if (runRoute) {
         const message = [...messageMap.keys()].flatMap(readMessages).find(entry => entry.id === runRoute[1]);
@@ -808,14 +1783,36 @@ function makeConnection(kind: "mac" | "win" | "srv", online: boolean): HubConnec
 
 const hosts: AdhdHost[] = [
   {
-    host: { id: "host_mac", registrationId: "reg_mac", name: "Studio Mac", publicKey: pkMac, state: "ready" },
+    host: {
+      id: "host_mac",
+      registrationId: "reg_mac",
+      name: showcaseInline ? "macmini" : "Studio Mac",
+      publicKey: pkMac,
+      state: "ready",
+    },
     connection: makeConnection("mac", true),
     directory: {
-      bots: macBots,
-      conversations: [
-        { id: "conv_arch", type: watchRun ? "group" : "direct", title: "架构方案评审", botIds: watchRun ? ["bot_codex", "bot_kimi"] : ["bot_codex"], archived: false, createdAt: 1 },
-        { id: "conv_sum", type: "direct", title: "发布说明汇总", botIds: ["bot_kimi"], archived: false, createdAt: 2 },
-      ],
+      bots: showcaseInline
+        ? [
+            makeBot("bot_codex", "Codex", "codex"),
+            makeBot("bot_claude", "Claude", "claude"),
+            makeBot("bot_kimi", "Kimi", "kimi"),
+          ]
+        : macBots,
+      conversations: showcaseInline
+        ? [
+            { id: "conv_sum", type: "direct", title: showcaseCopy.n1, botIds: ["bot_codex"], archived: false, createdAt: 1 },
+            { id: "conv_arch", type: "direct", title: showcaseCopy.n2, botIds: ["bot_claude"], archived: false, createdAt: 2 },
+            { id: "conv_cover", type: "direct", title: showcaseCopy.n3, botIds: ["bot_kimi"], archived: false, createdAt: 3 },
+            { id: "conv_publish", type: "direct", title: showcaseCopy.n4, botIds: ["bot_codex"], archived: false, createdAt: 4 },
+          ]
+        : [
+            { id: "conv_arch", type: watchRun ? "group" : "direct", title: "架构方案评审", botIds: watchRun ? ["bot_codex", "bot_kimi"] : ["bot_codex"], archived: false, createdAt: 1 },
+            { id: "conv_sum", type: "direct", title: "发布说明汇总", botIds: ["bot_kimi"], archived: false, createdAt: 2 },
+            ...(groupChat
+              ? [{ id: "conv_group", type: "group", title: "架构联调群", botIds: ["bot_codex", "bot_kimi"], archived: false, createdAt: 5 }]
+              : []),
+          ],
       pins: [],
       globalPins: [],
       activity: {},
@@ -825,7 +1822,7 @@ const hosts: AdhdHost[] = [
   },
   {
     host: { id: "host_win", registrationId: "reg_win", name: "Build PC", publicKey: pkWin, state: "ready" },
-    connection: makeConnection("win", true),
+    connection: makeConnection("win", query.get("offlineWin") !== "1"),
     directory: {
       bots: winBots,
       conversations: [
@@ -867,6 +1864,54 @@ if (crowdedPicker) {
   }
 }
 
+if (failedRun) {
+  const workflow = seededWorkflows[0]!;
+  workflow.revision = "rev_failed_1";
+  workflow.edges = [{ ...workflow.edges[0]!, relation: "handoff" }];
+  workflow.latestRun = {
+    id: "twr_failed_1",
+    workflowId: workflow.id,
+    goal: "替换失败节点后重试",
+    triggerMode: "manual",
+    questionPolicy: "auto_resolve",
+    status: "failed",
+    snapshotSequence: 2,
+    startedAt: Date.now() - 20_000,
+    finishedAt: Date.now() - 5_000,
+    error: "node_reply_timeout",
+    nodeStates: {
+      node_mac_arch: {
+        status: "completed",
+        startedAt: Date.now() - 20_000,
+        finishedAt: Date.now() - 12_000,
+        outputExcerpt: "架构方案已定稿",
+        fullOutput: "架构方案已定稿，请继续构建验证。",
+        roundsCompleted: 1,
+      },
+      node_win_build: {
+        status: "failed",
+        startedAt: Date.now() - 12_000,
+        finishedAt: Date.now() - 5_000,
+        // Sent to the original chat before the owner replaces this node's Agent.
+        lastInputClientMsgId: teamworkInputClientMsgId(workflow.nodes.find(node => node.id === "node_win_build")!, "conv_build"),
+        error: "node_reply_timeout",
+        roundsCompleted: 0,
+      },
+    },
+    edgeStates: {
+      edge_live_1: { status: "failed", transfers: 0, error: "node_reply_timeout" },
+    },
+    resolvedQuestions: [],
+  };
+  if (disconnect) {
+    const run = workflow.latestRun;
+    run.error = "node_host_disconnected";
+    const node = run.nodeStates.node_win_build!;
+    node.status = "disconnected";
+    node.error = run.error;
+    if (disconnect !== "sent") delete node.lastInputClientMsgId;
+  }
+}
 if (boundTitles) {
   for (const { connection } of hosts) {
     if (!connection) continue;
@@ -878,10 +1923,22 @@ if (boundTitles) {
   }
 }
 teamworkRuntime.setHostsProvider(() => hosts);
+if (textReply) {
+  // The showcase run has no live orchestrator. Record the owner's answer and resume the node.
+  teamworkRuntime.answerTextQuestion = async (_target, _workflowId, _runId, nodeId, answer) => {
+    (window as unknown as { __teamworkTextReplies?: unknown[] }).__teamworkTextReplies ??= [];
+    (window as unknown as { __teamworkTextReplies: unknown[] }).__teamworkTextReplies.push({ nodeId, ...answer });
+    window.dispatchEvent(new CustomEvent("teamwork-text-reply", { detail: { nodeId, ...answer } }));
+  };
+}
 const fixtureTarget = teamworkStorageTarget(hosts[query.get("fixtureHost") === "win" ? 1 : 0]?.connection);
 if (legacyStorage && fixtureTarget.key) {
   const key = `tarobird:teamwork:workflows:v1:${fixtureTarget.key}`;
   if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(seededWorkflows));
+  const runsKey = `tarobird:teamwork:runs:v1:${fixtureTarget.key}`;
+  if (failedRun && localStorage.getItem(runsKey) === null && seededWorkflows[0]?.latestRun) {
+    localStorage.setItem(runsKey, JSON.stringify({ [seededWorkflows[0].id]: [seededWorkflows[0].latestRun] }));
+  }
 }
 
 /** Set by "teamwork-crash-fixture-always": every render fails, retries too. */
@@ -947,9 +2004,19 @@ function AppFixture() {
     };
     window.addEventListener("teamwork-refresh-fixture", update);
     if (boundTitles) window.addEventListener("teamwork-bound-title-fixture", updateTitle);
+    const updateInlineOnline = (event: Event) => {
+      const { hostId, online } = (event as CustomEvent<{ hostId: string; online: boolean }>).detail;
+      setCanvasHosts(previous => previous.map(host => {
+        if (host.host.id !== hostId) return host;
+        if (host.connection) host.connection.state.status = online ? "online" : "offline";
+        return { ...host };
+      }));
+    };
+    if (inlineQuestions) window.addEventListener("teamwork-inline-host-online", updateInlineOnline);
     return () => {
       window.removeEventListener("teamwork-refresh-fixture", update);
       window.removeEventListener("teamwork-bound-title-fixture", updateTitle);
+      window.removeEventListener("teamwork-inline-host-online", updateInlineOnline);
     };
   }, []);
   if (query.get("shortcuts") === "1") return <KeyboardShortcutsSettings active />;
@@ -971,19 +2038,28 @@ function AppFixture() {
       <CrashOnEvent />
       {query.get("importFailure") === "1" && <Suspense fallback={null}><FailedImport /></Suspense>}
       <TeamworkWorkspace
+        phoneView={query.has("phoneView")}
         key={mount}
+        notificationFocus={query.has("pastNotice") ? {
+          workflowId: "tw_demo_flow", runId: "run_past_1", requestId: 2,
+        } : query.has("focusNotice") ? {
+          workflowId: "tw_live_flow", runId: "twr_failed_1", nodeId: "node_win_build", requestId: 1,
+        } : undefined}
         target={fixtureTarget}
         hosts={canvasHosts}
         activeHostId="host_mac"
         initialWorkflowId={
+          query.has("missingWorkflow") ? "tw_missing" :
           blankDraft ? selection.id :
-          watchRun || query.get("liveRun") === "1"
-            ? "tw_live_flow"
-            : query.get("seeded") === "1"
-              ? "tw_demo_flow"
-              : layoutScenario
-                ? "tw_layout"
-                : undefined
+          inlineQuestions
+            ? "tw_inline_q"
+            : watchRun || failedRun || query.get("liveRun") === "1"
+              ? "tw_live_flow"
+              : query.get("seeded") === "1" || pastGoals
+                ? "tw_demo_flow"
+                : layoutScenario
+                  ? "tw_layout"
+                  : undefined
         }
         startBlank={blankDraft && selection.blank}
         showing={blankDraft ? id => setSelection({ id, blank: false }) : undefined}

@@ -22,6 +22,14 @@ afterEach(() => {
 describe("getEngineEffortValidationError", () => {
   it.each([
     ["claude", "ultra", undefined, "Claude effort"],
+    ["claude", "low", "claude-haiku-4-5-20251001", "does not support effort"],
+    ["claude", "high", "claude-haiku-4-5", "does not support effort"],
+    ["claude", "high", "claude-haiku-4.5", "does not support effort"],
+    ["claude", "high", "us.anthropic.claude-haiku-4-5-20251001-v1:0", "does not support effort"],
+    ["claude", "medium", "claude-haiku-4-5@20251001", "does not support effort"],
+    ["claude", "low", "claude-3-5-haiku-20241022", "does not support effort"],
+    ["claude", "low", "claude-3-haiku-20240307", "does not support effort"],
+    ["claude", "low", "claude-haiku-3-5", "does not support effort"],
     ["kimi", "medium", undefined, "Kimi effort"],
     ["antigravity", "ultra", undefined, "Antigravity effort"],
     ["codex", "ultra", "gpt-5.6-luna", "selected Codex model"],
@@ -33,6 +41,13 @@ describe("getEngineEffortValidationError", () => {
 
   it.each([
     ["claude", "max", undefined],
+    ["claude", "low", "haiku"],
+    ["claude", "xhigh", "haiku"],
+    ["claude", "max", "haiku[1m]"],
+    ["claude", "xhigh", "claude-haiku-5-5"],
+    ["claude", "max", "claude-haiku-5-5[1m]"],
+    ["claude", "high", "claude-haiku-5.5"],
+    ["claude", "medium", "claude-haiku-5"],
     ["kimi", "high", undefined],
     ["antigravity", "medium", undefined],
     ["antigravity", "xhigh", undefined],
@@ -46,7 +61,19 @@ describe("getEngineEffortValidationError", () => {
     expect(getEngineEffortValidationError(engine, effort, model)).toBeUndefined();
   });
 
-  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"])("accepts max and ultra for %s", model => {
+  it("accepts persistent only on verified Codex models that offer it", () => {
+    expect(getEngineEffortValidationError("codex", "persistent", "gpt-6.3-astra")).toBeUndefined();
+    expect(getEngineEffortValidationError("codex", "persistent", " GPT-6.3-Astra ")).toBeUndefined();
+    for (const model of ["gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-5.5", "gpt-6.2-fixture-sol", undefined]) {
+      expect.soft(getEngineEffortValidationError("codex", "persistent", model), String(model)).toContain("selected Codex model");
+    }
+  });
+
+  it.each(["claude", "kimi", "antigravity", "deepseek", "pi", "omp", "opencode"] as const)("rejects persistent on %s", engine => {
+    expect(getEngineEffortValidationError(engine, "persistent", engine === "claude" ? "claude-opus-5-5" : undefined)).toBeTruthy();
+  });
+
+  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.3-astra"])("accepts max and ultra for %s", model => {
     expect.soft(getEngineEffortValidationError("codex", "max", model)).toBeUndefined();
     expect.soft(getEngineEffortValidationError("codex", "ultra", model)).toBeUndefined();
   });

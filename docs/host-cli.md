@@ -407,6 +407,7 @@ DeepSeek Bot 可从运行主机的 Web 或原生 Desktop 配置读取模型、�
 省略来源的 Bot 使用 Web。来源切换后会使用新来源的模型和推理默认值，
 原会话仍保存在 Bot 的私有目录。在 Desktop 使用独立 `DSH_HOME` 时，
 可为 TaroBird 主机设置 `TAROBOT_DSH_DESKTOP_HOME`。
+显式使用 `bots catalog --deepseek-source web|desktop` 或创建 DeepSeek Bot 时，CLI 会为冷启动的模型目录读取等待更久。
 详情见 [DeepSeek Harness 配置来源](deepseek-harness-engine.md)。
 
 ```sh
@@ -416,6 +417,14 @@ tarobot bots deepseek-source BOT_ID
 tarobot bots deepseek-source BOT_ID --deepseek-source web --revision REV
 tarobot bots restart BOT_ID
 ```
+
+运行状态页和 `tarobird bots restart-status BOT_ID` 都可查看单个 Bot 的
+重启阶段、等待时间和当前阻塞项。状态为 `waiting` 时，新消息保留在主机
+队列。需要恢复接单时，使用状态回执中的 `generation` 调用
+`tarobird bots cancel-restart BOT_ID --request-id GENERATION`。主机确认
+当前 Gateway 已恢复接单后再继续派发。正在运行的任务会继续。
+主机维护或引擎 CLI 更新仍需完成自己的重启。较早版本的 Gateway
+可能无法提供阻塞项或取消本次等待。
 
 Claude Bot 的浏览器联动使用 `bots chrome BOT_ID` 读取当前开关和专属
 `revision`，再用 `--enabled on|off --revision REV` 保存。只影响这个 Bot，

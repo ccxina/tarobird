@@ -65,6 +65,8 @@ export function formatEngineDisplayName(engine?: string): string | undefined {
     case "deepseek": return "DeepSeek";
     case "kimi": return "Kimi";
     case "pi": return "Pi";
+    case "omp": return "oh-my-pi (omp)";
+    case "opencode": return "OpenCode";
     default: return engine?.trim() || undefined;
   }
 }

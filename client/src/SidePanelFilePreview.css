@@ -1,0 +1,15 @@
+.side-panel-file-preview {
+  display: block;
+  overflow: hidden;
+  pointer-events: none;
+  --file-preview-bg: color-mix(in srgb, var(--surface, white) 93%, var(--file-preview-tone));
+  --file-preview-rule: color-mix(in srgb, var(--surface, white) 58%, var(--file-preview-tone));
+  --file-preview-ink: color-mix(in srgb, var(--text, #222) 79%, var(--file-preview-tone));
+}
+
+.side-panel-file-preview--note { --file-preview-tone: #7ca27a; }
+.side-panel-file-preview--board { --file-preview-tone: #7895b7; }
+.side-panel-file-preview--slides {
+  --file-preview-tone: #bf6849;
+  --file-preview-bg: color-mix(in srgb, var(--surface, white) 86%, var(--file-preview-tone));
+}

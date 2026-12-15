@@ -6,6 +6,8 @@ import { initializeHost } from "../src/host-cli/setup.js";
 import { HubServer } from "../src/hub/server.js";
 import { startHubControl } from "../src/hub/service.js";
 import { LocalHostClient } from "../src/host-cli/client.js";
+import { HostManagement } from "../src/host-cli/management.js";
+import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS } from "../src/client-protocol/deepseek-catalog-timing.js";
 import { ModelCatalogCache } from "../src/hub/model-catalog-cache.js";
 import type { BotCatalog } from "../src/client-protocol/bots.js";
 import type { ModelCatalogRead } from "../src/runtime/model-catalog.js";
@@ -35,8 +37,10 @@ it("reads DeepSeek's models again when the owner asks, and only then", async () 
   const close = await startHubControl(root, { running: true, pid: process.pid, url: hub.url, instanceUrl: hub.instanceUrl, publicKey: hub.auth.publicKey }, () => {}, { enrollController: value => hub.enrollLocalController(value) });
   const client = await LocalHostClient.connect(root, { enroll: true });
   const deepseekReads = () => reads.filter(read => read.engine === "deepseek");
+  const exchange = vi.spyOn(client as unknown as { exchange: (...args: unknown[]) => Promise<unknown> }, "exchange");
+  const management = new HostManagement(client);
   try {
-    const deferred = await client.request<BotCatalog>("/api/bots/catalog?includePi=1&deferDeepseek=1");
+    const deferred = await client.request<BotCatalog>("/api/bots/catalog?includePi=1&deferDeepseek=1&includeCatalogFailureReason=1");
     expect(deferred.engines.find(engine => engine.id === "deepseek")).toMatchObject({ available: true, catalogDeferred: true });
     expect(deepseekReads()).toHaveLength(0);
     const legacy = await client.request<BotCatalog>("/api/bots/catalog?includePi=1");
@@ -46,26 +50,35 @@ it("reads DeepSeek's models again when the owner asks, and only then", async () 
     expect(legacyDeepseek).not.toHaveProperty("catalogDeferred");
     expect(deepseekReads()).toHaveLength(1);
     expect(deepseekReads()[0]?.interactive).toBeUndefined();
-    // A second look within the retry window is served from the cache.
+    // A passive second look is served from cache. A picker can upgrade a short timeout.
+    await client.request("/api/bots/catalog?includePi=1");
+    expect(deepseekReads()).toHaveLength(1);
+    expect(exchange.mock.lastCall?.[4]).toBe(30_000);
     const modern = await client.request<BotCatalog>("/api/bots/catalog?includePi=1&includeCatalogFailureReason=1");
     expect(modern.engines.find(engine => engine.id === "deepseek")).toMatchObject({ catalogStatus: "unavailable", catalogFailureReason: "timeout" });
-    expect(deepseekReads()).toHaveLength(1);
+    expect(deepseekReads()).toHaveLength(2);
+    expect(deepseekReads()[1]?.interactive).toBe(true);
     // The owner's reread starts a new read of that engine only.
     const before = reads.length;
     await client.request("/api/bots/catalog?includePi=1&refresh=deepseek");
-    expect(deepseekReads()).toHaveLength(2);
-    expect(deepseekReads()[1]).toMatchObject({ fresh: true, interactive: undefined });
+    expect(deepseekReads()).toHaveLength(3);
+    expect(deepseekReads()[2]).toMatchObject({ fresh: true, interactive: undefined });
     // Kimi reads one local file on every look and starts nothing; no other CLI is started again.
     expect(reads.slice(before).map(read => read.engine).filter(engine => engine !== "kimi")).toEqual(["deepseek"]);
     await client.request("/api/bots/catalog?includePi=1&refresh=deepseek&includeCatalogFailureReason=1");
-    expect(deepseekReads()[2]).toMatchObject({ fresh: true, interactive: true });
+    expect(deepseekReads()[3]).toMatchObject({ fresh: true, interactive: true });
     await expect(client.request("/api/bots/catalog?includePi=1&refresh=nonsense")).rejects.toThrow();
-    const input = { requestId: "deepseek_create", name: "Fixture", engine: "deepseek", model: "", effort: "" };
+    const input = { requestId: "deepseek_create", name: "Fixture", engine: "deepseek", model: "", effort: "", workspace: "" } as const;
     await expect(client.request("/api/bots", "POST", input)).rejects.toThrow(/^model_catalog_unavailable$/);
     await expect(client.request("/api/bots?includeCatalogFailureReason=1", "POST", input)).rejects.toThrow(/^model_catalog_timeout$/);
     expect(deepseekReads().slice(-2).map(read => read.interactive)).toEqual([undefined, true]);
-    await expect(client.request("/api/bots?interactiveDeepseek=1", "POST", input)).rejects.toThrow(/^model_catalog_unavailable$/);
+    await expect(management.createBot(input)).rejects.toThrow(/^model_catalog_unavailable$/);
     expect(deepseekReads().at(-1)?.interactive).toBe(true);
+    expect(exchange.mock.lastCall?.[4]).toBe(DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS);
+    await management.catalog(undefined, "web");
+    expect(exchange.mock.lastCall?.[0]).toContain("interactiveDeepseek=1");
+    expect(exchange.mock.lastCall?.[4]).toBe(DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS);
+    expect(reads.filter(read => read.engine !== "deepseek").every(read => read.interactive === undefined)).toBe(true);
     unanswered = { ...unanswered, failureReason: "provider_failure" };
     await expect(client.request("/api/bots?includeCatalogFailureReason=1", "POST", input)).rejects.toThrow(/^model_catalog_provider_failure$/);
   } finally { client.close(); await close(); await hub.close(); }

@@ -1,3 +1,4 @@
+import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS, DEEPSEEK_CATALOG_INTERACTIVE_QUERY } from "../../src/client-protocol/deepseek-catalog-timing.js";
 import { antigravityConversationPreset, antigravityPreset, antigravityPresets } from "../../src/client-protocol/antigravity-presets.js";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { Check, LoaderCircle } from "lucide-react";
@@ -73,7 +74,7 @@ export function conversationEffortErrorText(error: unknown): string {
 
 export function formatConversationEffortOption(engine: string, level: EffortValue, globalMode = false): string {
   if (!level) return globalMode ? t("跟随引擎默认") : t("使用 Bot 默认");
-  if (engine === "deepseek" && level === "off") return t("关闭推理（off）");
+  if ((engine === "deepseek" || engine === "opencode") && level === "off") return t("关闭推理（off）");
   return level;
 }
 
@@ -218,9 +219,12 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     setLoading(true);
     setError(undefined);
     try {
-      const query = refresh && bot.engine === "antigravity" ? "?refresh=1" : "";
+      const params = new URLSearchParams();
+      if (refresh && (bot.engine === "antigravity" || bot.engine === "deepseek")) params.set("refresh", "1");
+      if (bot.engine === "deepseek") params.set(DEEPSEEK_CATALOG_INTERACTIVE_QUERY, "1");
+      const query = params.size ? "?" + params : "";
       const raw = await connection.http(`/api/bots/${encodeURIComponent(bot.id)}/model${query}`, {
-        signal: AbortSignal.any([controller.signal, timeoutSignal(20_000)]),
+        signal: AbortSignal.any([controller.signal, timeoutSignal(bot.engine === "deepseek" ? DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS : 20_000)]),
       });
       const parsed = modelSettingsSchema.parse(raw);
       if (alive.current && seq === requestSeq.current) {
@@ -249,7 +253,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
       return await connection.setConversationModel(conversation.id, bot.id, model, {
         scope,
         ...(catalog?.settings ? { catalog: { view: catalog.view, revision: catalog.settings.revision } } : {}),
-        signal: timeoutSignal(20_000),
+        signal: timeoutSignal(bot.engine === "deepseek" ? DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS : 20_000),
       });
     } catch (err) {
       if (alive.current) setError(err);
@@ -257,7 +261,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     } finally {
       if (alive.current) setSaving(false);
     }
-  }, [bot.id, connection, conversation.id, saving, catalog, online]);
+  }, [bot.id, bot.engine, connection, conversation.id, saving, catalog, online]);
 
   const save = useCallback(async (effort: EffortValue, scope: ConversationSettingScope = "conversation"): Promise<Conversation | undefined> => {
     if (saving || (catalog && online && !catalog.settings)) return undefined;
@@ -267,7 +271,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
       return await connection.setConversationEffort(conversation.id, bot.id, effort, {
         scope,
         ...(catalog?.settings ? { catalog: { view: catalog.view, revision: catalog.settings.revision } } : {}),
-        signal: timeoutSignal(20_000),
+        signal: timeoutSignal(bot.engine === "deepseek" ? DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS : 20_000),
       });
     } catch (err) {
       if (alive.current) setError(err);
@@ -275,7 +279,7 @@ export function useConversationEffortState({ connection, conversation, bot, onli
     } finally {
       if (alive.current) setSaving(false);
     }
-  }, [bot.id, connection, conversation.id, saving, catalog, online]);
+  }, [bot.id, bot.engine, connection, conversation.id, saving, catalog, online]);
 
   return { settings: catalog ? catalog.settings : settings, botModelOverrides, loading: catalog ? catalog.busy : loading, saving, error: error ?? catalog?.error, load: catalog ? () => { setError(undefined); return catalog.reload(); } : load, save, saveModel };
 }
@@ -322,13 +326,13 @@ function ModelDialogBody({ connection, conversation, bot, online, globalChanges 
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
   const options = modelOptions(engine, settings?.choices ?? []).filter((item) => item.id !== "");
-  const shownOptions = (engine === "pi" || engine === "omp") && search.trim()
+  const shownOptions = (engine === "pi" || engine === "omp" || engine === "opencode") && search.trim()
     ? options.filter((opt) => `${opt.label ?? ""} ${opt.id} ${opt.provider ?? ""}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
     : options;
   const defaultDisplay = settings?.model || botDefault || t("引擎默认模型");
   const currentModel = globalChanges ? settings?.model ?? botDefault : effective;
   const selectedOption = selectedModelOption(options, globalChanges ? settings?.model ?? botDefault : override);
-  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
+  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
   async function choose(modelId: string) {
@@ -349,7 +353,7 @@ function ModelDialogBody({ connection, conversation, bot, online, globalChanges 
       <p className="muted">
         {t("当前生效：{0}", override ? `${effective} · ${t("此对话覆盖")}` : `${t("使用 Bot 默认")}（${defaultDisplay}）`)}
       </p>
-      {(engine === "pi" || engine === "omp") && settings && (
+      {(engine === "pi" || engine === "omp" || engine === "opencode") && settings && (
         <>
           <input
             className="pi-model-search"
@@ -435,7 +439,7 @@ function EffortDialogBody({ connection, conversation, bot, online, globalChanges
   const { effective, summary } = effectiveConversationEffort(conversation, settings ? { ...bot, ...settings } : bot);
   const catalogBlocked = deepSeekCatalogBlocked(engine, settings?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(settings?.engine, settings?.catalogStatus, settings?.choices);
-  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
+  const showRefresh = error === undefined && (engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek" || engine === "antigravity") && settings !== undefined && settings.catalogStatus !== "ready";
   const scope: ConversationSettingScope = globalChanges ? "global" : "conversation";
 
   async function choose(level: EffortValue) {
@@ -452,7 +456,7 @@ function EffortDialogBody({ connection, conversation, bot, online, globalChanges
     <div className="conversation-effort-dialog" data-engine={engine} data-scope={scope}>
       <p className="muted">{t("当前生效：{0}", override ? `${effective} · ${t("此对话覆盖")}` : summary)}</p>
       <p className="muted">{t("模型：{0} · {1}", activeModel, engine)}</p>
-      {(engine === "pi" || engine === "omp") && settings && <PiModelCatalogNotice engine={engine} status={settings.catalogStatus}/>}
+      {(engine === "pi" || engine === "omp" || engine === "opencode") && settings && <PiModelCatalogNotice engine={engine} status={settings.catalogStatus}/>}
       {engine === "deepseek" && settings && <DeepSeekModelCatalogNotice status={settings.catalogStatus} defaultUnavailable={defaultUnavailable}/>}
       {loading && <p className="desktop-menu-note" role="status"><LoaderCircle size={14} className="spin"/>{t("正在读取…")}</p>}
       <div className="mobile-chat-action-list" role="group" aria-label={t("此对话思考强度")}>

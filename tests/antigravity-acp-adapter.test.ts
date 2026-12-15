@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { failedTurnUsage } from "../src/codex/adapter.js";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -94,6 +94,8 @@ class FakeAgyServer {
   readonly pendingPrompts = new Map<number | string, JsonRpcMessage>();
   answerClose = true;
   answerInitialize = true;
+  answerResume = true;
+  promptCapabilities: { image?: boolean; audio?: boolean; embeddedContext?: boolean } = { image: true, audio: false, embeddedContext: true };
   supportsFork = false;
   historyWorkspace = "/tmp/agy-workspace";
   answerFork = true;
@@ -153,6 +155,23 @@ class FakeAgyServer {
     return id;
   }
 
+  requestElicitation(message = "Confirm format"): string {
+    const id = String(this.nextServerRequestId++);
+    this.send({ jsonrpc: "2.0", id, method: "elicitation/create", params: {
+      sessionId: this.sessionId,
+      mode: "form",
+      message,
+      requestedSchema: {
+        type: "object",
+        required: ["confirm"],
+        properties: {
+          confirm: { type: "boolean", title: "Confirm" },
+        },
+      },
+    } });
+    return id;
+  }
+
   /** Answer one outstanding prompt; the newest by default. */
   respondPrompt(result: Record<string, unknown> = { stopReason: "end_turn" }, which: "newest" | "oldest" = "newest"): void {
     const entries = [...this.pendingPrompts.entries()];
@@ -191,7 +210,7 @@ class FakeAgyServer {
         agentInfo: { name: "Fake Antigravity ACP Server", version: "test" },
         agentCapabilities: {
           loadSession: true,
-          promptCapabilities: { image: true, audio: false, embeddedContext: true },
+          promptCapabilities: this.promptCapabilities,
           sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, additionalDirectories: {}, ...(this.supportsFork ? { fork: {} } : {}) },
         },
         authMethods: [],
@@ -200,6 +219,7 @@ class FakeAgyServer {
     }
     if (message.method === "session/new") { this.respond(message, this.sessionResult()); return; }
     if (message.method === "session/resume") {
+      if (!this.answerResume) return;
       this.sessionId = String(message.params?.sessionId);
       this.respond(message, { ...this.sessionResult(), sessionId: undefined });
       return;
@@ -370,6 +390,35 @@ describe("Antigravity native conversation history", () => {
     expect(helpers.filter(server => server.requests("session/load").some(request => request.params?.sessionId === SESSION_B))).toHaveLength(1);
     expect(helpers.flatMap(server => [...server.prompts, ...server.requests("session/set_mode"), ...server.requests("session/set_config_option")])).toHaveLength(0);
     expect(harness.spawnCalls.slice(1).every(call => !call.args.includes("--dangerously-skip-permissions"))).toBe(true);
+  });
+
+  it("blocks idle drain and history fork while a completed launch still has an active scope", async () => {
+    const harness = createHarness(server => { server.supportsFork = true; });
+    const brainDir = await mkdtemp(path.join(os.tmpdir(), "agy-scope-guard-"));
+    tempRoots.push(brainDir);
+    const adapter = track(await adapterFor(harness, undefined, { brainDir }));
+    const reply = adapter.sendUserMessage(SESSION_A, { text: "delegate", files: [], onEngineEvent: () => undefined });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+    server.sendUpdate({ sessionUpdate: "tool_call", name: "invoke_subagent", toolCallId: "launch", title: "Delegate", status: "in_progress" });
+    server.sendUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "launch",
+      status: "completed",
+      rawOutput: { conversationId: "synthetic-scope-child" },
+    });
+    server.text("Delegated.");
+    server.respondPrompt();
+    await expect(settleWithin(reply)).resolves.toMatchObject({ text: "Delegated." });
+    const worker = adapter["workers"].get(SESSION_A)!;
+    expect(worker.tools.size).toBe(0);
+    expect(worker.scopedMonitor?.hasActiveScopes()).toBe(true);
+    expect.soft(adapter.hasPendingNativeWork()).toBe(true);
+    await expect(adapter.forkHistory(SESSION_A)).resolves.toEqual({ outcome: "rejected", reason: "background_work" });
+    expect(harness.children).toHaveLength(1);
+
+    await worker.scopedMonitor!.close();
+    expect(adapter.hasPendingNativeWork()).toBe(false);
   });
 
   it("leaves old ACP and an unsupported anchor disabled without opening a source", async () => {
@@ -849,6 +898,456 @@ describe("AntigravityAcpAdapter core", () => {
     await settleWithin(reply);
   });
 
+  it("inlines audio, PDF, and video attachments when agy advertises audio and embeddedContext capabilities", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-media-"));
+    tempRoots.push(root);
+    const audio = path.join(root, "clip.mp3");
+    const pdf = path.join(root, "doc.pdf");
+    const video = path.join(root, "movie.mp4");
+    const mov = path.join(root, "clip.mov");
+    const zip = path.join(root, "archive.zip");
+    const audioBytes = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 1, 2, 3]);
+    const pdfBytes = Buffer.from("%PDF-1.4\n%test\n");
+    const mp4Bytes = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    const movBytes = Buffer.from([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74]);
+    await writeFile(audio, audioBytes);
+    await writeFile(pdf, pdfBytes);
+    await writeFile(video, mp4Bytes);
+    await writeFile(mov, movBytes);
+    await writeFile(zip, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 1]));
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+    });
+    const adapter = track(await adapterFor(harness));
+    const reply = adapter.sendUserMessage("tarobot-1", { text: "inspect", files: [audio, pdf, video, mov, zip] });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const blocks = promptBlocks(harness.children[0]!.server);
+    expect(blocks).toContainEqual({ type: "audio", mimeType: "audio/mpeg", data: audioBytes.toString("base64") });
+    expect(blocks).toContainEqual({
+      type: "resource",
+      resource: { uri: expect.stringContaining("doc.pdf"), mimeType: "application/pdf", blob: pdfBytes.toString("base64") },
+    });
+    expect(blocks).toContainEqual({
+      type: "resource",
+      resource: { uri: expect.stringContaining("movie.mp4"), mimeType: "video/mp4", blob: mp4Bytes.toString("base64") },
+    });
+    expect(blocks).toContainEqual({
+      type: "resource",
+      resource: { uri: expect.stringContaining("clip.mov"), mimeType: "video/quicktime", blob: movBytes.toString("base64") },
+    });
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${audio}`);
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${pdf}`);
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${video}`);
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${zip}`);
+    expect(JSON.stringify(blocks)).not.toContain("application/zip");
+    harness.children[0]!.server.text("inspected");
+    harness.children[0]!.server.respondPrompt();
+    await expect(settleWithin(reply)).resolves.toMatchObject({ text: "inspected" });
+  });
+
+  it("keeps audio path-only when initialize reports audio: false and keeps PDF/video path-only when embeddedContext: false", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-caps-"));
+    tempRoots.push(root);
+    const audio = path.join(root, "voice.wav");
+    const pdf = path.join(root, "plain.pdf");
+    const video = path.join(root, "demo.mp4");
+    await writeFile(audio, Buffer.from("RIFFfakewav"));
+    await writeFile(pdf, Buffer.from("%PDF-1.4\nno-null-bytes\n"));
+    await writeFile(video, Buffer.from("fake-mp4-no-null"));
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: false, embeddedContext: false };
+    });
+    const adapter = track(await adapterFor(harness));
+    const reply = adapter.sendUserMessage("tarobot-1", { text: "check", files: [audio, pdf, video] });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const blocks = promptBlocks(harness.children[0]!.server);
+    expect(blocks.some((block) => block.type === "audio")).toBe(false);
+    expect(blocks.some((block) => block.type === "resource")).toBe(false);
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${audio}`);
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${pdf}`);
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${video}`);
+    harness.children[0]!.server.text("ok");
+    harness.children[0]!.server.respondPrompt();
+    await settleWithin(reply);
+  });
+
+  it("falls back to path-only when audio or PDF/video exceeds the 10 MiB per-file limit", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-oversize-"));
+    tempRoots.push(root);
+    const bigAudio = path.join(root, "huge.mp3");
+    const bigPdf = path.join(root, "huge.pdf");
+    const smallWav = path.join(root, "tiny.wav");
+    await writeFile(bigAudio, Buffer.alloc(1));
+    await truncate(bigAudio, 10 * 1024 * 1024 + 1);
+    await writeFile(bigPdf, Buffer.alloc(1));
+    await truncate(bigPdf, 10 * 1024 * 1024 + 1);
+    await writeFile(smallWav, Buffer.from([0x52, 0x49, 0x46, 0x46]));
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+    });
+    const adapter = track(await adapterFor(harness));
+    const reply = adapter.sendUserMessage("tarobot-1", { text: "listen", files: [bigAudio, bigPdf, smallWav] });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const blocks = promptBlocks(harness.children[0]!.server);
+    const audioBlocks = blocks.filter((block) => block.type === "audio");
+    expect(audioBlocks).toHaveLength(1);
+    expect(audioBlocks[0]).toEqual({ type: "audio", mimeType: "audio/wav", data: Buffer.from([0x52, 0x49, 0x46, 0x46]).toString("base64") });
+    expect(blocks.some((block) => block.type === "resource")).toBe(false);
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${bigAudio}`);
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${bigPdf}`);
+    harness.children[0]!.server.text("done");
+    harness.children[0]!.server.respondPrompt();
+    await settleWithin(reply);
+  });
+
+  it("retries once with path-only fallback and adds a short note when agy rejects an inline media block", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-reject-media-"));
+    tempRoots.push(root);
+    const clip = path.join(root, "bad.mp3");
+    const notes = path.join(root, "notes.txt");
+    await writeFile(clip, Buffer.from([0x49, 0x44, 0x33, 1, 2, 3]));
+    await writeFile(notes, "keep-text-inline");
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+    });
+    const adapter = track(await adapterFor(harness));
+    const events: EngineStreamEvent[] = [];
+    const reply = adapter.sendUserMessage("tarobot-1", {
+      text: "check attachment",
+      files: [clip, notes],
+      locale: "zh",
+      onEngineEvent: (event) => { events.push(event); },
+    });
+
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const firstBlocks = promptBlocks(harness.children[0]!.server, 0);
+    expect(firstBlocks.some((block) => block.type === "audio")).toBe(true);
+    harness.children[0]!.server.failPrompt({ code: -32602, message: "Unsupported audio content block" });
+
+    await waitFor(() => harness.children[0]?.server.prompts.length === 2);
+    const retryBlocks = promptBlocks(harness.children[0]!.server, 1);
+    expect(retryBlocks.some((block) => block.type === "audio")).toBe(false);
+    expect(retryBlocks).toContainEqual({
+      type: "resource",
+      resource: { uri: expect.stringContaining("notes.txt"), mimeType: "text/plain", text: "keep-text-inline" },
+    });
+    expect(JSON.stringify(retryBlocks)).toContain(`Attachment: ${clip}`);
+
+    harness.children[0]!.server.text("已按路径检查。");
+    harness.children[0]!.server.respondPrompt();
+    const settled = await settleWithin(reply);
+    expect(settled.text).toBe("已按路径检查。\n\n部分附件未能直接内联读取，已改为仅以文件路径提供。");
+    expect(events.find((event) => event.type === "result")).toMatchObject({
+      type: "result",
+      text: settled.text,
+    });
+  });
+
+  it("does not retry with path-only fallback on non-media RPC errors", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-nonmedia-err-"));
+    tempRoots.push(root);
+    const clip = path.join(root, "ok.mp3");
+    await writeFile(clip, Buffer.from([0x49, 0x44, 0x33, 1, 2, 3]));
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+    });
+    const adapter = track(await adapterFor(harness));
+    const reply = adapter.sendUserMessage("tarobot-1", { text: "check", files: [clip], locale: "en" });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    harness.children[0]!.server.failPrompt({ code: -32000, message: "Rate limit exceeded" });
+    await expect(settleWithin(reply)).rejects.toThrow("Rate limit exceeded");
+    expect(harness.children[0]!.server.prompts).toHaveLength(1);
+  });
+
+  it("does not arm the path-only fallback for image-only prompts or a bare invalid-params error", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-fallback-gate-"));
+    tempRoots.push(root);
+    const image = path.join(root, "pic.png");
+    const clip = path.join(root, "clip.mp3");
+    await writeFile(image, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]));
+    await writeFile(clip, Buffer.from([0x49, 0x44, 0x33, 0, 1, 2]));
+
+    for (const files of [[image], [image, clip]]) {
+      const harness = createHarness((server) => {
+        server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+      });
+      const adapter = track(await adapterFor(harness));
+      const reply = adapter.sendUserMessage("tarobot-1", { text: "look", files, locale: "en" });
+      await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+      harness.children[0]!.server.failPrompt({ code: -32602, message: "Invalid params" });
+      await expect(settleWithin(reply)).rejects.toThrow("Invalid params");
+      expect(harness.children[0]!.server.prompts).toHaveLength(1);
+    }
+  });
+
+  it("keeps unprobed .aac, .flac and .webm attachments path-only", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-unprobed-"));
+    tempRoots.push(root);
+    const files = ["a.aac", "b.flac", "c.webm"].map((name) => path.join(root, name));
+    for (const file of files) await writeFile(file, Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 1, 2]));
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+    });
+    const adapter = track(await adapterFor(harness));
+    const reply = adapter.sendUserMessage("tarobot-1", { text: "listen", files });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const blocks = promptBlocks(harness.children[0]!.server);
+    expect(blocks.some((block) => block.type === "audio" || block.type === "resource")).toBe(false);
+    for (const file of files) expect(JSON.stringify(blocks)).toContain(`Attachment: ${file}`);
+    harness.children[0]!.server.text("ok");
+    harness.children[0]!.server.respondPrompt();
+    await settleWithin(reply);
+  });
+
+  it("caps inline audio/PDF/video at 10 MiB per prompt with a short note, without counting images", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-media-total-"));
+    tempRoots.push(root);
+    const mib = 1024 * 1024;
+    const images = [path.join(root, "one.png"), path.join(root, "two.png")];
+    const firstClip = path.join(root, "first.wav");
+    const secondClip = path.join(root, "second.wav");
+    for (const [file, size] of [[images[0]!, 5.5 * mib], [images[1]!, 5.5 * mib], [firstClip, 6 * mib], [secondClip, 5 * mib]] as const) {
+      await writeFile(file, Buffer.alloc(1));
+      await truncate(file, size);
+    }
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+    });
+    const adapter = track(await adapterFor(harness));
+    const reply = adapter.sendUserMessage("tarobot-1", { text: "compare", files: [...images, firstClip, secondClip], locale: "en" });
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1, 10_000);
+    const blocks = promptBlocks(harness.children[0]!.server);
+    expect(blocks.filter((block) => block.type === "image")).toHaveLength(2);
+    const audio = blocks.filter((block) => block.type === "audio");
+    expect(audio).toHaveLength(1);
+    expect(Buffer.from(String(audio[0]!.data), "base64").length).toBe(6 * mib);
+    expect(JSON.stringify(blocks)).toContain(`Attachment: ${secondClip}`);
+    harness.children[0]!.server.text("compared");
+    harness.children[0]!.server.respondPrompt();
+    await expect(settleWithin(reply, 10_000)).resolves.toMatchObject({
+      text: "compared\n\nSome audio, PDF or video attachments exceeded the 10 MiB inline limit and were passed as file paths only.",
+    });
+  });
+
+  it("keeps worker ownership continuous across inline-media fallback without re-reading disk, blocking concurrent turns and forkHistory", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-fallback-ownership-"));
+    tempRoots.push(root);
+    const clip = path.join(root, "bad.mp3");
+    const doc = path.join(root, "doc.pdf");
+    const image = path.join(root, "pic.png");
+    const notes = path.join(root, "notes.txt");
+    await writeFile(clip, Buffer.from([0x49, 0x44, 0x33, 1, 2, 3]));
+    await writeFile(doc, Buffer.from("%PDF-1.4\n%test\n"));
+    await writeFile(image, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]));
+    await writeFile(notes, "keep-text-inline");
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+      server.supportsFork = true;
+    });
+    const adapter = track(await adapterFor(harness));
+    let releaseSessionEvent!: () => void;
+    const sessionEventGate = new Promise<void>((resolve) => { releaseSessionEvent = resolve; });
+    const events: EngineStreamEvent[] = [];
+    const reply = adapter.sendUserMessage("tarobot-1", {
+      text: "check attachments",
+      files: [clip, doc, image, notes],
+      locale: "en",
+      onEngineEvent: async (event) => {
+        events.push(event);
+        if (event.type === "session") await sessionEventGate;
+      },
+    });
+
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+    const firstBlocks = promptBlocks(server, 0);
+    expect(firstBlocks.some((block) => block.type === "audio")).toBe(true);
+    expect(firstBlocks.some((block) => block.type === "image")).toBe(true);
+    expect(firstBlocks.some((block) => block.type === "resource" && typeof (block.resource as Record<string, unknown>)?.blob === "string")).toBe(true);
+
+    // Delete files before fallback fires to prove fallback blocks are derived in memory during reservation.
+    await Promise.all([rm(clip), rm(doc), rm(image), rm(notes)]);
+    server.failPrompt({ code: -32602, message: "Unsupported audio content block" });
+
+    // While the async session binding event is still in flight, ownership stays continuous.
+    await waitFor(() => server.prompts.length === 2);
+    expect(adapter.hasPendingNativeWork()).toBe(true);
+    await expect(adapter.sendUserMessage(SESSION_A, { text: "concurrent turn", files: [] }))
+      .rejects.toThrow("Antigravity session already has an in-flight turn");
+    await expect(adapter.forkHistory(SESSION_A)).resolves.toEqual({ outcome: "rejected", reason: "busy" });
+    await expect(adapter.getHistoryState(SESSION_A)).resolves.toEqual({ head: null, blocked: "busy" });
+
+    const retryBlocks = promptBlocks(server, 1);
+    expect(retryBlocks.some((block) => block.type === "audio")).toBe(false);
+    // Only the audio/PDF/video blocks are dropped; the image travels exactly as in the first prompt.
+    expect(retryBlocks.filter((block) => block.type === "image")).toEqual(firstBlocks.filter((block) => block.type === "image"));
+    expect(retryBlocks.some((block) => block.type === "resource" && typeof (block.resource as Record<string, unknown>)?.blob === "string")).toBe(false);
+    expect(retryBlocks).toContainEqual({
+      type: "resource",
+      resource: { uri: expect.stringContaining("notes.txt"), mimeType: "text/plain", text: "keep-text-inline" },
+    });
+    expect(JSON.stringify(retryBlocks)).toContain(`Attachment: ${clip}`);
+    expect(JSON.stringify(retryBlocks)).toContain(`Attachment: ${doc}`);
+    expect(JSON.stringify(retryBlocks)).toContain(`Attachment: ${image}`);
+
+    releaseSessionEvent();
+    server.text("Checked by path.");
+    server.respondPrompt();
+    const settled = await settleWithin(reply);
+    expect(settled.text).toBe("Checked by path.\n\nSome attachments could not be read inline and were passed as file paths only.");
+    expect(events.filter((event) => event.type === "session")).toHaveLength(1);
+    expect(server.prompts).toHaveLength(2);
+  });
+
+  it("does not send an inline-media fallback prompt when the worker closes or the adapter is destroyed during rejection", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-fallback-close-"));
+    tempRoots.push(root);
+    const clip = path.join(root, "bad.mp3");
+    await writeFile(clip, Buffer.from([0x49, 0x44, 0x33, 1, 2, 3]));
+
+    // 1. Worker close via restartSession racing with an inline-media RPC rejection.
+    const restartHarness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+    });
+    const restartAdapter = track(await adapterFor(restartHarness));
+    const restartReply = restartAdapter.sendUserMessage("tarobot-1", { text: "check", files: [clip], locale: "en" });
+    const restartError = restartReply.catch((cause) => cause);
+    await waitFor(() => restartHarness.children[0]?.server.prompts.length === 1);
+    restartHarness.children[0]!.server.failPrompt({ code: -32602, message: "Unsupported audio content block" });
+    const restarted = restartAdapter.restartSession(SESSION_A);
+    await expect(settleWithin(restarted)).resolves.toEqual({ outcome: "closed" });
+    expect((await settleWithin(restartError)) as Error).toBeInstanceOf(Error);
+    expect(restartHarness.children[0]!.server.prompts).toHaveLength(1);
+
+    // 2. Adapter destroy() while another worker is still pending (this.destroyed === true before worker 0 closes).
+    const destroyHarness = createHarness((server, index) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+      if (index === 1) {
+        server.answerInitialize = false;
+        server.answerClose = false;
+      }
+    });
+    const destroyAdapter = track(await adapterFor(destroyHarness));
+    const replyA = destroyAdapter.sendUserMessage("tarobot-1", { text: "check", files: [clip], locale: "en" });
+    const errorA = replyA.catch((cause) => cause);
+    await waitFor(() => destroyHarness.children[0]?.server.prompts.length === 1);
+
+    const pendingB = destroyAdapter.sendUserMessage("tarobot-2", { text: "slow start", files: [] }).catch(() => undefined);
+    await waitFor(() => destroyHarness.children.length === 2);
+
+    const destroying = destroyAdapter.destroy();
+    destroyHarness.children[0]!.server.failPrompt({ code: -32602, message: "Unsupported audio content block" });
+
+    const settledErrA = await settleWithin(errorA);
+    expect(settledErrA).toBeInstanceOf(Error);
+    expect((settledErrA as Error).message).toBe("Adapter destroyed");
+    expect(destroyHarness.children[0]!.server.prompts).toHaveLength(1);
+    await settleWithin(destroying);
+    await settleWithin(pendingB);
+  });
+
+  it("does not replay an inline-media prompt when an admitted steer fails with -32602 and preserves failed-turn usage", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-acp-steer-media-"));
+    tempRoots.push(root);
+    const clip = path.join(root, "clip.mp3");
+    await writeFile(clip, Buffer.from([0x49, 0x44, 0x33, 1, 2, 3]));
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+    });
+    const adapter = track(await adapterFor(harness));
+    const reply = adapter.sendUserMessage("tarobot-1", { text: "listen", files: [clip], locale: "en" });
+    const failure = reply.catch((cause) => cause);
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+    expect(promptBlocks(server, 0).some((block) => block.type === "audio")).toBe(true);
+
+    // Admit a text-only steer before any assistant text or tool output arrives.
+    const steer = adapter.steerActiveTurn(SESSION_A, { text: "focus on speaker two", throwOnError: true });
+    await waitFor(() => server.prompts.length === 2);
+    server.respondPrompt(
+      { stopReason: "end_turn", usage: { inputTokens: 80, outputTokens: 12, cachedReadTokens: 5, totalTokens: 97 } },
+      "oldest",
+    );
+    await expect(settleWithin(steer)).resolves.toBe(true);
+
+    // The admitted steer fails with -32602 before any text/tool output.
+    server.failPrompt({ code: -32602, message: "Invalid steer parameter" });
+    const err = await settleWithin(failure);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("Invalid steer parameter");
+    expect(failedTurnUsage(err)).toEqual({ inputTokens: 80, outputTokens: 12, cachedTokens: 5 });
+    expect(server.prompts).toHaveLength(2);
+  });
+
+  it.each([
+    "agent_thought_chunk",
+    "plan",
+    "usage_update",
+    "permission_request",
+    "elicitation",
+  ] as const)("does not replay an inline-media prompt after pre-output %s activity", async (signal) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), `agy-acp-activity-${signal}-`));
+    tempRoots.push(root);
+    const clip = path.join(root, "clip.mp3");
+    await writeFile(clip, Buffer.from([0x49, 0x44, 0x33, 1, 2, 3]));
+
+    const harness = createHarness((server) => {
+      server.promptCapabilities = { image: true, audio: true, embeddedContext: true };
+    });
+    const needsApproval = signal === "permission_request" || signal === "elicitation";
+    const adapter = track(await adapterFor(harness, { approvalMode: needsApproval ? "normal" : "bypass" }));
+    const events: EngineStreamEvent[] = [];
+    const reply = adapter.sendUserMessage("tarobot-1", {
+      text: "inspect clip",
+      files: [clip],
+      locale: "en",
+      onEngineEvent: (event) => { events.push(event); },
+      ...(needsApproval ? {
+        onApprovalRequest: async () => signal === "elicitation"
+          ? { behavior: "allow", updatedInput: { answers: { Confirm: "Yes" } } }
+          : { behavior: "allow", scope: "once" },
+      } : {}),
+    });
+
+    await waitFor(() => harness.children[0]?.server.prompts.length === 1);
+    const server = harness.children[0]!.server;
+    if (signal === "agent_thought_chunk") {
+      server.sendUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "listening" } });
+      await waitFor(() => events.some((event) => event.type === "thinking"));
+    } else if (signal === "plan") {
+      server.sendUpdate({ sessionUpdate: "plan", entries: [{ content: "Inspect audio", priority: "high", status: "in_progress" }] });
+      await waitFor(() => events.some((event) => event.type === "tool_use" && event.toolName === "TodoWrite"));
+    } else if (signal === "usage_update") {
+      server.sendUpdate({ sessionUpdate: "usage_update", used: 500, size: 1_048_576 });
+      let sawUsage = false;
+      await waitFor(() => {
+        void adapter.getContextUsage(SESSION_A).then((usage) => {
+          if (usage?.pressureTokens === 500) sawUsage = true;
+        });
+        return sawUsage;
+      });
+    } else if (signal === "permission_request") {
+      const id = server.requestPermission("call_perm", { CommandLine: "ffprobe clip.mp3" });
+      await waitFor(() => server.clientResponses.has(id));
+    } else if (signal === "elicitation") {
+      const id = server.requestElicitation();
+      await waitFor(() => server.clientResponses.has(id));
+    }
+
+    server.failPrompt({ code: -32602, message: "Unsupported audio content block" });
+    await expect(settleWithin(reply)).rejects.toThrow("Unsupported audio content block");
+    expect(server.prompts).toHaveLength(1);
+  });
+
   it("sends a native slash command as the first block, outside the user message wrapper", async () => {
     const harness = createHarness();
     const adapter = track(await adapterFor(harness));
@@ -1133,6 +1632,31 @@ describe("AntigravityAcpAdapter cleanup", () => {
     await waitFor(() => harness.log.includes("kill:900"));
   });
 
+  it("starts the next message independently while a cancelled cold resume is closing", async () => {
+    const harness = createHarness((server, index) => {
+      if (index === 0) {
+        server.answerResume = false;
+        server.answerClose = false;
+      }
+    });
+    const adapter = track(await adapterFor(harness, undefined, { closeTimeoutMs: 150 }));
+    const stop = new AbortController();
+    const first = adapter.sendUserMessage(SESSION_A, { text: "cancelled", files: [], abortSignal: stop.signal });
+    await waitFor(() => harness.children[0]?.server.requests("session/resume").length === 1);
+    stop.abort();
+    await expect(first).rejects.toThrow("Task was stopped by user");
+    expect(harness.log).not.toContain("kill:900");
+
+    const next = adapter.sendUserMessage(SESSION_A, { text: "next", files: [] });
+    const result = settleWithin(next);
+    void result.catch(() => undefined);
+    await Promise.race([result, waitFor(() => harness.children[1]?.server.prompts.length === 1)]);
+    harness.children[1]!.server.text("Next reply.");
+    harness.children[1]!.server.respondPrompt();
+    await expect(result).resolves.toMatchObject({ text: "Next reply." });
+    expect(harness.children[0]!.server.prompts).toHaveLength(0);
+  });
+
   it("destroy does not wait for an agy acp that never finishes starting", async () => {
     const harness = createHarness((server) => { server.answerInitialize = false; });
     const adapter = await adapterFor(harness);
@@ -1306,6 +1830,19 @@ describe("AntigravityAcpAdapter idle wake-up", () => {
   };
   const notifications = (events: EngineStreamEvent[]) => events.filter((event) => event.type === "task_notification");
 
+  it.each([
+    { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } },
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "  " } },
+    { sessionUpdate: "tool_call_update", toolCallId: "orphan-without-status" },
+  ])("settles an idle wake after $sessionUpdate without emitting a reply", async (update) => {
+    const { adapter, events, server } = await finishedTurn();
+    expect(adapter.hasPendingNativeWork()).toBe(false);
+    server.sendUpdate(update);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await expect.poll(() => adapter.hasPendingNativeWork(), { timeout: 500 }).toBe(false);
+    expect(notifications(events)).toEqual([]);
+  });
+
   it("delivers output pushed to an idle session after a background command as a follow-up of the turn that started it", async () => {
     const { events, server } = await finishedTurn(backgroundCommand);
     const before = events.length;
@@ -1317,6 +1854,36 @@ describe("AntigravityAcpAdapter idle wake-up", () => {
     expect(notifications(events)).toEqual([{ type: "task_notification", text: "The background command finished: BG_OK", sessionId: SESSION_A, status: "completed", origin: "bound" }]);
     // Wake-up output is a separate follow-up, never more text of the finished reply.
     expect(events.slice(before).filter((event) => event.type !== "task_notification")).toEqual([]);
+  });
+
+  it.each(["completed", "failed"])("releases an idle restart after a silent %s background tool without a usage update", async status => {
+    const { adapter, events, server } = await finishedTurn(backgroundCommand);
+    expect(adapter.hasPendingNativeWork()).toBe(true);
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_bg", status });
+    await waitFor(() => !adapter.hasPendingNativeWork());
+    expect(notifications(events)).toEqual([]);
+  });
+
+  it.each(["pending", "in_progress"])("ignores stale %s after a silent terminal update while idle", async status => {
+    const { adapter, events, server } = await finishedTurn(backgroundCommand);
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_bg", status: "completed" });
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_bg", status });
+    await waitFor(() => !adapter.hasPendingNativeWork());
+    expect(notifications(events)).toEqual([]);
+  });
+
+  it("keeps the originating turn and all active tools while waiting for a late follow-up without usage", async () => {
+    const { adapter, events, server } = await finishedTurn(backgroundCommand);
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call_bg", status: "completed" });
+    server.text("Checking");
+    server.sendUpdate({ sessionUpdate: "tool_call", toolCallId: "next_tool", name: "run_command", kind: "execute", title: "Check result", status: "in_progress", rawInput: { CommandLine: "check" } });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(adapter.hasPendingNativeWork()).toBe(true);
+    expect(notifications(events)).toEqual([]);
+    server.sendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "next_tool", status: "completed" });
+    server.sendUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "private thought" } });
+    await waitFor(() => !adapter.hasPendingNativeWork());
+    expect(notifications(events)).toEqual([expect.objectContaining({ text: "Checking", origin: "bound" })]);
   });
 
   it("waits while a tool the wake-up started is still running", async () => {
@@ -1421,7 +1988,8 @@ describe("AntigravityAcpAdapter tasks and native commands", () => {
       canStop: false, startedAt: expect.any(Number), updatedAt: expect.any(Number), owner: "bound",
     }]);
     expect(running.tasks[0]!.id).not.toContain("call_bg");
-    expect(adapter.stopTask).toBeUndefined();
+    const engine: CodexAdapter = adapter;
+    expect(engine.stopTask).toBeUndefined();
     server.respondPrompt();
     await settleWithin(reply);
     expect((await adapter.listTasks(SESSION_A)).tasks.map((task) => task.label)).toEqual(["npm run build"]);

@@ -5,7 +5,7 @@
 <h3 align="center">メッセージアプリのように使える、オープンソースの ADE。<br>コンピュータ上の AI エージェントと、デスクトップからもスマートフォンからもチャットできます。開発者にも一般のユーザーにも向けて作られています。</h3>
 
 <p align="center">
-  Codex · Claude Code · Kimi Code · DeepSeek Harness · Antigravity · Pi · oh-my-pi (omp)
+  Codex · Claude Code · Kimi Code · DeepSeek Harness · Antigravity · Pi · oh-my-pi (omp) · OpenCode
 </p>
 
 <p align="center">
@@ -15,6 +15,7 @@
   <a href="https://testflight.apple.com/join/ByFWEfFW"><b>iOS TestFlight ベータ</b></a> &nbsp;·&nbsp;
   <a href="docs/client/web-client.md"><b>Web 版</b></a> &nbsp;·&nbsp;
   <a href="#クイックスタート"><b>クイックスタート</b></a> &nbsp;·&nbsp;
+  <a href="#whats-new">最新情報</a> &nbsp;·&nbsp;
   <a href="#connection-options">接続方法</a> &nbsp;·&nbsp;
   <a href="docs/details.md">詳細</a> &nbsp;·&nbsp;
   <a href="#よくある質問">よくある質問</a> &nbsp;·&nbsp;
@@ -32,7 +33,7 @@ TaroBird は、チャットアプリ（IM）のようなオープンソース・
 <table>
   <tr>
     <td width="33%" valign="top"><b>ネイティブエンジン</b><br>公式 CLI をそのまま実行し、各エンジン本来のエージェント機能を活かします。</td>
-    <td width="33%" valign="top"><b>デスクトップとスマートフォン</b><br>macOS、Windows、モバイルで同じ Bot と会話を共有するので、どこでも作業を続けられます。</td>
+    <td width="33%" valign="top"><b>デスクトップとスマートフォン</b><br>macOS、Windows、Linux、モバイルで同じ Bot と会話を共有するので、どこでも作業を続けられます。</td>
     <td width="33%" valign="top"><b>マルチホストネットワーク</b><br>各コンピュータが自分の Bot を連れて、あなたのプライベートネットワークに参加します。</td>
   </tr>
   <tr>
@@ -43,7 +44,7 @@ TaroBird は、チャットアプリ（IM）のようなオープンソース・
 </table>
 
 <h3 align="center">デスクトップ</h3>
-<p align="center">macOS · Windows<br>Bot ごと、会話ごとに作業を整理し、各実行の詳細を確認して、返信やファイルをレビューできます。</p>
+<p align="center">macOS · Windows · Linux（x64/arm64、フェーズ 1）<br>Bot ごと、会話ごとに作業を整理し、各実行の詳細を確認して、返信やファイルをレビューできます。</p>
 
 <p align="center">
   <a href="assets/product/desktop-ja.png"><img src="assets/product/workspace-ja.png" width="100%" alt="デスクトップ：モノクロとウォームグレーの TaroBird ウィンドウ。7 つの Bot、添付ファイル、表形式の返信"></a>
@@ -57,8 +58,7 @@ TaroBird は、チャットアプリ（IM）のようなオープンソース・
 </p>
 <p align="center"><sub><a href="assets/product/mobile-ja.png">受信箱の原寸画像</a> · <a href="assets/product/mobile-chat-ja.png">チャットの原寸画像</a></sub></p>
 
-<a id="bot-network"></a>
-<a id="agents-together"></a>
+<a id="bot-network"></a><a id="agents-together"></a>
 <h2 align="center">エージェントの連携 · 1 台のコンピュータ内でも、複数のコンピュータ間でも</h2>
 <p align="center">Bot はあなたが話しかけるだけの相手ではありません。互いに助けを求め、作業を引き継ぎ、結果を返すことができます。<br>同じコンピュータ上で動いていても、プライベートネットワーク内の別々のコンピュータで動いていても同じです。</p>
 
@@ -66,6 +66,31 @@ TaroBird は、チャットアプリ（IM）のようなオープンソース・
   <a href="assets/product/agent-network-ja.png"><img src="assets/product/agent-network-ja.png" width="100%" alt="Bot の連携方法：1 台のコンピュータ内では、Bot 同士がメッセージを送り合い、グループを共有し、Team work のワークフローを実行し、Superagent のチケットを引き受ける。複数のコンピュータ間では、許可された Bot がタスク、ファイル、結果をやり取りし、クロスホストグループに参加し、Superagent から委任された作業を受け取り、ホストをまたぐ Team work のワークフローにも加わる"></a>
 </p>
 <p align="center"><sub>メッセージの経路を示した図で、実際の実行画面ではありません · 2 つの Bot 間のどの方向にも、あなたの許可が必要です</sub></p>
+
+<a id="teamwork-workspace"></a><a id="agent-bus-workspace"></a>
+<h3 align="center">Team work · ホストをまたぐビジュアルなマルチ会話ワークフロー</h3>
+<p align="center">サイドバーの Flow · TW を開き、接続中のどのホストの会話や Bot でもキャンバスにドラッグして、ステップをつなぎます。<br>ワークフローに全体目標を入れて実行し、保存すれば新しい指示で何度でも実行できます。</p>
+
+<p align="center">
+  <a href="assets/product/teamwork-ja.png"><img src="assets/product/teamwork-demo-ja.gif" width="100%" alt="Team work のデモ：サイドバーの Flow · TW から Team work を開く。保存済みの「プロダクトブリーフ」ワークフローが、2 台のホストにある 4 つの会話を受け渡しの線とレビューループでつなぐ。「過去の目標」から全体目標を選んで実行すると、各カードが実行中から完了へ進む"></a>
+</p>
+<p align="center"><sub>デスクトップ専用 · macOS / Windows · 実際の画面とデモデータ。Bot の返信は台本で、モデルは実行していません · <a href="assets/product/teamwork-ja.png">原寸画像</a> · <a href="docs/teamwork-design.md">Team work 仕様</a></sub></p>
+
+- **どのホストの会話や Bot でも。** 既存の会話はそのままの文脈で参加し、Bot はワークフローの実行時に、そのホスト上に専用の会話が作られます。
+- **Bot と一緒に設計。** Bot にワークフローの作成・調整を任せられます。Bot が変更するのはキャンバス上のノードと接続だけで、実行は始めません。
+- **長いジョブもファイルを引き継ぐ。** 会話が作業中またはキュー待ちの間、ステップは完了を待ちます。動画やファイルを作るタスクは添付ファイルを次のステップに渡し、途中で元の会話を開いて進捗を確認できます。
+- **引き継ぎの前にあなたの回答を。** ステップが質問や確認で一時停止したら、カード上で答えるか、テキストでそのまま返信できます。次の引き継ぎはあなたの回答を待ち、確認済みの添付ファイルは最終回答と一緒に残ります。
+- **編集がもっと手軽に。** カードをクリックしてエージェントをその場で差し替え、過去のゴールをゴールメニューから再利用し、サイズを変えられるチャットパネルで編集アシスタントと相談できます。
+
+<details>
+<summary><b>Team work の詳細：接続線、レイアウト、ホスト間の権限、質問への対応</b></summary>
+
+- **接続線でタスクを設定。** 接続線をクリックして、引き継ぎの指示と関係（`handoff`、並列の `broadcast`、all / any で合流する `merge`、回数上限付きの `review_loop`）を設定し、都度実行（`manual`）か常駐監視（`watch`）を選びます。
+- **レイアウトと動く接続線。** カードはスナップ付きで自由に動かせるほか、横フロー、縦フロー、リング、微調整のレイアウトに切り替えられます。実行中のステップでは線が流れ、実行中、完了、権限不足、失敗、切断の状態を区別して表示します。
+- **ホストをまたぐ権限をその場で。** 足りない Bot/Host の方向は接続線に表示され、Team work 内のチェックボックスで許可できます。すべての方向が許可されると権限バーは緑色になります。
+- **`AskUserQuestion` に自動で回答。** 既定のポリシーは対応する質問カードに自動で回答し、置いた前提を記録します。人が答えるべき場合は一時停止ポリシーを選べます。[Team work の設計](docs/teamwork-design.md)
+
+</details>
 
 <h3 align="center">1 台のコンピュータ内で</h3>
 
@@ -93,6 +118,9 @@ TaroBird は、チャットアプリ（IM）のようなオープンソース・
 - **Superagent の作業を委任。** 1.7.0 から、Superagent は受信側ホストの所有者の承認を得たうえで、許可されたホストにチケットを渡せます。
 - **ネットワークに参加してから、方向ごとに許可。** 別のコンピュータは **設定 → ネットワークと接続 → マイネットワーク** で接続します。参加しただけではメッセージは許可されません。受信側ホストの所有者が **Bot メッセージ権限** の **クロスホスト** タブで方向ごとに許可または取り消します。引き渡したファイルは受信側ホストにコピーされ、ワークスペースが統合されることはありません。
 
+<details>
+<summary><b>ホスト間の権限設定</b></summary>
+
 <p align="center">
   <a href="assets/product/bot-permissions-ja.png"><img src="assets/product/bot-permissions-ja.png" width="85%" alt="実際のクロスホストメッセージ権限の設定：Studio Mac のコーディネーターに、Build PC の「ビルドとテスト」Bot への連絡が許可されている。受信側の所有者はこの許可を取り消せる。"></a>
 </p>
@@ -100,222 +128,7 @@ TaroBird は、チャットアプリ（IM）のようなオープンソース・
 
 Team work のワークフローでは、プライベートネットワーク内で接続しているすべてのホストの会話を使えます。足りない方向の権限は、キャンバス上のチェックボックスで許可できます。[権限と復旧](docs/client/cross-host-message-permissions.md) · [ネットワーク設定](docs/details.md#private-network) · [コマンドと配信保証](docs/details.md#bot-to-bot-tasks-across-hosts)
 
-<a id="adhd-workspace"></a>
-<h3 align="center">ADHD · 並列会話ワークスペース</h3>
-<p align="center">複数の Bot との会話を同時に表示し、それぞれを独立して進められます。<br>「Bot 別 / チャット別」の横にある ADHD に切り替え、ボードに置くチャットを選びます。</p>
-
-<p align="center">
-  <a href="assets/product/adhd-ja.png"><img src="assets/product/adhd-demo-ja.gif" width="100%" alt="ADHD のデモ：2 つのペインから始め、会話リストでさらに 2 つの会話にチェックを入れて 3 つ目と 4 つ目のペインを追加する。Codex のローンチ計画のペインを拡大した後、ボードは 4 ペイン表示に戻る"></a>
-</p>
-<p align="center"><sub>デスクトップ専用 · macOS / Windows · 実際の画面をデモデータで録画 · <a href="assets/product/adhd-ja.png">原寸画像</a></sub></p>
-
-- **並行して作業。** ホストをまたいで最大 12 件のチャットを選べます。各ペインはそれぞれのメッセージ、下書き、入力欄を保持します。ペインを外しても会話は閉じず、実行中のタスクも止まりません。
-- **柔軟なレイアウト。** 自動レイアウトまたは 2〜6 列を選べ、サイドバーの幅を変えたり、ペインを並べ替えたり、1 つを拡大して集中したりできます。ADHD の文字サイズは 11〜16 px で調整できます。
-- **その場で操作。** 質問、返信、ファイルはそれぞれの会話の中で扱われ、ボードのレイアウトはこのデバイスに保存されます。
-
-<a id="overview"></a>
-<h3 align="center">全体 · すべての会話をホストと状態ごとに</h3>
-<p align="center">リストを「全体」に切り替えると、すべての会話がアバターで表示され、ホストごとに「作業中」「完了・未読」「待機中」に分類されます。<br>Bot が作業を始めたり終えたりすると、タイルは別のグループへ移動します。どのグループも折りたためるほか、全体表示をメインエリアに広げることもできます。</p>
-
-<p align="center">
-  <a href="assets/product/overview-ja.png"><img src="assets/product/overview-demo-ja.gif" width="100%" alt="「全体」のデモ：2 台のホストの約 40 件の会話がアバターで「作業中」「完了・未読」「待機中」に並びます。Bot が作業を始めるとタイルが「作業中」へ、返信が完了すると「完了・未読」へ移り、サイドバーで「待機中」を折りたたみ、メインエリアに広げるとすべてのグループが表示されます"></a>
-</p>
-<p align="center"><sub>デスクトップ · 実際の UI とデモデータ · タイルを開くと、そのホスト上の会話が開きます</sub></p>
-
-<a id="teamwork-workspace"></a>
-<a id="agent-bus-workspace"></a>
-<h3 align="center">Team work · ホストをまたぐビジュアルなマルチ会話ワークフロー</h3>
-<p align="center">サイドバーの Flow · TW を開き、接続中のどのホストの会話や Bot でもキャンバスにドラッグして、ステップをつなぎます。<br>ワークフローに全体目標を入れて実行し、保存すれば新しい指示で何度でも実行できます。</p>
-
-<p align="center">
-  <a href="assets/product/teamwork-ja.png"><img src="assets/product/teamwork-demo-ja.gif" width="100%" alt="Team work のデモ：サイドバーの Flow · TW から Team work を開く。保存済みの「プロダクトブリーフ」ワークフローが、2 台のホストにある 4 つの会話を受け渡しの線とレビューループでつなぐ。全体目標を入力して実行すると、各カードが実行中から完了へ進む"></a>
-</p>
-<p align="center"><sub>デスクトップ専用 · macOS / Windows · 実際の画面とデモデータ。Bot の返信は台本で、モデルは実行していません · <a href="assets/product/teamwork-ja.png">原寸画像</a> · <a href="docs/teamwork-design.md">Team work 仕様</a></sub></p>
-
-- **どのホストの会話や Bot でも。** 既存の会話はそのままの文脈で参加し、Bot はワークフローの実行時に、そのホスト上に専用の会話が作られます。
-- **Bot と一緒に設計。** Bot にワークフローの作成・調整を任せられます。Bot が変更するのはキャンバス上のノードと接続だけで、実行は始めません。
-- **接続線でタスクを設定。** 接続線をクリックして、引き継ぎの指示と関係（`handoff`、並列の `broadcast`、all / any で合流する `merge`、回数上限付きの `review_loop`）を設定し、都度実行（`manual`）か常駐監視（`watch`）を選びます。
-- **レイアウトと動く接続線。** カードはスナップ付きで自由に動かせるほか、横フロー、縦フロー、リング、微調整のレイアウトに切り替えられます。実行中のステップでは線が流れ、実行中、完了、権限不足、失敗、切断の状態を区別して表示します。
-- **ホストをまたぐ権限をその場で。** 足りない Bot/Host の方向は接続線に表示され、Team work 内のチェックボックスで許可できます。すべての方向が許可されると権限バーは緑色になります。
-- **`AskUserQuestion` に自動で回答。** 既定のポリシーは対応する質問カードに自動で回答し、置いた前提を記録します。人が答えるべき場合は一時停止ポリシーを選べます。[Team work の設計](docs/teamwork-design.md)
-
-<p align="center"><sub>実際の UI とデモデータ · <a href="assets/product/README.md">スクリーンショットの出典</a> · <a href="docs/client/adhd-board-2026-10-17.md">ADHD の設計と検証</a></sub></p>
-
-<a id="group-chats"></a>
-<h3 align="center">グループとトピック · Bot をひとつの会話に集める</h3>
-<p align="center">リサーチ、執筆、レビューの Bot をひとつのグループに入れて、同じ課題に一緒に取り組ませます。<br>グループにはデスクトップからもスマートフォンからも参加でき、プロジェクトや課題ごとにトピックを分けて整理できます。</p>
-
-<p align="center">
-  <a href="assets/product/feature-groups-ja.png"><img src="assets/product/feature-groups-ja.png" width="100%" alt="Codex、Claude、Kimi が参加する「プロダクトレビュー」グループ。ラウンドテーブルのモードバー、トピックメニュー、各 Bot の返信"></a>
-</p>
-<p align="center"><sub>実際の UI とデモデータ。返信は例示であり、モデルによる実行結果ではありません · 1.7.0 からは他のホストのメンバーも参加できます · <a href="assets/product/feature-group-modes-ja.png">ディスカッション設定</a> · <a href="docs/client/group-discussion-2026-10-20.md">グループガイド</a></sub></p>
-
-- **返信する Bot を選ぶ。** 通常のグループチャットでは、答えてほしい Bot を選択するか @ でメンションします。「並列返信」に切り替えると、全員がそれぞれ独立して回答します。
-- **トピックを分ける。** グループ内に、プロジェクトや課題ごとのトピックを作成できます。トピックはグループと同じメンバーを使い、それぞれ独自の会話履歴を保持します。
-- **ディスカッション方式を選ぶ。** 「グループチャット」「指定 Bot 返信」（既定では 1 人のメンバーが返信）「並列返信」「ラウンドテーブル」「独立レビュー」から選べます。自動ディスカッションでは応答順序とラウンド数の上限を設定でき、ディスカッションの一時停止、再開、終了も操作できます。
-
-<a id="conversation-features"></a>
-<h3 align="center">議論、可視化、レビュー</h3>
-<p align="center">グループディスカッション、インタラクティブな返信、変更のレビュー、音声文字起こし。</p>
-
-<p align="center">
-  <a href="assets/product/features-ja.png"><img src="assets/product/features-ja.png" width="100%" alt="TaroBird の 4 つの機能：グループディスカッションに参加する Codex、Claude、Kimi。日付フィルタ付きの納品チャート。レビューコメント付きの記録されたコード変更。ローカル、クラウド、自動の音声文字起こし設定"></a>
-</p>
-<p align="center"><sub>原寸画像：<a href="assets/product/feature-groups-ja.png">グループチャット</a> · <a href="assets/product/feature-group-modes-ja.png">ディスカッション方式</a> · <a href="assets/product/feature-visual-ja.png">インタラクティブレポート</a> · <a href="assets/product/feature-changes-ja.png">この実行での変更</a> · <a href="assets/product/feature-voice-ja.png">音声設定</a></sub></p>
-
-- **インタラクティブな返信。** Bot は返信の中にグラフ、タイムライン、フィルタを直接表示でき、拡大表示や履歴の閲覧にも対応しています。[インタラクティブな返信](docs/client/inline-widgets-2026-10-22.md)
-- **変更のレビュー。** 各返信で編集されたファイルを順に確認できます。デスクトップでは行にコメントを付けて Bot に送り返せます。[記録された変更](docs/client/run-diff-2026-10-20.md)
-- **音声文字起こし。** ホストごとに「すべてローカル」「すべてクラウド」「長さに応じて自動選択」から選べます。[音声設定](docs/client/voice-transcription-settings-2026-10-21.md)
-
-<a id="workbench"></a>
-<a id="workspace-rail"></a>
-<h3 align="center">会話ワークスペース · 環境、タスク、ファイル、Bot メッセージ</h3>
-<p align="center">どの会話でも横にワークスペースを開けば、その Bot が何を使い、何に取り組んでいるかがわかります。<br>タブは 3 つ：「概要」（確認待ち、環境とコンテキスト、タスク、成果物と変更）、「Bot 通信」、「ファイル」です。</p>
-
-<p align="center">
-  <a href="assets/product/workspace-rail-ja.png"><img src="assets/product/workspace-rail-ja.png" width="100%" alt="チャットの横に開いた会話ワークスペース：ホスト、Bot、モデル、接続、コンテキストと利用枠のバーを表示する「概要」タブ。このターンで編集されたファイルと追加・削除された行数を表示する「ファイル」タブ"></a>
-</p>
-<p align="center"><sub>デスクトップ · 実際の UI とデモデータ</sub></p>
-
-- **環境とコンテキスト。** ホスト、Bot、モデル、接続に加え、コンテキストの残量と、このアカウントについてエンジン自身が報告する利用枠を表示します。
-- **タスク。** いま返信中のもの、キューに入っているもの、実行中のバックグラウンドヘルパー、そしてあなたの承認を待っている項目を表示します。
-- **ファイルと変更。** 「ファイル」タブでは、各返信で変更されたファイルと追加・削除された行数を、会話のファイルや Workbench の項目と並べて表示します。
-- **エンジンごとのモデル利用枠。** 設定ではエンジンごとに 1 行で、そのエンジンの Bot の中で最も残りの少ない利用枠を表示し、その値の元になっているアカウントを開けます。
-
-<h3 align="center">Workbench · 資料と制作物をチャットの横に</h3>
-<p align="center">Web 閲覧、ホワイトボード、Markdown メモ、プレゼンテーションをひとつのワークスペースで扱え、<a href="#plugins">プラグインマーケット</a>から機能を追加することもできます。<br>会話ごとに専用の Workbench があり、サイドパネルに表示することも、メインエリアに広げることもできます。</p>
-
-<a id="workbench-browser"></a>
-<h3 align="center">ブラウザ · App 内で Web ページを開く</h3>
-<p align="center">会話の Workbench で Web ページを開くと、その会話の Bot が許可された範囲でページを確認・操作できます。<br>ページツールには、検索、拡大縮小、サイズプレビュー、PDF として印刷、スクリーンショット、ダウンロードがあります。</p>
-
-<p align="center">
-  <a href="assets/product/workbench-browser-ja.png"><img src="assets/product/browser-demo-ja.gif" width="100%" alt="Web 閲覧のデモ：Workbench で Field Guide を開き、操作を引き継いでジャーナルをスクロールし、リンクから記事に移動して読み進める"></a>
-</p>
-<p align="center"><sub>デスクトップ App 専用 · 実際の UI とデモデータ · <a href="docs/client/browser-page-tools-2026-10-31.md">ページツール</a></sub></p>
-
-<a id="workbench-whiteboard-notes"></a>
-<h3 align="center">ホワイトボードとメモ · アイデアを描き、決定を残す</h3>
-<p align="center">ホワイトボードに図形、テキスト、コネクタ、画像を配置し、プレビューと自動保存に対応した Markdown メモを書けます。<br>あなたの編集も Bot の編集も、同じバージョン履歴と取り消し操作を共有します。</p>
-
-<p align="center">
-  <a href="assets/product/workbench-whiteboard-ja.png"><img src="assets/product/workbench-whiteboard-framed-ja.png" width="100%" alt="会話のメインエリアに広げたホワイトボード：タイトルと、リサーチ、制作、レビューの 3 つのつながったボックス。描画ツール、「元に戻す」「エクスポート」「Bot に送信」"></a>
-</p>
-<p align="center">
-  <a href="assets/product/workbench-notes-ja.png"><img src="assets/product/workbench-notes-framed-ja.png" width="100%" alt="会話のメインエリアに広げた Markdown メモ。見出し、チェックリスト、決定事項を含む編集モードで、このデバイスに保存済み"></a>
-</p>
-<p align="center"><sub>実際の UI とデモデータ · ホワイトボードは Excalidraw · メモは Vditor · <a href="docs/client/conversation-workbench-2026-10-30.md">Workbench ガイド</a></sub></p>
-
-<a id="workbench-side"></a>
-<h3 align="center">サイドパネル · チャットと Workbench を並べて</h3>
-<p align="center">Workbench は会話の右側に開くので、作業しながらチャットを続けられます。<br>パネルの幅を変えたり、「分割」で 2〜4 個のタブを同時に表示したり、1 つのタブを拡大して集中したりできます。</p>
-
-<p align="center">
-  <a href="assets/product/workbench-side-ja.png"><img src="assets/product/workbench-side-framed-ja.png" width="100%" alt="左に会話、右のサイドパネルに Workbench を開いた画面"></a>
-</p>
-<p align="center"><sub>実際の UI とデモデータ · 会話ごとに専用の Workbench · 内容はこのデバイスに保存されます。移行やバックアップにはプロジェクトをエクスポートしてください</sub></p>
-
-<a id="plugins"></a>
-<h3 align="center">プラグイン · 必要なものを追加</h3>
-<p align="center">プラグインマーケットは、サイドバー、会話のヘッダー、Workbench の + メニュー、設定から開けます。スマートフォンでは「マイページ」から開きます。<br>公式プラグインはワンステップでインストールでき、各プラグインはそれぞれのサンドボックスで動作します。カタログを更新すれば、App を更新しなくても新しいプラグインと更新を入手できます。</p>
-
-<p align="center">
-  <a href="assets/product/plugins-ja.png"><img src="assets/product/plugins-ja.png" width="85%" alt="カタログ更新後のプラグインマーケット：「探す」「インストール済み（3）」「開発者」のタブ、「カタログを更新」と「ファイルからインストール」のボタン、プラグインごとのアイコンが付いた公式プラグインのセクション。インストール済みの Calculator のカードには「開く」と「アンインストール」があり、Infinite Canvas、Quick Scratchpad、Currency Converter にはバージョン、サイズ、必要な機能が表示される"></a>
-</p>
-<p align="center"><sub>実際の UI とデモデータ · 署名付きの公式カタログを更新し、撮影前に Weather、Calculator、Drawing Board をインストール</sub></p>
-
-<p align="center">
-  <img src="assets/product/plugins-demo-ja.gif" width="100%" alt="会話のサイドパネルで使う 3 つの公式プラグイン：天気は都市を検索して予報を表示し、電卓は式を計算し、描画ボードは水面と山と太陽を描く">
-</p>
-<p align="center"><sub>デスクトップ · 実際の画面 · 公式カタログからインストール · 天気は Open-Meteo のライブデータ</sub></p>
-
-- **公式プラグイン。** 内蔵：Infinite Canvas は basketikun によるキャンバス型ワークベンチで、会話の Bot と連携します（デスクトップ）。Quick Scratchpad はサイドパネルのメモ帳です（デスクトップとスマートフォン）。公式カタログ（デスクトップ）：Calculator、Currency Converter、Weather、Dictionary、Stock Quotes、Drawing Board、Image Compressor。
-- **App を更新せずに新しいプラグインと更新。** 1.8 から、「カタログを更新」で署名付きの公式カタログを取得し、新しいプラグインや新しいバージョンがそのまま表示されます。自動でインストールや更新はされず、そのたびに権限を確認します。
-- **わかりやすいカード。** 公式とサードパーティ製はセクションが分かれ、カードにはバージョン、サイズ、必要な機能が表示されます。インストール済みのプラグインはカードから直接アンインストールできます。公式プラグインにはそれぞれのアイコンがあり、マーケット、会話のヘッダー、サイドパネル、Workbench の項目、スマートフォンのプラグインシートに表示されます。
-- **ファイルからインストール。** デスクトップでは、受け取ったプラグインファイルをインストールできます。公式カタログの SHA-256 と一致する公式リリースか、発行元が署名したプレビューパッケージに限ります。[しくみ](docs/client/official-plugin-catalog-publishing.md#install-a-plugin-received-as-a-file)
-- **検証とサンドボックス。** インストールのたびに SHA-256 を照合し、公式プラグインには署名があります。各プラグインは隔離されて動作し、宣言した機能とネットワークドメインだけを使えます。インストール前にあなたが確認します。デスクトップ App では、プラグインは自分のフォームを送信し、許可したドメインにアクセスできます。Cookie や認証情報は送られません。
-- **サードパーティ製は初期設定で無効。** サードパーティ製プラグインは初期設定で無効で、このバージョンは審査されていないサードパーティ製プラグインを実行しません。開発者はデスクトップで開発者モードをオンにし、ローカルフォルダからプラグインを読み込めます。
-
-<a id="remote-screen"></a>
-<h3 align="center">画面制御 · 別の Mac を操作、スマートフォンからも表示</h3>
-<p align="center">許可された Mac の画面をデスクトップ App で開くか、スマートフォンで表示できます。最初は表示モードで始まります。<br>デスクトップでは「操作を開始」を選ぶと操作でき、「操作を停止」を選ぶかローカルのチャットに戻ると操作が解除されます。</p>
-
-<p align="center">
-  <a href="assets/product/remote-screen-ja.png"><img src="assets/product/screen-demo-ja.gif" width="100%" alt="リモート画面のデモ：Demo Studio のビューアが表示モードで始まり、「操作を開始」で操作モードに切り替わって解除用のショートカットが表示され、「操作を停止」で表示に戻る"></a>
-</p>
-<p align="center">
-  <a href="assets/product/screen-upgrade-ja.png"><img src="assets/product/screen-upgrade-ja.png" width="100%" alt="リモート画面の強化点：Mac の画面を表示するスマートフォンのビューアと、UDP 高速化、2K、3K を含む画質オプション"></a>
-</p>
-<p align="center"><sub>対象の Mac でのアクセス許可と macOS の権限が必要です · これらの画像は、実際のビューアに模擬的な画面と接続を組み合わせたものです · <a href="docs/client/remote-screen-2026-10-31.md">操作と権限</a></sub></p>
-
-- **スマートフォンと Windows でも。** 1.6.0 から、スマートフォン App と Windows App でも同じ画面を表示できます。たとえば、実行中のタスクの様子を確認するのに使えます。
-- **より鮮明に、より滑らかに。** 1.7.0 から、オプションの UDP 高速化（試験的）で画面を転送でき、2K や 3K の画質にも対応します。対応するリレー経路は自動的に選ばれ、UDP が使えない場合は TCP に切り替わります。
-
-<a id="chancellor"></a>
-<h3 align="center">Superagent · ひとつの目標を、チケットで追跡</h3>
-<p align="center">Bot を作成するときに「Superagentにする」を選び、その会話で目標を伝えます。<br>Superagent は作業をチケットに分割し、それぞれをエンジンの CLI で実行して報告します。1.7.0 からは、許可されたホストにチケットを委任することもできます。</p>
-
-<p align="center">
-  <a href="assets/product/chancellor-ja.png"><img src="assets/product/chancellor-demo-ja.gif" width="100%" alt="Superagent のデモ：Superagent の会話でチケットの概要を展開すると、3 件のチケットが表示される。「実装をレビュー」（アクティブ）、「フィードバックを要約」（あなたのレビューが必要）、「ローンチ概要を作成」（キュー）"></a>
-</p>
-<p align="center"><sub>実際の UI とデモデータ。チケットの状態は例示であり、モデルは実行していません · <a href="docs/client/dispatcher-bot-2026-11-01.md">Superagent ガイド</a></sub></p>
-
-- **チケットが見える。** 「キュー」「アクティブ」「あなたの回答が必要」「あなたのレビューが必要」の各チケットを確認でき、どのチケットからも作業担当の会話を開けます。
-- **ペースはあなたが決める。** 計画を 1 つずつ承認することも、自動で割り当てさせることもできます。使用を許可するエンジンと、同時に実行するチケット数も選べます。一時停止、キャンセル、補足情報の追加はいつでも可能です。
-- **用途に合ったツールを。** Superagent は計画と委任を担い、Team work はあなたが定義したワークフローを実行し、ADHD は複数の会話を同時に表示します。
-
-<a id="whats-new"></a>
-### 1.8 の新機能
-
-- **Team work。** どのホストの会話からでも再利用できる[ワークフロー](#teamwork-workspace)を組み立てられ、Bot と一緒に設計することもできます。
-- **プロジェクトグループ。** 他のホストの Bot を既定の発言者にしたり、特定のメンバーを指名したり、グループ設定から作業項目を開いたりできます。遅れて届いた返信は元のディスカッションに表示されます。
-- **会話ごとのモデルと思考レベル。** 会話ごとにモデルと思考レベルを設定できます。Bot の既定値に従う会話には、Bot 側の変更が反映されます。
-- **プラグイン。** 公式マーケットプレイスを更新して新しいプラグインやアップデートを見つけられ、プラグインのカードから直接アンインストールでき、公式リリースのファイルや署名済みのプレビューパッケージをファイルからインストールすることもできます。
-- **サイドバー。** フィルタは「すべて」「未読」「保留中」「作業中」です。検索ボックスに入力すると会話を絞り込み、Enter でメッセージを検索します。
-
-### 1.6 と 1.7 のその他の新機能
-
-- **分岐と巻き戻し。** メッセージを起点に会話を分岐したり、以前の時点まで巻き戻したりできます。対応するエンジンではネイティブに動作します。
-- **/restart。** セッションを保ったまま、会話のエンジンプロセスを再起動します。
-- **思考サマリー。** 返信の思考サマリーを、ストリーミングされるそばから追えます。
-- **ホストツール。** App からホストターミナルを開き、ホストのリソースを確認できます。エンジンのコマンドが見つからない場合は診断が表示されます。
-- **受信箱のフィルタ。** 「保留中」はあなたの回答を待っているチャットを表示します。
-- **日本語インターフェース。** App はシステムの言語に従うほか、中国語、英語、日本語から選ぶこともできます。
-- **接続方法の追加。** Web クライアントを使ったり、自前の Cloudflare Tunnel をホストに接続したりできます。
-- **エンジン。** oh-my-pi (omp) がネイティブエンジンに加わりました。Kimi のタスクリストは自動継続をまたいでも同期され、Antigravity は /swarm ボードとタスクを表示します。
-
-全機能は[機能一覧](docs/details.md#features)をご覧ください。
-
-<details>
-<summary><b>その他の画面：テーマ、フォルダ、リストオプション</b></summary>
-
-<img src="assets/product/themes-ja.png" width="100%" alt="モノクロに淡いウォームグレーのアクセント。ライトとダークの外観">
-<img src="assets/product/folders-ja.png" width="100%" alt="プロジェクトフォルダと複数 Bot のグループを含む、デスクトップの会話レイアウト">
-
-デスクトップのリストでフォルダ名または空白部分を右クリックすると、ホスト別のグループ化、未接続の Bot の表示、フォルダの管理ができます。
-
-<a href="assets/product/list-options-ja.png"><img src="assets/product/list-options-ja.png" width="100%" alt="「ホスト別にグループ化」「未接続の Bot を表示」「フォルダを管理」を含む、デスクトップのリストオプションメニュー"></a>
-
 </details>
-
-## 対応エンジン
-
-<p align="center"><img src="assets/product/engines.png" width="100%" alt="対応エンジン：Codex（codex）、Claude Code（claude）、Kimi Code（kimi）、DeepSeek Harness（dsh）、Antigravity（agy）、Pi（pi）、oh-my-pi（omp）"></p>
-
-**公式のネイティブ CLI 上に構築。** TaroBird はエージェントを再実装しません。Codex、Claude Code、Kimi Code、DeepSeek Harness、Antigravity、Pi、oh-my-pi（omp）の公式コマンドラインツールをそのまま実行します。ハーネスとは、エージェントループ、ツールの使用、コンテキストやセッションの管理など、モデルを取り巻く実行システムのことです。提供元が自社モデルのために構築・調整したハーネスこそが、そのモデルの力を最大限に引き出します。TaroBird はその上に、デスクトップとスマートフォンからのアクセス、複数 Bot の共同作業、統一されたワークスペースを加えます。
-
-**CLI の進化とともに向上。** ホスト上の CLI が更新されると、実行、コンテキスト処理、信頼性の改善がそのまま TaroBird の Bot に反映されます。利用できる機能はインストールされた CLI、アカウント、アダプターによって異なり、新しいインターフェースには TaroBird 側の追加対応が必要になる場合があります。[エンジンの機能](docs/client/capability-map.md)
-
-使い始めるには、Bot を実行するコンピュータにいずれか 1 つのエンジンをインストールしてサインインしてください。TaroBird には AI エンジン、モデルのアカウント、クレジットは含まれていません。アダプターごとの違いは[エンジン比較](docs/details.md#engine-comparison)をご覧ください。
-
-**Pi（1.6.0 から）：** [Pi のネイティブ統合](docs/client/pi-engine.md)により、通常の Bot で、プロバイダーに応じたモデル選択とネイティブの会話操作を使えます。Pi は Superagent の割り当て対象には含まれません。
-
-**oh-my-pi（`omp`）：** [oh-my-pi のネイティブ統合](docs/client/omp-engine.md)は、Pi とは別のエンジンとして、専用の v2 RPC プロトコル（プロンプトごとの `prompt_result` + `session_settled`、`steer` / `follow_up` / `aside` キュー、ネイティブのサブエージェントタスク追跡）で `omp --mode rpc-ui` に直接接続します。
-
-<a id="engines"></a>
-
-> [!IMPORTANT]
-> ほとんどのエンジンは既定でフルアクセスです。Bot の **権限と承認** で調整してください。モデル、effort、権限の詳細は[エンジンと権限](docs/details.md#engines-and-permissions)をご覧ください。
 
 ## クイックスタート
 
@@ -329,7 +142,7 @@ Team work のワークフローでは、プライベートネットワーク内�
 
 ### 01 · ホストをインストール
 
-1. デスクトップ App をインストールします。macOS では **TaroBird.app** を「アプリケーション」フォルダにドラッグします（App は Apple の公証を受けています）。Windows ではインストーラーを実行します。インストーラーはまだコード署名されていないため、SmartScreen が表示された場合は **詳細情報 → 実行** を選んでください。既存の Mac ユーザーは、現在のインストール場所を保つために **設定 → 一般 → アプリのアップデート** を使ってください。TaroBot.app と TaroBird.app を両方残さないでください。手動でアップグレードする場合は、[名称変更に伴う移行手順](docs/client/artifact-branding-2026-11-05.md#upgrading-an-existing-mac)に従ってください。
+1. デスクトップ App をインストールします。macOS では **TaroBird.app** を「アプリケーション」フォルダにドラッグします（App は Apple の公証を受けています）。Windows ではインストーラーを実行します。インストーラーはまだコード署名されていないため、SmartScreen が表示された場合は **詳細情報 → 実行** を選んでください。Linux（x64/arm64、フェーズ 1）では、汎用 `tar.gz` ディレクトリを展開するか、`AppImage` を実行するか、署名キー不要の 1 コマンドでソースからビルドできます（[Linux デスクトップとパッケージングガイド](docs/linux-desktop.ja.md)）。既存の Mac ユーザーは、現在のインストール場所を保つために **設定 → 一般 → アプリのアップデート** を使ってください。TaroBot.app と TaroBird.app を両方残さないでください。手動でアップグレードする場合は、[名称変更に伴う移行手順](docs/client/artifact-branding-2026-11-05.md#upgrading-an-existing-mac)に従ってください。
 2. 初回起動時に **このコンピュータをホストとして使用** を選び、コンピュータに名前を付けます。
 3. このコンピュータにインストールされているエンジンで Bot を作成します。
 
@@ -343,6 +156,21 @@ Team work のワークフローでは、プライベートネットワーク内�
 ### 03 · どこからでも接続
 
 <a id="connection-options"></a>
+
+| 方法 | 適した場面 | 必要なもの |
+| :--- | :--- | :--- |
+| **ローカルネットワーク（LAN）** | スマートフォンとコンピュータが同じ Wi-Fi、または互いに到達できるローカルネットワーク上にある場合 | 追加のネットワークサービスは不要。デバイス同士が互いに到達できる必要があります |
+| **Tailscale リモートアクセス** | 外出先で、両方のデバイスに Tailscale がある場合 | 両方のデバイスが同じ Tailscale ネットワークに参加していること。自前の VPS は不要です |
+| **VPS リレー** | 外出先で、スマートフォンで VPN を使わない場合 | クラウドサーバー 1 台（複数のコンピュータで共有できます）。AI にデプロイさせることをおすすめします |
+| **自前の Cloudflare Tunnel** | すでに Cloudflare を使っていて、自前のサーバーを持ちたくない場合 | コンピュータ上の `cloudflared` と Cloudflare アカウント。TLS は Cloudflare のエッジで終端されます。[設定と信頼モデル](docs/client/cloudflare-tunnel-diy.md) |
+
+上のどの方法でも、Bot はあなたのコンピュータ上で動作し、チャット、ファイル、サインイン情報もそこに保存されます。そのため、コンピュータは電源を入れたままオンラインにしておいてください。**VPS リレーは接続を転送するだけで、Bot は実行しません。** コンピュータの電源を切っている間も Bot を動かし続けたい場合は、[VPS でフルホストを実行する](docs/client/host-deployment.md)をご覧ください。
+
+> [!TIP]
+> **VPS リレーの構築は自分のエージェントに任せられます。** Codex、Claude Code などのエージェントに[そのまま使えるセットアップ手順](docs/client/remote-access.en.md#ask-an-agent-to-configure-it)を渡し、プロジェクトのドキュメントに従ってリレーをデプロイ・検証するよう依頼してください。エージェントには、ホストコンピュータ上のターミナルへのアクセスと、VPS への許可済みの SSH アクセスが必要です。
+
+<details>
+<summary><b>接続の詳細：図、Tailscale、VPS リレー、複数ルート、複数のコンピュータ</b></summary>
 
 **接続方法**
 
@@ -376,21 +204,9 @@ flowchart TB
   style relay fill:transparent,stroke:#b6bab7,rx:8,ry:8
 ```
 
-| 方法 | 適した場面 | 必要なもの |
-| :--- | :--- | :--- |
-| **ローカルネットワーク（LAN）** | スマートフォンとコンピュータが同じ Wi-Fi、または互いに到達できるローカルネットワーク上にある場合 | 追加のネットワークサービスは不要。デバイス同士が互いに到達できる必要があります |
-| **Tailscale リモートアクセス** | 外出先で、両方のデバイスに Tailscale がある場合 | 両方のデバイスが同じ Tailscale ネットワークに参加していること。自前の VPS は不要です |
-| **VPS リレー** | 外出先で、スマートフォンで VPN を使わない場合 | クラウドサーバー 1 台（複数のコンピュータで共有できます）。AI にデプロイさせることをおすすめします |
-| **自前の Cloudflare Tunnel** | すでに Cloudflare を使っていて、自前のサーバーを持ちたくない場合 | コンピュータ上の `cloudflared` と Cloudflare アカウント。TLS は Cloudflare のエッジで終端されます。[設定と信頼モデル](docs/client/cloudflare-tunnel-diy.md) |
-
 複数のリレーを登録すると、TaroBird は最初の確認で最大 2 本のリレーとローカル経路を並行して調べます。接続が途切れた場合は、利用可能な経路で同じホストを確認して再接続します。接続中は、候補の改善が続き、通信が落ち着いてから切り替えます。[経路の選択と復旧](docs/client/multipath-selection-2026-10-21.md)
 
 **TaroBird Cloud プレビュー**では、Apple または Google でサインインすると、スマートフォンとコンピュータで会員資格を共有できます。デスクトップ版では会員資格を確認できます。登録と購入の復元は、iOS の App Store または対応する Android 版の Google Play で行います。iPhone と Android は同じ TaroBird アカウントで一つの登録を共有できます。更新は購入元のストアで管理します。Cloud は決済画面を開く前に購入保護期間を記録し、前回の購入の確認が必要な間は新規購入を停止します。プレビューにはクラウドサービスの設定とストアのサンドボックス検証が必要です。[アカウントとストアの構成](docs/client/cloud-membership.md)
-
-> [!TIP]
-> **VPS リレーの構築は自分のエージェントに任せられます。** Codex、Claude Code などのエージェントに[そのまま使えるセットアップ手順](docs/client/remote-access.en.md#ask-an-agent-to-configure-it)を渡し、プロジェクトのドキュメントに従ってリレーをデプロイ・検証するよう依頼してください。エージェントには、ホストコンピュータ上のターミナルへのアクセスと、VPS への許可済みの SSH アクセスが必要です。
-
-上のどの方法でも、Bot はあなたのコンピュータ上で動作し、チャット、ファイル、サインイン情報もそこに保存されます。そのため、コンピュータは電源を入れたままオンラインにしておいてください。**VPS リレーは接続を転送するだけで、Bot は実行しません。** コンピュータの電源を切っている間も Bot を動かし続けたい場合は、[VPS でフルホストを実行する](docs/client/host-deployment.md)をご覧ください。
 
 **方法 1 · Tailscale**
 
@@ -409,15 +225,243 @@ flowchart TB
 
 **1 台の VPS で複数のコンピュータ：** すべてのコンピュータが 1 つのリレープロセスと 1 つのトンネルポートを共有し、各コンピュータが追加で使うのはスマートフォン用のポート 1 つだけです。次のコンピュータを設定するときは、その VPS ですでにリレーが動いていることをエージェントに伝え、新しいコンピュータを追加するよう依頼してください。既存のコンピュータのアドレスと設定はそのまま保たれます。[手順](docs/client/vps-relay-manual.md#8-add-another-computer-to-an-existing-relay)
 
-### コンピュータを追加する
+**コンピュータを追加する**
 
 新しいコンピュータに TaroBird をインストールして **既存のホストに接続** を選び、ペアリング済みのデバイスの **デバイスを追加** に表示される接続情報をスキャンするか貼り付けます。次に、ペアリング済みの任意のスマートフォンまたはコンピュータで **デバイスとネットワーク → コードを入力して承認** を開き、新しいコンピュータに表示された 8 桁のコードを入力します。ホストの前にいる必要はありません。新しいコンピュータで独自の Bot を実行する場合は、表示に従ってネットワークへの参加を確認してください。[プライベートネットワーク](docs/client/private-network.md)
 
 デスクトップウィンドウのないホストには、[TaroBird CLI](#ヘッドレスホストtarobird-cli) を使います。初回起動時に macOS がキーチェーンへのアクセスを求めることがあります。その場合は **常に許可** を選んでください（[理由](docs/client/macos-keychain-prompts.md)）。
 
+</details>
+
+## 対応エンジン
+
+<p align="center"><img src="assets/product/engines.png" width="100%" alt="対応エンジン：Codex（codex）、Claude Code（claude）、Kimi Code（kimi）、DeepSeek Harness（dsh）、Antigravity（agy）、Pi（pi）、oh-my-pi（omp）、OpenCode（opencode）"></p>
+
+**公式のネイティブ CLI 上に構築。** TaroBird はエージェントを再実装しません。Codex、Claude Code、Kimi Code、DeepSeek Harness、Antigravity、Pi、oh-my-pi（omp）、OpenCode の公式コマンドラインツールをそのまま実行します。ハーネスとは、エージェントループ、ツールの使用、コンテキストやセッションの管理など、モデルを取り巻く実行システムのことです。提供元が自社モデルのために構築・調整したハーネスこそが、そのモデルの力を最大限に引き出します。TaroBird はその上に、デスクトップとスマートフォンからのアクセス、複数 Bot の共同作業、統一されたワークスペースを加えます。
+
+**CLI の進化とともに向上。** ホスト上の CLI が更新されると、実行、コンテキスト処理、信頼性の改善がそのまま TaroBird の Bot に反映されます。利用できる機能はインストールされた CLI、アカウント、アダプターによって異なり、新しいインターフェースには TaroBird 側の追加対応が必要になる場合があります。[エンジンの機能](docs/client/capability-map.md)
+
+使い始めるには、Bot を実行するコンピュータにいずれか 1 つのエンジンをインストールしてサインインしてください。TaroBird には AI エンジン、モデルのアカウント、クレジットは含まれていません。アダプターごとの違いは[エンジン比較](docs/details.md#engine-comparison)をご覧ください。
+
+<details>
+<summary><b>Pi、OpenCode、oh-my-pi について</b></summary>
+
+**Pi（1.6.0 から）：** [Pi のネイティブ統合](docs/client/pi-engine.md)により、通常の Bot で、プロバイダーに応じたモデル選択とネイティブの会話操作を使えます。Pi は Superagent の割り当て対象には含まれません。
+
+**OpenCode（1.10.0 から）：** TaroBird は `opencode acp` を独立したエンジンとして実行します。モデルは `provider/model` 形式で選びます。OpenCode にはアカウント共通のクォータ API がないため、TaroBird はセッションごとのトークン数と費用を記録します。Superagent から OpenCode にチケットを割り当てることもできます。
+
+**oh-my-pi（`omp`）：** [oh-my-pi のネイティブ統合](docs/client/omp-engine.md)は、Pi とは別のエンジンとして、専用の v2 RPC プロトコル（プロンプトごとの `prompt_result` + `session_settled`、`steer` / `follow_up` / `aside` キュー、ネイティブのサブエージェントタスク追跡）で `omp --mode rpc-ui` に直接接続します。
+
+</details>
+
+<a id="engines"></a>
+
+> [!IMPORTANT]
+> ほとんどのエンジンは既定でフルアクセスです。Bot の **権限と承認** で調整してください。モデル、effort、権限の詳細は[エンジンと権限](docs/details.md#engines-and-permissions)をご覧ください。
+
+<a id="more-features"></a>
+## その他の機能
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><a href="#overview"><b>全体</b></a><br>すべての会話をアバターで表示し、ホストと状態ごとにまとめます。<br><a href="assets/product/overview-ja.png"><img src="assets/product/overview-demo-ja.gif" width="100%" alt="全体のデモ"></a></td>
+    <td width="50%" valign="top"><a href="#adhd-workspace"><b>ADHD</b></a><br>最大 12 の会話を同じ画面に並べ、それぞれ独立して進めます。<br><a href="assets/product/adhd-ja.png"><img src="assets/product/adhd-demo-ja.gif" width="100%" alt="ADHD のデモ"></a></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><a href="#group-chats"><b>グループとトピック</b></a><br>複数の Bot をひとつのグループに。トピックごとに話し合え、メンバーは別のホストからも参加できます。<br><a href="assets/product/feature-groups-ja.png"><img src="assets/product/feature-groups-ja.png" width="100%" alt="グループとトピック"></a></td>
+    <td width="50%" valign="top"><a href="#chancellor"><b>Superagent</b></a><br>目標を伝えると、チケットに分けて各エンジンに割り当て、結果を報告します。<br><a href="assets/product/chancellor-ja.png"><img src="assets/product/chancellor-demo-ja.gif" width="100%" alt="Superagent のデモ"></a></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><a href="#workbench-browser"><b>Workbench</b></a><br>会話の横で Web ページ、ホワイトボード、メモ、プレゼンテーションを開けます。<br><a href="assets/product/workbench-browser-ja.png"><img src="assets/product/browser-demo-ja.gif" width="100%" alt="Workbench ブラウザのデモ"></a></td>
+    <td width="50%" valign="top"><a href="#plugins"><b>プラグイン</b></a><br>プラグインマーケットから追加でき、各プラグインは専用のサンドボックスで動作します。<br><a href="assets/product/plugins-ja.png"><img src="assets/product/plugins-demo-ja.gif" width="100%" alt="プラグインのデモ"></a></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><a href="#remote-screen"><b>画面制御</b></a><br>許可した Mac をデスクトップやスマートフォンから表示し、デスクトップからは操作もできます。<br><a href="assets/product/remote-screen-ja.png"><img src="assets/product/screen-demo-ja.gif" width="100%" alt="画面制御のデモ"></a></td>
+    <td width="50%" valign="top"><a href="#workspace-rail"><b>会話ワークスペース</b></a><br>Bot の環境、タスク、利用枠、変更したファイルを確認できます。<br><a href="assets/product/workspace-rail-ja.png"><img src="assets/product/workspace-rail-ja.png" width="100%" alt="会話ワークスペース"></a></td>
+  </tr>
+</table>
+
+<a id="overview"></a>
+<details>
+<summary><b>全体</b></summary>
+
+<p align="center">リストを「全体」に切り替えると、すべての会話がアバターで表示され、ホストごとに「作業中」「完了・未読」「待機中」に分類されます。<br>Bot が作業を始めたり終えたりすると、タイルは別のグループへ移動します。どのグループも折りたためるほか、全体表示をメインエリアに広げることもできます。</p>
+
+<p align="center"><sub>デスクトップ · 実際の UI とデモデータ · タイルを開くと、そのホスト上の会話が開きます</sub></p>
+
+</details>
+
+<a id="adhd-workspace"></a>
+<details>
+<summary><b>ADHD · 並列会話ワークスペース</b></summary>
+
+<p align="center">複数の Bot との会話を同時に表示し、それぞれを独立して進められます。<br>「Bot 別 / チャット別」の横にある ADHD に切り替え、ボードに置くチャットを選びます。</p>
+
+<p align="center"><sub>デスクトップ専用 · macOS / Windows · 実際の画面をデモデータで録画 · <a href="assets/product/adhd-ja.png">原寸画像</a></sub></p>
+
+- **並行して作業。** ホストをまたいで最大 12 件のチャットを選べます。各ペインはそれぞれのメッセージ、下書き、入力欄を保持します。ペインを外しても会話は閉じず、実行中のタスクも止まりません。
+- **柔軟なレイアウト。** 自動レイアウトまたは 2〜6 列を選べ、サイドバーの幅を変えたり、ペインを並べ替えたり、1 つを拡大して集中したりできます。ADHD の文字サイズは 11〜16 px で調整できます。
+- **その場で操作。** 質問、返信、ファイルはそれぞれの会話の中で扱われ、ボードのレイアウトはこのデバイスに保存されます。
+
+</details>
+
+<a id="group-chats"></a>
+<details>
+<summary><b>グループとトピック</b></summary>
+
+<p align="center">リサーチ、執筆、レビューの Bot をひとつのグループに入れて、同じ課題に一緒に取り組ませます。<br>グループにはデスクトップからもスマートフォンからも参加でき、プロジェクトや課題ごとにトピックを分けて整理できます。</p>
+
+<p align="center"><sub>実際の UI とデモデータ。返信は例示であり、モデルによる実行結果ではありません · 1.7.0 からは他のホストのメンバーも参加できます · <a href="assets/product/feature-group-modes-ja.png">ディスカッション設定</a> · <a href="docs/client/group-discussion-2026-10-20.md">グループガイド</a></sub></p>
+
+- **返信する Bot を選ぶ。** 通常のグループチャットでは、答えてほしい Bot を選択するか @ でメンションします。「並列返信」に切り替えると、全員がそれぞれ独立して回答します。
+- **トピックを分ける。** グループ内に、プロジェクトや課題ごとのトピックを作成できます。トピックはグループと同じメンバーを使い、それぞれ独自の会話履歴を保持します。
+- **ディスカッション方式を選ぶ。** 「グループチャット」「指定 Bot 返信」（既定では 1 人のメンバーが返信）「並列返信」「ラウンドテーブル」「独立レビュー」から選べます。自動ディスカッションでは応答順序とラウンド数の上限を設定でき、ディスカッションの一時停止、再開、終了も操作できます。
+
+</details>
+
+<a id="chancellor"></a>
+<details>
+<summary><b>Superagent</b></summary>
+
+<p align="center">Bot を作成するときに「Superagentにする」を選び、その会話で目標を伝えます。<br>Superagent は作業をチケットに分割し、それぞれをエンジンの CLI で実行して報告します。1.7.0 からは、許可されたホストにチケットを委任することもできます。</p>
+
+<p align="center"><sub>実際の UI とデモデータ。チケットの状態は例示であり、モデルは実行していません · <a href="docs/client/dispatcher-bot-2026-11-01.md">Superagent ガイド</a></sub></p>
+
+- **チケットが見える。** 「キュー」「アクティブ」「あなたの回答が必要」「あなたのレビューが必要」の各チケットを確認でき、どのチケットからも作業担当の会話を開けます。
+- **ペースはあなたが決める。** 計画を 1 つずつ承認することも、自動で割り当てさせることもできます。使用を許可するエンジンと、同時に実行するチケット数も選べます。一時停止、キャンセル、補足情報の追加はいつでも可能です。
+- **用途に合ったツールを。** Superagent は計画と委任を担い、Team work はあなたが定義したワークフローを実行し、ADHD は複数の会話を同時に表示します。
+
+</details>
+
+<a id="workbench"></a><a id="workspace-rail"></a>
+<details>
+<summary><b>会話ワークスペース</b></summary>
+
+<p align="center">どの会話でも横にワークスペースを開けば、その Bot が何を使い、何に取り組んでいるかがわかります。<br>タブは 3 つ：「概要」（確認待ち、環境とコンテキスト、タスク、成果物と変更）、「Bot 通信」、「ファイル」です。</p>
+
+<p align="center"><sub>デスクトップ · 実際の UI とデモデータ</sub></p>
+
+- **環境とコンテキスト。** ホスト、Bot、モデル、接続に加え、コンテキストの残量と、このアカウントについてエンジン自身が報告する利用枠を表示します。
+- **タスク。** いま返信中のもの、キューに入っているもの、実行中のバックグラウンドヘルパー、そしてあなたの承認を待っている項目を表示します。
+- **ファイルと変更。** 「ファイル」タブでは、各返信で変更されたファイルと追加・削除された行数を、会話のファイルや Workbench の項目と並べて表示します。
+- **エンジンごとのモデル利用枠。** 設定ではエンジンごとに 1 行で、そのエンジンの Bot の中で最も残りの少ない利用枠を表示し、その値の元になっているアカウントを開けます。
+
+</details>
+
+<a id="workbench-browser"></a><a id="workbench-whiteboard-notes"></a><a id="workbench-side"></a>
+<details>
+<summary><b>Workbench：ブラウザ、ホワイトボードとメモ、サイドパネル</b></summary>
+
+<p align="center">Web 閲覧、ホワイトボード、Markdown メモ、プレゼンテーションをひとつのワークスペースで扱え、<a href="#plugins">プラグインマーケット</a>から機能を追加することもできます。<br>会話ごとに専用の Workbench があり、サイドパネルに表示することも、メインエリアに広げることもできます。</p>
+
+<p align="center">会話の Workbench で Web ページを開くと、その会話の Bot が許可された範囲でページを確認・操作できます。<br>ページツールには、検索、拡大縮小、サイズプレビュー、PDF として印刷、スクリーンショット、ダウンロードがあります。</p>
+
+<p align="center"><sub>デスクトップ App 専用 · 実際の UI とデモデータ · <a href="docs/client/browser-page-tools-2026-10-31.md">ページツール</a></sub></p>
+
+<p align="center">ホワイトボードに図形、テキスト、コネクタ、画像を配置し、プレビューと自動保存に対応した Markdown メモを書けます。<br>あなたの編集も Bot の編集も、同じバージョン履歴と取り消し操作を共有します。</p>
+
+<p align="center">
+  <a href="assets/product/workbench-whiteboard-ja.png"><img src="assets/product/workbench-whiteboard-framed-ja.png" width="100%" alt="会話のメインエリアに広げたホワイトボード：タイトルと、リサーチ、制作、レビューの 3 つのつながったボックス。描画ツール、「元に戻す」「エクスポート」「Bot に送信」"></a>
+</p>
+<p align="center">
+  <a href="assets/product/workbench-notes-ja.png"><img src="assets/product/workbench-notes-framed-ja.png" width="100%" alt="会話のメインエリアに広げた Markdown メモ。見出し、チェックリスト、決定事項を含む編集モードで、このデバイスに保存済み"></a>
+</p>
+<p align="center"><sub>実際の UI とデモデータ · ホワイトボードは Excalidraw · メモは Vditor · <a href="docs/client/conversation-workbench-2026-10-30.md">Workbench ガイド</a></sub></p>
+
+<p align="center">Workbench は会話の右側に開くので、作業しながらチャットを続けられます。<br>パネルの幅を変えたり、「分割」で 2〜4 個のタブを同時に表示したり、1 つのタブを拡大して集中したりできます。</p>
+
+<p align="center">
+  <a href="assets/product/workbench-side-ja.png"><img src="assets/product/workbench-side-framed-ja.png" width="100%" alt="左に会話、右のサイドパネルに Workbench を開いた画面"></a>
+</p>
+<p align="center"><sub>実際の UI とデモデータ · 会話ごとに専用の Workbench · 内容はこのデバイスに保存されます。移行やバックアップにはプロジェクトをエクスポートしてください</sub></p>
+
+</details>
+
+<a id="plugins"></a>
+<details>
+<summary><b>プラグイン</b></summary>
+
+<p align="center">プラグインマーケットは、サイドバー、会話のヘッダー、Workbench の + メニュー、設定から開けます。スマートフォンでは「マイページ」から開きます。<br>公式プラグインはワンステップでインストールでき、各プラグインはそれぞれのサンドボックスで動作します。カタログを更新すれば、App を更新しなくても新しいプラグインと更新を入手できます。</p>
+
+<p align="center">
+  <a href="assets/product/plugins-ja.png"><img src="assets/product/plugins-ja.png" width="85%" alt="カタログ更新後のプラグインマーケット：「探す」「インストール済み（3）」「開発者」のタブ、「カタログを更新」と「ファイルからインストール」のボタン、プラグインごとのアイコンが付いた公式プラグインのセクション。インストール済みの Calculator のカードには「開く」と「アンインストール」があり、Infinite Canvas、Quick Scratchpad、Currency Converter にはバージョン、サイズ、必要な機能が表示される"></a>
+</p>
+<p align="center"><sub>実際の UI とデモデータ · 署名付きの公式カタログを更新し、撮影前に Weather、Calculator、Drawing Board をインストール</sub></p>
+
+<p align="center"><sub>デスクトップ · 実際の画面 · 公式カタログからインストール · 天気は Open-Meteo のライブデータ</sub></p>
+
+- **公式プラグイン。** 内蔵：Infinite Canvas は basketikun によるキャンバス型ワークベンチで、会話の Bot と連携します（デスクトップ）。Quick Scratchpad はサイドパネルのメモ帳です（デスクトップとスマートフォン）。公式カタログ（デスクトップ）：Calculator、Currency Converter、Weather、Dictionary、Stock Quotes、Drawing Board、Image Compressor。
+- **App を更新せずに新しいプラグインと更新。** 1.8 から、「カタログを更新」で署名付きの公式カタログを取得し、新しいプラグインや新しいバージョンがそのまま表示されます。自動でインストールや更新はされず、そのたびに権限を確認します。
+- **わかりやすいカード。** 公式とサードパーティ製はセクションが分かれ、カードにはバージョン、サイズ、必要な機能が表示されます。インストール済みのプラグインはカードから直接アンインストールできます。公式プラグインにはそれぞれのアイコンがあり、マーケット、会話のヘッダー、サイドパネル、Workbench の項目、スマートフォンのプラグインシートに表示されます。
+- **ファイルからインストール。** デスクトップでは、受け取ったプラグインファイルをインストールできます。公式カタログの SHA-256 と一致する公式リリースか、発行元が署名したプレビューパッケージに限ります。[しくみ](docs/client/official-plugin-catalog-publishing.md#install-a-plugin-received-as-a-file)
+- **検証とサンドボックス。** インストールのたびに SHA-256 を照合し、公式プラグインには署名があります。各プラグインは隔離されて動作し、宣言した機能とネットワークドメインだけを使えます。インストール前にあなたが確認します。デスクトップ App では、プラグインは自分のフォームを送信し、許可したドメインにアクセスできます。Cookie や認証情報は送られません。
+- **サードパーティ製は初期設定で無効。** サードパーティ製プラグインは初期設定で無効で、このバージョンは審査されていないサードパーティ製プラグインを実行しません。開発者はデスクトップで開発者モードをオンにし、ローカルフォルダからプラグインを読み込めます。
+
+</details>
+
+<a id="remote-screen"></a>
+<details>
+<summary><b>画面制御</b></summary>
+
+<p align="center">許可された Mac の画面をデスクトップ App で開くか、スマートフォンで表示できます。最初は表示モードで始まります。<br>デスクトップでは「操作を開始」を選ぶと操作でき、「操作を停止」を選ぶかローカルのチャットに戻ると操作が解除されます。</p>
+
+<p align="center">
+  <a href="assets/product/screen-upgrade-ja.png"><img src="assets/product/screen-upgrade-ja.png" width="100%" alt="リモート画面の強化点：Mac の画面を表示するスマートフォンのビューアと、UDP 高速化、2K、3K を含む画質オプション"></a>
+</p>
+<p align="center"><sub>対象の Mac でのアクセス許可と macOS の権限が必要です · これらの画像は、実際のビューアに模擬的な画面と接続を組み合わせたものです · <a href="docs/client/remote-screen-2026-10-31.md">操作と権限</a></sub></p>
+
+- **スマートフォンと Windows でも。** 1.6.0 から、スマートフォン App と Windows App でも同じ画面を表示できます。たとえば、実行中のタスクの様子を確認するのに使えます。
+- **より鮮明に、より滑らかに。** 1.7.0 から、オプションの UDP 高速化（試験的）で画面を転送でき、2K や 3K の画質にも対応します。対応するリレー経路は自動的に選ばれ、UDP が使えない場合は TCP に切り替わります。
+
+</details>
+
+<a id="conversation-features"></a>
+<details>
+<summary><b>議論、可視化、レビュー</b></summary>
+
+<p align="center">グループディスカッション、インタラクティブな返信、変更のレビュー、音声文字起こし。</p>
+
+<p align="center">
+  <a href="assets/product/features-ja.png"><img src="assets/product/features-ja.png" width="100%" alt="TaroBird の 4 つの機能：グループディスカッションに参加する Codex、Claude、Kimi。日付フィルタ付きの納品チャート。レビューコメント付きの記録されたコード変更。ローカル、クラウド、自動の音声文字起こし設定"></a>
+</p>
+<p align="center"><sub>原寸画像：<a href="assets/product/feature-groups-ja.png">グループチャット</a> · <a href="assets/product/feature-group-modes-ja.png">ディスカッション方式</a> · <a href="assets/product/feature-visual-ja.png">インタラクティブレポート</a> · <a href="assets/product/feature-changes-ja.png">この実行での変更</a> · <a href="assets/product/feature-voice-ja.png">音声設定</a></sub></p>
+
+- **インタラクティブな返信。** Bot は返信の中にグラフ、タイムライン、フィルタを直接表示でき、拡大表示や履歴の閲覧にも対応しています。[インタラクティブな返信](docs/client/inline-widgets-2026-10-22.md)
+- **変更のレビュー。** 各返信で編集されたファイルを順に確認できます。デスクトップでは行にコメントを付けて Bot に送り返せます。[記録された変更](docs/client/run-diff-2026-10-20.md)
+- **音声文字起こし。** ホストごとに「すべてローカル」「すべてクラウド」「長さに応じて自動選択」から選べます。[音声設定](docs/client/voice-transcription-settings-2026-10-21.md)
+
+</details>
+
+<details>
+<summary><b>その他の画面：テーマ、フォルダ、リストオプション</b></summary>
+
+<img src="assets/product/themes-ja.png" width="100%" alt="モノクロに淡いウォームグレーのアクセント。ライトとダークの外観">
+<img src="assets/product/folders-ja.png" width="100%" alt="プロジェクトフォルダと複数 Bot のグループを含む、デスクトップの会話レイアウト">
+
+デスクトップのリストでフォルダ名または空白部分を右クリックすると、ホスト別のグループ化、未接続の Bot の表示、フォルダの管理ができます。
+
+<a href="assets/product/list-options-ja.png"><img src="assets/product/list-options-ja.png" width="100%" alt="「ホスト別にグループ化」「未接続の Bot を表示」「フォルダを管理」を含む、デスクトップのリストオプションメニュー"></a>
+
+</details>
+
+<p align="center"><sub>実際の UI とデモデータ · <a href="assets/product/README.md">スクリーンショットの出典</a> · <a href="docs/client/adhd-board-2026-10-17.md">ADHD の設計と検証</a></sub></p>
+
+<a id="whats-new"></a>
+## 最新情報
+
+- **1.10.1 のリレー証明書の通知。** × を押すと、その端末でのみ通知が閉じます。危険度が上がると新しい通知が表示され、もう一度 × で閉じられます。通知を展開しても最初のメッセージは隠れません。
+- **Team work。** 動画やファイルを作る長いタスクの完了を待ち、添付ファイルを次のステップに渡します。ワークフローは一時停止して、あなたの回答を待ってから引き継げます。確認済みの添付ファイルは最終結果と一緒に残ります。カードをクリックしてエージェントをその場で差し替えたり、過去のゴールを再利用したりできます。[詳しく](#teamwork-workspace)
+- **OpenCode。** OpenCode がネイティブエンジンに加わりました。設定済みのモデルを `provider/model` 形式で選べ、Superagent からチケットを割り当てることもできます。
+- **ホストをまたいだ Bot 同士のやり取り。** 選んだ 2 台のホスト上の通常の Bot 同士で双方向メッセージを有効にできます。後から追加した Bot も対象です。メッセージを添付ファイルごと別のホストの会話に転送し、その Bot に返信させるかどうかを選べます。
+- **リモート画面。** 短い中断や経路の切り替えのあとも、操作がより確実に復帰します。デスクトップのビューアーには全画面用のコンパクトなツールバーと、対応ホストでのリモート音声（任意）が加わり、スマートフォンでは会話から画面を開けます。
+- **デスクトップ。** Mac と Windows では、更新をバックグラウンドでダウンロードし、再起動時にインストールします。サイドパネルから最近のドキュメントを開き直したり HTML をプレビューしたりでき、Windows のトレイには作業中の会話が表示され、ワークスペースで CLI の更新を確認し、対応する CLI はその場で更新できます。
+- **スマートフォンと Bot の作成。** 「メッセージ」上部のホスト名をタップすると、そのホストの会話だけを表示します。Bot の作成時にはホスト上のフォルダを参照でき、そのディレクトリを使っている Bot も確認できます。
+
+以前の更新は [Releases](https://github.com/cloveric/tarobird/releases) を、すべての機能は[機能一覧](docs/details.md#features)をご覧ください。
+
 ## ヘッドレスホスト（TaroBird CLI）
 
-コンピュータやサーバーに TaroBird CLI をインストールすると、デスクトップ App なしでホストを実行できます。ネイティブ App を入れなくてもホスト内蔵の Web クライアントをそのままブラウザから利用でき、端末から最初のブラウザをペアリング・承認できます（スマートフォンも後から接続可能）。
+コンピュータやサーバー（Linux を含み、`systemd --user` ユーザーサービスおよび Linux デスクトップ App と共通の `$XDG_DATA_HOME/com.tarobot.client/host` に対応）に TaroBird CLI をインストールすると、デスクトップ App なしでホストを実行できます。ネイティブ App を入れなくてもホスト内蔵の Web クライアントをそのままブラウザから利用でき、端末から最初のブラウザをペアリング・承認できます（スマートフォンも後から接続可能）。
 
 - **ホスト本体のブラウザで開く**：`tarobot pair --browser` を実行し、出力された `http://127.0.0.1:<port>/#pair=...` リンクを**ホスト本体**のブラウザで開いて **このデバイスをペアリング** を押し、`tarobot devices approve <8桁コード>` で承認します（ノート PC で `127.0.0.1` を開くとリモートサーバーではなくその PC 自身に接続されます）。
 - **別のデバイスのブラウザで開く**：ホストの `config.json` の `"origins"` に信頼できる HTTPS オリジンを追加し、`tarobot pair --browser --url https://<your-host>[:port]`（または `--cloudflare`）を実行してリンクを開き、`tarobot devices approve <8桁コード>` で承認します。
@@ -434,6 +478,7 @@ Dot や Grok のようにコマンドを実行できるアシスタントも、C
 | :--- | :--- |
 | [詳細](docs/details.md) | 機能、エンジンと権限、プライベートネットワーク、クロスホストタスク、CLI、プロンプトキュー、分離と共有、アーキテクチャ、データの送信先、アップデート、ソースからのビルド、プロジェクトの状況、名称と互換性 |
 | [ドキュメント索引](docs/README.en.md) | すべての設計・セットアップ・検証ドキュメント |
+| [公式サイト](https://cloveric.github.io/tarobird-site/ja/) | 製品デモと各プラットフォームのダウンロード |
 | [Releases](https://github.com/cloveric/tarobird/releases/latest) | インストーラーとリリースノート |
 
 ## よくある質問
@@ -441,7 +486,7 @@ Dot や Grok のようにコマンドを実行できるアシスタントも、C
 <details>
 <summary><b>TaroBird とは何ですか？</b></summary>
 
-TaroBird は、AI エージェントのためのオープンソース・セルフホスト型 IM であり、チャット形式の ADE（エージェント開発環境）です。あなたが管理するコンピュータやサーバー上で、Codex、Claude Code、Kimi Code、DeepSeek Harness、Antigravity、Pi の公式 CLI と oh-my-pi（omp）を実行し、それぞれをデスクトップやスマートフォンからチャットできる Bot にします。Bot、会話、ファイルはすべて自分のホストに保存されます。
+TaroBird は、AI エージェントのためのオープンソース・セルフホスト型 IM であり、チャット形式の ADE（エージェント開発環境）です。あなたが管理するコンピュータやサーバー上で、Codex、Claude Code、Kimi Code、DeepSeek Harness、Antigravity、Pi、OpenCode の公式 CLI と oh-my-pi（omp）を実行し、それぞれをデスクトップやスマートフォンからチャットできる Bot にします。Bot、会話、ファイルはすべて自分のホストに保存されます。
 
 </details>
 
@@ -455,14 +500,14 @@ TaroBird は、AI エージェントのためのオープンソース・セル�
 <details>
 <summary><b>Claude Code と Codex を、ひとつのアプリでデスクトップとスマートフォンの両方から使えますか？</b></summary>
 
-はい。ホストに両方の公式 CLI をインストールしてサインインすると、それぞれが macOS、Windows、iOS、Android の同じアプリの中で Bot になります。個別にチャットすることも、ひとつのグループに入れて、一方に書かせてもう一方にレビューさせることもできます。
+はい。ホストに両方の公式 CLI をインストールしてサインインすると、それぞれが macOS、Windows、Linux、iOS、Android の同じアプリの中で Bot になります。個別にチャットすることも、ひとつのグループに入れて、一方に書かせてもう一方にレビューさせることもできます。
 
 </details>
 
 <details>
-<summary><b>Kimi Code、DeepSeek Harness、Antigravity、Pi にも対応していますか？</b></summary>
+<summary><b>Kimi Code、DeepSeek Harness、Antigravity、Pi、OpenCode にも対応していますか？</b></summary>
 
-はい。TaroBird は、Codex や Claude Code と同じように、公式の `kimi`、`dsh`、`agy`、`pi` CLI と oh-my-pi（`omp`）を実行します。それぞれのインストールとサインインはご自身で行います。
+はい。TaroBird は、Codex や Claude Code と同じように、公式の `kimi`、`dsh`、`agy`、`pi`、`opencode` CLI と oh-my-pi（`omp`）を実行します。それぞれのインストールとサインインはご自身で行います。
 
 </details>
 
@@ -476,7 +521,7 @@ TaroBird は、AI エージェントのためのオープンソース・セル�
 <details>
 <summary><b>どのプラットフォームに対応していますか？</b></summary>
 
-デスクトップ App は macOS（Apple シリコン）と Windows（x64）に対応しています。iOS は App Store（現在、中国本土では未配信）と TestFlight のパブリックベータで提供しています。Android は [Google Play](https://play.google.com/store/apps/details?id=com.tarobot.client) で配信しています。[Releases](https://github.com/cloveric/tarobird/releases/latest) から APK として入手できます。ヘッドレスの TaroBird CLI は Linux を含むコンピュータやサーバーでホストを実行でき、ペアリング済みのブラウザからはホストの [Web クライアント](docs/client/web-client.md)を使えます。
+デスクトップ App は macOS（Apple シリコン）、Windows（x64）、Linux（x64/arm64、フェーズ 1：汎用 `tar.gz`、`AppImage`、署名キー不要のソースビルドに対応。GNOME Keyring または KWallet の Secret Service が必要で、アップデートは通知のみ＋ディストリビューション向け無効化スイッチ付き、X11 リモート画面ホストに対応。詳細は [Linux デスクトップガイド](docs/linux-desktop.ja.md)）に対応しています。iOS は App Store（現在、中国本土では未配信）と TestFlight のパブリックベータで提供しています。Android は [Google Play](https://play.google.com/store/apps/details?id=com.tarobot.client) で配信しています。[Releases](https://github.com/cloveric/tarobird/releases/latest) から APK として入手できます。ヘッドレスの TaroBird CLI は Linux（systemd ユーザーサービス対応）を含むコンピュータやサーバーでホストを実行でき、ペアリング済みのブラウザからはホストの [Web クライアント](docs/client/web-client.md)を使えます。
 
 </details>
 

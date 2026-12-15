@@ -2,7 +2,21 @@ import { t } from "./i18n.js";
 
 export type PluginSensitiveAction =
   | { id: string; kind: "clipboard"; text: string }
-  | { id: string; kind: "export"; filename: string };
+  | { id: string; kind: "export"; filename: string }
+  | {
+      id: string;
+      kind: "bot-turn";
+      conversationTitle: string;
+      botNames: string[];
+      promptPreview: string;
+      attachments: Array<{ filename: string; sizeBytes: number }>;
+    };
+
+function formatAttachmentBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 type PendingConsent = { result: Promise<boolean>; cancel(): void };
 
@@ -14,13 +28,34 @@ function showConsent(plugin: string, action: PluginSensitiveAction, run: () => P
   const cancel = document.createElement("button");
   const accept = document.createElement("button");
   dialog.className = "design-export-prompt";
-  heading.textContent = action.kind === "clipboard" ? t("允许「{0}」写入剪贴板？", plugin) : t("允许「{0}」导出文件？", plugin);
+  heading.textContent = action.kind === "clipboard"
+    ? t("允许「{0}」写入剪贴板？", plugin)
+    : action.kind === "export"
+      ? t("允许「{0}」导出文件？", plugin)
+      : t("允许「{0}」向「{1}」发送任务？", plugin, action.conversationTitle);
   dialog.setAttribute("aria-label", heading.textContent);
-  detail.textContent = action.kind === "export" ? action.filename : action.text.length > 300 ? `${action.text.slice(0, 300)}…` : action.text;
+  if (action.kind === "export") {
+    detail.textContent = action.filename;
+  } else if (action.kind === "clipboard") {
+    detail.textContent = action.text.length > 300 ? `${action.text.slice(0, 300)}…` : action.text;
+  } else {
+    const lines: string[] = [];
+    if (action.botNames.length > 0) lines.push(`Bot: ${action.botNames.join(", ")}`);
+    for (const att of action.attachments) {
+      lines.push(`📎 ${att.filename} (${formatAttachmentBytes(att.sizeBytes)})`);
+    }
+    const preview = action.promptPreview.length > 300 ? `${action.promptPreview.slice(0, 300)}…` : action.promptPreview;
+    if (preview) lines.push(preview);
+    detail.textContent = lines.join("\n");
+  }
   detail.style.overflowWrap = "anywhere";
   detail.style.whiteSpace = "pre-wrap";
   cancel.textContent = t("取消");
-  accept.textContent = action.kind === "clipboard" ? t("复制一次") : t("保存文件");
+  accept.textContent = action.kind === "clipboard"
+    ? t("复制一次")
+    : action.kind === "export"
+      ? t("保存文件")
+      : t("发送一次");
   actions.append(cancel, accept);
   dialog.append(heading, detail, actions);
   let finished = false, settle!: (allowed: boolean) => void, fail!: (error: unknown) => void;

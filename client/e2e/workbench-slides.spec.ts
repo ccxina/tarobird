@@ -9,6 +9,7 @@ import type { WorkbenchBroker } from "../../src/hub/workbench.js";
 import type { WorkbenchRequest } from "../../src/client-protocol/workbench.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
+import { createFromStartPage } from "./fixtures/side-panel.js";
 
 test.use({ serviceWorkers: "block" });
 async function fixture(page: Page) {
@@ -20,7 +21,7 @@ async function fixture(page: Page) {
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner"); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
   await waitForClientOnline(page); await showDisconnectedBots(page); await selectConversation(page, conversation.title);
   const broker = (hub as unknown as { workbench: WorkbenchBroker }).workbench, actor = { userId: "owner", conversationId: conversation.id, validate: async () => undefined };
-  await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(panel(page)).toBeVisible();
+  await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(panel(page)).toBeVisible();
   await expect.poll(async () => (await workbenchContentTargets(broker, actor)).length).toBe(1);
   return { hub, conversation, targets: () => workbenchContentTargets(broker, actor), command: (request: WorkbenchRequest) => broker.request(actor, request), close: async () => { await page.close({ runBeforeUnload: false }); await hub.close(); await rm(directory, { recursive: true, force: true }); } };
 }
@@ -47,7 +48,7 @@ test("PPT renders a real deck, Bot edits persist, and canvas creation is rejecte
     const guest = page.frames().find(frame => frame.parentFrame() === page.mainFrame())!;
     expect(await guest.evaluate(() => {try{return parent.document.title}catch{return "isolated"}})).toBe("isolated");
     expect(await guest.evaluate(async () => {try{await fetch("https://example.com");return "connected"}catch{return "blocked"}})).toBe("blocked");
-    await page.reload();await waitForClientOnline(page);await selectConversation(page,f.conversation.title);await page.getByRole("button",{name:"工作台",exact:true}).click();
+    await page.reload();await waitForClientOnline(page);await selectConversation(page,f.conversation.title);await page.getByRole("button",{name:"侧边栏",exact:true}).click();
     await expect(editor.getByText("Bot edited slide",{exact:true}).first()).toBeVisible({timeout:20000});
     expect(errors).toEqual([]);
   } catch (error) {
@@ -61,8 +62,7 @@ test('PPT manual edit survives immediate close, exports PPTX, and renders local 
   test.setTimeout(90000);
   const f=await fixture(page);
   try {
-    await panel(page).getByRole('button',{name:'新建内容',exact:true}).click();
-    await panel(page).getByRole('menu').getByRole('button',{name:'演示文稿',exact:true}).click();
+    await createFromStartPage(page, '演示文稿');
     const editor=page.frameLocator('.workbench-design-frame:visible');
     await expect(editor.getByText('演示文稿',{exact:true}).first()).toBeVisible({timeout:20000});
     await editor.getByText('演示文稿',{exact:true}).first().dblclick();
@@ -102,8 +102,7 @@ test('PPT top cards shrink to stay on one line in a narrow Workbench', async ({p
   test.setTimeout(90000);
   const f=await fixture(page);
   try {
-    await panel(page).getByRole('button',{name:'新建内容',exact:true}).click();
-    await panel(page).getByRole('menu').getByRole('button',{name:'演示文稿',exact:true}).click();
+    await createFromStartPage(page, '演示文稿');
     const editor=page.frameLocator('.workbench-design-frame:visible'), frame=page.locator('.workbench-design-frame:visible');
     await expect(editor.getByText('演示文稿',{exact:true}).first()).toBeVisible({timeout:20000});
     type Box={l:number;t:number;r:number;b:number};

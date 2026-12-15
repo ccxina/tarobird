@@ -235,7 +235,9 @@ test("desktop voice shortcut starts/finishes/cancels recording, enforces strict 
 
     // 9. Verify tooltips synced dynamically to the new bindings!
     await expect(page.getByRole("button", { name: "录制语音", exact: true })).toHaveAttribute("title", /M/);
-    await expect(page.getByRole("button", { name: "搜索当前对话", exact: true })).toHaveAttribute("title", /S/);
+    await page.getByRole("button", { name: "更多聊天操作", exact: true }).click();
+    await expect(page.locator(".chat-menu").getByRole("button", { name: /^搜索当前对话/ })).toContainText(/S/);
+    await page.keyboard.press("Escape");
 
     // Old voice binding no longer triggers; new Alt+M triggers and Esc cancels!
     await composer.focus();

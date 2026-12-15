@@ -110,15 +110,18 @@ impl SelectedRelease {
             .ok_or_else(|| "github_update_manifest".into())
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdatePlatform {
     Windows,
     Macos,
+    MacosX64,
 }
 impl UpdatePlatform {
     pub fn current() -> Result<Self, String> {
-        if cfg!(target_os = "macos") {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             Ok(Self::Macos)
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            Ok(Self::MacosX64)
         } else if cfg!(target_os = "windows") {
             Ok(Self::Windows)
         } else {
@@ -129,18 +132,20 @@ impl UpdatePlatform {
         match self {
             Self::Windows => "windows-tarobot-v",
             Self::Macos => "macos-tarobot-v",
+            Self::MacosX64 => "macos-x64-tarobot-v",
         }
     }
     fn manifest(self) -> &'static str {
         match self {
             Self::Windows => "windows-tarobot-latest.json",
             Self::Macos => "macos-tarobot-latest.json",
+            Self::MacosX64 => "macos-x64-tarobot-latest.json",
         }
     }
     fn extension(self) -> &'static str {
         match self {
             Self::Windows => ".exe",
-            Self::Macos => ".app.tar.gz",
+            Self::Macos | Self::MacosX64 => ".app.tar.gz",
         }
     }
 }
@@ -405,6 +410,7 @@ mod tests {
         for (platform, legacy_tag, legacy_manifest) in [
             (UpdatePlatform::Windows, "windows-v99.0.0", "windows-latest.json"),
             (UpdatePlatform::Macos, "macos-v99.0.0", "macos-latest.json"),
+            (UpdatePlatform::MacosX64, "macos-v99.0.0", "macos-latest.json"),
         ] {
             let mut legacy = release(legacy_tag, false, false, 17);
             legacy["assets"][0]["name"] = json!(legacy_manifest);
@@ -473,6 +479,58 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    #[test]
+    fn macos_arm64_and_x64_channels_are_isolated() {
+        let mut arm = release("macos-tarobot-v1.2.3", false, false, 11);
+        arm["assets"][0]["name"] = json!("macos-tarobot-latest.json");
+        arm["assets"][1]["name"] = json!("TaroBird.app.tar.gz");
+        let mut x64 = release("macos-x64-tarobot-v9.9.9", false, false, 21);
+        x64["assets"][0]["name"] = json!("macos-x64-tarobot-latest.json");
+        x64["assets"][1]["id"] = json!(199);
+        x64["assets"][1]["name"] = json!("TaroBird_x64.app.tar.gz");
+        x64["assets"][1]["url"] = json!("https://api.github.com/repos/owner/repo/releases/assets/199");
+        let releases = json!([arm.clone(), x64.clone()]);
+
+        let selected_arm = select_release(&releases, "owner/repo", UpdatePlatform::Macos)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected_arm.version, "1.2.3");
+        assert_eq!(selected_arm.manifest_id, 11);
+        assert!(selected_arm
+            .installer("https://api.github.com/repos/owner/repo/releases/assets/99", "owner/repo")
+            .is_ok());
+        assert!(selected_arm
+            .installer("https://api.github.com/repos/owner/repo/releases/assets/199", "owner/repo")
+            .is_err());
+
+        let selected_x64 = select_release(&releases, "owner/repo", UpdatePlatform::MacosX64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected_x64.version, "9.9.9");
+        assert_eq!(selected_x64.manifest_id, 21);
+        assert!(selected_x64
+            .installer("https://api.github.com/repos/owner/repo/releases/assets/199", "owner/repo")
+            .is_ok());
+        assert!(selected_x64
+            .installer("https://api.github.com/repos/owner/repo/releases/assets/99", "owner/repo")
+            .is_err());
+
+        // Wrong manifest name inside an x64 release tag must not be selected.
+        let mut mismatched = x64.clone();
+        mismatched["assets"][0]["name"] = json!("macos-tarobot-latest.json");
+        assert!(select_release(&json!([mismatched]), "owner/repo", UpdatePlatform::MacosX64)
+            .unwrap()
+            .is_none());
+        // Intel updater must ignore Apple Silicon-only releases.
+        assert!(select_release(&json!([arm]), "owner/repo", UpdatePlatform::MacosX64)
+            .unwrap()
+            .is_none());
+        // Apple Silicon updater must ignore Intel-only releases.
+        assert!(select_release(&json!([x64]), "owner/repo", UpdatePlatform::Macos)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

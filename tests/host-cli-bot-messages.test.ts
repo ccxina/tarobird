@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -12,24 +12,31 @@ import { runBotMessagesCommand } from "../src/host-cli/bot-messages.js";
 import { initializeHost } from "../src/host-cli/setup.js";
 import { runHostCli } from "../src/host-cli/cli.js";
 import { hashSecret } from "../src/hub/auth.js";
+import { MAX_TEXT_BYTES } from "../src/client-protocol/index.js";
 
 let root: string, hub: HubServer, control: (() => Promise<void>) | undefined;
 const secret = "secret-".repeat(8);
+async function startFixtureHub(maxFileBytes?: number) {
+  hub = await HubServer.start({ stateDir: root, maxFileBytes });
+  control = await startHubControl(root, { running: true, pid: process.pid, url: hub.url, instanceUrl: hub.instanceUrl, publicKey: hub.auth.publicKey }, () => {}, { enrollController: value => hub.enrollLocalController(value) });
+}
 beforeEach(async () => {
   for (const key of ["TAROBOT_ACTIVE_INSTANCE", "TAROBOT_INSTANCE", "TAROBOT_ACTIVE_STATE_DIR", "TAROBOT_STATE_DIR", "TAROBOT_MESSAGE_ID"]) vi.stubEnv(key, undefined);
-  root = await mkdtemp(path.join(os.tmpdir(), "bot-cli-")); await initializeHost(root, "Local"); hub = await HubServer.start({ stateDir: root });
+  root = await mkdtemp(path.join(os.tmpdir(), "bot-cli-")); await initializeHost(root, "Local"); await startFixtureHub();
   for (const id of ["sender", "receiver"]) await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES(?,?,?,'codex')", [id, id, hashSecret(secret)]);
-  control = await startHubControl(root, { running: true, pid: process.pid, url: hub.url, instanceUrl: hub.instanceUrl, publicKey: hub.auth.publicKey }, () => {}, { enrollController: value => hub.enrollLocalController(value) });
   const client = await LocalHostClient.connect(root, { enroll: true }); client.close();
   await runBotMessagesCommand(root, "allow", { from: "Local/sender", bot: "receiver" });
   await writeFile(path.join(root, "task.txt"), "Process this file.");
 });
 afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); await control?.(); control = undefined; await hub.close(); await rm(root, { recursive: true, force: true }); });
 const options = () => ({ to: "Local/receiver", "source-bot": "sender", "text-file": path.join(root, "task.txt") });
+const cli = (...args: string[]) => promisify(execFile)(process.execPath, [
+  "--import", "tsx", path.resolve("src/index.ts"), "messages", ...args, "--state-dir", root,
+], { timeout: 15_000 });
 
-it("runs list/send/wait against the existing authenticated Hub, uploads a full chunk, times out without resend, and downloads verified replies", async () => {
-  const file = path.join(root, "large.bin"), bytes = Buffer.alloc(8 * 1024 * 1024 + 5, 42); await writeFile(file, bytes);
-  const receipt: any = await runBotMessagesCommand(root, "send", { ...options(), file: [file], "request-id": "stable_request" });
+it("uses the authenticated CLI to send a 27,547,560-byte attachment and download a verified reply", async () => {
+  const file = path.join(root, "zip-sized-fixture.bin"), bytes = Buffer.alloc(27_547_560, 42); await writeFile(file, bytes);
+  const receipt = JSON.parse((await cli("send", "--to", "Local/receiver", "--source-bot", "sender", "--text-file", path.join(root, "task.txt"), "--file", file, "--request-id", "stable_request", "--json")).stdout);
   const to = `${receipt.hostId}/${receipt.botId}/${receipt.conversationId}`;
   const list: any = await runBotMessagesCommand(root, "list", { host: "Local", bot: "receiver", "source-bot": "sender" });
   expect(list.conversations[0].id).toBe(receipt.conversationId);
@@ -37,9 +44,10 @@ it("runs list/send/wait against the existing authenticated Hub, uploads a full c
   expect(waiting.status).toBe("timeout"); expect(await hub.store.pendingForBot("receiver")).toHaveLength(1);
   const sent = await hub.store.messageForBot("receiver", receipt.messageId), attachment = sent.blocks.find(b => b.type === "file")!;
   if (attachment.type !== "file") throw new Error("missing file");
+  expect(attachment.size).toBe(bytes.length);
   await hub.store.publishBotMessage("receiver", { conversationId: receipt.conversationId, replyTo: receipt.messageId, blocks: [{ type: "text", text: "Received" }, attachment] });
   await hub.store.acknowledgeDelivery("receiver", receipt.messageId);
-  const result: any = await runBotMessagesCommand(root, "wait", { to, message: receipt.messageId, "source-bot": "sender", out: path.join(root, "result"), timeout: "0" });
+  const result = JSON.parse((await cli("wait", "--to", to, "--message", receipt.messageId, "--source-bot", "sender", "--out", path.join(root, "result"), "--timeout", "0", "--json")).stdout);
   // Compare the bytes directly; deep-equality walks millions of Buffer indices
   // and can consume the transport test's timeout after the transfer has finished.
   expect(result.status).toBe("completed"); expect((await readFile(result.files[0].path)).equals(bytes)).toBe(true);
@@ -59,10 +67,7 @@ it("accepts both automatic engine spellings through the executable with the same
     cpuPercent: 10, cpuCores: 8, loadAvg1m: 0.8, memoryUsedPercent: 25,
     memoryFreeBytes: 3072, memoryTotalBytes: 4096, activeTurns: 0, activeTickets: 0, capturedAt: Date.now(),
   });
-  const cli = (...args: string[]) => promisify(execFile)(process.execPath, [
-    path.resolve("bin/tarobot.mjs"), "messages", "send", ...args, "--state-dir", root,
-  ], { timeout: 15_000 });
-  const send = (...args: string[]) => cli(...args, "--source-bot", "sender", "--text-file", path.join(root, "task.txt"), "--json");
+  const send = (...args: string[]) => cli("send", ...args, "--source-bot", "sender", "--text-file", path.join(root, "task.txt"), "--json");
   const plain = JSON.parse((await send("--host", "auto", "--engine", "codex")).stdout);
   expect(plain).toMatchObject({ botId: "receiver", messageId: expect.any(String) });
   const split = JSON.parse((await send("--host", "auto", "--engine", "codex", "--model", model, "--request-id", "filtered_send")).stdout);
@@ -73,7 +78,7 @@ it("accepts both automatic engine spellings through the executable with the same
     code: 1, stderr: expect.stringContaining("bot_message_no_eligible_host"),
   });
   expect(await hub.store.pendingForBot("receiver")).toHaveLength(2);
-  const { stdout } = await cli("--help");
+  const { stdout } = await cli("send", "--help");
   expect(stdout).toContain("--to auto/engine:<engine>[@<model>]");
   expect(stdout).toContain("--host auto --engine <engine> [--model <model>]");
 }, 15_000);
@@ -113,6 +118,10 @@ it("uses a Bot's private gateway credential and active-turn context without enro
   await expect(runBotMessagesCommand(root, "send", { to: "Local/receiver", "text-file": task, "context-message": "foreign_message" })).rejects.toThrow("bot_message_context_not_active");
   const receipt: any = await runBotMessagesCommand(root, "send", { to: "Local/receiver", "text-file": task, "context-message": message.message.id });
   expect(receipt.messageId).toMatch(/^msg_/);
+  vi.stubEnv("TAROBOT_ALLOW_ANY_FILE_PATH", "0");
+  await expect(runBotMessagesCommand(root, "send", {
+    to: "Local/receiver", "text-file": task, "context-message": message.message.id, file: [path.join(root, "task.txt")],
+  })).rejects.toThrow("bot_message_file_outside-workspace");
   await hub.store.db.run("UPDATE bots SET secret_hash=? WHERE id='sender'", [hashSecret("rotated")]);
   await expect(runBotMessagesCommand(root, "list", { host: "Local", bot: "receiver" })).rejects.toThrow("instance_unauthorized");
 });
@@ -131,7 +140,7 @@ it.each([`${"报告".repeat(40)}.txt`, `${"report".repeat(35)}.txt`])("preserves
   expect((await runBotMessagesCommand(root, "wait", wait)).files[0].path).toBe(result.files[0].path);
 });
 
-it.each([{ id: "../escape" }, { size: -1 }, { size: 513 * 1024 * 1024 }, { sha256: "bad" }])("rejects unsafe reply metadata before requesting file bytes: %j", async invalid => {
+it.each([{ id: "../escape" }, { size: -1 }, { size: Number.MAX_SAFE_INTEGER + 1 }, { sha256: "bad" }])("rejects unsafe reply metadata before requesting file bytes: %j", async invalid => {
   const sent: any = await runBotMessagesCommand(root, "send", options());
   const original = hub.botMessages.local.bind(hub.botMessages);
   const calls = vi.spyOn(hub.botMessages, "local").mockImplementation(async (...args) => {
@@ -147,6 +156,31 @@ it.each([{ id: "../escape" }, { size: -1 }, { size: 513 * 1024 * 1024 }, { sha25
   expect(calls.mock.calls.some(([input]) => (input as { operation: string }).operation === "download")).toBe(false);
 });
 
+it("streams reply metadata above 512 MiB and removes an incomplete download", async () => {
+  const sent: any = await runBotMessagesCommand(root, "send", options());
+  const original = hub.botMessages.local.bind(hub.botMessages);
+  const offsets: unknown[] = [];
+  vi.spyOn(hub.botMessages, "local").mockImplementation(async (...args) => {
+    const input = args[0] as { operation: string; data: { offset: number } };
+    if (input.operation === "wait") return {
+      status: "completed", files: [{ id: "reply_fixture", name: "reply.bin", size: 513 * 1024 * 1024, mime: "application/octet-stream", sha256: "0".repeat(64) }],
+    };
+    if (input.operation === "download") {
+      const { offset } = input.data;
+      offsets.push(offset);
+      return { bytes: offset === 0 ? "eA==" : "", offset };
+    }
+    return original(...args);
+  });
+  const out = path.join(root, "truncated");
+  await expect(runBotMessagesCommand(root, "wait", {
+    to: `${sent.hostId}/${sent.botId}/${sent.conversationId}`, message: sent.messageId,
+    "source-bot": "sender", out, timeout: "0",
+  })).rejects.toThrow("reply_file_invalid");
+  expect(offsets).toEqual([0, 1]);
+  expect(await readdir(out)).toEqual([]);
+});
+
 it("rejects unsafe message IDs before asking a peer for replies", async () => {
   const sent: any = await runBotMessagesCommand(root, "send", options());
   const calls = vi.spyOn(hub.botMessages, "local");
@@ -160,6 +194,10 @@ it("rejects unsafe message IDs before asking a peer for replies", async () => {
 it("rejects credential files, invalid combinations and negative waits; emits JSON through the public CLI parser", async () => {
   await writeFile(path.join(root, ".env"), "SECRET=fixture");
   await expect(runBotMessagesCommand(root, "send", { ...options(), file: [path.join(root, ".env")] })).rejects.toThrow("credentials-file");
+  const longText = path.join(root, "long.txt");
+  await writeFile(longText, "文".repeat(Math.floor(MAX_TEXT_BYTES / 3) + 1));
+  await expect(runBotMessagesCommand(root, "send", { ...options(), "text-file": longText })).rejects.toThrow("bot_message_file_size");
+  await expect(runBotMessagesCommand(root, "send", { ...options(), file: Array<string>(51).fill(path.join(root, "task.txt")) })).rejects.toThrow("too_many_files");
   await expect(runBotMessagesCommand(root, "send", { ...options(), to: "Local/receiver/Existing", "new-conversation": "New" })).rejects.toThrow("new_conversation_requires");
   const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
   await runHostCli(["conversations", "list", "--host", "Local", "--bot", "receiver", "--source-bot", "sender", "--state-dir", root, "--json"]);
@@ -184,7 +222,6 @@ it.each([-1, 90_000])("refreshes an owner session with %i ms left before an oper
 });
 
 it("explains the Bot-message refusals that used to be bare codes, keeping each code first", async () => {
-  // P-test 2026-11-21: these came back as `bot_message_control_forbidden`, `bot_message_file_too-large` and `invalid_request`.
   const reason = (promise: Promise<unknown>) => promise.then(() => "", (error: Error) => error.message);
   await writeFile(path.join(root, "command.txt"), "/model fakeprov/plain-model");
   const control = await reason(runBotMessagesCommand(root, "send", { ...options(), "text-file": path.join(root, "command.txt") }));
@@ -192,15 +229,23 @@ it("explains the Bot-message refusals that used to be bare codes, keeping each c
   expect(control).toContain("/model");
   expect(control).toMatch(/斜杠命令|slash command/);
 
-  const big = path.join(root, "big.bin"); await writeFile(big, Buffer.alloc(27 * 1024 * 1024, 1));
-  const tooLarge = await reason(runBotMessagesCommand(root, "send", { ...options(), file: [big] }));
-  expect(tooLarge).toMatch(/^bot_message_file_too-large[:：]/);
-  expect(tooLarge).toContain("26 MiB");
-  expect(tooLarge).toContain("27 MiB");
-
   const odd = path.join(root, "two\nlines.txt"); await writeFile(odd, "x");
   const name = await reason(runBotMessagesCommand(root, "send", { ...options(), file: [odd] }));
   expect(name).toMatch(/^invalid_request[:：]/);
   expect(name).toMatch(/文件名|file name/);
   expect(await hub.store.pendingForBot("receiver")).toHaveLength(0);
 }, 30_000);
+
+it("honors the receiving Host's explicit attachment size limit before sending any chunks", async () => {
+  await control?.(); control = undefined;
+  await hub.close();
+  await startFixtureHub(1024);
+  const file = path.join(root, "over-host-limit.bin");
+  await writeFile(file, Buffer.alloc(1025));
+  const calls = vi.spyOn(hub.botMessages, "local");
+  await expect(runBotMessagesCommand(root, "send", { ...options(), file: [file] })).rejects.toMatchObject({
+    code: "file_too_large", status: 413, message: expect.stringContaining("receiving host"),
+  });
+  expect(calls.mock.calls.map(([input]) => (input as { operation: string }).operation)).toEqual(["resolve", "upload"]);
+  expect(await hub.store.pendingForBot("receiver")).toHaveLength(0);
+});

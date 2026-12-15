@@ -18,7 +18,7 @@ async function pair(page: Page, hub: HubServer) {
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await waitForClientOnline(page);
 }
-test("desktop and phone share activity, cron, crew and UTC usage with truthful unknown/offline states", async ({ browser }, info) => {
+test("desktop and phone share activity, cron and UTC usage with truthful unknown/offline states and no 协作流程 tab", async ({ browser }, info) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "client-dashboard-")), stateDir = path.join(root, "bot"); await mkdir(stateDir);
   const at = "2026-09-30T00:00:00.000Z", save = (file: string, data: unknown) => writeFile(path.join(stateDir, file), JSON.stringify(data));
   await save("config.json", { engine: "claude", model: "sonnet", effort: "high", locale: "zh", timezone: "Asia/Shanghai" });
@@ -51,7 +51,8 @@ test("desktop and phone share activity, cron, crew and UTC usage with truthful u
       const daily = page.locator(".dashboard-cron").filter({ hasText: "每天整理项目进展" });
       await daily.getByText("任务设置与执行历史", { exact: true }).click(); await expect(daily).toContainText("Asia/Shanghai"); await expect(daily).toContainText("复用会话"); await expect(daily).not.toContainText("fixture-secret");
       await expect(daily.locator(".dashboard-history li")).toHaveCount(1);
-      await page.getByRole("button", { name: "协作流程", exact: true }).click(); await expect(page.locator(".dashboard-stages li")).toHaveCount(3); await expect(page.locator(".bot-dashboard")).toContainText("不代表此刻仍有任务运行");
+      // #847: a saved crew run no longer surfaces as a 协作流程 tab.
+      await expect(page.getByRole("navigation", { name: "概览分类" }).getByRole("button")).toHaveText(["当前活动", "定时任务", "日/月用量"]);
       await page.getByRole("button", { name: "日/月用量", exact: true }).click();
       await page.getByLabel("统计期间（UTC）", { exact: true }).selectOption("2026-09-30"); await expect(page.locator(".dashboard-metrics")).toContainText("$0.1250"); await expect(page.locator(".dashboard-metrics")).toContainText("1,200");
       await page.getByLabel("统计期间（UTC）", { exact: true }).selectOption("2026-09-28"); await expect(page.locator(".dashboard-metrics")).toContainText("费用未知");
@@ -71,7 +72,7 @@ test("desktop and phone share activity, cron, crew and UTC usage with truthful u
     }
     expect(await readFile(path.join(stateDir, "usage.json"), "utf8")).toBe("{broken");
     await desktop.getByRole("button", { name: "关闭运行状态", exact: true }).click(); await openSettings(desktop, "general"); await desktop.getByLabel("主题", { exact: true }).selectOption("dark"); await desktop.getByRole("button", { name: "关闭设置", exact: true }).click();
-    await clickAppAction(desktop, "运行状态", desktop.getByRole("button", { name: "运行状态", exact: true })); await expect(desktop.locator(".operation-bot")).toContainText("数据可能较旧"); await desktop.getByRole("button", { name: "详细概览", exact: true }).click(); await desktop.getByRole("button", { name: "协作流程", exact: true }).click(); await expect(desktop.locator(".dashboard-stages li")).toHaveCount(3); await desktop.screenshot({ path: info.outputPath("dashboard-desktop-dark.png") });
+    await clickAppAction(desktop, "运行状态", desktop.getByRole("button", { name: "运行状态", exact: true })); await expect(desktop.locator(".operation-bot")).toContainText("数据可能较旧"); await desktop.getByRole("button", { name: "详细概览", exact: true }).click(); await expect(desktop.locator(".dashboard-config")).toBeVisible(); await desktop.screenshot({ path: info.outputPath("dashboard-desktop-dark.png") });
     expect(await readFile(path.join(stateDir, "usage.json"), "utf8")).toBe("{broken");
     await desktop.getByRole("button", { name: "查看任务时间线", exact: true }).click(); await expect(desktop.getByRole("button", { name: "应用筛选", exact: true })).toBeVisible();
     await desktop.getByRole("button", { name: "关闭运行状态", exact: true }).click(); await openSettings(desktop, "general"); await desktop.getByLabel("语言", { exact: true }).selectOption("en"); await desktop.getByRole("button", { name: "Close settings", exact: true }).click(); await clickAppAction(desktop, "Operations", desktop.getByRole("button", { name: "Operations", exact: true })); await desktop.getByRole("button", { name: "Bot dashboard", exact: true }).click(); await expect(desktop.getByRole("button", { name: "Refresh dashboard", exact: true })).toBeVisible();

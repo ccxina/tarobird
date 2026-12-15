@@ -1,4 +1,4 @@
-use super::state::{Notice, Target};
+use super::state::{Notice, Target, TeamworkTarget};
 
 pub const APP_ID: &str = "com.tarobot.client";
 
@@ -6,22 +6,43 @@ pub const APP_ID: &str = "com.tarobot.client";
 /// native inbox owns it; the frontend deep-link listener must not dispatch it too.
 pub fn activation_url(target: &Target) -> Result<String, String> {
     target.validate()?;
-    Ok(format!("tarocub://notification/{}?message={}&host={}", target.conversation_id, target.message_id, target.host_id))
+    if let Some(teamwork) = &target.teamwork {
+        let node = teamwork.node_id.as_ref().map(|id| format!("&node={id}")).unwrap_or_default();
+        return Ok(format!(
+            "tarocub://notification/{}?owner={}&run={}&host={}{}",
+            teamwork.workflow_id, teamwork.owner_id, teamwork.run_id, target.host_id, node,
+        ));
+    }
+    Ok(format!(
+        "tarocub://notification/{}?message={}&host={}", target.conversation_id.as_deref().ok_or("invalid_notification_target")?,
+        target.message_id.as_deref().ok_or("invalid_notification_target")?, target.host_id,
+    ))
 }
 pub fn activation_target(raw: &str) -> Option<Target> {
-    if raw.len() > 512 { return None; }
+    if raw.len() > 700 { return None; }
     let raw = raw.strip_prefix("tarocub://notification/")?;
-    let (conversation, query) = raw.split_once('?')?;
-    let mut message = None; let mut host = None;
+    let (path, query) = raw.split_once('?')?;
+    let (mut message, mut host, mut owner, mut run, mut node) = (None, None, None, None, None);
     for item in query.split('&') {
         let (key, value) = item.split_once('=')?;
-        match key {
-            "message" if message.is_none() => message = Some(value),
-            "host" if host.is_none() => host = Some(value),
+        let field = match key {
+            "message" => &mut message,
+            "host" => &mut host,
+            "owner" => &mut owner,
+            "run" => &mut run,
+            "node" => &mut node,
             _ => return None,
-        }
+        };
+        if field.replace(value.to_owned()).is_some() { return None; }
     }
-    let target = Target { host_id: host?.into(), conversation_id: conversation.into(), message_id: message?.into() };
+    let (conversation_id, message_id, teamwork) = match (message, owner, run, node) {
+        (Some(message), None, None, None) => (Some(path.into()), Some(message), None),
+        (None, Some(owner_id), Some(run_id), node_id) => (None, None, Some(TeamworkTarget {
+            owner_id, workflow_id: path.into(), run_id, node_id,
+        })),
+        _ => return None,
+    };
+    let target = Target { host_id: host?, conversation_id, message_id, teamwork };
     target.validate().ok()?; Some(target)
 }
 pub fn activation_args(args: &[String]) -> Option<Target> {
@@ -85,6 +106,28 @@ mod tests {
         assert!(activation_args(&[url.clone()]).is_none());
         assert!(activation_args(&["app.exe".into(), url, "extra".into()]).is_none());
         assert!(activation_target("tarocub://notification/chat?message=message").is_none());
+    }
+    #[test]
+    fn teamwork_activation_roundtrips_owner_run_and_optional_node() {
+        let host = notice().host_id;
+        let id = "x".repeat(128);
+        let raw = format!("tarocub://notification/{id}?owner={id}&run={id}&host={host}&node={id}");
+        let target = activation_target(&raw).unwrap();
+        assert_eq!(activation_url(&target).unwrap(), raw);
+        assert_eq!(target.teamwork.as_ref().unwrap().node_id.as_deref(), Some(id.as_str()));
+        let complete_url = format!("tarocub://notification/workflow?owner=owner&run=run&host={host}");
+        assert_eq!(activation_url(&activation_target(&complete_url).unwrap()).unwrap(), complete_url);
+        for bad in [
+            format!("{raw}&message=chat"),
+            format!("{raw}&node=other"),
+            format!("{complete_url}&owner=other"),
+            format!("{complete_url}&node=../other"),
+            format!("{complete_url}&node=some%20name"),
+            complete_url.replace("owner=owner&", ""),
+            complete_url.replace("run=run&", ""),
+        ] {
+            assert!(activation_target(&bad).is_none(), "{bad}");
+        }
     }
     #[test]
     fn toast_is_escaped_and_only_uses_protocol_activation() {

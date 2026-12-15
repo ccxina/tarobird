@@ -27,8 +27,8 @@ export function SidebarListHeading({ children, className = "sidebar-label" }: { 
 
 /** No permanent toolbar. Folder menus consume the same settings; section
  * headings and empty directory space expose a fallback context menu. */
-export function SidebarListOptions({ children, options, visible = true, disabled = false, scope, manageFolders }: ListSettings & {
-  children: ReactNode; visible?: boolean; disabled?: boolean; scope?: unknown;
+export function SidebarListOptions({ children, options, visible = true, disabled = false, scope, manageFolders, containerRef }: ListSettings & {
+  children: ReactNode; visible?: boolean; disabled?: boolean; scope?: unknown; containerRef?: RefObject<HTMLDivElement | null>;
 }) {
   const [point, setPoint] = useState<{ x: number; y: number }>(), id = useId();
   const trigger = useRef<HTMLElement | null>(null);
@@ -40,7 +40,7 @@ export function SidebarListOptions({ children, options, visible = true, disabled
   }, []);
   const enabled = visible && !disabled;
   return <ListSettingsContext.Provider value={enabled ? { options, manageFolders } : undefined}>
-    <div className="sidebar-list-context" tabIndex={enabled ? 0 : -1} role="group" aria-label={t("列表选项")}
+    <div ref={containerRef} className="sidebar-list-context" tabIndex={enabled ? 0 : -1} role="group" aria-label={t("列表选项")}
       onClick={event => {
         if (!enabled || matchMedia('(max-width:760px)').matches) return;
         const heading = (event.target as Element).closest<HTMLElement>('.sidebar-label[role=button]');

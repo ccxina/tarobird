@@ -11,7 +11,7 @@ import { permissionOptions, type PermissionChoice } from "../../src/state/permis
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AlertTriangle, Bot as BotIcon, Folder, FolderOpen, LoaderCircle, Plus, SquareTerminal } from "lucide-react";
 import { BOT_CATALOG_DEFER_DEEPSEEK_QUERY, BOT_CATALOG_FAILURE_REASON_QUERY, BOT_CATALOG_WORKSPACE_METADATA_QUERY, type BotCatalog, type CreateBotInput } from "../../src/client-protocol/bots.js";
-import { HostFolderBrowser, savedWorkspaceAddError, useSavedWorkspaces } from "./WorkspacePicker.js";
+import { HostFolderBrowser, savedWorkspaceAddError, useSavedWorkspaces, useWorkspaceFolderPicker } from "./WorkspacePicker.js";
 import { collectNewBotWorkspaceChoices, normalizeWorkspaceKey, otherBotsUsingWorkspace, privateWorkspaceOwners } from "./new-bot-workspace.js";
 import type { Bot, HubConnection } from "./connection.js";
 import { Avatar } from "./Avatar.js";
@@ -35,8 +35,6 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
   const cliHelp = useId();
   const [catalog, setCatalog] = useState<BotCatalog>(), [catalogLoading, setCatalogLoading] = useState(true); const [name, setName] = useState("");
   const [engine, setEngine] = useState<CreateBotInput["engine"]>("codex"), [customAgentId, setCustomAgentId] = useState<string>(""), [model, setModel] = useState(""), [effort, setEffort] = useState<CreateBotInput["effort"]>(""); const [workspace, setWorkspace] = useState("");
-  const [browsingWorkspace, setBrowsingWorkspace] = useState(false);
-  const [browseSeed, setBrowseSeed] = useState<{ key: number; path?: string }>({ key: 0 });
   const [saveAsWorkspace, setSaveAsWorkspace] = useState(false);
   const [deepseekSource, setDeepseekSource] = useState<DeepSeekConfigSource>("web");
   const [permission, setPermission] = useState<PermissionChoice>("bypass");
@@ -169,7 +167,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     let alive = true; setCatalogError(undefined); setCatalogLoading(true);
     const refresh = refreshEngine.current; refreshEngine.current = undefined;
     const redetect = redetectEngines.current; redetectEngines.current = false;
-    const query = new URLSearchParams({ includePi: "1", includeOmp: "1", includeCustomAgents: "1", [BOT_CATALOG_FAILURE_REASON_QUERY]: "1", [BOT_CATALOG_WORKSPACE_METADATA_QUERY]: "1" });
+    const query = new URLSearchParams({ includePi: "1", includeOmp: "1", includeOpenCode: "1", includeCustomAgents: "1", [BOT_CATALOG_FAILURE_REASON_QUERY]: "1", [BOT_CATALOG_WORKSPACE_METADATA_QUERY]: "1" });
     if (engine !== "deepseek" && refresh !== "deepseek") query.set(BOT_CATALOG_DEFER_DEEPSEEK_QUERY, "1");
     if (deepseekSource === "desktop") query.set("deepseekConfigSource", "desktop");
     if (workspace.trim()) query.set("workspace", workspace.trim());
@@ -210,6 +208,11 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     selectionOnRefresh.current = shown.current.catalog ? { connection, engine: shown.current.engine, customAgentId: shown.current.customAgentId } : undefined;
     setCatalogAttempt(value => value + 1);
   };
+  const selectWorkspace = (picked: string) => {
+    setWorkspace(picked);
+    if ((engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek") && !pending.current) reloadCatalog();
+  };
+  const picker = useWorkspaceFolderPicker(connection, !canBrowseWorkspaces || busy || pathsBusy || !!pending.current, workspace, selectWorkspace);
   const selectRegisteredAgent = (agentId: string) => {
     changeEngine("custom-acp", undefined, agentId);
     selectionOnRefresh.current = { connection, engine: "custom-acp", customAgentId: agentId };
@@ -267,7 +270,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
     catch (e) {
       if (e instanceof HubHttpError && e.status >= 400 && e.status < 500) pending.current = undefined;
       const code = e instanceof Error ? e.message : "";
-      setError(deepSeekCreationErrorText(e) ?? (code === "engine_settings_unavailable" ? t(ENGINE_SETTINGS_REPAIR_HINT) : code === "bot_engine_unavailable" ? t("运行主机未检测到所选引擎的 CLI。请在该主机安装并完成登录或 API 密钥配置后重试。") : code === "bot_workspace_unavailable" ? t("工作区不存在，请填写运行 Bot 的主机上的文件夹路径。") : code === "permissions_incompatible" ? t("当前引擎不支持此权限模式，请重新读取可用选项。") : code === "bot_effort_incompatible" ? t("所选模型不支持这个 effort，请重新选择。") : t("暂未收到创建结果，请重试。重试会继续同一次创建。")));
+      setError(deepSeekCreationErrorText(e) ?? (code === "engine_settings_unavailable" ? t(ENGINE_SETTINGS_REPAIR_HINT) : code === "bot_engine_unsupported" ? t("当前主机系统暂不支持所选引擎。") : code === "bot_engine_unavailable" ? t("运行主机未检测到所选引擎的 CLI。请在该主机安装并完成登录或 API 密钥配置后重试。") : code === "bot_workspace_unavailable" ? t("工作区不存在，请填写运行 Bot 的主机上的文件夹路径。") : code === "permissions_incompatible" ? t("当前引擎不支持此权限模式，请重新读取可用选项。") : code === "bot_effort_incompatible" ? t("所选模型不支持这个 effort，请重新选择。") : t("暂未收到创建结果，请重试。重试会继续同一次创建。")));
     } finally { setBusy(false); }
   };
   const bot = state.bots.find((b) => b.id === created?.id) ?? created;
@@ -294,21 +297,22 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
         const raw = e.target.value;
         if (raw.startsWith("custom-acp:")) changeEngine("custom-acp", catalog, raw.slice("custom-acp:".length));
         else changeEngine(raw as CreateBotInput["engine"]);
-      }}>{catalog?.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available}>{e.id}{!e.available ? t("（未检测到 CLI）") : ""}</option>)}{customAgents.length > 0 && <optgroup label={t("本机自定义 ACP Agent")}>{customAgents.map((agent) => <option key={agent.id} value={`custom-acp:${agent.id}`} disabled={!agent.available}>{agent.name} (ACP){!agent.available ? t("（未检测到 CLI）") : ""}</option>)}</optgroup>}</select></label>
+      }}>{catalog?.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available || !!e.platformUnsupported}>{e.id}{e.platformUnsupported ? t("（当前系统暂不支持）") : !e.available ? t("（未检测到 CLI）") : ""}</option>)}{customAgents.length > 0 && <optgroup label={t("本机自定义 ACP Agent")}>{customAgents.map((agent) => <option key={agent.id} value={`custom-acp:${agent.id}`} disabled={!agent.available}>{agent.name} (ACP){!agent.available ? t("（未检测到 CLI）") : ""}</option>)}</optgroup>}</select></label>
       {canRegister && <button type="button" className="secondary new-bot-add-cli" aria-haspopup="dialog" disabled={!online} onClick={() => setRegistrationHost(connection)}><Plus size={15} aria-hidden="true"/>{t("添加其他 CLI（ACP）…")}</button>}
       {selectedCustomAgent && <CustomAgentCapabilityBadges capabilities={selectedCustomAgent.capabilities}/>}
       {/* Detection only proves the executable exists; sign-in is still the owner's step. */}
       <p id={cliHelp} className="new-bot-hint new-bot-cli"><SquareTerminal size={14} aria-hidden="true"/><span>{hostName ? t("需先在「{0}」安装此引擎的 CLI，并完成登录或 API 密钥配置。", hostName) : t("需先在运行主机上安装此引擎的 CLI，并完成登录或 API 密钥配置。")}</span></p>
       {availability.partialUnavailable && <div className="new-bot-unavailable"><p className="new-bot-hint">{t(state.engineSettingsAvailable ? "未检测到 {0}。若刚安装 CLI，可点击重新检测或在「找不到引擎？检查 CLI 路径」中指定路径；如仍找不到，请重启主机。" : "未检测到 {0}。若刚安装 CLI，可点击重新检测或在「设置 → 引擎程序路径」中配置；如仍找不到，请重启主机。", formatUnavailableEngineList(availability.unavailableLabels, t("、")))}</p><button type="button" className="secondary new-bot-redetect" disabled={busy || catalogLoading || !online || !!pending.current} onClick={redetectCatalog}>{t("重新检测引擎")}</button></div>}
+      {availability.unsupportedLabels.length > 0 && <p className="new-bot-hint" role="status">{t("当前主机系统暂不支持 {0}。", formatUnavailableEngineList(availability.unsupportedLabels, t("、")))}</p>}
       {engine === "deepseek" && catalog?.deepseekConfigSource && <DeepSeekSourceSelect source={deepseekSource} disabled={catalogLoading} change={source => {
         selectionOnRefresh.current = { connection, engine };
         setDeepseekSource(source); setCatalogLoading(true); setModel(""); setEffort(""); setEffortAdjusted(false); setError("");
       }}/>}
       <div className="new-bot-pair">
-        {engine === "pi" || engine === "omp" ? <PiModelSelect engine={engine} models={models} value={model} disabled={busy || catalogLoading} change={value => { const next = selectModel(models, value, { model, effort }); setModel(next.model); setEffort(next.effort); setEffortAdjusted(!!displayedEffort && next.effort !== displayedEffort); }}/> : <label>{t("模型")}<select aria-label={t("模型")} disabled={catalogLoading} value={selectedModel?.id ?? model} onChange={(e) => { const next = selectModel(models, e.target.value, { model, effort }); setModel(next.model); setEffort(next.effort); setEffortAdjusted(!!displayedEffort && next.effort !== displayedEffort); }}>{options?.available && !selectedModel && <option value={model} disabled>{model || t("引擎默认")}</option>}{models.map((m) => <option key={m.id} value={m.id} disabled={defaultUnavailable && !m.id}>{defaultUnavailable && !m.id ? t("跟随引擎默认模型（未设置）") : modelOptionLabel(m, t("跟随引擎默认模型"))}</option>)}</select></label>}
-        <label>{t("推理强度（effort）")}<select aria-label={t("推理强度（effort）")} disabled={catalogLoading} value={displayedEffort} onChange={(e) => { const next = selectModelEffort(selectedModel, model, e.target.value as CreateBotInput["effort"]); if (next) { setModel(next.model); setEffort(next.effort); setEffortAdjusted(false); } }}>{!levels.includes(displayedEffort) && <option value={displayedEffort} disabled>{displayedEffort} · {t("当前模型不支持")}</option>}{levels.map((value) => <option key={value} value={value}>{engine === "deepseek" && value === "off" ? t("关闭推理（off）") : value || t("跟随引擎默认强度")}</option>)}</select></label>
+        {engine === "pi" || engine === "omp" || engine === "opencode" ? <PiModelSelect engine={engine} models={models} value={model} disabled={busy || catalogLoading} change={value => { const next = selectModel(models, value, { model, effort }); setModel(next.model); setEffort(next.effort); setEffortAdjusted(!!displayedEffort && next.effort !== displayedEffort); }}/> : <label>{t("模型")}<select aria-label={t("模型")} disabled={catalogLoading} value={selectedModel?.id ?? model} onChange={(e) => { const next = selectModel(models, e.target.value, { model, effort }); setModel(next.model); setEffort(next.effort); setEffortAdjusted(!!displayedEffort && next.effort !== displayedEffort); }}>{options?.available && !selectedModel && <option value={model} disabled>{model || t("引擎默认")}</option>}{models.map((m) => <option key={m.id} value={m.id} disabled={defaultUnavailable && !m.id}>{defaultUnavailable && !m.id ? t("跟随引擎默认模型（未设置）") : modelOptionLabel(m, t("跟随引擎默认模型"))}</option>)}</select></label>}
+        <label>{t("推理强度（effort）")}<select aria-label={t("推理强度（effort）")} disabled={catalogLoading} value={displayedEffort} onChange={(e) => { const next = selectModelEffort(selectedModel, model, e.target.value as CreateBotInput["effort"]); if (next) { setModel(next.model); setEffort(next.effort); setEffortAdjusted(false); } }}>{!levels.includes(displayedEffort) && <option value={displayedEffort} disabled>{displayedEffort} · {t("当前模型不支持")}</option>}{levels.map((value) => <option key={value} value={value}>{(engine === "deepseek" || engine === "opencode") && value === "off" ? t("关闭推理（off）") : value || t("跟随引擎默认强度")}</option>)}</select></label>
       </div>
-      {(engine === "pi" || engine === "omp" || engine === "deepseek") && options?.available && <>{engine === "pi" || engine === "omp" ? <PiModelCatalogNotice engine={engine} status={options.catalogStatus}/> : options.deepseekSourceUnavailable
+      {(engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek") && options?.available && <>{engine === "pi" || engine === "omp" || engine === "opencode" ? <PiModelCatalogNotice engine={engine} status={options.catalogStatus}/> : options.deepseekSourceUnavailable
         ? <p role="status" className="dashboard-notice">{deepSeekDesktopSourceUnavailableText()}</p>
         : <DeepSeekModelCatalogNotice status={options.catalogStatus} defaultUnavailable={defaultUnavailable} unavailableText={deepSeekCreationCatalogUnavailableText(options.catalogFailureReason)}/>}<button type="button" disabled={busy || catalogLoading || !online || !!pending.current} onClick={() => { refreshEngine.current = engine; if (engine === "deepseek") setError(""); reloadCatalog(); }}>{t("重新读取模型")}</button></>}
       {options?.available && !validSelection && !followsUnavailableDefault && !deepSeekCatalogBlocked(engine, options.catalogStatus) && <p role="alert" className="dashboard-notice">{t("此前选择的模型或推理强度已不可用，请重新选择。")}</p>}
@@ -332,10 +336,9 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
           className={`workspace-chip${!selectedWorkspaceKey ? " is-selected" : ""}`}
           aria-pressed={!selectedWorkspaceKey}
           onClick={() => {
-            setWorkspace("");
             setSaveAsWorkspace(false);
-            setBrowsingWorkspace(false);
-            if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog();
+            picker.close();
+            selectWorkspace("");
           }}
         >
           <Folder size={13} aria-hidden="true"/>
@@ -352,10 +355,9 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
               aria-pressed={active}
               title={item.path}
               onClick={() => {
-                setWorkspace(item.path);
                 setSaveAsWorkspace(false);
-                setBrowsingWorkspace(false);
-                if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog();
+                picker.close();
+                selectWorkspace(item.path);
               }}
             >
               <Folder size={13} aria-hidden="true"/>
@@ -375,9 +377,8 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
               aria-pressed={active}
               title={item.path}
               onClick={() => {
-                setWorkspace(item.path);
-                setBrowsingWorkspace(false);
-                if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog();
+                picker.close();
+                selectWorkspace(item.path);
               }}
             >
               <Folder size={13} aria-hidden="true"/>
@@ -389,37 +390,25 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
         {canBrowseWorkspaces && (
           <button
             type="button"
-            className={`workspace-chip workspace-chip-browse${browsingWorkspace ? " is-selected" : ""}`}
-            aria-expanded={browsingWorkspace}
-            onClick={() => {
-              if (browsingWorkspace) {
-                setBrowsingWorkspace(false);
-                return;
-              }
-              setBrowseSeed((old) => ({ key: old.key + 1, path: workspace.trim() || undefined }));
-              setBrowsingWorkspace(true);
-            }}
+            className={`workspace-chip workspace-chip-browse${picker.browse ? " is-selected" : ""}`}
+            disabled={picker.choosing}
+            {...picker.buttonProps}
           >
             <FolderOpen size={13} aria-hidden="true"/>
-            <span>{browsingWorkspace ? t("收起目录") : t("浏览文件夹…")}</span>
+            <span>{picker.browse ? t("收起目录") : t("浏览文件夹…")}</span>
           </button>
         )}
       </div>
-      {browsingWorkspace && canBrowseWorkspaces && (
+      {picker.browse && canBrowseWorkspaces && (
         <HostFolderBrowser
-          key={browseSeed.key}
           connection={connection}
-          initialPath={browseSeed.path}
+          initialPath={picker.browse.path}
           disabled={busy || pathsBusy || !!pending.current}
           actionLabel={t("选择")}
           useCurrentLabel={t("选择此目录")}
           usedByPath={workspaceUsersForPath}
           warningForPath={privateWorkspaceWarning}
-          onPick={(picked) => {
-            setWorkspace(picked);
-            setBrowsingWorkspace(false);
-            if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog();
-          }}
+          onPick={picked => { picker.close(); selectWorkspace(picked); }}
         />
       )}
       {privateOwner && <div role="status" className="new-bot-shared-workspace"><AlertTriangle size={15} aria-hidden="true"/><span>{privateWorkspaceWarning(workspace)}</span></div>}
@@ -447,7 +436,7 @@ export function NewBot({ hostName, localHost = false, connection, close, chat, s
         </p>
       )}
     </div>
-    <details><summary>{t("高级设置")}</summary><label>{t("工作区（可选）")}<input value={workspace} placeholder={t("留空，自动创建独立工作区")} onChange={(e) => { setWorkspace(e.target.value); if (!e.target.value.trim()) setSaveAsWorkspace(false); }} onBlur={() => { if ((engine === "pi" || engine === "omp" || engine === "deepseek") && !pending.current) reloadCatalog(); }}/></label><p className="new-bot-hint">{t("填写运行 Bot 的主机上的文件夹路径；主机在 VPS 时，请填写 VPS 路径。")}</p></details></fieldset>
+    <details><summary>{t("高级设置")}</summary><label>{t("工作区（可选）")}<input value={workspace} placeholder={t("留空，自动创建独立工作区")} onChange={(e) => { setWorkspace(e.target.value); if (!e.target.value.trim()) setSaveAsWorkspace(false); }} onBlur={() => { if ((engine === "pi" || engine === "omp" || engine === "opencode" || engine === "deepseek") && !pending.current) reloadCatalog(); }}/></label><p className="new-bot-hint">{t("填写运行 Bot 的主机上的文件夹路径；主机在 VPS 时，请填写 VPS 路径。")}</p></details></fieldset>
     <div className="new-bot-footer">
       {catalogLoading && <p role="status" className="new-bot-status"><LoaderCircle className="spin" size={14} aria-hidden="true"/>{t("正在读取可用引擎…")}</p>}
       {error && <p role="alert" className="error-text new-bot-alert">{error}</p>}

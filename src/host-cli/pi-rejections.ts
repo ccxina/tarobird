@@ -1,5 +1,5 @@
-import { decodePiModel } from "../codex/pi-models.js";
-import { PI_THINKING_LEVELS } from "../codex/pi-models.js";
+import { decodePiModel, PI_THINKING_LEVELS } from "../codex/pi-models.js";
+import { parseOpenCodeModelId } from "../runtime/opencode-model-discovery.js";
 import { effortValueSchema } from "../client-protocol/effort.js";
 import type { ModelSettings } from "../client-protocol/model.js";
 import type { PiSessionResult } from "../client-protocol/pi-session.js";
@@ -41,14 +41,19 @@ export function piSessionRejectionNote(result: PiSessionResult, value: string | 
  * so scripts that look for it still find it.
  */
 export function explainPiModelRejection(error: unknown, settings: ModelSettings, model: string, effort: string | undefined): unknown {
-  if (!(error instanceof HostCliError) || (settings.engine !== "pi" && settings.engine !== "omp")) return error;
+  if (!(error instanceof HostCliError) || (settings.engine !== "pi" && settings.engine !== "omp" && settings.engine !== "opencode")) return error;
   const isOmp = settings.engine === "omp";
-  const engineName = isOmp ? "omp" : "Pi";
+  const isOpenCode = settings.engine === "opencode";
+  const engineName = isOpenCode ? "OpenCode" : isOmp ? "omp" : "Pi";
   let text: string | undefined;
   if (error.code === "model_unavailable") {
-    const provider = decodePiModel(model)?.provider ?? model;
-    const signedIn = settings.choices.some(choice => choice.id && (choice.provider ?? decodePiModel(choice.id)?.provider) === provider);
-    if (isOmp) {
+    const provider = (isOpenCode ? parseOpenCodeModelId(model)?.provider : decodePiModel(model)?.provider) ?? model;
+    const signedIn = settings.choices.some(choice => choice.id && (choice.provider ?? (isOpenCode ? parseOpenCodeModelId(choice.id)?.provider : decodePiModel(choice.id)?.provider)) === provider);
+    if (isOpenCode) {
+      text = signedIn
+        ? `OpenCode 的模型目录里没有 ${model}：提供商 ${provider} 已登录，但没有这个模型。用 bots model 查看可选模型。 / OpenCode's catalog has no ${model}: provider ${provider} is signed in but has no such model. Run bots model to list the choices.`
+        : `OpenCode 的模型目录里没有 ${model}：提供商 ${provider} 没有可用凭据（或不存在）。在运行 Bot 的主机终端执行 opencode auth login 后再试。 / OpenCode's catalog has no ${model}: provider ${provider} has no usable sign-in (or does not exist). Run opencode auth login on the host, then retry.`;
+    } else if (isOmp) {
       text = signedIn
         ? `omp 的模型目录里没有 ${model}：提供商 ${provider} 已登录，但没有这个模型。用 bots model 查看可选模型。 / omp's catalog has no ${model}: provider ${provider} is signed in but has no such model. Run bots model to list the choices.`
         : `omp 的模型目录里没有 ${model}：提供商 ${provider} 没有可用凭据（或不存在）。在运行 Bot 的主机终端运行 omp 并执行 /login 后再试。 / omp's catalog has no ${model}: provider ${provider} has no usable sign-in (or does not exist). Run omp and /login on the host, then retry.`;

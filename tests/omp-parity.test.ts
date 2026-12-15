@@ -225,7 +225,7 @@ describe("PR #134 parity & hardening: errors, Core/Feishu commands, discovery, c
     const output = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       await runHostCli(["--help"]);
-      expect(output.mock.calls.flat().join("\n")).toMatch(/引擎：[^\n]*、omp[；。]/);
+      expect(output.mock.calls.flat().join("\n")).toMatch(/引擎：[^\n]*、omp[、；。]/);
     } finally { output.mockRestore(); }
   });
 

@@ -263,7 +263,7 @@ function inferWindowMeta(bucketId: string, displayName: string): { label: string
 }
 
 /** Decode Connect-RPC `RetrieveUserQuotaSummary` response into TaroBird `QuotaSnapshot`,
- * matching the exact group/window structure produced by `agy -p /usage --output-format json`. */
+ * matching the group/window structure of the CLI usage commands. */
 export function decodeAntigravityLocalSummary(body: unknown, now = Date.now()): QuotaSnapshot | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   const data = body as Record<string, unknown>;
@@ -421,7 +421,7 @@ async function listListeningEndpoints(deps: AntigravityLocalProbeDeps, pid: stri
 
 /** Probe only verified Bot-owned `agy` worker PIDs over loopback without spawning
  * a new `agy` process or scanning system-wide processes. Returns null when no
- * verified Bot-owned local server answers so the caller falls back to `agy -p /usage`. */
+ * verified Bot-owned local server answers so the caller can fall back to the CLI quota command. */
 export async function probeAntigravityLocalServerQuota(options: {
   preferredPids?: readonly number[];
   isPreferredPidLive?: (pid: number) => boolean;

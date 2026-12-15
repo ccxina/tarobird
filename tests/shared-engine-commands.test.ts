@@ -80,6 +80,7 @@ describe("handleLocalEngineTelegramCommand", () => {
           "/engine antigravity",
           "/engine pi",
           "/engine omp",
+          "/engine opencode",
           "Restart this instance after switching to apply the change.",
         ].join("\n"),
       );
@@ -321,7 +322,7 @@ describe("handleLocalEngineTelegramCommand", () => {
       });
 
       expect(handled).toBe(true);
-      expect(api.sendMessage).toHaveBeenCalledWith(123, "Usage: /engine [claude|codex|kimi|deepseek|antigravity|pi|omp]");
+      expect(api.sendMessage).toHaveBeenCalledWith(123, "Usage: /engine [claude|codex|kimi|deepseek|antigravity|pi|omp|opencode]");
     } finally {
       await removeTempRoot(root);
     }
@@ -407,7 +408,7 @@ describe("handleLocalEngineTelegramCommand", () => {
       expect(bridge.handleAuthorizedMessage).not.toHaveBeenCalled();
       expect(api.sendMessage).toHaveBeenCalledWith(
         123,
-        "/compact is only supported with the Claude, Kimi, and DeepSeek engines. The current engine does not run local context compaction; use /reset to clear this conversation.",
+        "/compact is only supported with the Claude, Kimi, DeepSeek, and OpenCode engines. The current engine does not run local context compaction; use /reset to clear this conversation.",
       );
       const audit = parseAuditEvents(await readFile(path.join(root, "audit.log.jsonl"), "utf8"));
       expect(audit).toContainEqual(expect.objectContaining({
@@ -532,7 +533,7 @@ describe("handleLocalEngineTelegramCommand", () => {
           expect(api.sendMessage).toHaveBeenNthCalledWith(2, 123, "Context compacted.\n\nCompacted the conversation.");
         } else {
           expect(bridge.handleAuthorizedMessage).not.toHaveBeenCalled();
-          expect(api.sendMessage).toHaveBeenCalledWith(123, "/compact is only supported with the Claude, Kimi, and DeepSeek engines. The current engine does not run local context compaction; use /reset to clear this conversation.");
+          expect(api.sendMessage).toHaveBeenCalledWith(123, "/compact is only supported with the Claude, Kimi, DeepSeek, and OpenCode engines. The current engine does not run local context compaction; use /reset to clear this conversation.");
         }
       }
     } finally {

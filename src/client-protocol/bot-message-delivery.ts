@@ -10,7 +10,7 @@ export const BOT_MESSAGE_STEER_CAPABILITY = "bot-messages.steer.v1";
 /** Engines whose adapters natively append input to a running turn. Others
  * (Pi, Kimi, DeepSeek…) never steer a Bot message, even when their adapter has
  * an owner-only steering path. */
-export const BOT_MESSAGE_STEER_ENGINES = ["codex", "claude", "omp", "antigravity"] as const;
+export const BOT_MESSAGE_STEER_ENGINES = ["codex", "claude", "omp", "antigravity", "opencode"] as const;
 export const supportsBotMessageSteerEngine = (engine: string): boolean => (BOT_MESSAGE_STEER_ENGINES as readonly string[]).includes(engine);
 
 /** The sender's choice for one message. Omitted on the wire means queue and
@@ -20,8 +20,9 @@ export type BotMessageDelivery = z.infer<typeof botMessageDeliverySchema>;
 export const BOT_MESSAGE_ATTACHMENT_LIMIT = 50;
 /** Body of `/api/bot-messages/send`. `delivery` is a preference, not content:
  * it never enters the request-ID content digest on either Hub. */
-export const botMessageSendSchema = z.object({ text: textSchema, attachments: z.array(idSchema).max(BOT_MESSAGE_ATTACHMENT_LIMIT).default([]), delivery: botMessageDeliverySchema.optional(), followUpTo: idSchema.optional(), teamworkScope: idSchema.optional() }).strict()
-  .refine(input => !input.followUpTo || input.delivery === "steer", "follow_up_requires_steer");
+export const botMessageSendSchema = z.object({ text: textSchema, attachments: z.array(idSchema).max(BOT_MESSAGE_ATTACHMENT_LIMIT).default([]), delivery: botMessageDeliverySchema.optional(), followUpTo: idSchema.optional(), teamworkScope: idSchema.optional(), teamworkHandoff: z.literal(true).optional() }).strict()
+  .refine(input => !input.followUpTo || input.delivery === "steer", "follow_up_requires_steer")
+  .refine(input => !input.teamworkHandoff || !!input.teamworkScope, "teamwork_handoff_requires_scope");
 
 /** Why a steer request was queued instead (fell_back_to_queue). */
 export const BOT_STEER_FALLBACK_REASONS = [
@@ -56,7 +57,7 @@ export type BotMessageDeliveryReceipt = z.infer<typeof botMessageDeliveryReceipt
 /** Signed reply of `/api/bot-messages/capabilities` on a receiving Host. An
  * older Host refuses the unknown route before any write; the sender then
  * queues and reports `receiver_update_required`. */
-export const botMessageCapabilitiesSchema = z.object({ hostId: idSchema, deliveries: z.array(botMessageDeliverySchema).min(1).max(8), followUpTo: z.literal(true).optional() }).strict();
+export const botMessageCapabilitiesSchema = z.object({ hostId: idSchema, deliveries: z.array(botMessageDeliverySchema).min(1).max(8), followUpTo: z.literal(true).optional(), teamworkHandoff: z.literal(true).optional() }).strict();
 
 /** Receiving owner's switch "allow other Bots to steer this Bot" (default on).
  * Changed only with the owner's one-use device proof (operation

@@ -134,15 +134,28 @@ export function unreadTargetId(parent: Conversation, topics: readonly Conversati
  * its own, including topics. Archived parents and orphans are always skipped.
  */
 export function buildConversationRows(hosts: InboxHost[], matchActivity?: (activity: ConversationActivity | undefined) => boolean): InboxRow[] {
+  return conversationRows(hosts, matchActivity, false).sort(compareRows);
+}
+
+/** Recent orders each conversation by content activity, independent of pins
+ * and other conversations' activity, including topics of the same group. */
+export function buildRecentRows(hosts: InboxHost[], matchActivity?: (activity: ConversationActivity | undefined) => boolean): InboxRow[] {
+  return conversationRows(hosts, matchActivity, true).sort((a, b) => b.sortAt - a.sortAt || a.key.localeCompare(b.key));
+}
+
+function conversationRows(hosts: InboxHost[], matchActivity: ((activity: ConversationActivity | undefined) => boolean) | undefined, recent: boolean): InboxRow[] {
   const rows: InboxRow[] = [];
   for (const host of hosts) {
     const conversations = listedConversations(host.conversations, host.activity);
     const botNames = new Map(host.bots.map((bot) => [bot.id, bot.name] as const));
     const pins = new Set(host.pins);
     const globals = new Set(host.globalPins);
-    const liveParents = new Set(conversations.filter(c => !c.archived && !c.parentId).map(c => c.id));
+    const liveParents = new Map(conversations
+      .filter(c => !c.archived && !c.parentId && (!recent || c.type === 'group'))
+      .map(c => [c.id, c.title]));
+    const foldTopics = !recent && !matchActivity;
     const topicsByParent = new Map<string, Conversation[]>();
-    if (!matchActivity) {
+    if (foldTopics) {
       for (const conversation of conversations) {
         if (!conversation.parentId || conversation.archived) continue;
         const siblings = topicsByParent.get(conversation.parentId);
@@ -151,12 +164,13 @@ export function buildConversationRows(hosts: InboxHost[], matchActivity?: (activ
       }
     }
     for (const conversation of conversations) {
-      if (conversation.archived || conversation.parentId && (!liveParents.has(conversation.parentId) || !matchActivity && !globals.has(conversation.id))) continue;
+      if (conversation.archived || conversation.parentId && (!liveParents.has(conversation.parentId) || foldTopics && !globals.has(conversation.id))) continue;
       const own = host.activity[conversation.id];
       if (matchActivity && !matchActivity(own)) continue;
       const topics = (topicsByParent.get(conversation.id) ?? []).filter(topic => !globals.has(topic.id));
       let latest = own;
-      let sortAt = conversationSortAt(own, conversation.createdAt);
+      const contentAt = Math.max(own?.at ?? 0, own?.lastMessageAt ?? 0);
+      let sortAt = recent ? Math.max(contentAt, conversation.createdAt) : conversationSortAt(own, conversation.createdAt);
       let latestTopic: Conversation | undefined;
       let unread = unreadFor(own);
       for (const topic of topics) {
@@ -168,7 +182,7 @@ export function buildConversationRows(hosts: InboxHost[], matchActivity?: (activ
           latestTopic = topic;
         }
       }
-      const activityAt = latest?.at ?? 0;
+      const activityAt = recent ? contentAt : latest?.at ?? 0;
       rows.push({
         key: `${host.id}\u0000${conversation.id}`,
         hostId: host.id,
@@ -178,7 +192,7 @@ export function buildConversationRows(hosts: InboxHost[], matchActivity?: (activ
           .map((id) => botNames.get(id))
           .filter((name): name is string => Boolean(name)),
         topicTitles: topics.map((topic) => topic.title),
-        parentTitle: conversation.parentId ? host.conversations.find(parent => parent.id === conversation.parentId)?.title : undefined,
+        parentTitle: conversation.parentId ? liveParents.get(conversation.parentId) : undefined,
         preview: latest ? conversationPreview(conversationActivityPreview(latest)) : '',
         previewTopic: latestTopic?.title,
         activityAt,
@@ -192,7 +206,7 @@ export function buildConversationRows(hosts: InboxHost[], matchActivity?: (activ
       });
     }
   }
-  return rows.sort(compareRows);
+  return rows;
 }
 
 function compareRows(a: InboxRow, b: InboxRow): number {

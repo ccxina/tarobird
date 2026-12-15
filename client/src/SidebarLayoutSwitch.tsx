@@ -1,4 +1,4 @@
-import { Bot, Check, ChevronDown, LayoutGrid, MessagesSquare, MoreHorizontal, PanelsTopLeft } from "lucide-react";
+import { Bot, Check, ChevronDown, History, LayoutGrid, MessagesSquare, MoreHorizontal, PanelsTopLeft } from "lucide-react";
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { DesktopMenu, DesktopMenuPortalContext } from "./DesktopMenu.js";
 import { t } from "./i18n.js";
@@ -13,11 +13,14 @@ export function SidebarLayoutSwitch({ value, change, adhd }: { value: SidebarLay
   const overview = useContext(SidebarOverviewContext);
   // The layout is set first: its owner may replace the whole preferences object, and leaving 全览 then updates that.
   const choose = (layout: SidebarLayout) => { change(layout); overview?.close(); };
-  return <div className={`sidebar-layout-switch${overview ? " has-overview" : ""}`} role="group" aria-label={t("列表排列方式")}>
-    <button type="button" disabled={!!adhd?.active && adhd.disabled} title={adhd?.active ? adhd.reason : undefined} aria-pressed={!adhd?.active && !overview?.active && value !== "conversations"} onClick={() => choose("bots")}><Bot size={14} aria-hidden="true"/>{t("按 Bot")}</button>
-    <button type="button" disabled={!!adhd?.active && adhd.disabled} title={adhd?.active ? adhd.reason : undefined} aria-pressed={!adhd?.active && !overview?.active && value === "conversations"} onClick={() => choose("conversations")}><MessagesSquare size={14} aria-hidden="true"/>{t("按对话")}</button>
+  const listed = (layout: SidebarLayout) => !adhd?.active && !overview?.active && value === layout;
+  // Four or more views fit the sidebar as words only (see sidebar-layout.css).
+  return <div className={`sidebar-layout-switch${adhd || overview ? " has-overview" : ""}`} role="group" aria-label={t("列表排列方式")}>
+    <button type="button" disabled={!!adhd?.active && adhd.disabled} title={adhd?.active ? adhd.reason : undefined} aria-pressed={listed("bots")} onClick={() => choose("bots")}><Bot size={14} aria-hidden="true"/>{t("按 Bot")}</button>
+    <button type="button" disabled={!!adhd?.active && adhd.disabled} title={adhd?.active ? adhd.reason : undefined} aria-pressed={listed("conversations")} onClick={() => choose("conversations")}><MessagesSquare size={14} aria-hidden="true"/>{t("按对话")}</button>
     {adhd && <button type="button" aria-label={t("打开 ADHD 模式")} aria-pressed={!!adhd.active} disabled={!adhd.active && adhd.disabled} title={adhd.reason} onClick={adhd.open}><PanelsTopLeft size={14} aria-hidden="true"/>ADHD</button>}
     {overview && <button type="button" aria-pressed={overview.active} disabled={!!adhd?.active && adhd.disabled} title={adhd?.active && adhd.disabled ? adhd.reason : t("对话全览")} onClick={overview.open}><LayoutGrid size={14} aria-hidden="true"/>{t("全览")}</button>}
+    <button type="button" disabled={!!adhd?.active && adhd.disabled} title={adhd?.active && adhd.disabled ? adhd.reason : t("所有对话按时间排列")} aria-pressed={listed("recent")} onClick={() => choose("recent")}><History size={14} aria-hidden="true"/>{t("最近")}</button>
   </div>;
 }
 

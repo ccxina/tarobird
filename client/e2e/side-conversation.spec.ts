@@ -10,6 +10,10 @@ import { hashSecret } from "../../src/hub/auth.js";
 import { attachGateway } from "../../src/gateway/service.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
 import { selectConversation, enterMobileChat } from "./fixtures/mobile.js";
+import { openSideConversation, openStartPage, sidePanelToggle } from "./fixtures/side-panel.js";
+
+/** 搜索当前对话 is the first item of the desktop ⋯ menu. */
+const openConversationSearch = async (page: Page) => { await page.getByRole("button", { name: "更多聊天操作", exact: true }).click(); await page.locator(".chat-menu").getByRole("button", { name: /^搜索当前对话/ }).click(); };
 
 async function setup(supported = true, attachments: { images: boolean; files: "any" | "text" } | null = { images: true, files: "any" }, options: { toolAccess?: boolean; delivery?: boolean; citationGates?: [Promise<void>, Promise<void>] } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "side-ui-")), stateDir = path.join(root, "bot"); await mkdir(stateDir);
@@ -80,7 +84,7 @@ test("main and side composers align at rest and after a multiline draft shrinks"
   const f = await setup();
   try {
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     const input = panel.getByRole("textbox", { name: "侧边问题", exact: true });
     const main = page.locator(".conversation-main .composer"), side = panel.locator(".side-composer");
@@ -122,7 +126,7 @@ test("side file picker keeps attachment-only drafts on navigation and sends real
   try {
     const other = await f.hub.store.createConversation("owner", ["alpha"], "附件切换目标", "file_other");
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true }), input = panel.getByRole("textbox", { name: "侧边问题", exact: true });
     const chooser = page.waitForEvent("filechooser"); await panel.getByRole("button", { name: "添加侧边附件", exact: true }).click();
     await (await chooser).setFiles({ name: "side-note.txt", mimeType: "text/plain", buffer: bytes });
@@ -145,7 +149,7 @@ test("side file picker keeps attachment-only drafts on navigation and sends real
     await page.screenshot({ path: info.outputPath("side-attachment-received.png"), animations: "disabled" });
     await panel.getByRole("button", { name: "关闭侧边对话", exact: true }).click();
     await expect.poll(() => f.disposed.length).toBe(1);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     await expect(panel.getByRole("region", { name: "待发送的附件" })).toHaveCount(0);
     await expect(panel.locator(".side-exchange")).toHaveCount(0);
   } finally { await page.close(); await f.close(); }
@@ -157,7 +161,7 @@ test("side mixed paste and drop stay separate from the main draft and reach the 
   try {
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
     const main = page.getByRole("textbox", { name: "消息", exact: true }); await main.fill("主对话草稿保留");
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true }), input = panel.getByRole("textbox", { name: "侧边问题", exact: true });
     await input.evaluate((node, data) => {
       const transfer = new DataTransfer(); transfer.setData("text/plain", "看一下图片和文件");
@@ -185,7 +189,7 @@ test("a delayed attachment receipt cannot clear a different conversation or its 
   try {
     const other = await f.hub.store.createConversation("owner", ["alpha"], "回执抵达时所在对话", "receipt_other");
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true }), input = panel.getByRole("textbox", { name: "侧边问题", exact: true });
     await panel.locator('input[type="file"]').setInputFiles({ name: "pending.txt", mimeType: "text/plain", buffer: Buffer.from("pending bytes") });
     await input.fill("附件回执等待"); f.gates.ask = () => new Promise<void>(resolve => { release = resolve; });
@@ -193,7 +197,7 @@ test("a delayed attachment receipt cannot clear a different conversation or its 
     await expect.poll(() => f.sideCalls.length).toBe(1); await expect.poll(() => typeof release).toBe("function");
     await input.fill("A 后来写的新问题");
     await panel.locator('input[type="file"]').setInputFiles({ name: "next.txt", mimeType: "text/plain", buffer: Buffer.from("next bytes") });
-    await selectConversation(page, other.title); await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await selectConversation(page, other.title); await openSideConversation(page);
     await input.fill("B 的草稿"); release!();
     await expect(input).toHaveValue("B 的草稿"); await expect(panel.locator(".side-exchange")).toHaveCount(0);
     await selectConversation(page, f.chat.title); await expect(input).toHaveValue("A 后来写的新问题");
@@ -208,7 +212,7 @@ test("native text-only side engines reject image drafts without disturbing exist
   const f = await setup(true, { images: false, files: "text" });
   try {
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await expect(panel.getByRole("textbox", { name: "侧边问题", exact: true })).toBeVisible();
     await expect(panel.getByText("此引擎的侧边对话仅支持文本文件。", { exact: true })).toHaveCount(0);
@@ -226,10 +230,9 @@ test("switching conversations retains each side session, answer and unsent draft
     const other = await f.hub.store.createConversation("owner", ["alpha"], "临时查看的另一个对话", "side_other");
     await page.setViewportSize({ width: 1196, height: 900 });
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    const trigger = page.getByRole("button", { name: "侧边对话", exact: true });
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     const input = page.getByRole("textbox", { name: "侧边问题", exact: true });
-    await trigger.click(); await input.fill("A 的问题");
+    await openSideConversation(page); await input.fill("A 的问题");
     await page.getByRole("button", { name: "发送侧边问题", exact: true }).click();
     await expect(panel.getByText("增量同步", { exact: true })).toBeVisible();
     await input.fill("A 尚未发送的草稿");
@@ -237,7 +240,7 @@ test("switching conversations retains each side session, answer and unsent draft
     await expect(page.locator(".sidebar")).toBeVisible();
     await page.screenshot({ animations: "disabled", path: info.outputPath("side-navigation-1196.png") });
     await selectConversation(page, other.title); await expect(panel).toHaveCount(0);
-    await trigger.click(); await input.fill("B 尚未发送的草稿");
+    await openSideConversation(page); await input.fill("B 尚未发送的草稿");
     await selectConversation(page, f.chat.title);
     await expect(panel).toBeVisible(); await expect(input).toHaveValue("A 尚未发送的草稿");
     await expect(input).not.toBeFocused();
@@ -323,7 +326,7 @@ test("switching conversations retains each side session, answer and unsent draft
     await selectConversation(page, other.title); await expect(panel).toHaveCount(0);
     await selectConversation(page, f.chat.title); await expect(panel).toHaveCount(0);
     await expect.poll(() => f.disposed.length).toBe(2);
-    await expect(trigger).toBeEnabled();
+    await expect(sidePanelToggle(page)).toBeEnabled();
     await page.keyboard.press("Control+Shift+K");
     await expect(input).toBeFocused();
   } finally { await page.close(); await f.close(); }
@@ -334,7 +337,7 @@ test("returning to a side conversation restores its reading position", async ({ 
     const other = await f.hub.store.createConversation("owner", ["alpha"], "阅读期间查看的对话", "reading_other");
     await page.setViewportSize({ width: 1196, height: 700 });
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await panel.getByRole("textbox", { name: "侧边问题", exact: true }).fill("长内容");
     await panel.getByRole("button", { name: "发送侧边问题", exact: true }).click();
@@ -358,7 +361,7 @@ test("a running side answer and its lease survive a visit to another conversatio
     const other = await f.hub.store.createConversation("owner", ["alpha"], "看一眼另一个对话", "side_visit");
     await page.setViewportSize({ width: 1196, height: 900 });
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     const input = page.getByRole("textbox", { name: "侧边问题", exact: true });
     await input.fill("慢回答"); await page.getByRole("button", { name: "发送侧边问题", exact: true }).click();
@@ -380,7 +383,7 @@ test("temporary desktop panel preserves main draft, follows up, stops independen
   try {
     await page.setViewportSize({ width: 1440, height: 940 }); await pair(page, f.hub); await selectConversation(page, f.chat.title);
     const main = page.getByRole("textbox", { name: "消息", exact: true }); await main.fill("保留主输入框的草稿");
-    const trigger = page.getByRole("button", { name: "侧边对话", exact: true }); await trigger.click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true }), input = page.getByRole("textbox", { name: "侧边问题", exact: true });
     await expect(input).toBeFocused(); await expect(panel.getByText("正在准备上下文…", { exact: true })).toHaveCount(0);
     await page.screenshot({ animations: "disabled", path: info.outputPath("side-empty-light.png") });
@@ -398,9 +401,9 @@ test("temporary desktop panel preserves main draft, follows up, stops independen
     await main.fill("主对话继续"); await page.getByRole("button", { name: "发送消息", exact: true }).click();
     await expect(page.locator(".message").getByText("主对话正常回复", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "停止侧边回答", exact: true }).click(); await expect(panel.getByText("已停止", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "关闭侧边对话", exact: true }).click(); await expect(panel).toHaveCount(0); await expect(trigger).toBeFocused();
+    await page.getByRole("button", { name: "关闭侧边对话", exact: true }).click(); await expect(panel).toHaveCount(0); await expect(sidePanelToggle(page)).toBeFocused();
     await expect.poll(() => f.disposed.length).toBe(1);
-    await trigger.click(); await expect(panel.locator(".side-exchange")).toHaveCount(0);
+    await openSideConversation(page); await expect(panel.locator(".side-exchange")).toHaveCount(0);
     await input.fill("长内容"); await page.getByRole("button", { name: "发送侧边问题", exact: true }).click(); await expect(panel.locator("pre")).toBeVisible();
     await page.getByRole("button", { name: "设置", exact: true }).click();
     await page.getByLabel("主题", { exact: true }).selectOption("dark");
@@ -425,7 +428,8 @@ test("temporary desktop panel preserves main draft, follows up, stops independen
     await expect(input).toHaveValue("草稿"); await expect(panel.locator(".side-exchange")).toHaveCount(exchanges); expect(f.disposed.length).toBe(disposals);
     await page.reload(); await expect(panel).toHaveCount(0); expect(errors).toEqual([]);
     expect(await readFile(path.join(f.stateDir, "usage.json"), "utf8")).not.toContain("还有哪些风险");
-    await expect(trigger).toBeVisible(); await f.offline(); await expect(trigger).toBeDisabled();
+    const tile = (await openStartPage(page)).getByRole("button", { name: "侧边对话", exact: true });
+    await expect(tile).toBeEnabled(); await f.offline(); await expect(tile).toBeDisabled();
     await main.fill("/side 离线时保留这个问题"); await page.getByRole("button", { name: "发送消息", exact: true }).click();
     await expect(page.getByText("侧边对话需要 Bot 在线连接。", { exact: true })).toBeVisible(); await expect(main).toHaveValue("/side 离线时保留这个问题");
   } finally { await page.close(); await f.close(); }
@@ -437,11 +441,11 @@ test("desktop-only entry is absent on phones, groups and ADHD; slash entry stays
   try {
     const group = await f.hub.store.createConversation("owner", ["alpha"], "单 Bot 群组", "side_group", { type: "group" });
     await pair(desktop, f.hub); await pair(phone, f.hub); await selectConversation(desktop, f.chat.title); await enterMobileChat(phone, f.chat.title);
-    await expect(desktop.getByRole("button", { name: "侧边对话", exact: true })).toBeVisible(); await expect(phone.getByRole("button", { name: "侧边对话", exact: true })).toHaveCount(0);
+    await expect((await openStartPage(desktop)).getByRole("button", { name: "侧边对话", exact: true })).toBeVisible(); await expect(phone.getByRole("button", { name: "侧边对话", exact: true })).toHaveCount(0);
     await desktop.getByRole("textbox", { name: "消息", exact: true }).fill("/side 解释这个变化"); await desktop.getByRole("button", { name: "发送消息", exact: true }).click();
     await expect(desktop.getByRole("textbox", { name: "侧边问题", exact: true })).toHaveValue("解释这个变化"); expect(f.sideCalls).toEqual([]); expect(f.mainCalls).toEqual([]);
     await desktop.getByRole("button", { name: "关闭侧边对话", exact: true }).click();
-    await selectConversation(desktop, group.title); await expect(desktop.getByRole("button", { name: "侧边对话", exact: true })).toHaveCount(0);
+    await selectConversation(desktop, group.title); await expect((await openStartPage(desktop)).getByRole("button", { name: "侧边对话", exact: true })).toHaveCount(0);
     await selectConversation(desktop, f.chat.title);
     await desktop.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
     await expect(desktop.locator(".adhd-grid")).toBeVisible(); await expect(desktop.locator(".side-trigger:visible")).toHaveCount(0); await expect(desktop.locator(".side-conversation")).toHaveCount(0);
@@ -454,7 +458,7 @@ test("closing a running answer clears it and an uncertain response does not eras
   let release: (() => void) | undefined;
   try {
     await page.setViewportSize({ width: 1360, height: 900 }); await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const input = page.getByRole("textbox", { name: "侧边问题", exact: true }); await input.fill("慢回答");
     // Hold the worker receipt at the real RPC boundary. This also exercises
     // WebKit when its service worker owns HTTP requests outside page routing.
@@ -463,7 +467,7 @@ test("closing a running answer clears it and an uncertain response does not eras
     await expect.poll(() => f.sideCalls.length).toBe(1); await expect.poll(() => typeof release).toBe("function"); await input.fill("还没发送的新问题"); release!();
     await expect(page.getByText("正在检查边界条件…", { exact: true })).toBeVisible(); await expect(input).toHaveValue("还没发送的新问题");
     await page.getByRole("button", { name: "关闭侧边对话", exact: true }).click(); await expect.poll(() => f.disposed.length).toBe(1);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click(); await expect(input).toHaveValue(""); await expect(page.locator(".side-exchange")).toHaveCount(0);
+    await openSideConversation(page); await expect(input).toHaveValue(""); await expect(page.locator(".side-exchange")).toHaveCount(0);
     expect((await f.hub.store.snapshot("owner", f.chat.id)).messages).toHaveLength(1);
   } finally { release?.(); await page.close(); await f.close(); }
 });
@@ -472,7 +476,7 @@ test("a fast stop received before the question still stops that side answer", as
   const f = await setup(); let release: (() => void) | undefined;
   try {
     await page.setViewportSize({ width: 1360, height: 900 }); await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click(); await page.getByRole("textbox", { name: "侧边问题", exact: true }).fill("慢回答");
+    await openSideConversation(page); await page.getByRole("textbox", { name: "侧边问题", exact: true }).fill("慢回答");
     f.gates.beforeAsk = () => new Promise<void>(resolve => { release = resolve; });
     await page.getByRole("button", { name: "发送侧边问题", exact: true }).click(); await expect.poll(() => typeof release).toBe("function");
     await page.getByRole("button", { name: "停止侧边回答", exact: true }).click(); release!();
@@ -487,7 +491,7 @@ test("an unsupported engine has no entry and cannot accidentally journal a local
   const f = await setup(false);
   try {
     await page.setViewportSize({ width: 1360, height: 900 }); await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await expect(page.getByRole("button", { name: "侧边对话", exact: true })).toHaveCount(0);
+    await expect((await openStartPage(page)).getByRole("button", { name: "侧边对话", exact: true })).toHaveCount(0);
     await page.getByRole("textbox", { name: "消息", exact: true }).fill("/side 临时问题"); await page.getByRole("button", { name: "发送消息", exact: true }).click();
     await expect(page.getByText("当前视图或引擎不支持侧边对话。", { exact: true })).toBeVisible();
     expect(f.mainCalls).toEqual([]); expect(f.sideCalls).toEqual([]); expect((await f.hub.store.snapshot("owner", f.chat.id)).messages).toHaveLength(1);
@@ -499,8 +503,8 @@ test("closing and reopening before the open receipt arrives disposes the late ha
   try {
     await page.setViewportSize({ width: 1360, height: 900 }); await pair(page, f.hub); await selectConversation(page, f.chat.title);
     f.gates.open = () => new Promise<void>(resolve => { release = resolve; });
-    const trigger = page.getByRole("button", { name: "侧边对话", exact: true }); await trigger.click(); await expect.poll(() => typeof release).toBe("function");
-    await page.getByRole("button", { name: "关闭侧边对话", exact: true }).click(); await trigger.click();
+    await openSideConversation(page); await expect.poll(() => typeof release).toBe("function");
+    await page.getByRole("button", { name: "关闭侧边对话", exact: true }).click(); await openSideConversation(page);
     f.gates.open = undefined; release!();
     await expect.poll(() => f.disposed.length).toBe(1);
     await page.getByRole("textbox", { name: "侧边问题", exact: true }).fill("重新打开后可用"); await expect(page.getByRole("button", { name: "发送侧边问题", exact: true })).toBeEnabled();
@@ -512,15 +516,17 @@ test("changing the Bot engine closes its old side context and refreshes capabili
   const f = await setup();
   try {
     await page.setViewportSize({ width: 1360, height: 900 }); await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    const trigger = page.getByRole("button", { name: "侧边对话", exact: true }); await trigger.click();
+    await openSideConversation(page);
     await expect(page.getByRole("textbox", { name: "侧边问题", exact: true })).toBeVisible();
     // The panel mounts before native preparation. This scenario must actually
     // own a context before changing engines can be expected to dispose it.
     await expect.poll(f.openedCount).toBe(1);
     await f.changeEngine("deepseek", false);
-    await expect(trigger).toHaveCount(0); await expect(page.locator(".side-conversation")).toHaveCount(0);
+    await expect(page.locator(".side-conversation")).toHaveCount(0);
+    const tile = (await openStartPage(page)).getByRole("button", { name: "侧边对话", exact: true });
+    await expect(tile).toHaveCount(0);
     await expect.poll(() => f.disposed.length).toBe(1);
-    await f.changeEngine("codex", true); await expect(trigger).toBeVisible(); await trigger.click();
+    await f.changeEngine("codex", true); await expect(tile).toBeVisible(); await tile.click();
     await expect(page.locator(".side-exchange")).toHaveCount(0);
   } finally { await page.close(); await f.close(); }
 });
@@ -529,19 +535,19 @@ test("a hidden side conversation can be revealed without clearing it or stealing
   const f = await setup();
   try {
     await page.setViewportSize({ width: 1360, height: 900 }); await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    const trigger = page.getByRole("button", { name: "侧边对话", exact: true }), search = page.getByRole("button", { name: "搜索当前对话", exact: true });
-    await trigger.click();
+    const composer = page.getByRole("textbox", { name: "消息", exact: true });
+    await openSideConversation(page);
     const input = page.getByRole("textbox", { name: "侧边问题", exact: true });
     await input.fill("解释上下文"); await page.getByRole("button", { name: "发送侧边问题", exact: true }).click();
     await expect(page.locator(".side-exchange .markdown")).toContainText("增量同步"); await input.fill("保留侧边草稿");
     await page.getByRole("button", { name: "查看对话详情", exact: true }).click(); await expect(input).toBeHidden();
-    await trigger.click(); await expect(input).toBeFocused(); await expect(input).toHaveValue("保留侧边草稿"); expect(f.disposed).toEqual([]);
-    await search.click(); await expect(input).toBeHidden(); await expect(trigger).toHaveAttribute("aria-expanded", "false");
-    await trigger.click(); await expect(input).toBeVisible(); await expect(input).toBeFocused(); await expect(input).toHaveValue("保留侧边草稿");
+    await openSideConversation(page); await expect(input).toBeFocused(); await expect(input).toHaveValue("保留侧边草稿"); expect(f.disposed).toEqual([]);
+    await openConversationSearch(page); await expect(input).toBeHidden(); await expect(sidePanelToggle(page)).toHaveAttribute("aria-expanded", "false");
+    await openSideConversation(page); await expect(input).toBeVisible(); await expect(input).toBeFocused(); await expect(input).toHaveValue("保留侧边草稿");
     await expect(page.locator(".side-exchange .markdown")).toContainText("增量同步"); expect(f.disposed).toEqual([]);
-    await search.click(); await page.getByRole("button", { name: "关闭搜索", exact: true }).click();
-    await expect(input).toBeVisible(); await expect(search).toBeFocused();
-    await search.click(); await page.keyboard.press("Control+Shift+K");
+    await openConversationSearch(page); await page.getByRole("button", { name: "关闭搜索", exact: true }).click();
+    await expect(input).toBeVisible(); await expect(composer).toBeFocused();
+    await openConversationSearch(page); await page.keyboard.press("Control+Shift+K");
     await expect(input).toBeVisible(); await expect(input).toHaveValue("保留侧边草稿"); expect(f.disposed).toEqual([]);
   } finally { await page.close(); await f.close(); }
 });
@@ -550,7 +556,7 @@ test("side panel follows actual palette and compact-density preferences without 
   const f = await setup();
   try {
     await page.setViewportSize({ width: 1440, height: 940 }); await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await f.changeEngine("claude", true); await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await f.changeEngine("claude", true); await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await expect(panel.getByRole("textbox", { name: "侧边问题", exact: true })).toBeVisible();
     await expect(panel.getByText("侧边用量无法计入 Bot 预算，模型服务仍会计费。", { exact: true })).toHaveCount(0);
@@ -579,7 +585,7 @@ test("cancelling a side upload preserves every file and caption for one complete
   };
   try {
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true }), input = panel.getByRole("textbox", { name: "侧边问题", exact: true });
     await panel.locator('input[type="file"]').setInputFiles([
       { name: "first.txt", mimeType: "text/plain", buffer: Buffer.from("First file") },
@@ -603,7 +609,7 @@ test("workers without attachment capability keep text side questions usable", as
   const f = await setup(true, null);
   try {
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await expect(panel.getByRole("button", { name: "添加侧边附件", exact: true })).toBeDisabled();
     await panel.getByRole("textbox", { name: "侧边问题", exact: true }).fill("旧主机纯文字问题");
@@ -620,7 +626,7 @@ test("native side attachment menu stays inside the viewport and opens the picker
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
     // Exercise the desktop WebView branch. OS capture itself is tested separately.
     await page.evaluate(() => Object.assign(window, { isTauri: true }));
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await panel.getByRole("button", { name: "添加侧边附件", exact: true }).click();
     const menu = page.getByRole("group", { name: "添加附件", exact: true });
@@ -654,7 +660,7 @@ test("side recording shares the microphone controls, retains finished audio only
   try {
     const other = await f.hub.store.createConversation("owner", ["alpha"], "录音切换目标", "voice_other");
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     const mic = panel.getByRole("button", { name: "录制语音", exact: true });
     const mainMic = page.locator(".conversation-main").getByRole("button", { name: "录制语音", exact: true });
@@ -686,7 +692,7 @@ test("side recording shares the microphone controls, retains finished audio only
     await panel.getByRole("button", { name: "完成录音", exact: true }).click();
     await page.waitForFunction(() => typeof (window as any).releaseSideVoice === "function");
     await panel.getByRole("button", { name: "关闭侧边对话", exact: true }).click();
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click(); await expect(mic).toBeEnabled();
+    await openSideConversation(page); await expect(mic).toBeEnabled();
     await page.evaluate(() => (window as any).releaseSideVoice());
     await expect(panel.locator(".attachment-draft")).toHaveCount(0);
     // Native permission rejection is represented by the existing recorder error UI.
@@ -707,7 +713,7 @@ test("an older host rejecting tools and audio negotiation retains side attachmen
       return route.continue();
     });
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await expect(panel.getByRole("button", { name: "添加侧边附件", exact: true })).toBeEnabled();
     await expect.poll(() => rejected).toBeGreaterThan(0);
@@ -733,7 +739,7 @@ test("a transient capability failure retries the same negotiation instead of ope
       return route.continue();
     });
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await expect(panel.getByRole("textbox", { name: "侧边问题", exact: true })).toBeVisible();
     await expect.poll(() => f.openTools).toEqual(["inherited"]);
@@ -754,7 +760,7 @@ test("an older host rejecting only tool negotiation falls back one step and keep
       return route.continue();
     });
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await expect(panel.getByRole("button", { name: "录制语音", exact: true })).toBeEnabled();
     await expect(panel.getByRole("button", { name: "添加侧边附件", exact: true })).toBeEnabled();
@@ -768,7 +774,7 @@ test("Escape during a side recording in an empty panel keeps the recording inste
   const f = await setup(true, { images: false, files: "text" });
   try {
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true }), input = panel.getByRole("textbox", { name: "侧边问题", exact: true });
     await panel.getByRole("button", { name: "录制语音", exact: true }).click();
     await expect(panel.getByText("正在录音", { exact: true })).toBeVisible();
@@ -787,7 +793,7 @@ test("a side recording finished into a full draft is kept and the limit is repor
   const f = await setup(true, { images: false, files: "text" });
   try {
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true }), mic = panel.getByRole("button", { name: "录制语音", exact: true });
     await expect(mic).toBeEnabled();
     const chooser = page.waitForEvent("filechooser"); await panel.getByRole("button", { name: "添加侧边附件", exact: true }).click();
@@ -819,7 +825,7 @@ test("side sends an image without approval, survives navigation and never publis
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
     const main = page.locator(".conversation-main").getByRole("textbox", { name: "消息", exact: true });
     await main.fill("主对话草稿保留");
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await panel.getByRole("textbox", { name: "侧边问题", exact: true }).fill("发送侧边图片");
     await panel.getByRole("button", { name: "发送侧边问题", exact: true }).click();
@@ -840,7 +846,7 @@ test("side sends an image without approval, survives navigation and never publis
     expect((await f.hub.store.snapshot("owner", f.chat.id)).messages).toEqual(before);
     expect(f.mainCalls).toEqual([]);
     await panel.getByRole("button", { name: "关闭侧边对话", exact: true }).click();
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     await expect(panel.locator(".side-output-attachments")).toHaveCount(0);
   } finally { await page.close(); await f.close(); }
 });
@@ -852,7 +858,7 @@ test("side citations preserve split streams and sanitize display, copy and inser
   const f = await setup(true, null, { toolAccess: true, citationGates: gates });
   try {
     await pair(page, f.hub); await selectConversation(page, f.chat.title);
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     await panel.getByRole("textbox", { name: "侧边问题", exact: true }).fill("Search citation fixture");
     await panel.getByRole("button", { name: "发送侧边问题", exact: true }).click();

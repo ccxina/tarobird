@@ -12,7 +12,7 @@ import { customAgentIdSchema, type CustomAgentEntry } from "./custom-agents.js";
 export const createBotSchema = z.object({
   requestId: idSchema,
   name: z.string().trim().min(1).max(100),
-  engine: z.enum(["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp", "custom-acp"]),
+  engine: z.enum(["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp", "opencode", "custom-acp"]),
   customAgentId: customAgentIdSchema.optional(),
   model: z.string().trim().max(512),
   effort: z.enum(["", ...EFFORT_LEVELS]),
@@ -23,7 +23,7 @@ export const createBotSchema = z.object({
   // existing Bot must stay byte-identical for idempotent retries.
   role: botRoleSchema.optional(),
   dispatcher: dispatcherSettingsSchema.optional(),
-}).strict().refine(input => input.engine === "pi" || input.engine === "omp" || input.engine === "deepseek" || input.model.length <= 128, { message: "model_id_too_long", path: ["model"] })
+}).strict().refine(input => input.engine === "pi" || input.engine === "omp" || input.engine === "opencode" || input.engine === "deepseek" || input.model.length <= 128, { message: "model_id_too_long", path: ["model"] })
   .refine(input => (input.engine !== "pi" && input.engine !== "omp" && input.engine !== "custom-acp") || input.role !== "dispatcher", { message: "pi_dispatcher_unsupported", path: ["role"] })
   .refine(input => input.engine === "custom-acp" ? Boolean(input.customAgentId) : !input.customAgentId, { message: "custom_agent_id_mismatch", path: ["customAgentId"] })
   .refine(input => !input.deepseekConfigSource || input.engine === "deepseek", { message: "deepseek_source_requires_deepseek", path: ["deepseekConfigSource"] })
@@ -48,6 +48,8 @@ export type BotCatalog = {
   engines: {
     id: CreateBotInput["engine"];
     available: boolean;
+    /** True when the Host OS/platform does not support this engine (distinct from an uninstalled CLI). */
+    platformUnsupported?: true;
     models: { id: string; label?: string; provider?: string; modelId?: string; efforts: string[] }[];
     defaultModel: string;
     defaultEffort: string;

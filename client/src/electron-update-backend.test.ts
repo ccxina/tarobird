@@ -174,4 +174,102 @@ describe("Electron update backend", () => {
     await controller.install();
     expect(controller.state).toMatchObject({ phase: "error", error: "github_update_redownload_required", actionErrorId: 2 });
   });
+
+  it("handles Linux notice-only updates with a release link and never invokes download or install", async () => {
+    const calls: string[] = [];
+    const bridge = {
+      invoke: async <T,>(command: string) => {
+        calls.push(command);
+        if (command === "github_update_info") {
+          return {
+            configured: true,
+            version: "1.9.0",
+            provider: "linux-notice",
+            authenticated: false,
+            public: true,
+            noticeOnly: true,
+            releaseUrl: "https://github.com/cloveric/tarobird/releases/latest",
+          } as T;
+        }
+        if (command === "github_update_check") {
+          return {
+            offerId: "linux-1-10-0",
+            version: "1.10.0",
+            body: "Release notes",
+            noticeOnly: true,
+            releaseUrl: "https://github.com/cloveric/tarobird/releases/tag/v1.10.0",
+          } as T;
+        }
+        throw new Error(`unexpected command: ${command}`);
+      },
+      on: () => () => {},
+    };
+    const controller = new UpdateController(createElectronUpdateBackend(() => bridge as never));
+    await controller.check();
+    expect(controller.state).toMatchObject({
+      phase: "available",
+      provider: "linux-notice",
+      noticeOnly: true,
+      nextVersion: "1.10.0",
+      notes: "Release notes",
+      releaseUrl: "https://github.com/cloveric/tarobird/releases/tag/v1.10.0",
+      canBackgroundDownload: false,
+      noticePromptVisible: true,
+    });
+    // Calling download/install is a safe no-op for notice-only offers.
+    await controller.download();
+    await controller.install();
+    expect(calls).toEqual(["github_update_info", "github_update_check"]);
+
+    controller.dismissNoticePrompt();
+    expect(controller.state.noticePromptVisible).toBe(false);
+  });
+
+  it("preserves disabledByPolicy for distro packages with update checks disabled", async () => {
+    const calls: string[] = [];
+    const bridge = {
+      invoke: async <T,>(command: string) => {
+        calls.push(command);
+        if (command === "github_update_info") {
+          return {
+            configured: false,
+            version: "1.9.0",
+            provider: "linux-notice",
+            authenticated: false,
+            public: true,
+            noticeOnly: true,
+            disabledByPolicy: true,
+          } as T;
+        }
+        throw new Error(`must not call ${command}`);
+      },
+      on: () => () => {},
+    };
+    const controller = new UpdateController(createElectronUpdateBackend(() => bridge as never));
+    await controller.check();
+    expect(controller.state).toMatchObject({
+      phase: "disabled",
+      provider: "linux-notice",
+      disabledByPolicy: true,
+      noticeOnly: true,
+    });
+    expect(calls).toEqual(["github_update_info"]);
+  });
+
+  it("reports a Linux build without a release repository as disabled and never checks", async () => {
+    const calls: string[] = [];
+    const bridge = {
+      invoke: async <T,>(command: string) => {
+        calls.push(command);
+        if (command === "github_update_info") return { configured: false, version: "1.9.0", provider: "linux-notice", authenticated: false, noticeOnly: true, releaseRepositoryMissing: true } as T;
+        throw new Error(`must not call ${command}`);
+      },
+      on: () => () => {},
+    };
+    const controller = new UpdateController(createElectronUpdateBackend(() => bridge as never));
+    await controller.check();
+    expect(controller.state).toMatchObject({ phase: "disabled", provider: "linux-notice", releaseRepositoryMissing: true });
+    expect(controller.state.disabledByPolicy).toBeUndefined();
+    expect(calls).toEqual(["github_update_info"]);
+  });
 });

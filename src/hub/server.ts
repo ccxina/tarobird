@@ -1,3 +1,5 @@
+import { TEAMWORK_CONTINUE_CAPABILITY, TEAMWORK_PARTICIPANT_CAPABILITY, TEAMWORK_PARTICIPANT_ROUTE } from "../client-protocol/teamwork-participant.js";
+import { HubTeamworkParticipants } from "./teamwork-participants.js";
 import { emptyTeamworkCancellation, TEAMWORK_STOP_CAPABILITY, teamworkHostKeySchema, teamworkStopInputSchema } from "../client-protocol/teamwork-stop.js";
 import { TEAMWORK_INPUT_STATUS_CAPABILITY, type TeamworkInputStatus } from "../client-protocol/teamwork-progress.js";
 import { HubTeamworkStop } from "./teamwork-stop.js";
@@ -22,6 +24,8 @@ import { localPluginProofSchema } from "../client-protocol/local-plugin-package.
 import { OfficialPluginCatalogService, type OfficialPluginCatalogOptions } from "./official-plugin-catalog.js";
 import { CanvasAgentBroker } from "./canvas-agent.js";
 import { CANVAS_AGENT_HOST_CAPABILITY, canvasAgentTokenRequestSchema } from "../client-protocol/infinite-canvas.js";
+import { PluginAgentBroker } from "./plugin-agent.js";
+import { PLUGIN_AGENT_HOST_CAPABILITY, pluginAgentIdSchema, pluginAgentTokenRequestSchema } from "../client-protocol/plugin-agent.js";
 import { HubRemoteScreen } from "./remote-screen.js";
 import { RemoteScreenSockets } from "./remote-screen-sockets.js";
 import { signedScreenConfigureSchema, screenStopSchema, SCREEN_MAX_CONTROL_BYTES } from "../client-protocol/remote-screen.js";
@@ -36,6 +40,9 @@ import { ConversationBatchOperations } from './conversation-batch.js';
 import { nativeInputControlRequestSchema, STEERING_WORKBENCH_CAPABILITY } from "../client-protocol/steering.js";
 import { NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY, nativeInputControlResultSchema } from "../client-protocol/native-input.js";
 import { STEERING_OUTCOME_CAPABILITY } from "../client-protocol/steering-outcome.js";
+import { CliUpdateChecker } from "./cli-updates.js";
+import { CliUpdateInstaller } from "./cli-update-installer.js";
+import { cliInstallRequestSchema } from "../client-protocol/cli-updates.js";
 import { HubEngineSettings } from "./engine-settings.js";
 import { HubCustomAgents } from "./custom-agents.js";
 import { customAgentDeleteInputSchema, customAgentProbeInputSchema, customAgentSaveInputSchema } from "../client-protocol/custom-agents.js";
@@ -59,8 +66,8 @@ import { BotMessages, messageHostId } from "./bot-messages.js";
 import { STEER_CALL_TIMEOUT_MS, STEER_RECONCILE_TIMEOUT_MS, STEER_STATUS_TIMEOUT_MS, botMessageSteeringProofTarget } from "./bot-message-steering.js";
 import { BOT_MESSAGE_STEER_CAPABILITY, botMessageSteeringCommandSchema } from "../client-protocol/bot-message-delivery.js";
 import { HubAgentBuses } from "./agent-bus.js";
-import { HubTeamworkWorkflows } from "./teamwork.js";
-import { TEAMWORK_CAPABILITY } from "../client-protocol/teamwork.js";
+import { HubTeamworkWorkflows, teamworkDetailForReader, teamworkWorkflowForReader, teamworkWorkflowSummary } from "./teamwork.js";
+import { TEAMWORK_CAPABILITY, TEAMWORK_TEXT_REPLY_CAPABILITY } from "../client-protocol/teamwork.js";
 import { TEAMWORK_BACKGROUND_CAPABILITY } from "../client-protocol/teamwork-turn.js";
 import { HubTeamworkRunner } from "./teamwork-runner.js";
 import { HubGroupDiscussions } from "./group-discussions.js";
@@ -78,7 +85,7 @@ import { botLocalRequestSchema, deliveryTurnOutcomeSchema, TargetResolutionError
 import { HubPromptQueue, supportsPromptQueueEngine } from "./prompt-queue.js";
 import { ATTACHMENT_ADMIN_DELETE_PATH, ATTACHMENT_ADMIN_LIST_PATH, ATTACHMENT_ADMIN_SUMMARY_PATH, attachmentAdminDeleteSchema, attachmentAdminListQuerySchema } from "../client-protocol/attachment-admin.js";
 import { attachmentAdminList, attachmentAdminSummary, retireAttachments } from "./attachment-admin.js";
-import { PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, promptQueueMutationSchema } from "../client-protocol/prompt-queue.js";
+import { QUEUE_STEER_CAPABILITY, PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, promptQueueMutationSchema } from "../client-protocol/prompt-queue.js";
 import { RunJournal } from "./run-journal.js";
 import { HubRunChanges } from "./run-changes.js";
 import { RUN_CHANGES_CAPABILITY, runChangesQuerySchema, runChangeFileQuerySchema } from "../client-protocol/run-changes.js";
@@ -93,8 +100,8 @@ import { HOST_BALANCE_PREFERENCES_PATH } from "../client-protocol/host-balancer.
 import { readHostBalanceResources } from "./host-balance-resources.js";
 import { hostNameSchema } from "../client-protocol/host-profile.js";
 import { PrivateNetwork } from "./private-network.js";
-import { certificateAuthorityFromChain, lanInterfaceKey, HostRoutes, type ManagedListener } from "./host-routes.js";
-import { HOST_ROUTES_PATH, HOST_LAN_SELECTION_PATH, managedLanSelectionSchema } from "../client-protocol/host-routes.js";
+import { certificateAuthorityFromChain, lanInterfaceKey, HostRoutes, type HostRoutesOptions, type ManagedListener } from "./host-routes.js";
+import { HOST_ROUTES_PATH, HOST_LAN_SELECTION_PATH, HOST_ROUTE_SELF_CHECK_PATH, managedLanSelectionSchema } from "../client-protocol/host-routes.js";
 import { HOST_CLOUDFLARE_PATH, HOST_CLOUDFLARE_QUICK_PATH, cloudflareQuickActionProofText, cloudflareQuickActionSchema, cloudflareUpdateProofText, cloudflareUpdateSchema } from "../client-protocol/cloudflare.js";
 import { HubCloudflareTunnel } from "./cloudflare-tunnel.js";
 import { markDeviceNameAlias } from "./network-device-name.js";
@@ -104,12 +111,13 @@ import { permissionPatchSchema, permissionResultSchema } from "../client-protoco
 import { personaPatchSchema, personaResultSchema } from "../client-protocol/persona.js";
 import { steerRequestSchema, steerResultSchema, steerStatusSchema } from "../client-protocol/steering.js";
 import { CONTEXT_USAGE_CAPABILITY, contextUsageSchema } from "../client-protocol/context-usage.js";
-import { ENGINE_TASKS_CAPABILITY, SWARM_TASKS_CAPABILITY, stripSwarmTaskFields, engineSessionRecoverySchema, engineTaskSnapshotSchema, engineTaskStopSchema, engineTaskControlResultSchema } from "../client-protocol/engine-tasks.js";
+import { ENGINE_TASKS_CAPABILITY, ENGINE_TASK_DETAILS_CAPABILITY, SWARM_TASKS_CAPABILITY, stripSwarmTaskFields, stripTaskDetailFields, engineSessionRecoverySchema, engineTaskDetailResponseSchema, engineTaskSnapshotSchema, engineTaskStopSchema, engineTaskControlResultSchema } from "../client-protocol/engine-tasks.js";
 import { PI_SESSION_CAPABILITY, piSessionChangeSchema, piSessionSnapshotSchema, piSessionResultSchema } from "../client-protocol/pi-session.js";
 import { SPEED_SETTINGS_CAPABILITY, speedPatchSchema, speedResultSchema } from "../client-protocol/speed.js";
 import { deviceActionProofSchema } from "../client-protocol/device-actions.js";
 import { conversationEffortPatchSchema, effortPatchSchema, effortResultSchema, type EffortValue } from "../client-protocol/effort.js";
-import { MODEL_REFRESH_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, codexPickerResultSchema, conversationModelPatchSchema, deepSeekDefaultUnavailable, modelPatchSchema, modelResultSchema, type ModelSettings } from "../client-protocol/model.js";
+import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS } from "../client-protocol/deepseek-catalog-timing.js";
+import { DEEPSEEK_SETTINGS_CAPABILITY, MODEL_REFRESH_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, codexPickerResultSchema, conversationModelPatchSchema, deepSeekDefaultUnavailable, modelPatchSchema, modelResultSchema, type ModelSettings } from "../client-protocol/model.js";
 import { HubAvatars } from "./avatars.js";
 import { avatarTargetSchema } from "../client-protocol/avatars.js";
 import { readCollaboration, saveCollaboration } from "./collaboration.js";
@@ -141,6 +149,7 @@ import { HOST_TERMINAL_CONFIGURE_PATH, HOST_TERMINAL_STATUS_PATH, HOST_TERMINALS
 import { HubHostTerminal, type TerminalProcessHandle } from "./host-terminal.js";
 import { HOST_RESOURCES_PATH, HOST_RESOURCES_STOP_PATH, hostResourceStopRequestSchema } from "../client-protocol/host-resources.js";
 import { HubHostResources, type OsProcessSample } from "./host-resources.js";
+import { botRestartCancelSchema } from "../client-protocol/bot-restart.js";
 import { BotManager, createBotSchema, type BotManagerOptions } from "./bot-manager.js";
 import { deepseekConfigSourceSchema } from "../state/deepseek-config-source.js";
 import { DEEPSEEK_CATALOG_INTERACTIVE_QUERY } from "../client-protocol/deepseek-catalog-timing.js";
@@ -161,7 +170,7 @@ import { pipeline } from "node:stream/promises";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { AUDIO_RECORDING_CAPABILITY, SERVER_CAPABILITIES, CHUNK_BYTES, MAX_FRAME_BYTES, blocksText, idSchema, messageSchema, pairingSchema, parseClientFrame, type Block, type CardElement, type ClientFrame, type Conversation, type HubEvent, type Json, type Message } from "../client-protocol/index.js";
-import { DISPATCH_CAPABILITY, legacyDispatcherSettings, legacyDispatchTicket, REMOTE_DISPATCH_TARGET_BOT } from "../client-protocol/dispatch.js";
+import { DISPATCH_CAPABILITY, acceptedDispatchEngines, dispatchNodesResponseFor, legacyDispatcherSettings, legacyDispatchTicket, REMOTE_DISPATCH_TARGET_BOT } from "../client-protocol/dispatch.js";
 import { HubDispatch } from "./dispatch.js";
 import { handleRemoteDispatchRequest, readCrossHostDispatchGrants, readLocalHostLoad, updateCrossHostDispatchGrants, type RemoteDispatchContext } from "./dispatch-remote.js";
 import { BOT_PASSPORT_TTL_MS, type BotPassport } from "../client-protocol/bot-messages.js";
@@ -175,13 +184,16 @@ const omitConversationWorkspace = (conversation: Conversation): Conversation => 
 };
 import { CARD_EXTRA_STREAM_CAPABILITY, messageDelta } from "../client-protocol/stream.js";
 import { CONVERSATION_SYNC_CAPABILITY, SNAPSHOT_ACTIVITY_CAPABILITY, SNAPSHOT_DELTA_CAPABILITY, SNAPSHOT_DELTA_THRESHOLD, SNAPSHOT_EVENT_THRESHOLD, SYNC_LINEAGE_CAPABILITY } from "../client-protocol/snapshot.js";
-import { EXTERNAL_ROUTE_ALERT_UNCONFIGURED, botPublishSchema, instanceFrameSchema } from "../client-protocol/instance.js";
+import { DEFERRED_DELIVERY_CAPABILITY, EXTERNAL_ROUTE_ALERT_UNCONFIGURED, botPublishSchema, deferredDeliverySchema, instanceFrameSchema } from "../client-protocol/instance.js";
 import { HubAttachments } from "./attachments.js";
 import { HubAuth, hashSecret, parsePublicKey, type AuthSession } from "./auth.js";
 import { assertSafeBind, isLocalNetworkAddress, isLoopback, isTailscaleAddress, NATIVE_ORIGINS, type ListenerExposure } from "./network.js";
 import { HubError, HubStore, newId } from "./store.js";
-import { NOTIFICATION_OPTION_KEYS, notificationPreferencesSchema, pushSubscriptionSchema, pushRotationSchema } from "../client-protocol/push.js";
-import { allowedApnsTopics, assertApnsTopicAllowed, createPushSender, validatePushDestination, type PushConfig } from "./push/providers.js";
+import { NOTIFICATION_OPTION_KEYS, notificationBotMuteSchema, notificationPreferencesSchema, notificationShowsPreview, pushSubscriptionSchema, pushRotationSchema, quietNow, type PushPayload } from "../client-protocol/push.js";
+import { genericNotificationBody } from "../client-protocol/notification-content.js";
+import { allowedApnsTopics, assertApnsTopicAllowed, createPushSender, validatePushDestination, type PushConfig, type PushSender } from "./push/providers.js";
+import { RELAY_CERT_ALERTS_PATH, RELAY_CERT_ALERT_CONVERSATION_ID, formatRelayCertPushBody, type RelayCertAlert } from "../client-protocol/relay-cert-alerts.js";
+import { RelayCertMonitor, type RelayCertMonitorOptions } from "./relay-cert-monitor.js";
 import { PushWorker } from "./push/worker.js";
 import { effectivePreferences, parseNotificationOptions, parsePreferences } from "./push/model.js";
 import type { GoogleDocs } from "../gdocs/client.js";
@@ -195,12 +207,14 @@ import { ShutdownErrors } from "./shutdown.js";
 
 const SNAPSHOT_WINDOW_MESSAGES = 32, SNAPSHOT_WINDOW_BYTES = 1024 * 1024;
 const BOT_RPC_TIMEOUT_MS = 10_000;
-/** Model/effort reads and saves may run an explicit DeepSeek catalog refresh (12 s budget)
+// Only this fixed, data-free reply may use the independent session reader.
+const CLIENT_PONG = Object.freeze({ v: 1, type: "pong" });
+/** Model/effort reads and saves may run a legacy DeepSeek catalog refresh (12 s budget)
  * or Antigravity `agy models` discovery (15 s budget). The RPC outlives both, so a slow
  * but successful catalog read is not reported as an unconfirmed save. */
 export const BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS = 18_000;
 type SnapshotTransfer = { id: string; sent: number; received: number; bytes: number; pending: { count: number; bytes: number }[]; changed?: () => void };
-type Client = { codexCatalogBots?: Set<string>; foreground: boolean; lastSeenAt: number; ws: WebSocket; session?: AuthSession; rejected?: "device_revoked" | "session_expired"; capabilities: string[]; cursors: Record<string, number>; syncLineages: Record<string, string>; conversationIds: Set<string>; readySent: boolean; pendingPublications: unknown[]; syncing: boolean; pendingSync: Set<string>; syncingConversations: Set<string>; syncFailures: Set<string>; streams: Map<string, Message>; snapshot?: SnapshotTransfer };
+type Client = { isOwner?: boolean; codexCatalogBots?: Set<string>; foreground: boolean; lastSeenAt: number; ws: WebSocket; session?: AuthSession; rejected?: "device_revoked" | "session_expired"; capabilities: string[]; cursors: Record<string, number>; syncLineages: Record<string, string>; conversationIds: Set<string>; readySent: boolean; pendingPublications: unknown[]; syncing: boolean; pendingSync: Set<string>; syncingConversations: Set<string>; syncFailures: Set<string>; streams: Map<string, Message>; snapshot?: SnapshotTransfer };
 /** Older gateways parse turn metadata strictly and predate design.open: give
  * them the context exactly as an older App would have frozen it. */
 function gatewayWorkbenchMetadata<T extends { workbench?: WorkbenchContext }>(metadata: T, designOpen: boolean): T {
@@ -208,11 +222,11 @@ function gatewayWorkbenchMetadata<T extends { workbench?: WorkbenchContext }>(me
   const { workbench, ...rest } = metadata, { openTarget: _opener, ...context } = workbench;
   return (workbenchOpenerOnly(workbench) ? rest : { ...rest, workbench: context }) as T;
 }
-type BotConnection = { teamworkStop: boolean; teamworkInputStatus: boolean; codexPicker: boolean; modelRefresh: boolean; externalRouteAlertUnconfigured: boolean; canvasAgent: boolean; audioRecording: boolean; botSteer: boolean; steeringWorkbench: boolean; engineQuota: boolean; engineQuotaAccountMatch: boolean; contextUsage: boolean; history: boolean; designOpen: boolean; nativeInput: boolean; nativeReviewInput: boolean; engineTasks: boolean; piSession: boolean; speedSettings: boolean; ws: WebSocket; botId: string; queueCapable: boolean; queuePull: boolean; queueAdvertised: boolean; botMessages: boolean; agentBus: boolean; groupDiscussion: boolean; remoteGroupDiscussion: boolean; groupHandoffs: boolean; groupProjectTasks: boolean; groupRoomMemberIdentity: boolean; voicePolicy: boolean; widgetPolicy: boolean; replayQueue: boolean; ready: boolean };
+type BotConnection = { teamworkStop: boolean; teamworkInputStatus: boolean; codexPicker: boolean; deepseekSettings: boolean; modelRefresh: boolean; externalRouteAlertUnconfigured: boolean; canvasAgent: boolean; pluginAgent: boolean; audioRecording: boolean; botSteer: boolean; steeringWorkbench: boolean; engineQuota: boolean; engineQuotaAccountMatch: boolean; contextUsage: boolean; history: boolean; designOpen: boolean; nativeInput: boolean; nativeReviewInput: boolean; engineTasks: boolean; engineTaskDetails: boolean; piSession: boolean; speedSettings: boolean; ws: WebSocket; botId: string; queueCapable: boolean; queueSteer: boolean; queuePull: boolean; queueAdvertised: boolean; botMessages: boolean; agentBus: boolean; groupDiscussion: boolean; remoteGroupDiscussion: boolean; groupHandoffs: boolean; groupProjectTasks: boolean; groupRoomMemberIdentity: boolean; voicePolicy: boolean; widgetPolicy: boolean; replayQueue: boolean; deferredDeliveries?: Set<string>; ready: boolean };
 type QueueTakeResult = { payload: { message: Message } & Record<string, unknown>; peerProjectTask?: true; reviewResume?: true };
 type Rpc = { resolve: (value: Json) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; ws: WebSocket };
 export interface HubTlsListener { exposure?: ListenerExposure; host: string; port: number; tls: TlsOptions; managed?: boolean }
-export interface HubServerOptions { pluginArtifactsDir?: string; officialPluginCatalog?: OfficialPluginCatalogOptions; voiceSettings?: HubVoiceSettings; asrSetup?: QwenAsrSetup; /** Internal lease duration override for isolated tests. */ drainLeaseMs?: number; /** Max silence before a foreground client socket stops suppressing pushes. */ foregroundTimeoutMs?: number; relaySources?: RelaySources; screenUdpRelay?: ConstructorParameters<typeof HubRemoteScreen>[4]; exposure?: ListenerExposure; maxFileBytes?: number; managedBots?: BotManagerOptions; hostResourcesSampler?: () => Promise<OsProcessSample[]>; hostResourcesBotPids?: () => Map<string, number>; hostResourcesTurnPids?: (botId: string) => ReadonlyMap<string, readonly number[]> | undefined; hostResourcesKillPid?: (pid: number) => Promise<void>; hostResourcesStopBotTurn?: (botId: string, conversationId: string, userId: string) => Promise<boolean>; hostResourcesDesktopAppPid?: number | (() => number | undefined); hostResourcesSampleCacheTtlMs?: number; hostResourcesNow?: () => number; hostTerminalSpawner?: (options: { cwd: string; cols: number; rows: number }) => Promise<TerminalProcessHandle>; hostTerminalDefaultWorkspace?: string; hostTerminalIdleTimeoutMs?: number; stateDir: string; host?: string; port?: number; tls?: TlsOptions; instancePort?: number; edgePort?: number; tlsListeners?: HubTlsListener[]; push?: PushConfig; origins?: string[]; clientDir?: string; googleDocs?: () => Promise<GoogleDocs>; onWarning?: (code: string) => void; networkExchange?: typeof exchangeNetworkPeer }
+export interface HubServerOptions { pluginArtifactsDir?: string; officialPluginCatalog?: OfficialPluginCatalogOptions; voiceSettings?: HubVoiceSettings; asrSetup?: QwenAsrSetup; /** Internal lease duration override for isolated tests. */ drainLeaseMs?: number; /** Max silence before a foreground client socket stops suppressing pushes. */ foregroundTimeoutMs?: number; pushSender?: PushSender; relayCertMonitor?: Omit<RelayCertMonitorOptions, "db" | "stateDir" | "hubPublicKey" | "getHostName" | "getSharedRoutes" | "onAlertsChanged" | "onAlertTriggered" | "onAudit" | "onWarning">; relaySources?: RelaySources; screenUdpRelay?: ConstructorParameters<typeof HubRemoteScreen>[4]; exposure?: ListenerExposure; maxFileBytes?: number; managedBots?: BotManagerOptions; hostResourcesSampler?: () => Promise<OsProcessSample[]>; hostResourcesBotPids?: () => Map<string, number>; hostResourcesTurnPids?: (botId: string) => ReadonlyMap<string, readonly number[]> | undefined; hostResourcesKillPid?: (pid: number) => Promise<void>; hostResourcesStopBotTurn?: (botId: string, conversationId: string, userId: string) => Promise<boolean>; hostResourcesDesktopAppPid?: number | (() => number | undefined); hostResourcesSampleCacheTtlMs?: number; hostResourcesNow?: () => number; hostTerminalSpawner?: (options: { cwd: string; cols: number; rows: number }) => Promise<TerminalProcessHandle>; hostTerminalDefaultWorkspace?: string; hostTerminalIdleTimeoutMs?: number; stateDir: string; host?: string; port?: number; tls?: TlsOptions; instancePort?: number; edgePort?: number; tlsListeners?: HubTlsListener[]; push?: PushConfig; origins?: string[]; clientDir?: string; googleDocs?: () => Promise<GoogleDocs>; onWarning?: (code: string) => void; networkExchange?: typeof exchangeNetworkPeer; selfCheckRoute?: HostRoutesOptions["selfCheckRoute"] }
 export class HubServer {
   private readonly relaySources: RelaySources;
   private readonly fragmentSockets = new WeakSet<WebSocket>();
@@ -230,6 +244,8 @@ export class HubServer {
   readonly workspaceFiles: HubWorkspaceFiles;
   readonly runChanges: HubRunChanges;
   readonly engineSettings: HubEngineSettings;
+  readonly cliUpdates: CliUpdateChecker;
+  readonly cliInstaller: CliUpdateInstaller;
   readonly customAgents: HubCustomAgents;
   readonly widgetSettings: HubWidgetSettings;
   private readonly sideSessions: HubSideSessions;
@@ -238,12 +254,15 @@ export class HubServer {
   readonly profile: HostProfile;
   readonly network: PrivateNetwork;
   readonly hostRoutes: HostRoutes;
+  readonly relayCertMonitor: RelayCertMonitor;
+  private readonly systemPushTimers = new Set<ReturnType<typeof setTimeout>>();
   readonly cloudflare: HubCloudflareTunnel;
   readonly botMessages: BotMessages;
   readonly agentBuses: HubAgentBuses;
   readonly teamworks: HubTeamworkWorkflows;
   private readonly teamworkStop: HubTeamworkStop;
   readonly teamworkRunner: HubTeamworkRunner;
+  readonly teamworkParticipants: HubTeamworkParticipants;
   readonly dispatch: HubDispatch;
   private readonly remoteDispatchCtx: RemoteDispatchContext;
   readonly groupDiscussions: HubGroupDiscussions;
@@ -271,6 +290,10 @@ export class HubServer {
   private effortOperations = new Map<string, Promise<void>>();
   private readonly activeBotDispatches = new Map<string, Set<Promise<void>>>();
   private readonly deferredQueuePullBots = new Set<string>();
+  private readonly queueWakeRetries = new Map<BotConnection, {
+    timer: ReturnType<typeof setTimeout>;
+    waiting: Set<string>;
+  }>();
   private workspaceOperations = new Map<string, Promise<void>>();
   private pendingRpc = new Map<string, Rpc>();
   private actionDispatch = new Set<string>();
@@ -278,6 +301,7 @@ export class HubServer {
   private readonly workbench: WorkbenchBroker;
   private readonly designSharing: DesignShareBroker;
   readonly canvasAgent: CanvasAgentBroker;
+  readonly pluginAgent: PluginAgentBroker;
   readonly officialPluginCatalog: OfficialPluginCatalogService;
   /** /steer calls awaiting their Bot, by steering record. A review turn may
    * begin once, only while its own call is in flight on the same socket. */
@@ -406,8 +430,8 @@ export class HubServer {
   cancelHostDrain(drainId?: string): Promise<void> { return this.transitionHostDrain(async () => {
     await this.botManager?.cancelDrain(drainId);
     if (this.hostDrainLease) clearTimeout(this.hostDrainLease.timer); this.hostDrainLease = undefined;
-    // Replay any in-flight fenced input that a worker deferred while drain was active.
-    for (const connection of this.bots.values()) connection.replayQueue = true;
+    // Older Gateways cannot report which in-flight claims they deferred.
+    for (const connection of this.bots.values()) if (!connection.deferredDeliveries) connection.replayQueue = true;
     await this.dispatchPending();
   }); }
   private pushWorker: PushWorker;
@@ -427,7 +451,7 @@ export class HubServer {
       changed: async conversation => { await this.broadcastConversation(conversation, client => client.session?.userId === conversation.ownerId, undefined, true); },
       log: line => options.onWarning?.(line),
     });
-    this.remoteScreen = new HubRemoteScreen(store, auth, undefined, undefined, options.screenUdpRelay);
+    this.remoteScreen = new HubRemoteScreen(store, auth, undefined, undefined, options.screenUdpRelay, line => options.onWarning?.(line));
     this.hostTerminal = new HubHostTerminal({
       store,
       auth,
@@ -457,6 +481,7 @@ export class HubServer {
     this.workbench = new WorkbenchBroker(store);
     this.designSharing = new DesignShareBroker({repository:metaDesignShareRepository(store.db),requireMember:(userId,conversationId)=>store.db.serial(()=>store.requireMember(userId,conversationId)),userName:async userId=>(await store.user(userId))?.name});
     this.canvasAgent = new CanvasAgentBroker(store);
+    this.pluginAgent = new PluginAgentBroker(store);
     this.officialPluginCatalog = new OfficialPluginCatalogService({
       stateDir: options.stateDir,
       pluginArtifactsDir: options.pluginArtifactsDir ?? path.resolve("dist/plugins"),
@@ -464,9 +489,12 @@ export class HubServer {
       options: options.officialPluginCatalog,
     });
     this.disposers.push(() => this.canvasAgent.dispose());
+    this.disposers.push(() => this.pluginAgent.dispose());
     this.runChanges = new HubRunChanges(store);
     this.relaySources = options.relaySources ?? new RelaySources();
     this.engineSettings = new HubEngineSettings(options.stateDir, () => options.managedBots?.env ?? process.env);
+    this.cliUpdates = new CliUpdateChecker(this.engineSettings);
+    this.cliInstaller = new CliUpdateInstaller(this.engineSettings, this.cliUpdates);
     this.customAgents = new HubCustomAgents(options.stateDir, () => this.engineSettings.environment());
     this.widgetSettings = new HubWidgetSettings(options.stateDir);
     this.sideSessions = new HubSideSessions(store, auth, (botId, method, params, timeout) => this.callBot(botId, method, params, timeout), botId => this.bots.get(botId)?.audioRecording ?? false);
@@ -478,7 +506,7 @@ export class HubServer {
       exchange: options.networkExchange ?? ((host, request) => exchangeNetworkPeer(host, request, { signal: this.networkAbort.signal })),
       verifyManagedDirect: route => this.hostRoutes.isListeningManagedDirect(route),
     });
-    this.hostRoutes = new HostRoutes({ store, network: this.network, publicKey: auth.publicKey, stateDir: options.stateDir, listeners: () => this.managedListeners() });
+    this.hostRoutes = new HostRoutes({ store, network: this.network, publicKey: auth.publicKey, stateDir: options.stateDir, listeners: () => this.managedListeners(), ...(options.selfCheckRoute ? { selfCheckRoute: options.selfCheckRoute } : {}) });
     this.hostResources = new HubHostResources({
       store,
       desktopAppPid: options.hostResourcesDesktopAppPid,
@@ -661,6 +689,11 @@ export class HubServer {
       readInputStatus: this.botMessages.readTeamworkInputStatus,
       cancelWork: scopeId => this.teamworkStop.stop({ sourceKey: auth.publicKey, scopeId }),
     });
+    this.teamworkParticipants = new HubTeamworkParticipants(store, this.teamworks, this.teamworkRunner, this.botMessages, {
+      request: (key, request, signal) => this.crossHostGroups.teamworkRequest(key, request, signal),
+      track: task => this.trackTask(task.catch(() => options.onWarning?.("teamwork_participant_failed"))),
+      dispatch: botId => this.scheduleDispatch(botId),
+    });
     this.groupDiscussions = new HubGroupDiscussions(store, {
       stopping: () => this.stopping,
       workerCapable: (botId, remoteSpeakers) => {
@@ -766,12 +799,100 @@ export class HubServer {
       }
       return result;
     });
-    const pushSender = createPushSender(options.push ?? {}), pushHostId = `hub_${createHash("sha256").update(Buffer.from(this.auth.publicKey, "base64")).digest("hex")}`;
-    this.disposers.push(pushSender.close);
+    const ownedPushSender = options.pushSender ? undefined : createPushSender(options.push ?? {});
+    const pushSender: PushSender = options.pushSender ?? ownedPushSender!;
+    const pushHostId = `hub_${createHash("sha256").update(Buffer.from(this.auth.publicKey, "base64")).digest("hex")}`;
+    if (ownedPushSender) this.disposers.push(ownedPushSender.close);
+    this.disposers.push(() => {
+      for (const timer of this.systemPushTimers) clearTimeout(timer);
+      this.systemPushTimers.clear();
+    });
     const foregroundTimeoutMs = options.foregroundTimeoutMs ?? 20_000;
     this.pushWorker = new PushWorker(store, (subscription, payload) => pushSender(subscription, { ...payload, hostId: pushHostId }), (deviceId) => {
       const now = Date.now();
       return [...this.clients].some((c) => c.session?.deviceId === deviceId && c.foreground && c.ws.readyState === WebSocket.OPEN && now - c.lastSeenAt <= foregroundTimeoutMs);
+    });
+    const deliverOwnerSystemPush = async (alert: RelayCertAlert): Promise<void | { deferred?: boolean }> => {
+      if (this.stopping) return { deferred: true };
+      const rows = await this.store.db.serial(() => this.store.db.all<{
+        id: string;
+        push_json: string;
+        binding_revision: string | null;
+        preferences_json: string | null;
+        options_json: string | null;
+      }>(
+        "SELECT d.id,d.push_json,b.revision binding_revision,p.preferences_json,o.options_json FROM devices d LEFT JOIN push_bindings b ON b.device_id=d.id LEFT JOIN device_preferences p ON p.device_id=d.id LEFT JOIN device_notification_options o ON o.device_id=d.id WHERE d.user_id='owner' AND d.revoked=0 AND d.push_json IS NOT NULL",
+      ));
+      const now = (options.relayCertMonitor?.now ?? Date.now)();
+      const urgent = alert.status === "imminent" || alert.status === "expired" || alert.status === "identity_mismatch";
+      let attempted = 0;
+      let quietDeferred = 0;
+      for (const row of rows) {
+        if (this.stopping) return { deferred: true };
+        let rawSub: unknown;
+        try { rawSub = JSON.parse(row.push_json); } catch { continue; }
+        const sub = pushSubscriptionSchema.safeParse(rawSub);
+        if (!sub.success) continue;
+        const prefs = effectivePreferences(row.preferences_json, row.options_json);
+        if (!prefs.enabled) continue;
+        if (!urgent && quietNow(prefs, now)) { quietDeferred++; continue; }
+        attempted++;
+        const body = notificationShowsPreview(prefs)
+          ? formatRelayCertPushBody(alert, prefs.timeZone)
+          : genericNotificationBody("action");
+        const payload: PushPayload = {
+          id: alert.id,
+          hostId: pushHostId,
+          title: "TaroCub",
+          body,
+          conversationId: RELAY_CERT_ALERT_CONVERSATION_ID,
+          messageId: alert.id,
+          kind: "action",
+          at: alert.checkedAt,
+        };
+        const attemptDelivery = async (attempt: number): Promise<void> => {
+          if (this.stopping) return;
+          const result = await pushSender(sub.data, payload).catch(() => "retry" as const);
+          if (result === "gone") {
+            await this.store.db.transaction(async () => {
+              await this.store.db.run(
+                "UPDATE devices SET push_json=NULL WHERE id=? AND push_json=? AND (SELECT revision FROM push_bindings WHERE device_id=devices.id) IS ?",
+                [row.id, row.push_json, row.binding_revision],
+              );
+            }).catch(() => undefined);
+            return;
+          }
+          if (result === "retry" && attempt < 4 && !this.stopping) {
+            const delayMs = Math.min(60_000, 2_000 * 2 ** attempt);
+            const timer = setTimeout(() => {
+              this.systemPushTimers.delete(timer);
+              this.trackTask(attemptDelivery(attempt + 1).catch(() => undefined));
+            }, delayMs);
+            timer.unref();
+            this.systemPushTimers.add(timer);
+          }
+        };
+        await attemptDelivery(0);
+      }
+      if (this.stopping || (attempted === 0 && quietDeferred > 0)) return { deferred: true };
+    };
+    this.relayCertMonitor = new RelayCertMonitor({
+      db: store.db,
+      stateDir: options.stateDir,
+      hubPublicKey: this.auth.publicKey,
+      getHostName: async () => (await this.profile.read()).name,
+      getSharedRoutes: async () => (await this.hostRoutes.view()).routes.map(item => item.route),
+      onAlertsChanged: (alerts) => {
+        for (const client of this.clients) {
+          if (client.isOwner && client.readySent) {
+            this.publishClient(client, { v: 1, type: "relay.cert-alerts.updated", alerts });
+          }
+        }
+      },
+      onAlertTriggered: deliverOwnerSystemPush,
+      onAudit: (kind, detail) => this.store.audit(kind, "hub", detail),
+      onWarning: options.onWarning,
+      ...options.relayCertMonitor,
     });
     this.http = options.tls ? createTlsServer(options.tls) : createServer();
     this.attachListener(this.http, options.host ?? "127.0.0.1", options.port ?? 0, !!options.tls, !options.tls, options.exposure);
@@ -797,6 +918,7 @@ export class HubServer {
     this.disposers.push(auth.onRevoke((deviceId) => {
       this.sideSessions.revoke(deviceId);
       this.canvasAgent.revokeForDevice(deviceId);
+      this.pluginAgent.revokeForDevice(deviceId);
       for (const [controller, session] of this.downloads) if (session.deviceId === deviceId) controller.abort(new HubError("device_revoked", 401));
     }));
     // A separate CLI process can revoke a device or enqueue maintenance work.
@@ -959,11 +1081,14 @@ export class HubServer {
       }, 30_000); retryListeners.unref(); hub.disposers.push(() => clearInterval(retryListeners));
       if (options.managedBots) {
         const running = hub;
-        hub.botManager = new BotManager(store, options.stateDir, { ...options.managedBots, engineSettings: hub.engineSettings, customAgents: hub.customAgents, onRestartAdmissionResumed: id => { const connection = running.bots.get(id); if (connection) connection.replayQueue = true; running.scheduleDispatch(id); } }, () => running.instanceUrl, (id) => running.broadcastBotStatus(id), options.onWarning);
+        hub.botManager = new BotManager(store, options.stateDir, { ...options.managedBots, engineSettings: hub.engineSettings, customAgents: hub.customAgents, onRestartAdmissionResumed: id => { const connection = running.bots.get(id); if (connection && !connection.deferredDeliveries) connection.replayQueue = true; running.scheduleDispatch(id); } }, () => running.instanceUrl, (id) => running.broadcastBotStatus(id), options.onWarning);
         hub.dispatch.workers = hub.botManager;
         await hub.botManager.restore();
       }
+      await hub.teamworkParticipants.resume();
       hub.pushWorker.start();
+      await hub.relayCertMonitor.hydrate();
+      hub.relayCertMonitor.start();
       hub.dispatch.start();
       hub.startNetworkSync();
       store.activityIndex.start();
@@ -987,6 +1112,9 @@ export class HubServer {
    * Once accepted, an expired/cancelled CLI drain must never resume work. */
   beginShutdown(): void {
     this.stopping = true;
+    for (const retry of this.queueWakeRetries.values()) clearTimeout(retry.timer);
+    this.queueWakeRetries.clear();
+    this.teamworkParticipants.close();
     this.teamworkRunner.close();
     this.workbench.close(); this.designSharing.close();
     this.hostTerminal.beginShutdown();
@@ -1015,9 +1143,11 @@ export class HubServer {
     await errors.run("workspace-diff.cancel", () => this.workspaceDiff.close());
     await errors.run("previews.stop", () => this.linkPreviews.stop());
     await errors.run("workers.close", () => this.botManager?.close());
+    await errors.run("cli-updates.close", () => Promise.all([this.cliInstaller.close(), this.cliUpdates.close()]).then(() => undefined));
     await errors.run("engine-settings.close", () => this.engineSettings.close());
     await errors.run("host-terminal.close", () => this.hostTerminal.dispose());
     await errors.run("dispatch.stop", () => this.dispatch.stop());
+    await errors.run("relay-cert-monitor.stop", () => this.relayCertMonitor.stop());
     await errors.run("push.stop", () => this.pushWorker.stop());
     await errors.run("cloudflare.close", () => this.cloudflare.close());
     for (const dispose of this.disposers.splice(0)) await errors.run("subscription.close", dispose);
@@ -1057,6 +1187,7 @@ export class HubServer {
   private async sweep(): Promise<void> {
     await this.remoteScreen.sweep();
     await this.canvasAgent.sweepRevokedDevices();
+    await this.pluginAgent.sweepRevokedDevices();
     await this.hostTerminal.sweep();
     for (const client of this.clients) if (client.session) {
       try { await this.auth.validateSession(client.session); }
@@ -1075,6 +1206,7 @@ export class HubServer {
       this.recoveringGroupTurns = true;
       this.nextGroupTurnRecovery = Date.now() + 10_000;
       this.trackTask(recoverGroupSettlements(this.store.db, this.groupHandoffs)
+        .then(() => this.groupHandoffs.sweepQuestions())
         .catch(() => this.options.onWarning?.("group_handoff_recovery_failed"))
         .finally(() => { this.recoveringGroupTurns = false; }));
     }
@@ -1142,15 +1274,17 @@ export class HubServer {
   private endClientSession(client: Client, code: "device_revoked" | "session_expired"): void {
     if (client.rejected) return;
     client.rejected = code;
-    if (client.session) { this.workbench.unregister(this.workbenchPeer(client)); this.designSharing.disconnect(this.designSharePeer(client)); this.canvasAgent.detachForOwner(client); }
+    if (client.session) { this.workbench.unregister(this.workbenchPeer(client)); this.designSharing.disconnect(this.designSharePeer(client)); this.canvasAgent.detachForOwner(client); this.pluginAgent.detachForOwner(client); }
     void this.store.audit("socket.rejected", client.session?.deviceId ?? null, { code }).catch(() => undefined);
     void this.send(client.ws, { v: 1, type: "notice", code }).finally(() => client.ws.close(4001, code)).catch(() => undefined);
   }
   private async sendClient(client: Client, value: unknown): Promise<void> {
     if (client.rejected) throw new HubError(client.rejected, 401);
     if (!client.session || client.ws.readyState !== WebSocket.OPEN) throw new HubError("sync_disconnected", 503);
-    try { await this.auth.validateSession(client.session); }
-    catch (error) {
+    try {
+      if (value === CLIENT_PONG && client.readySent) await this.auth.validateHeartbeat(client.session);
+      else await this.auth.validateSession(client.session);
+    } catch (error) {
       if (error instanceof HubError && error.status === 401) this.endClientSession(client, error.code === "device_revoked" ? "device_revoked" : "session_expired");
       throw error;
     }
@@ -1412,7 +1546,7 @@ export class HubServer {
         try {
           const probe = parseClientFrame(data.toString());
           if ("frame" in probe && probe.frame.type === "ping") {
-            this.publishClient(client, { v: 1, type: "pong" });
+            this.publishClient(client, CLIENT_PONG);
             return;
           }
           if ("frame" in probe && probe.frame.type === "snapshot.ack") {
@@ -1469,7 +1603,7 @@ export class HubServer {
           if (client.capabilities.includes("management.v1")) {
             const user = await this.store.user(session.userId);
             const bots = listedBots(await this.store.bots(session.userId, client.capabilities.includes("bots.delete.v1")), client.capabilities);
-            await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY, TEAMWORK_BACKGROUND_CAPABILITY, TEAMWORK_STOP_CAPABILITY],
+            await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY, TEAMWORK_BACKGROUND_CAPABILITY, TEAMWORK_STOP_CAPABILITY, TEAMWORK_TEXT_REPLY_CAPABILITY, TEAMWORK_PARTICIPANT_CAPABILITY, TEAMWORK_CONTINUE_CAPABILITY],
               uploadLimits: { maxFileBytes: this.attachments.maxFileBytes, chunkBytes: CHUNK_BYTES }, user, bots, conversations: [], avatars: [] });
             client.readySent = true; client.syncing = false;
             client.pendingPublications.length = 0; client.pendingSync.clear();
@@ -1494,7 +1628,10 @@ export class HubServer {
           const user = await this.store.user(session.userId);
           const bots = listedBots(await this.store.bots(session.userId, client.capabilities.includes("bots.delete.v1")), client.capabilities);
           const avatars = await this.avatars.list(session.userId, session);
-          await this.sendClient(client, { v: 1, type: "ready", sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY, TEAMWORK_BACKGROUND_CAPABILITY, TEAMWORK_STOP_CAPABILITY], uploadLimits: { maxFileBytes: this.attachments.maxFileBytes, chunkBytes: CHUNK_BYTES }, user, bots, conversations, ...(conversationFolders ? { conversationFolders } : {}), ...(conversationPins ? { conversationPins } : {}), ...(crossHostFolderOrder ? { crossHostFolderOrder } : {}), avatars });
+          client.isOwner = user?.role === "owner";
+          const relayCertAlerts = client.isOwner ? this.relayCertMonitor.activeAlerts() : undefined;
+          // Authenticated display hint only. Avoid polling the resources API for each paired host.
+          await this.sendClient(client, { v: 1, type: "ready", hostPlatform: process.platform, sessionToken: session.token, expiresAt: session.expiresAt, serverTime: Date.now(), serverCapabilities: [...SERVER_CAPABILITIES, TEAMWORK_CAPABILITY, TEAMWORK_BACKGROUND_CAPABILITY, TEAMWORK_STOP_CAPABILITY, TEAMWORK_TEXT_REPLY_CAPABILITY, TEAMWORK_PARTICIPANT_CAPABILITY, TEAMWORK_CONTINUE_CAPABILITY], uploadLimits: { maxFileBytes: this.attachments.maxFileBytes, chunkBytes: CHUNK_BYTES }, user, bots, conversations, ...(conversationFolders ? { conversationFolders } : {}), ...(conversationPins ? { conversationPins } : {}), ...(crossHostFolderOrder ? { crossHostFolderOrder } : {}), ...(relayCertAlerts ? { relayCertAlerts } : {}), avatars });
           while (client.pendingPublications.length) await this.sendClient(client, client.pendingPublications.shift());
           client.readySent = true;
           if (client.capabilities.includes(CONVERSATION_SYNC_CAPABILITY)) {
@@ -1518,7 +1655,7 @@ export class HubServer {
       this.trackTask(tail);
     });
     ws.on("error", () => { this.options.onWarning?.("client_socket_error"); });
-    ws.on("close", () => { if (client.session) { this.workbench.unregister(this.workbenchPeer(client)); this.designSharing.disconnect(this.designSharePeer(client)); this.canvasAgent.detachForOwner(client); } clearTimeout(timeout); client.pendingPublications.length = 0; this.auth.forgetConnection(id); this.clients.delete(client); });
+    ws.on("close", () => { if (client.session) { this.workbench.unregister(this.workbenchPeer(client)); this.designSharing.disconnect(this.designSharePeer(client)); this.canvasAgent.detachForOwner(client); this.pluginAgent.detachForOwner(client); } clearTimeout(timeout); client.pendingPublications.length = 0; this.auth.forgetConnection(id); this.clients.delete(client); });
   }
   private async conversationForUser(userId: string, conversation: Conversation): Promise<Conversation> {
     if (!conversation.workspacePath) return conversation;
@@ -1622,6 +1759,11 @@ export class HubServer {
     return this.canvasAgent.hasConnectedCanvas({ userId: message.authorId, conversationId: message.conversationId, context: metadata.workbench })
       ? { canvasConnected: true } : {};
   }
+  private pluginTurnHint(connection: BotConnection, message: Message, metadata: { workbench?: WorkbenchContext; workbenchContextOmitted?: string }) {
+    if (!connection.pluginAgent || message.authorType !== "user" || message.botSource || message.groupDiscussion || message.forwardedFrom || metadata.workbenchContextOmitted) return {};
+    const connectedPlugins = this.pluginAgent.connectedPluginsForConversation({ userId: message.authorId, conversationId: message.conversationId, context: metadata.workbench });
+    return connectedPlugins.length > 0 ? { connectedPlugins } : {};
+  }
 
   private async canvasBotActor(botId: string, conversationId: string, messageId: string, socket?: WebSocket): Promise<WorkbenchActor> {
     const connection = this.bots.get(botId);
@@ -1682,8 +1824,32 @@ export class HubServer {
         this.canvasAgent.detachForOwner(client, frame.clientId, frame.token);
         break;
       }
+      case "plugin.agent.attach": {
+        const grant = await this.pluginAgent.verifyToken(frame.token, frame.clientId);
+        if (grant.deviceId !== client.session!.deviceId || grant.userId !== userId) {
+          throw new HubError("plugin_agent_forbidden", 403);
+        }
+        const session = client.session!;
+        this.pluginAgent.attachClientSink(grant, {
+          ownerKey: client,
+          isOpen: () => !this.stopping && !client.rejected && client.session === session && client.ws.readyState === WebSocket.OPEN,
+          send: (event, data) => {
+            if (this.stopping || client.rejected || client.session !== session || client.ws.readyState !== WebSocket.OPEN) return;
+            this.publishClient(client, { v: 1, type: "plugin.agent.event", clientId: grant.clientId, event, data });
+          },
+          close: (reason) => {
+            if (this.stopping || client.rejected || client.session !== session || client.ws.readyState !== WebSocket.OPEN) return;
+            this.publishClient(client, { v: 1, type: "plugin.agent.event", clientId: grant.clientId, event: "closed", data: { reason } });
+          },
+        });
+        break;
+      }
+      case "plugin.agent.detach": {
+        this.pluginAgent.detachForOwner(client, frame.clientId, frame.token);
+        break;
+      }
       case "presence": client.foreground = frame.foreground; break;
-      case "ping": await this.sendClient(client, { v: 1, type: "pong" }); break;
+      case "ping": await this.sendClient(client, CLIENT_PONG); break;
       case "message.send": case "message.forward": {
         const priorWorkbenchMessage = frame.type === "message.send" && frame.workbench ? await this.store.db.serial(() => this.store.db.get("SELECT 1 FROM messages WHERE author_id=? AND client_msg_id=?", [userId, frame.clientMsgId])) : undefined;
         if (frame.type === "message.send" && frame.workbench && !priorWorkbenchMessage) {
@@ -1869,15 +2035,63 @@ export class HubServer {
     this.effortOperations.set(botId, tracked);
     return tracked;
   }
-  private dispatchBot(id: string): Promise<void> {
+  private rememberUnsentDelivery(connection: BotConnection, messageId: string): void {
+    if (connection.deferredDeliveries) connection.deferredDeliveries.add(messageId);
+    else connection.replayQueue = true;
+  }
+  private clearQueueWake(connection: BotConnection, conversationId?: string): void {
+    const retry = this.queueWakeRetries.get(connection);
+    if (!retry) return;
+    if (conversationId && (!retry.waiting.delete(conversationId) || retry.waiting.size > 0)) return;
+    clearTimeout(retry.timer);
+    this.queueWakeRetries.delete(connection);
+  }
+
+  // A successful socket write does not mean the replacement worker could take
+  // the prompt. Recheck through normal dispatch, never replay a claimed input.
+  // Coalesce conversations per connection and stop as soon as they are taken.
+  private watchQueueWake(connection: BotConnection, waiting: Set<string>, attempt: number): void {
+    if (waiting.size === 0) { this.clearQueueWake(connection); return; }
+    if (this.stopping || !connection.ready || !connection.queuePull || !connection.queueCapable) return;
+    const existing = this.queueWakeRetries.get(connection);
+    if (existing) { existing.waiting = waiting; return; }
+    const delay = [2_000, 8_000][attempt];
+    if (!delay) return;
+    const timer = setTimeout(() => {
+      this.queueWakeRetries.delete(connection);
+      const id = connection.botId;
+      if (this.stopping || this.bots.get(id) !== connection || connection.ws.readyState !== WebSocket.OPEN) return;
+      this.trackTask(this.dispatchBot(id, { connection, attempt: attempt + 1 }).catch(() => this.options.onWarning?.("queue_dispatch_failed")));
+    }, delay);
+    timer.unref();
+    this.queueWakeRetries.set(connection, { timer, waiting });
+  }
+
+  private dispatchBot(id: string, retry?: { connection: BotConnection; attempt: number }): Promise<void> {
     // One slow socket must not block other Bots. Each Bot still claims/sends in
     // order, and every accepted dispatch remains part of shutdown's task set.
     const work = (this.dispatchTails.get(id) ?? Promise.resolve()).then(async () => {
       const releaseDispatch = await this.acquireBotDispatch(id);
       try {
       // Hold queued turns until any pending global override clear settles authoritatively (#343).
-      const reconciled = await this.reconcilePendingGlobalOverrides(id, { probeIfUnchanged: true }).catch(() => false);
-      if (!reconciled) return;
+      const owner = this.bots.get(id);
+      if (retry && owner !== retry.connection) return;
+      const reconciled = await this.reconcilePendingGlobalOverrides(id, { probeIfUnchanged: true }).catch(async () => {
+        this.options.onWarning?.("queue_dispatch_failed");
+        // Dispatch can be triggered for every Bot. On a transient probe error,
+        // only schedule a recheck for a live pull worker with pending input.
+        // This query cannot grant admission or replace a known wake.
+        if (!owner?.ready || !owner.queuePull || !owner.queueCapable || this.queueWakeRetries.has(owner)) return false;
+        const pending = await this.store.db.serial(() => this.store.db.all<{ conversation_id: string }>(
+          `SELECT DISTINCT m.conversation_id FROM deliveries d JOIN messages m ON m.id=d.message_id
+           WHERE d.bot_id=? AND d.status='pending' AND d.dispatched=0 AND d.queue_paused=0 AND m.status!='deleted'`, [id],
+        ));
+        if (this.bots.get(id) === owner && pending.length) {
+          this.watchQueueWake(owner, new Set(pending.map(row => row.conversation_id)), retry?.attempt ?? 0);
+        }
+        return false;
+      });
+      if (!reconciled || (retry && this.bots.get(id) !== retry.connection)) return;
       if (this.stopping || this.hostDrainStatus().draining || this.botManager?.isRestartPending(id)) return;
       const connection = this.bots.get(id); if (!connection) return;
       const queue = new HubPromptQueue(this.store, messageId => {
@@ -1886,9 +2100,10 @@ export class HubServer {
       const active = () => !this.stopping && !this.hostDrainStatus().draining && !this.botManager?.isRestartPending(id) && this.bots.get(id) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
       let messages: Message[];
       const pull = connection.queuePull && connection.queueCapable ? { ready: new Set<string>() } : undefined;
+      const deferred = new Set(connection.deferredDeliveries);
       // An older worker fails each Agent Bus input in the claim transaction
       // instead of holding its conversation or receiving the prompt as chat.
-      try { messages = await queue.claim(id, connection.queueCapable, connection.replayQueue, active, connection.botMessages, connection.agentBus || (ids => this.agentBuses.rejectForWorkerInTransaction(id, ids)),
+      try { messages = await queue.claim(id, connection.queueCapable, connection.replayQueue || deferred, active, connection.botMessages, connection.agentBus || (ids => this.agentBuses.rejectForWorkerInTransaction(id, ids)),
         connection.groupDiscussion || (ids => this.groupDiscussions.rejectForWorkerInTransaction(id, ids)), pull, connection.groupProjectTasks,
         connection.groupDiscussion && connection.remoteGroupDiscussion && connection.botMessages, ids => this.groupDiscussions.rejectForWorkerInTransaction(id, ids)); }
       catch {
@@ -1898,21 +2113,30 @@ export class HubServer {
         if (this.bots.get(id) === connection) connection.ws.terminate();
         this.options.onWarning?.("queue_dispatch_failed"); return;
       }
-      if (!active()) { if (messages.length) connection.replayQueue = true; return; }
+      if (!active()) {
+        for (const message of messages) this.rememberUnsentDelivery(connection, message.id);
+        return;
+      }
       connection.replayQueue = false;
+      if (pull) this.watchQueueWake(connection, new Set(pull.ready), retry?.attempt ?? 0);
+      // Consume this batch before sending anything. A subsequent deferral
+      // reported for a resend must survive for the next dispatch pass.
+      for (const message of messages) if (deferred.has(message.id)) connection.deferredDeliveries?.delete(message.id);
+      let next = 0;
       try {
         for (const conversationId of pull?.ready ?? []) {
           if (!active()) break;
           await this.send(connection.ws, { v: 1, type: "instance.queue", conversationId });
         }
-        for (const message of messages) {
+        for (; next < messages.length; next++) {
+          const message = messages[next]!;
           let conversation;
           try { conversation = await this.store.conversationForBot(id, message.conversationId); }
           catch (error) {
             if (error instanceof HubError && ["bot_forbidden", "bot_deleted"].includes(error.code) && await queue.settleInaccessible(id, message.id)) continue;
             throw error;
           }
-          if (!active()) { connection.replayQueue = true; break; }
+          if (!active()) break;
           const localBinding = await this.crossHostGroups.localDispatchBinding(id, message, conversation, connection.groupHandoffs, connection.groupProjectTasks, connection.botMessages, connection.groupRoomMemberIdentity);
           if (localBinding.blocked) {
             await this.crossHostGroups.cancelBlockedRoomDelivery(id, message.id);
@@ -1927,11 +2151,11 @@ export class HubServer {
             continue;
           }
           const groupDiscussion = peerDiscussion?.context ?? (connection.groupDiscussion ? await this.groupDiscussions.dispatch(id, message.id, connection.remoteGroupDiscussion) : undefined);
-          if (!active()) { connection.replayQueue = true; break; }
+          if (!active()) break;
           const workbenchMetadata = gatewayWorkbenchMetadata(await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)), connection.designOpen);
           const deliveryMessage = await new HubGroupSchedules(this.store).deliveryMessage(id, await this.groupHandoffs.deliveryMessage(id, await this.store.workerDeliveryMessage(id, message)));
-          if (!active()) { connection.replayQueue = true; break; }
-          const frame = { v: 1, type: "instance.message", message: deliveryMessage, conversation, ...workbenchMetadata, ...(!agentBus && !groupDiscussion && this.canvasTurnHint(connection, message, workbenchMetadata)), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(agentBus ? { agentBus } : {}), ...(groupDiscussion ? { groupDiscussion } : {}), ...(localBinding.blocked === false && localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}) };
+          if (!active()) break;
+          const frame = { v: 1, type: "instance.message", message: deliveryMessage, conversation, ...workbenchMetadata, ...(!agentBus && !groupDiscussion && this.canvasTurnHint(connection, message, workbenchMetadata)), ...(!agentBus && !groupDiscussion && this.pluginTurnHint(connection, message, workbenchMetadata)), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(agentBus ? { agentBus } : {}), ...(groupDiscussion ? { groupDiscussion } : {}), ...(localBinding.blocked === false && localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}) };
           const isLocalHandoff = conversation.type === "group" && message.authorType === "system" && message.clientMsgId?.startsWith("gho_");
           if (isLocalHandoff || localBinding.reviewResume || localBinding.peerProjectTask || peerDiscussion) {
             const sent = await this.sendCheckedGroupDelivery(connection.ws, frame, active, () => isLocalHandoff || localBinding.reviewResume
@@ -1943,7 +2167,7 @@ export class HubServer {
               else if (!peerDiscussion) await this.crossHostGroups.cancelBlockedRoomDelivery(id, message.id);
               continue;
             }
-            if (sent === "offline") { connection.replayQueue = true; break; }
+            if (sent === "offline") break;
           } else await this.send(connection.ws, frame);
           if (localBinding.blocked === false && localBinding.historyIncluded) {
             const { scopeConversationId, memberKey, sessionId } = localBinding.historyIncluded;
@@ -1952,6 +2176,7 @@ export class HubServer {
           // Readers see "speaking" instead of "waiting" without polling.
           if (groupDiscussion && !peerDiscussion) this.trackTask(this.groupDiscussions.markDispatched(id, message.id).catch(() => this.options.onWarning?.("group_discussion_settle_failed")));
         }
+        for (const message of messages.slice(next)) this.rememberUnsentDelivery(connection, message.id);
       } catch {
         // SQLite metadata reads can fail after the durable claim too. Force a
         // fresh attachment to replay fenced inputs through GatewayReceipts;
@@ -1992,13 +2217,25 @@ export class HubServer {
       }
     } finally { this.actionDispatch.delete(botId); }
   }
-  private conversationSettingsRpc(botId: string, owner: string, query: URLSearchParams, token?: string | null) {
+  // Cold DSH discovery must not hold the per-Bot dispatch barrier. Only the
+  // short validated settings transaction runs inside it, on the same Gateway.
+  private async prepareDeepSeekSettings(botId: string, input: { refresh: boolean; model?: string; effort?: string }, response: { destroyed: boolean }) {
+    const gateway = this.bots.get(botId);
+    if (!gateway?.deepseekSettings) return undefined;
+    const deepseekRead = z.uuid().parse(await this.callBot(botId, "model.deepseek.prepare", input, DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS - 5_000));
+    return () => {
+      if (response.destroyed || this.bots.get(botId) !== gateway) throw new HubError("bot_offline", 503);
+      return { deepseekRead };
+    };
+  }
+
+  private conversationSettingsRpc(botId: string, owner: string, query: URLSearchParams, token?: string | null, prepared?: () => { deepseekRead: string }) {
     const viewId = query.get("view");
     const revision = query.get("catalogRevision");
     type Method = "model.get" | "model.set" | "effort.get" | "effort.set";
     type Patch = { revision?: string; model?: string; effort?: EffortValue };
     if (viewId === null && revision === null) {
-      return (method: Method, patch: Patch) => this.callBot(botId, method, patch, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS);
+      return (method: Method, patch: Patch) => this.callBot(botId, method, { ...patch, ...prepared?.() }, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS);
     }
     if (!token || !z.uuid().safeParse(viewId).success || !modelPatchSchema.shape.revision.safeParse(revision).success) {
       throw new HubError("model_conflict", 409);
@@ -2266,15 +2503,17 @@ export class HubServer {
           botId = frame.botId; if (frame.capabilities?.includes(FRAGMENT_CAPABILITY)) this.fragmentSockets.add(ws); clearTimeout(timeout); this.bots.get(botId)?.ws.close(4000, "replaced");
           const queueAdvertised = frame.capabilities?.includes(PROMPT_QUEUE_CAPABILITY) ?? false;
           const queueCapable = queueAdvertised && supportsPromptQueueEngine(frame.engine);
-          const connection: BotConnection = { teamworkInputStatus: frame.capabilities?.includes(TEAMWORK_INPUT_STATUS_CAPABILITY) ?? false, teamworkStop: frame.capabilities?.includes(TEAMWORK_STOP_CAPABILITY) ?? false, codexPicker: frame.capabilities?.includes(CODEX_PICKER_CATALOG_CAPABILITY) ?? false, modelRefresh: frame.capabilities?.includes(MODEL_REFRESH_CAPABILITY) ?? false, externalRouteAlertUnconfigured: frame.capabilities?.includes(EXTERNAL_ROUTE_ALERT_UNCONFIGURED) ?? false, canvasAgent: frame.capabilities?.includes(CANVAS_AGENT_HOST_CAPABILITY) ?? false, audioRecording: frame.capabilities?.includes(AUDIO_RECORDING_CAPABILITY) ?? false, botSteer: frame.capabilities?.includes(BOT_MESSAGE_STEER_CAPABILITY) ?? false, steeringWorkbench: frame.capabilities?.includes(STEERING_WORKBENCH_CAPABILITY) ?? false, engineQuota: frame.capabilities?.includes(ENGINE_QUOTA_CAPABILITY) ?? false, engineQuotaAccountMatch: frame.capabilities?.includes(ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY) ?? false, contextUsage: frame.capabilities?.includes(CONTEXT_USAGE_CAPABILITY) ?? false, history: frame.capabilities?.includes(CONVERSATION_HISTORY_CAPABILITY) ?? false, designOpen: frame.capabilities?.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY) ?? false, nativeInput: frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) ?? false, nativeReviewInput: (frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) && frame.capabilities.includes(NATIVE_REVIEW_INPUT_CAPABILITY)) ?? false, engineTasks: frame.capabilities?.includes(ENGINE_TASKS_CAPABILITY) ?? false, piSession: frame.engine === "pi" && (frame.capabilities?.includes(PI_SESSION_CAPABILITY) ?? false), speedSettings: frame.capabilities?.includes(SPEED_SETTINGS_CAPABILITY) ?? false, ws, botId, widgetPolicy: frame.capabilities?.includes(WIDGET_POLICY_CAPABILITY) ?? false, voicePolicy: frame.capabilities?.includes(VOICE_POLICY_CAPABILITY) ?? false, queueAdvertised, queueCapable, queuePull: frame.capabilities?.includes(PROMPT_QUEUE_PULL_CAPABILITY) ?? false, botMessages: frame.capabilities?.includes("bot-messages.v1") ?? false, agentBus: frame.capabilities?.includes(AGENT_BUS_WORKER_CAPABILITY) ?? false, groupProjectTasks: frame.capabilities?.includes(GROUP_PROJECT_TASKS_CAPABILITY) ?? false, groupHandoffs: frame.capabilities?.includes(GROUP_HANDOFFS_CAPABILITY) ?? false, groupRoomMemberIdentity: frame.capabilities?.includes(GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY) ?? false, groupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_WORKER_CAPABILITY) ?? false, remoteGroupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY) ?? false, replayQueue: true, ready: false };
+          const connection: BotConnection = { teamworkInputStatus: frame.capabilities?.includes(TEAMWORK_INPUT_STATUS_CAPABILITY) ?? false, teamworkStop: frame.capabilities?.includes(TEAMWORK_STOP_CAPABILITY) ?? false, codexPicker: frame.capabilities?.includes(CODEX_PICKER_CATALOG_CAPABILITY) ?? false, deepseekSettings: frame.engine === "deepseek" && !!frame.capabilities?.includes(DEEPSEEK_SETTINGS_CAPABILITY), modelRefresh: frame.capabilities?.includes(MODEL_REFRESH_CAPABILITY) ?? false, externalRouteAlertUnconfigured: frame.capabilities?.includes(EXTERNAL_ROUTE_ALERT_UNCONFIGURED) ?? false, canvasAgent: frame.capabilities?.includes(CANVAS_AGENT_HOST_CAPABILITY) ?? false, pluginAgent: frame.capabilities?.includes(PLUGIN_AGENT_HOST_CAPABILITY) ?? false, audioRecording: frame.capabilities?.includes(AUDIO_RECORDING_CAPABILITY) ?? false, botSteer: frame.capabilities?.includes(BOT_MESSAGE_STEER_CAPABILITY) ?? false, steeringWorkbench: frame.capabilities?.includes(STEERING_WORKBENCH_CAPABILITY) ?? false, engineQuota: frame.capabilities?.includes(ENGINE_QUOTA_CAPABILITY) ?? false, engineQuotaAccountMatch: frame.capabilities?.includes(ENGINE_QUOTA_ACCOUNT_MATCH_CAPABILITY) ?? false, contextUsage: frame.capabilities?.includes(CONTEXT_USAGE_CAPABILITY) ?? false, history: frame.capabilities?.includes(CONVERSATION_HISTORY_CAPABILITY) ?? false, designOpen: frame.capabilities?.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY) ?? false, nativeInput: frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) ?? false, nativeReviewInput: (frame.capabilities?.includes(NATIVE_INPUT_CAPABILITY) && frame.capabilities.includes(NATIVE_REVIEW_INPUT_CAPABILITY)) ?? false, engineTasks: frame.capabilities?.includes(ENGINE_TASKS_CAPABILITY) ?? false, engineTaskDetails: frame.capabilities?.includes(ENGINE_TASK_DETAILS_CAPABILITY) ?? false, piSession: frame.engine === "pi" && (frame.capabilities?.includes(PI_SESSION_CAPABILITY) ?? false), speedSettings: frame.capabilities?.includes(SPEED_SETTINGS_CAPABILITY) ?? false, ws, botId, widgetPolicy: frame.capabilities?.includes(WIDGET_POLICY_CAPABILITY) ?? false, voicePolicy: frame.capabilities?.includes(VOICE_POLICY_CAPABILITY) ?? false, ...(frame.capabilities?.includes(DEFERRED_DELIVERY_CAPABILITY) ? { deferredDeliveries: new Set<string>() } : {}), queueAdvertised, queueCapable, queueSteer: frame.engine === "deepseek" && !!frame.capabilities?.includes(QUEUE_STEER_CAPABILITY), queuePull: frame.capabilities?.includes(PROMPT_QUEUE_PULL_CAPABILITY) ?? false, botMessages: frame.capabilities?.includes("bot-messages.v1") ?? false, agentBus: frame.capabilities?.includes(AGENT_BUS_WORKER_CAPABILITY) ?? false, groupProjectTasks: frame.capabilities?.includes(GROUP_PROJECT_TASKS_CAPABILITY) ?? false, groupHandoffs: frame.capabilities?.includes(GROUP_HANDOFFS_CAPABILITY) ?? false, groupRoomMemberIdentity: frame.capabilities?.includes(GROUP_ROOM_MEMBER_IDENTITY_CAPABILITY) ?? false, groupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_WORKER_CAPABILITY) ?? false, remoteGroupDiscussion: frame.capabilities?.includes(GROUP_DISCUSSION_REMOTE_WORKER_CAPABILITY) ?? false, replayQueue: true, ready: false };
           // Reserve socket ownership before awaiting SQLite. Concurrent hellos
           // must replace this exact socket, not both replace its predecessor.
+          const previous = this.bots.get(botId);
+          if (previous) this.clearQueueWake(previous);
           this.bots.set(botId, connection);
           this.quotaAccountProofs.delete(botId);
           const ownsConnection = () => active() && this.bots.get(botId!) === connection;
           if (!await new HubPromptQueue(this.store).registerWorker(botId, queueCapable, ownsConnection, frame) || !ownsConnection()) return;
           connection.ready = true;
-          this.send(ws, { v: 1, type: "instance.ready", ...(connection.engineQuotaAccountMatch ? { quotaProofKey: this.quotaProofKey.toString("hex") } : {}), capabilities: [CONVERSATION_HISTORY_CAPABILITY, PI_SESSION_CAPABILITY, WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_DESIGN_COMMENTS_CAPABILITY, WORKBENCH_DESIGN_HISTORY_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY, NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY, STEERING_OUTCOME_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, FRAGMENT_CAPABILITY, RUN_CAPABILITY, RUN_RECOVERY_CAPABILITY, RUN_SCOPES_CAPABILITY, RUN_CHANGES_CAPABILITY, BACKGROUND_TASK_GROUP_CAPABILITY, PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, SWARM_TASKS_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, GROUP_SCHEDULES_CAPABILITY, GROUP_DISCUSSION_PEER_ADMISSION_CAPABILITY, GROUP_DISCUSSION_LATE_REPLY_CAPABILITY] });
+          this.send(ws, { v: 1, type: "instance.ready", ...(connection.engineQuotaAccountMatch ? { quotaProofKey: this.quotaProofKey.toString("hex") } : {}), capabilities: [CONVERSATION_HISTORY_CAPABILITY, PI_SESSION_CAPABILITY, WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_DESIGN_COMMENTS_CAPABILITY, WORKBENCH_DESIGN_HISTORY_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY, NATIVE_INPUT_CAPABILITY, NATIVE_REVIEW_INPUT_CAPABILITY, STEERING_OUTCOME_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, FRAGMENT_CAPABILITY, RUN_CAPABILITY, RUN_RECOVERY_CAPABILITY, RUN_SCOPES_CAPABILITY, RUN_CHANGES_CAPABILITY, BACKGROUND_TASK_GROUP_CAPABILITY, PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY, DEFERRED_DELIVERY_CAPABILITY, SWARM_TASKS_CAPABILITY, ENGINE_TASK_DETAILS_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, PLUGIN_AGENT_HOST_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, GROUP_SCHEDULES_CAPABILITY, GROUP_DISCUSSION_PEER_ADMISSION_CAPABILITY, GROUP_DISCUSSION_LATE_REPLY_CAPABILITY] });
           // Never await RPC results in this socket's frame chain: its result
           // frames are handled by that same chain after hello completes.
           if (connection.history) this.trackTask(this.conversationHistory.recoverBot(botId).catch(() => this.options.onWarning?.("history_recovery_failed")));
@@ -2380,7 +2619,10 @@ export class HubServer {
                     () => pulled.reviewResume
                       ? this.crossHostGroups.roomHandoffMaySendInTransaction(owner, pulled.payload.message.conversationId, pulled.payload.message.id)
                       : this.crossHostGroups.peerProjectTaskMaySendInTransaction(owner, pulled.payload.message));
-                    if (sent === "offline" && connection) connection.replayQueue = true;
+                    if (sent === "offline" && connection) {
+                      this.rememberUnsentDelivery(connection, pulled.payload.message.id);
+                      this.scheduleDispatch(owner);
+                    }
                     if (sent === "blocked") {
                       await this.crossHostGroups.cancelBlockedRoomDelivery(owner, pulled.payload.message.id);
                       await this.send(ws, { ...response, result: null });
@@ -2395,7 +2637,7 @@ export class HubServer {
               }
             })().catch(() => undefined)); return;
           }
-          if (frame.method.startsWith("workbench.") || frame.method.startsWith("canvas.agent.") || frame.method === "model.codexCatalogChanged" || frame.method === "teamwork.admitInput") {
+          if (frame.method.startsWith("workbench.") || frame.method.startsWith("canvas.agent.") || frame.method.startsWith("plugin.agent.") || frame.method === "model.codexCatalogChanged" || frame.method === "teamwork.admitInput") {
             // Waiting for an App receipt must not block this Bot's other turns,
             // heartbeat/status or a user's stop acknowledgement.
             const owner = botId;
@@ -2404,7 +2646,7 @@ export class HubServer {
               error => this.send(ws, {v: 1, type: "instance.result", id: frame.id, error: error instanceof HubError ? error.code : "invalid_request"})
             ).catch(() => undefined)); return;
           }
-          try { this.send(ws, { v: 1, type: "instance.result", id: frame.id, result: await this.instanceRequest(botId, frame.method, frame.params) }); }
+          try { this.send(ws, { v: 1, type: "instance.result", id: frame.id, result: await this.instanceRequest(botId, frame.method, frame.params, ws) }); }
           catch (error) { this.send(ws, { v: 1, type: "instance.result", id: frame.id, error: error instanceof HubError ? error.code : "invalid_request" }); }
         }
       }).catch(async () => { rejected = true; await this.errorFrame(ws, new HubError("instance_request_rejected", 401)).catch(() => undefined); ws.close(4001); });
@@ -2414,6 +2656,8 @@ export class HubServer {
     ws.on("close", () => {
       clearTimeout(timeout); reader.clear();
       for (const [id, lease] of this.nativeTurns) if (lease.connection.ws === ws) this.nativeTurns.delete(id);
+      const closing = botId && this.bots.get(botId);
+      if (closing && closing.ws === ws) this.clearQueueWake(closing);
       if (botId && this.bots.get(botId)?.ws === ws) { this.bots.delete(botId); this.quotaAccountProofs.delete(botId); this.deferredQueuePullBots.delete(botId); this.trackTask(this.store.botStatus(botId, { online: 0 }).then(() => this.broadcastBotStatus(botId!)).catch(() => undefined)); }
       for (const [id, rpc] of this.pendingRpc) if (rpc.ws === ws) { clearTimeout(rpc.timer); this.pendingRpc.delete(id); rpc.reject(new HubError("bot_offline", 503)); }
     });
@@ -2556,7 +2800,7 @@ export class HubServer {
       const metadata = await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, input.messageId));
       if (flight.ended || flight.calls <= 0 || this.steersInFlight.get(input.messageId) !== flight || this.bots.get(botId) !== connection || connection.ws.readyState !== WebSocket.OPEN || this.stopping) throw new HubError("workbench_turn_unavailable", 409);
       this.nativeTurns.set(input.messageId, { botId, conversationId: input.conversationId, connection });
-      return { ...metadata, ...this.canvasTurnHint(connection, record, metadata) };
+      return { ...metadata, ...this.canvasTurnHint(connection, record, metadata), ...this.pluginTurnHint(connection, record, metadata) };
     }
     if (["workbench.command", "workbench.cancel", "workbench.context", "workbench.targets"].includes(method)) {
       const input = z.object({ conversationId: idSchema, contextMessageId: idSchema, requestId: idSchema.optional(), request: workbenchRequestSchema.optional() }).strict().parse(params);
@@ -2599,27 +2843,29 @@ export class HubServer {
       if (!reconciled || (deadlineAt !== undefined && Date.now() >= deadlineAt)) return deferPull();
       const connection = this.bots.get(botId);
       if (!connection?.queuePull || !connection.queueCapable) throw new HubError("queue_unsupported", 409);
+      if (connection.ws !== socket) return null;
       const active = () => !this.stopping && !this.hostDrainStatus().draining && !this.botManager?.isRestartPending(botId) && this.bots.get(botId) === connection && connection.ready && connection.ws.readyState === WebSocket.OPEN;
       const queue = new HubPromptQueue(this.store);
       for (;;) {
         const message = await queue.take(botId, conversationId, active, connection.botMessages, connection.groupProjectTasks);
         if (!message) return null;
+        this.clearQueueWake(connection, conversationId);
         const conversation = await this.store.conversationForBot(botId, conversationId);
         const localBinding = await this.crossHostGroups.localDispatchBinding(botId, message, conversation, connection.groupHandoffs, connection.groupProjectTasks, connection.botMessages, connection.groupRoomMemberIdentity);
         if (localBinding.blocked) {
           await this.crossHostGroups.cancelBlockedRoomDelivery(botId, message.id);
           continue;
         }
-        if (!active()) { connection.replayQueue = true; return null; }
+        if (!active()) { this.rememberUnsentDelivery(connection, message.id); return null; }
         if (localBinding.blocked === false && localBinding.historyIncluded) {
           const { scopeConversationId, memberKey, sessionId } = localBinding.historyIncluded;
           this.trackTask(this.crossHostGroups.markLocalHistoryBackfilled(scopeConversationId, memberKey, sessionId).catch(() => undefined));
         }
         const workbenchMetadata = gatewayWorkbenchMetadata(await this.store.db.serial(() => readWorkbenchTurnMetadata(this.store.db, message.id)), connection.designOpen);
         const deliveryMessage = await new HubGroupSchedules(this.store).deliveryMessage(botId, await this.groupHandoffs.deliveryMessage(botId, await this.store.workerDeliveryMessage(botId, message)));
-        if (!active()) { connection.replayQueue = true; return null; }
+        if (!active()) { this.rememberUnsentDelivery(connection, message.id); return null; }
         const result: QueueTakeResult = { ...(localBinding.peerProjectTask ? { peerProjectTask: true } : {}), ...(localBinding.reviewResume ? { reviewResume: true } : {}), payload: {
-          message: deliveryMessage, conversation, ...workbenchMetadata, ...this.canvasTurnHint(connection, message, workbenchMetadata), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}),
+          message: deliveryMessage, conversation, ...workbenchMetadata, ...this.canvasTurnHint(connection, message, workbenchMetadata), ...this.pluginTurnHint(connection, message, workbenchMetadata), ...(message.botSource ? { ticketNotice: this.isHostTicketNotice(message) } : {}), ...(localBinding.groupSession ? { groupSession: localBinding.groupSession } : {}),
         } };
         return result;
       }
@@ -2650,19 +2896,41 @@ export class HubServer {
     }
     if (method === "fetch") return this.store.messageForBot(botId, z.object({ messageId: idSchema }).parse(params).messageId);
     if (method === "conversation") return this.store.conversationForBot(botId, z.object({ conversationId: idSchema }).parse(params).conversationId);
+    if (method === "delivery.defer") {
+      const input = deferredDeliverySchema.parse(params);
+      const connection = this.bots.get(botId);
+      if (!connection?.deferredDeliveries || connection.ws !== socket) throw new HubError("bot_offline", 503);
+      if ("wake" in input) {
+        if (connection.deferredDeliveries.size) this.scheduleDispatch(botId);
+        return null;
+      }
+      const pending = await this.store.db.serial(() => this.store.db.get(
+        "SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE d.bot_id=? AND d.message_id=? AND m.conversation_id=? AND m.status!='deleted' AND d.status='pending' AND d.dispatched=1",
+        [botId, input.messageId, input.conversationId],
+      ));
+      if (pending && this.bots.get(botId) === connection && !this.stopping) {
+        connection.deferredDeliveries.add(input.messageId);
+        // A paused Gateway records the proof without causing immediate
+        // redelivery. The resume callback or Gateway wake rechecks admission.
+        if (!input.admissionPaused) this.scheduleDispatch(botId);
+      }
+      return null;
+    }
     if (method === "ack") {
       const { messageId, turnOutcome } = z.object({
         messageId: idSchema,
         turnOutcome: deliveryTurnOutcomeSchema.optional(),
       }).parse(params);
-      await this.store.acknowledgeDelivery(botId, messageId, turnOutcome); await new HubPromptQueue(this.store).settled(botId, messageId);
+      await this.store.acknowledgeDelivery(botId, messageId, turnOutcome);
+      this.bots.get(botId)?.deferredDeliveries?.delete(messageId);
+      await new HubPromptQueue(this.store).settled(botId, messageId);
       await this.agentBuses.settleDelivery(botId, messageId);
       await this.settleDiscussion(() => this.groupDiscussions.settleInput(botId, messageId));
       this.trackTask(this.crossHostGroups.onBotTurnSettled(botId, messageId).catch(() => this.options.onWarning?.("cross_host_reply_forward_failed")));
       this.trackTask(this.groupHandoffs.localTurnSettled(botId, messageId, turnOutcome).catch(() => this.options.onWarning?.("group_handoff_failed")));
       this.scheduleDispatch(botId); return null;
     }
-    if (method === "delivery.fail") { const p = z.object({ messageId: idSchema, reason: z.enum(["interrupted", "failed"]) }).parse(params); await this.store.failDelivery(botId, p.messageId, p.reason); await new HubPromptQueue(this.store).settled(botId, p.messageId); await this.agentBuses.settleDelivery(botId, p.messageId); await this.settleDiscussion(() => this.groupDiscussions.settleInput(botId, p.messageId, p.reason)); this.trackTask(this.crossHostGroups.onBotTurnSettled(botId, p.messageId).catch(() => this.options.onWarning?.("cross_host_reply_forward_failed"))); this.trackTask(this.groupHandoffs.localTurnFailed(botId, p.messageId, p.reason).catch(() => this.options.onWarning?.("group_handoff_failed"))); this.scheduleDispatch(botId); return null; }
+    if (method === "delivery.fail") { const p = z.object({ messageId: idSchema, reason: z.enum(["interrupted", "failed"]) }).parse(params); await this.store.failDelivery(botId, p.messageId, p.reason); this.bots.get(botId)?.deferredDeliveries?.delete(p.messageId); await new HubPromptQueue(this.store).settled(botId, p.messageId); await this.agentBuses.settleDelivery(botId, p.messageId); await this.settleDiscussion(() => this.groupDiscussions.settleInput(botId, p.messageId, p.reason)); this.trackTask(this.crossHostGroups.onBotTurnSettled(botId, p.messageId).catch(() => this.options.onWarning?.("cross_host_reply_forward_failed"))); this.trackTask(this.groupHandoffs.localTurnFailed(botId, p.messageId, p.reason).catch(() => this.options.onWarning?.("group_handoff_failed"))); this.scheduleDispatch(botId); return null; }
     if (method === "agentBus.event") { await this.agentBuses.event(botId, params); return null; }
     if (method === "groupSchedule.fire") return new HubGroupSchedules(this.store).fire(botId, params);
     if (method === "groupDiscussion.report") { if (!await this.groupDiscussionPeer.report(botId, params)) await this.groupDiscussions.report(botId, params); return null; }
@@ -2681,6 +2949,27 @@ export class HubServer {
       }).strict().parse(params);
       const actor = await this.canvasBotActor(botId, input.conversationId, input.contextMessageId, socket);
       return this.canvasAgent.callToolForBot({ actor, name: input.name, args: input.arguments ?? {}, projectId: input.projectId });
+    }
+    if (method === "plugin.agent.sessions" || method === "plugin.agent.tools") {
+      const input = z.object({
+        conversationId: idSchema, contextMessageId: idSchema,
+        pluginId: pluginAgentIdSchema.optional(),
+        tabId: idSchema.optional(),
+      }).strict().parse(params);
+      const actor = await this.canvasBotActor(botId, input.conversationId, input.contextMessageId, socket);
+      return method === "plugin.agent.sessions"
+        ? this.pluginAgent.listSessionsForBot(actor)
+        : this.pluginAgent.listToolsForBot(actor, { pluginId: input.pluginId, tabId: input.tabId });
+    }
+    if (method === "plugin.agent.call") {
+      const input = z.object({
+        conversationId: idSchema, contextMessageId: idSchema,
+        tool: z.string().min(1).max(160), arguments: z.unknown().optional(),
+        pluginId: pluginAgentIdSchema.optional(),
+        tabId: idSchema.optional(),
+      }).strict().parse(params);
+      const actor = await this.canvasBotActor(botId, input.conversationId, input.contextMessageId, socket);
+      return this.pluginAgent.callToolForBot({ actor, tool: input.tool, args: input.arguments ?? {}, pluginId: input.pluginId, tabId: input.tabId });
     }
     throw new HubError("unknown_method");
   }
@@ -2720,7 +3009,8 @@ export class HubServer {
     const source = this.requestSource(req, edgeProxy);
     const url = new URL(req.url ?? "/", this.url); const route = url.pathname;
     const isCanvasAgentBridgeRoute = /^\/api\/canvas-agent\/(?:state|activate|result)$/.test(route);
-    if (!this.originAllowed(req) || route.startsWith("/api/canvas-agent/") && req.headers.origin === "null") throw new HubError("origin_forbidden", 403);
+    const isPluginAgentBridgeRoute = /^\/api\/plugin-agent\/(?:state|activate|result)$/.test(route);
+    if (!this.originAllowed(req) || (route.startsWith("/api/canvas-agent/") || route.startsWith("/api/plugin-agent/")) && req.headers.origin === "null") throw new HubError("origin_forbidden", 403);
     if (req.headers.origin) { res.setHeader("Access-Control-Allow-Origin", req.headers.origin); res.setHeader("Vary", "Origin"); }
     res.setHeader("Access-Control-Expose-Headers", "ETag, Content-Range, Accept-Ranges, Date");
     if (req.method === "OPTIONS") { res.writeHead(204, { "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS", "Access-Control-Allow-Headers": "Authorization, Content-Type, Range, If-Range", "Access-Control-Max-Age": "600" }); res.end(); return; }
@@ -2773,6 +3063,52 @@ export class HubServer {
       const messageId = idSchema.parse(req.headers["x-tarobird-context-message"]);
       const actor = await this.canvasBotActor(botId, idSchema.parse(conversationId), messageId);
       const replyMcp = await this.canvasAgent.handleMcpRequest({ actor, body: await this.jsonBody(req) });
+      this.json(res, replyMcp.status, replyMcp.body); return;
+    }
+    if (isPluginAgentBridgeRoute) {
+      this.auth.pluginBridgeRefused(source);
+      const paToken = req.headers.authorization?.match(/^PluginAgent\s+(\S+)$/)?.[1];
+      const clientId = url.searchParams.get("clientId") ?? undefined;
+      if (!paToken || !clientId) { this.auth.pluginBridgeRejected(source); throw new HubError("plugin_agent_unauthorized", 401); }
+      const verifyGrant = async () => {
+        try { return await this.pluginAgent.verifyToken(paToken, clientId); }
+        catch (error) { this.auth.pluginBridgeRejected(source); throw error; }
+      };
+      if (route === "/api/plugin-agent/state" && req.method === "POST") {
+        const body = z.object({ state: z.unknown().nullable().optional() }).strict().parse(await this.jsonBody(req, 64 * 1024));
+        const grant = await verifyGrant();
+        this.pluginAgent.updateState(grant, body.state ?? null);
+        this.json(res, 200, { ok: true }); return;
+      }
+      if (route === "/api/plugin-agent/activate" && req.method === "POST") {
+        const grant = await verifyGrant();
+        this.pluginAgent.activateClient(grant);
+        this.json(res, 200, { ok: true }); return;
+      }
+      if (route === "/api/plugin-agent/result" && req.method === "POST") {
+        const body = await this.jsonBody(req, 1024 * 1024);
+        const grant = await verifyGrant();
+        const ok = this.pluginAgent.resolveResult(grant, body);
+        this.json(res, ok ? 200 : 409, { ok }); return;
+      }
+      throw new HubError("method_not_allowed", 405);
+    }
+    if (route === "/api/plugin-agent/mcp" && req.method === "POST") {
+      if (!instanceAllowed || !isLoopback(req.socket.remoteAddress ?? "")) {
+        throw new HubError("instance_unauthorized", 401);
+      }
+      const credentials = req.headers.authorization?.match(/^Instance ([A-Za-z0-9_-]+):([A-Za-z0-9_-]{32,256})$/);
+      const botId = credentials?.[1];
+      const record = botId ? await this.store.db.serial(() => this.store.db.get<{ secret_hash: string }>("SELECT secret_hash FROM bots WHERE id=? AND deleted_at IS NULL", [botId])) : undefined;
+      const storedHash = record && /^[0-9a-f]{64}$/i.test(record.secret_hash) ? Buffer.from(record.secret_hash, "hex") : undefined;
+      const candidateHash = credentials ? Buffer.from(hashSecret(credentials[2]!), "hex") : undefined;
+      if (!storedHash || !candidateHash || !botId || storedHash.length !== 32 || candidateHash.length !== 32 || !timingSafeEqual(storedHash, candidateHash)) {
+        throw new HubError("instance_unauthorized", 401);
+      }
+      const conversationId = typeof req.headers["x-tarobird-conversation-id"] === "string" ? req.headers["x-tarobird-conversation-id"] : "";
+      const messageId = idSchema.parse(req.headers["x-tarobird-context-message"]);
+      const actor = await this.canvasBotActor(botId, idSchema.parse(conversationId), messageId);
+      const replyMcp = await this.pluginAgent.handleMcpRequest({ actor, body: await this.jsonBody(req) });
       this.json(res, replyMcp.status, replyMcp.body); return;
     }
     if (route === "/health" && req.method === "GET") { this.json(res, 200, { ok: true, protocol: 1, pairingInvites: 1, publicKey: this.auth.publicKey }); return; }
@@ -2855,6 +3191,9 @@ export class HubServer {
       if (route === "/api/group-mail/task" && method === "POST") {
         const task = z.object({ taskId: z.string().regex(/^gho_[a-f0-9]{32}$/), delivery: z.unknown() }).strict().parse(parsePeerJson());
         this.json(res, 200, await this.crossHostGroups.handlePeerDeliver(peer, task.delivery, task.taskId)); return;
+      }
+      if (route === TEAMWORK_PARTICIPANT_ROUTE && method === "POST") {
+        this.json(res, 200, await this.teamworkParticipants.receive(peer.publicKey, parsePeerJson())); return;
       }
       if (route === GROUP_DISCUSSION_PEER_FILE_ROUTE && method === "POST") {
         const request = groupDiscussionPeerFileRequestSchema.parse(parsePeerJson());
@@ -2973,8 +3312,9 @@ export class HubServer {
         await requireOwner();
         const url = new URL(req.url ?? "/", "http://hub"), refresh = url.searchParams.get("refresh") === "1", revision = url.searchParams.get("revision") ?? undefined, includeCurrencyBalances = url.searchParams.get("balances") === "currency";
         const includeOmp = url.searchParams.get("includeOmp") === "1";
+        const includeOpenCode = url.searchParams.get("includeOpenCode") === "1";
         if (revision && (revision.length > 128 || !/^[a-zA-Z0-9_.:-]+$/.test(revision)) || refresh && !quotaRoute[1]) throw new HubError("quota_request_invalid", 400);
-        const quotas = hubEngineQuotas({ bots: () => this.store.bots(userId), validate, includeOmp,
+        const quotas = hubEngineQuotas({ bots: () => this.store.bots(userId), validate, includeOmp, includeOpenCode,
           connection: id => { const connection = this.bots.get(id); return connection ? { key: connection, supported: connection.engineQuota, ready: connection.ready } : undefined; },
           call: (id, request) => this.callBot(id, "quota.get", request, request.refresh ? ENGINE_QUOTA_HUB_REFRESH_MS : 2_500),
           proofStore: this.quotaAccountProofs,
@@ -3014,6 +3354,27 @@ export class HubServer {
         await serial(async () => this.canvasAgent.revoke({ userId, deviceId: session.deviceId, ...input }));
         await reply(200, { ok: true }); return;
       }
+      if (route === "/api/plugin-agent/token" && req.method === "POST") {
+        const input = pluginAgentTokenRequestSchema.parse(await this.jsonBody(req, 512 * 1024));
+        const issued = await this.pluginAgent.issueToken({
+          userId,
+          deviceId: session.deviceId,
+          conversationId: input.conversationId,
+          windowId: input.windowId,
+          tabId: input.tabId,
+          pluginId: input.pluginId,
+          ...(input.pluginTitle ? { pluginTitle: input.pluginTitle } : {}),
+          clientId: input.clientId,
+          tools: input.tools,
+          ...(input.state !== undefined ? { state: input.state } : {}),
+        }, validateInQueue, input.renewToken);
+        await reply(200, issued); return;
+      }
+      if (route === "/api/plugin-agent/revoke" && req.method === "POST") {
+        const input = z.object({ conversationId: idSchema.optional(), pluginId: pluginAgentIdSchema.optional(), clientId: idSchema.optional(), token: z.string().min(1).max(256).optional() }).strict().parse(await this.jsonBody(req, 2048));
+        await serial(async () => this.pluginAgent.revoke({ userId, deviceId: session.deviceId, ...input }));
+        await reply(200, { ok: true }); return;
+      }
       const workbenchRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/workbench\/(targets|commands|context)$/);
       if (workbenchRoute) {
         const conversationId = workbenchRoute[1]!, actor: WorkbenchActor = { userId, conversationId, validate, actor: {kind:"user",id:userId,name:(await this.store.user(userId))?.name ?? userId} };
@@ -3036,6 +3397,21 @@ export class HubServer {
           : await serial(() => readBackupSettings(this.store.db, idSchema.optional().parse(url.searchParams.get("requestId") ?? undefined)));
         await reply(200, { ...view, snapshots: await automaticBackupSummary(this.options.stateDir) }); return;
       }
+      if (route === "/api/settings/engines/updates" && req.method === "GET") {
+        await requireOwner();
+        const refresh = url.searchParams.get("refresh") === "1";
+        // The original v1 response is strict. Old clients and the CLI never see install fields.
+        const result = url.searchParams.get("actions") === "1"
+          ? await this.cliInstaller.list(refresh) : await this.cliUpdates.check(refresh);
+        await reply(200, result); return;
+      }
+      if (route === "/api/settings/engines/updates/install" && req.method === "POST") {
+        await requireOwner();
+        const request = cliInstallRequestSchema.parse(await this.jsonBody(req, 2048));
+        const result = await this.cliInstaller.install(request, requireOwner);
+        this.botManager?.checkCliUpdates();
+        await reply(200, result); return;
+      }
       if (route === "/api/settings/engines" && ["GET", "PUT"].includes(req.method ?? "")) {
         await requireOwner();
         let view;
@@ -3055,11 +3431,12 @@ export class HubServer {
             { forceRefresh: url.searchParams.get("refresh") === "1", registryRefreshed: true },
           );
         }
-        // Existing clients validate a closed engine enum (five pre-Pi, six in v1.6.0).
-        // Gate Pi on includePi=1 and omp on includeOmp=1 so older clients stay compatible.
+        // Existing clients validate a closed engine enum (five pre-Pi, six in v1.6.0, seven before OpenCode).
+        // Gate Pi on includePi=1, omp on includeOmp=1, and OpenCode on includeOpenCode=1 so older clients stay compatible.
         const includePi = url.searchParams.get("includePi") === "1";
         const includeOmp = url.searchParams.get("includeOmp") === "1";
-        await reply(200, { ...view, engines: view.engines.filter(engine => (engine.id !== "pi" || includePi) && (engine.id !== "omp" || includeOmp)) }); return;
+        const includeOpenCode = url.searchParams.get("includeOpenCode") === "1";
+        await reply(200, { ...view, engines: view.engines.filter(engine => (engine.id !== "pi" || includePi) && (engine.id !== "omp" || includeOmp) && (engine.id !== "opencode" || includeOpenCode)) }); return;
       }
       if (route === "/api/settings/custom-agents" && ["GET", "PUT", "POST"].includes(req.method ?? "")) {
         await requireOwner();
@@ -3144,7 +3521,11 @@ export class HubServer {
         rtcH264: url.searchParams.get("screenRtcH264") === "1",
         localCursor: url.searchParams.get("screenCursor") === "1",
         rtcInput: url.searchParams.get("screenRtcInput") === "1",
+        rtcHandover: url.searchParams.get("screenRtcHandover") === "1",
+        rtcAudio: url.searchParams.get("screenRtcAudio") === "1",
+        audio: url.searchParams.get("includeAudio") === "1",
         windows: url.searchParams.get("includeWindows") === "1",
+        linux: url.searchParams.get("includeLinux") === "1",
         udpStatus: url.searchParams.get("includeUdpStatus") === "1",
         udpRelaySelection: url.searchParams.get("includeScreenUdpRoute") === "1",
         rtc: url.searchParams.get("screenRtc") === "1",
@@ -3161,7 +3542,7 @@ export class HubServer {
       if (route === "/api/screens/rtc" && req.method === "POST") { await reply(200, await this.remoteScreen.rtcRequest(session, await this.jsonBody(req, SCREEN_MAX_CONTROL_BYTES))); return; }
       if (route === "/api/screens/stop" && req.method === "POST") { const input = screenStopSchema.parse(await this.jsonBody(req, 4096)); await this.remoteScreen.stop(session, input.sessionId); await reply(200, { ok: true }); return; }
       if (route === "/api/integrations/asr" && req.method === "GET") {
-        await requireOwner(); await reply(200, await this.asrSetup.status()); return;
+        await requireOwner(); await reply(200, await this.asrSetup.status(undefined, { force: url.searchParams.get("refresh") === "1" })); return;
       }
       if (route === "/api/integrations/asr/install" && req.method === "POST") {
         await requireOwner(); const command = asrInstallSchema.parse(await this.jsonBody(req, 4096));
@@ -3310,8 +3691,8 @@ export class HubServer {
         }
         return;
       }
-      // App owner devices: one-way grants from another Host's Bot to this Host's
-      // Bots. Same signed domain/storage as the local tab; the legacy loopback
+      // Owner devices sign individual grants or this Host's half of a pair.
+      // Same proof domain as the local tab. The legacy loopback
       // CLI route below keeps its own local-controller requirement.
       if (route === "/api/bot-messages/cross-host-grants" && (req.method === "GET" || req.method === "POST")) {
         await requireOwner();
@@ -3462,6 +3843,15 @@ export class HubServer {
       if (route === HOST_ROUTES_PATH && req.method === "GET") {
         await requireOwner(); await reply(200, await this.hostRoutes.view(validateInQueue)); return;
       }
+      if (route === HOST_ROUTE_SELF_CHECK_PATH && req.method === "GET") {
+        await requireOwner();
+        const targetUrl = url.searchParams.get("url") ?? undefined;
+        await reply(200, await this.hostRoutes.selfCheck(validateInQueue, { ...(targetUrl ? { url: targetUrl } : {}) })); return;
+      }
+      if (route === RELAY_CERT_ALERTS_PATH && req.method === "GET") {
+        await requireOwner();
+        await reply(200, { alerts: this.relayCertMonitor.activeAlerts() }); return;
+      }
       if (route === HOST_CLOUDFLARE_PATH && req.method === "GET") {
         await requireOwner(); await reply(200, await this.cloudflare.view()); return;
       }
@@ -3554,13 +3944,41 @@ export class HubServer {
       }
       const queueRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/queue$/);
       if (queueRoute && (req.method === "GET" || req.method === "POST")) {
-        const conversationId = queueRoute[1]!, queue = new HubPromptQueue(this.store);
-        if (req.method === "GET") await reply(200, await queue.read(userId, idSchema.parse(url.searchParams.get("botId")), conversationId, validateInQueue));
+        const conversationId = queueRoute[1]!;
+        const input = req.method === "POST" ? promptQueueMutationSchema.parse(await this.jsonBody(req)) : undefined;
+        const botId = input?.botId ?? idSchema.parse(url.searchParams.get("botId"));
+        const connection = this.bots.get(botId);
+        let flightId: string | undefined;
+        const queue = new HubPromptQueue(this.store, undefined, connection?.queueSteer && connection.ready ? async (message, targetId, queueAttemptId) => {
+          if (this.bots.get(botId) !== connection || connection.ws.readyState !== WebSocket.OPEN) return { outcome: "rejected", reason: "stale" };
+          flightId = message.id;
+          this.steersInFlight.set(message.id, { botId, conversationId, connection, calls: 1, begun: false, ended: false });
+          let result;
+          try {
+            result = steerResultSchema.parse(await this.callBot(botId, "steer", { conversationId, userId, requestId: message.clientMsgId,
+              queueAttemptId, targetId, text: blocksText(message.blocks) }, STEER_CALL_TIMEOUT_MS));
+          } catch { result = { outcome: "unknown", reason: "uncertain" } as const; }
+          if (connection.designOpen && result.outcome !== "rejected") {
+            const source = "sourceMessageId" in result && result.sourceMessageId;
+            for (const parent of source ? [source] : await this.liveRunSources(botId, conversationId)) {
+              if (parent !== message.id && await this.liveRunSource(botId, conversationId, parent, connection)) await this.store.bindRunInput(parent, message.id);
+            }
+          }
+          return result;
+        } : undefined);
+        if (!input) await reply(200, await queue.read(userId, botId, conversationId, validateInQueue));
         else {
-          const input = promptQueueMutationSchema.parse(await this.jsonBody(req));
-          const result = await queue.mutate(userId, conversationId, input, validateInQueue);
-          await reply(200, result);
-          this.trackTask(this.dispatchPending(input.botId).catch(() => this.options.onWarning?.("queue_dispatch_failed")));
+          try {
+            const result = await queue.mutate(userId, conversationId, input, validateInQueue);
+            await reply(200, result);
+            if (!flightId) this.trackTask(this.dispatchPending(botId).catch(() => this.options.onWarning?.("queue_dispatch_failed")));
+          } finally {
+            if (flightId) {
+              this.steersInFlight.delete(flightId);
+              // The turn may have ended while the promotion held the head.
+              this.trackTask(this.dispatchPending(botId).catch(() => this.options.onWarning?.("queue_dispatch_failed")));
+            }
+          }
         }
         return;
       }
@@ -3661,6 +4079,25 @@ export class HubServer {
       if (botCommsRoute && req.method === "GET") {
         await reply(200, await this.botMessages.listConversationComms(userId, botCommsRoute[1]!, validateInQueue)); return;
       }
+      const taskDetailRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/tasks\/([A-Za-z0-9_-]+)$/);
+      if (taskDetailRoute && req.method === "GET" && taskDetailRoute[2] !== "recover") {
+        const conversationId = taskDetailRoute[1]!, taskId = idSchema.parse(taskDetailRoute[2]);
+        const botId = idSchema.parse(url.searchParams.get("botId"));
+        const authorize = async () => {
+          await this.auth.validateSession(session);
+          await serial(async () => { await this.store.requireMember(userId, conversationId); await this.store.requireBot(botId, conversationId); });
+        };
+        await authorize();
+        const worker = this.bots.get(botId);
+        if (!worker) throw new HubError("bot_offline", 409);
+        if (!worker.engineTasks || !worker.engineTaskDetails) {
+          await reply(200, { supported: false, detail: null });
+          return;
+        }
+        const result = engineTaskDetailResponseSchema.parse(await this.callBot(botId, "tasks.detail", { conversationId, taskId }));
+        await authorize();
+        await reply(200, result); return;
+      }
       const tasksRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/tasks(\/recover)?$/);
       if (tasksRoute && (req.method === "GET" || req.method === "POST")) {
         const conversationId = tasksRoute[1]!;
@@ -3668,6 +4105,7 @@ export class HubServer {
         const input = req.method === "POST" ? (tasksRoute[2] ? engineSessionRecoverySchema : engineTaskStopSchema).parse(await this.jsonBody(req, 4096)) : undefined;
         const botId = input?.botId ?? idSchema.parse(url.searchParams.get("botId"));
         const includeSwarmTasks = !input && url.searchParams.get("swarmTasks") === "1";
+        const includeTaskDetails = !input && url.searchParams.get("taskDetails") === "1";
         const authorize = async () => {
           await this.auth.validateSession(session);
           await serial(async () => { await this.store.requireMember(userId, conversationId); await this.store.requireBot(botId, conversationId); });
@@ -3680,9 +4118,11 @@ export class HubServer {
           ? engineTaskControlResultSchema.parse(await this.callBot(botId, "token" in input ? "tasks.recover" : "tasks.stop", { conversationId, userId, requestId: input.requestId, ...("token" in input ? { token: input.token } : { taskId: input.taskId }) }))
           : engineTaskSnapshotSchema.parse(await this.callBot(botId, "tasks.list", { conversationId }));
         await authorize();
-        // Swarm task metadata and board snapshots go only to callers that opt in (`?swarmTasks=1`):
-        // 1.6.0 clients validate `engineTaskSchema` and `engineTaskSnapshotSchema` strictly.
-        await reply(200, input || includeSwarmTasks ? result : stripSwarmTaskFields(result as ReturnType<typeof engineTaskSnapshotSchema.parse>)); return;
+        // Swarm task metadata (`?swarmTasks=1`) and extended task-detail metadata (`?taskDetails=1`)
+        // are opt-in so older 1.6.0 and Swarm-v1 clients pass strict Zod validation.
+        if (input) { await reply(200, result); return; }
+        const snapshot = result as ReturnType<typeof engineTaskSnapshotSchema.parse>;
+        await reply(200, !includeSwarmTasks ? stripSwarmTaskFields(snapshot) : !includeTaskDetails ? stripTaskDetailFields(snapshot) : snapshot); return;
       }
       const contextRoute = route.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)\/context-usage$/);
       if (contextRoute && req.method === "GET") {
@@ -3748,17 +4188,14 @@ export class HubServer {
         try {
           try { result = steerResultSchema.parse(await this.callBot(botId, "steer", { conversationId, userId, requestId: input.requestId, targetId: input.targetId, text: input.text, ...(prior.mode ? { mode: prior.mode } : {}), ...exact, ...steerWorkbench })); }
           catch { result = { outcome: "unknown", reason: "uncertain" } as const; }
-          const { sourceMessageId: runSource, replyToMessageId, ...outcome } = result;
+          const runSource = result.sourceMessageId;
           // design.open must not reach the run's old device once this input may
           // be part of it; open-panel steering also binds its frozen board context
           // to the live run so workbench.context / workbench.command stay current.
-          if (connection && (connection.designOpen || openSteerContext || storedWorkbench?.workbenchContextOmitted) && outcome.outcome !== "rejected") {
+          if (connection && (connection.designOpen || openSteerContext || storedWorkbench?.workbenchContextOmitted) && result.outcome !== "rejected") {
             for (const parent of runSource ? [runSource] : await this.liveRunSources(botId, conversationId)) if (parent !== message.id && await this.liveRunSource(botId, conversationId, parent, connection)) await this.store.bindRunInput(parent, message.id);
           }
-          // The App folds the accepted input into a card with this replyTo.
-          const replyTo = replyToMessageId ?? runSource;
-          const turn = outcome.outcome === "accepted" && replyTo && replyTo !== message.id ? { sourceMessageId: replyTo } : {};
-          await reply(200, await this.store.finishSteering(message.id, { ...outcome, ...turn })); return;
+          await reply(200, await this.store.finishSteering(message.id, result)); return;
         } finally { if (connection && --flight.calls <= 0 && this.steersInFlight.get(message.id) === flight) this.steersInFlight.delete(message.id); }
       }
       if (route === "/api/avatars" && req.method === "GET") { await reply(200, await this.avatars.list(userId, session)); return; }
@@ -3813,7 +4250,7 @@ export class HubServer {
         await requireOwner();
         if (!this.botManager) throw new HubError("bot_creation_unavailable", 503);
         const includeCatalogFailureReason = url.searchParams.get(BOT_CATALOG_FAILURE_REASON_QUERY) === "1";
-        // New Bot's opt-in clients already allow the Windows cold-read budget.
+        // New Bot's opt-in clients can wait for a longer DeepSeek catalog probe.
         const interactiveDeepSeek = includeCatalogFailureReason || url.searchParams.get(DEEPSEEK_CATALOG_INTERACTIVE_QUERY) === "1";
         if (req.method === "GET") {
           // `refresh=<engine>` is the owner's "Refresh models": a new read of that engine, past the short retry
@@ -3829,11 +4266,12 @@ export class HubServer {
               await validate();
             },
           });
-          // Existing clients validate closed engine enums (five pre-Pi, six in v1.6.0).
-          // Gate Pi on includePi=1, omp on includeOmp=1, and customAgents on includeCustomAgents=1 independently.
+          // Existing clients validate closed engine enums (five pre-Pi, six in v1.6.0, seven before OpenCode).
+          // Gate Pi on includePi=1, omp on includeOmp=1, OpenCode on includeOpenCode=1, and customAgents on includeCustomAgents=1 independently.
           const includePi = url.searchParams.get("includePi") === "1";
           const includeOmp = url.searchParams.get("includeOmp") === "1";
-          await reply(200, { ...catalog, engines: catalog.engines.filter(engine => (engine.id !== "pi" || includePi) && (engine.id !== "omp" || includeOmp)) });
+          const includeOpenCode = url.searchParams.get("includeOpenCode") === "1";
+          await reply(200, { ...catalog, engines: catalog.engines.filter(engine => (engine.id !== "pi" || includePi) && (engine.id !== "omp" || includeOmp) && (engine.id !== "opencode" || includeOpenCode)) });
         }
         else await reply(201, await this.botManager.create(userId, createBotSchema.parse(await this.jsonBody(req)), validateInQueue, { includeCatalogFailureReason, interactiveDeepSeek }));
         return;
@@ -4050,7 +4488,13 @@ export class HubServer {
       if (route === "/api/ops" && req.method === "GET") {
         await requireOwner();
         const bots = await this.store.bots(userId);
-        const instances = await Promise.all(bots.map(async (bot) => ({ ...bot, ...(bot.online ? { status: await this.callBot(bot.id, "status", {}).catch(() => null) } : {}) })));
+        const instances = await Promise.all(bots.map(async (bot) => {
+          const [status, restart] = await Promise.all([
+            bot.online ? this.callBot(bot.id, "status", {}).catch(() => null) : undefined,
+            bot.managed ? this.botManager?.restartStatus(bot.id) : undefined,
+          ]);
+          return { ...bot, ...(bot.online ? { status } : {}), ...(restart ? { restart } : {}) };
+        }));
         await reply(200, { hub: { uptimeSeconds: Math.floor(process.uptime()), memoryBytes: process.memoryUsage().rss, routes: this.urls, clients: this.clients.size }, instances }); return;
       }
       if (route === "/api/ops/audit" && req.method === "GET") {
@@ -4115,7 +4559,7 @@ export class HubServer {
         if (kind === "tickets/redirect" && req.method === "POST") { await reply(200, ticketForClient(await this.dispatch.redirect(owner, botId, await this.jsonBody(req)))); return; }
         if (kind === "tickets/plan" && req.method === "POST") { await reply(200, await this.dispatch.plan(owner, botId, await this.jsonBody(req))); return; }
         if (kind === "tickets/bulk-action" && req.method === "POST") { await reply(200, await this.dispatch.bulkAction(userId, botId, await this.jsonBody(req), validateInQueue)); return; }
-        if (kind === "dispatch-nodes" && req.method === "GET") { await reply(200, await this.dispatch.nodes(owner, botId)); return; }
+        if (kind === "dispatch-nodes" && req.method === "GET") { await reply(200, dispatchNodesResponseFor(await this.dispatch.nodes(owner, botId), acceptedDispatchEngines(dispatchQuery.get("acceptEngines")))); return; }
         if (kind === "dispatch-targets" && req.method === "GET") { await reply(200, await this.dispatch.targets(owner, botId)); return; }
         if (kind === "dispatch-capabilities" && req.method === "GET") {
           const query = new URL(req.url ?? "/", "http://hub").searchParams;
@@ -4316,12 +4760,13 @@ export class HubServer {
         if (!(await this.store.bots(userId)).some(bot => bot.id === botId)) throw new HubError("bot_forbidden", 403);
         const patch = req.method === "PUT" ? modelPatchSchema.parse(await this.jsonBody(req)) : undefined;
         const refresh = url.searchParams.get("refresh") === "1";
+        const prepared = await this.prepareDeepSeekSettings(botId, { refresh, ...(patch ? { model: patch.model, effort: patch.effort } : {}) }, res);
         // Share the queue with effort: model changes may also change effort.
         await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session); await requireOwner();
           // Check the current Gateway after entering the queue, since a worker can reconnect while waiting.
           const input = patch ?? (refresh && this.bots.get(botId)?.modelRefresh ? { refresh: true } : {});
-          const result = modelResultSchema.parse(await this.callBot(botId, patch ? "model.set" : "model.get", input, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+          const result = modelResultSchema.parse(await this.callBot(botId, patch ? "model.set" : "model.get", { ...input, ...prepared?.() }, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
           if (!result.ok) throw new HubError(result.error, 409);
           const { engine, model: value, effort } = result.settings;
           const presets = engine === "antigravity" && result.settings.catalogStatus === "ready"
@@ -4379,11 +4824,12 @@ export class HubServer {
         await requireOwner();
         const botId = effort[1]!;
         if (!(await this.store.bots(userId)).some((bot) => bot.id === botId)) throw new HubError("bot_forbidden", 403);
-        const input = req.method === "PUT" ? effortPatchSchema.parse(await this.jsonBody(req)) : {};
+        const input = req.method === "PUT" ? effortPatchSchema.parse(await this.jsonBody(req)) : undefined;
+        const prepared = await this.prepareDeepSeekSettings(botId, { refresh: false, effort: input?.effort }, res);
         await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session);
           await requireOwner();
-          const result = effortResultSchema.parse(await this.callBot(botId, req.method === "PUT" ? "effort.set" : "effort.get", input, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
+          const result = effortResultSchema.parse(await this.callBot(botId, req.method === "PUT" ? "effort.set" : "effort.get", { ...input, ...prepared?.() }, BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS));
           if (!result.ok) throw new HubError(result.error, 409);
           const { engine, model, effort: value } = result.settings;
           await this.store.botStatus(botId, { engine, model, effort: value });
@@ -4403,7 +4849,9 @@ export class HubServer {
         const botId = input.botId ?? (conversation.botIds.length === 1 ? conversation.botIds[0] : undefined);
         if (!botId || !conversation.botIds.includes(botId)) throw new HubError("bot_forbidden", 403);
         const scope = input.scope ?? "conversation";
-        const settingsRpc = this.conversationSettingsRpc(botId, userId, url.searchParams, token);
+        const prepared = scope === "global" || input.model || conversation.effortOverrides?.[botId]
+          ? await this.prepareDeepSeekSettings(botId, { refresh: scope === "global" }, res) : undefined;
+        const settingsRpc = this.conversationSettingsRpc(botId, userId, url.searchParams, token, prepared);
         await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session);
           await requireOwner();
@@ -4557,7 +5005,9 @@ export class HubServer {
         const botId = input.botId ?? (conversation.botIds.length === 1 ? conversation.botIds[0] : undefined);
         if (!botId || !conversation.botIds.includes(botId)) throw new HubError("bot_forbidden", 403);
         const scope = input.scope ?? "conversation";
-        const settingsRpc = this.conversationSettingsRpc(botId, userId, url.searchParams, token);
+        const prepared = scope === "global" || input.effort || conversation.modelOverrides?.[botId]
+          ? await this.prepareDeepSeekSettings(botId, { refresh: scope === "global" }, res) : undefined;
+        const settingsRpc = this.conversationSettingsRpc(botId, userId, url.searchParams, token, prepared);
         await this.runBotSettingsOperation(botId, async () => {
           await this.auth.validateSession(session);
           await requireOwner();
@@ -4749,6 +5199,23 @@ export class HubServer {
         await this.store.audit("agent_bus.deleted", session.deviceId, { workspaceId });
         await reply(200, removed); return;
       }
+      if (req.method === "GET" && route === "/api/teamworks/participant") {
+        await requireOwner();
+        await reply(200, await this.teamworkParticipants.detail(userId, Object.fromEntries(url.searchParams), validateInQueue));
+        return;
+      }
+      const participant = route.match(/^\/api\/teamworks\/participant\/(prepare|start|stop|reply|resume)$/);
+      if (req.method === "POST" && participant) {
+        await requireOwner();
+        const action = participant[1]!;
+        const input = await this.jsonBody(req, MAX_GROUP_MAIL_REQUEST_BYTES);
+        const result = await this.teamworkParticipants.owner(userId, session.deviceId, action, input, validateInQueue);
+        await this.store.audit(`teamwork.participant_${action}`, session.deviceId, {
+          workflowId: (input as { workflowId: string }).workflowId, runId: (input as { runId: string }).runId,
+        });
+        await reply(200, result);
+        return;
+      }
       if (req.method === "POST" && route === "/api/teamworks/participants") {
         await requireOwner();
         const input = z.object({ workflowId: idSchema, runId: idSchema, attempt: idSchema.optional(), targetKey: teamworkHostKeySchema }).strict()
@@ -4764,11 +5231,44 @@ export class HubServer {
         await reply(200, { messageId: message.id });
         return;
       }
+      if (req.method === "GET" && route === "/api/teamworks/reply-status") {
+        await requireOwner();
+        const { conversationId, botId, replyId, parentId, count } = z.object({
+          conversationId: idSchema, botId: idSchema, replyId: idSchema, parentId: idSchema,
+          count: z.coerce.number().int().positive(),
+        }).strict().parse(Object.fromEntries(url.searchParams));
+        await serial(async () => {
+          await this.store.requireMember(userId, conversationId);
+          // Check the original sibling set, including tombstones. Never
+          // return hidden message IDs or their contents to the caller.
+          const proof = await this.store.db.get(`
+            SELECT 1 FROM messages m
+            LEFT JOIN message_deletions d ON d.message_id=m.id AND d.user_id=?
+            WHERE m.conversation_id=? AND m.author_type='bot' AND m.author_id=? AND m.reply_to=?
+            GROUP BY m.reply_to HAVING COUNT(*)=? AND MAX(m.id=?)=1
+              AND SUM(m.status='deleted' OR d.message_id IS NOT NULL)=0`,
+          [userId, conversationId, botId, parentId, count, replyId]);
+          this.json(res, 200, { complete: !!proof });
+        });
+        return;
+      }
       if (req.method === "GET" && route === "/api/teamworks/input-status") {
         await requireOwner();
-        const { conversationId, botId, clientMsgId } = z.object({
-          conversationId: idSchema, botId: idSchema, clientMsgId: idSchema,
+        const { conversationId, botId, clientMsgId, receiptOnly } = z.object({
+          conversationId: idSchema, botId: idSchema, clientMsgId: idSchema, receiptOnly: z.literal("1").optional(),
         }).strict().parse(Object.fromEntries(url.searchParams));
+        // An inactive turn can still have executed. Only an explicit absence
+        // of the owner's input (including deleted messages) can clear a reservation.
+        if (receiptOnly) {
+          await serial(async () => {
+            await this.store.requireMember(userId, conversationId);
+            const received = await this.store.db.get(
+              "SELECT 1 FROM messages WHERE conversation_id=? AND author_type='user' AND author_id=? AND client_msg_id=?",
+              [conversationId, userId, clientMsgId]);
+            this.json(res, 200, { received: !!received });
+          });
+          return;
+        }
         const input = await serial(async () => {
           await this.store.requireMember(userId, conversationId);
           return this.store.db.get<{ id: string }>(`
@@ -4795,12 +5295,21 @@ export class HubServer {
       }
       if (route === "/api/teamworks" && (req.method === "GET" || req.method === "POST")) {
         await requireOwner();
-        if (req.method === "GET") { await reply(200, { items: await this.teamworks.list(userId, validateInQueue) }); return; }
+        if (req.method === "GET") {
+          const textReply = url.searchParams.get("textReply") === "1";
+          const items = await this.teamworks.list(userId, validateInQueue);
+          const summary = url.searchParams.get("summary") === "1";
+          await reply(200, { items: items.map(item => {
+            const readable = teamworkWorkflowForReader(item, textReply);
+            return summary ? teamworkWorkflowSummary(readable) : readable;
+          }) });
+          return;
+        }
         const workflow = await this.teamworks.create(userId, await this.jsonBody(req), validateInQueue);
         await this.store.audit("teamwork.saved", session.deviceId, { workflowId: workflow.id });
         await reply(200, workflow); return;
       }
-      const teamwork = route.match(/^\/api\/teamworks\/([A-Za-z0-9_-]+)(\/runs(?:\/(start)|\/([A-Za-z0-9_-]+)\/(stop|retry))?)?$/);
+      const teamwork = route.match(/^\/api\/teamworks\/([A-Za-z0-9_-]+)(\/runs(?:\/(start)|\/([A-Za-z0-9_-]+)\/(stop|retry|reply))?)?$/);
       if (teamwork && (teamwork[2] ? req.method === "POST" : ["GET", "PUT", "DELETE"].includes(req.method ?? ""))) {
         await requireOwner();
         const workflowId = teamwork[1]!;
@@ -4808,6 +5317,11 @@ export class HubServer {
           const run = await this.teamworkRunner.start(userId, workflowId, await this.jsonBody(req), validateInQueue);
           await this.store.audit("teamwork.run_started", session.deviceId, { workflowId, runId: run.id });
           await reply(200, run); return;
+        }
+        if (teamwork[4] && teamwork[5] === "reply") {
+          await this.teamworkRunner.answerTextQuestion(userId, workflowId, teamwork[4], await this.jsonBody(req));
+          await this.store.audit("teamwork.text_reply", session.deviceId, { workflowId, runId: teamwork[4] });
+          await reply(200, { ok: true }); return;
         }
         if (teamwork[4] && teamwork[5] === "retry") {
           const run = await this.teamworks.claimRetry(userId, workflowId, teamwork[4], await this.jsonBody(req), validateInQueue);
@@ -4825,11 +5339,15 @@ export class HubServer {
           if (run.status === "stopped") this.trackTask(this.teamworkRunner.cancelStoppedWork(run).catch(() => emptyTeamworkCancellation()));
           await reply(200, run); return;
         }
-        if (req.method === "GET") { await reply(200, await this.teamworks.detail(userId, workflowId, validateInQueue)); return; }
+        if (req.method === "GET") {
+          const detail = await this.teamworks.detail(userId, workflowId, validateInQueue);
+          await reply(200, teamworkDetailForReader(detail, url.searchParams.get("textReply") === "1"));
+          return;
+        }
         if (req.method === "PUT") {
           const workflow = await this.teamworks.update(userId, workflowId, await this.jsonBody(req), validateInQueue);
           await this.store.audit("teamwork.saved", session.deviceId, { workflowId });
-          await reply(200, workflow); return;
+          await reply(200, teamworkWorkflowForReader(workflow, url.searchParams.get("textReply") === "1")); return;
         }
         const removed = await this.teamworks.remove(userId, workflowId, await this.jsonBody(req), validateInQueue);
         await this.store.audit("teamwork.deleted", session.deviceId, { workflowId });
@@ -4890,6 +5408,15 @@ export class HubServer {
         if (!(await this.store.bots(userId)).some((b) => b.id === botId)) throw new HubError("bot_forbidden", 403);
         if (operation[2] === "sessions" && req.method === "GET") { await reply(200, await this.callBot(botId, "sessions", {})); return; }
         if (operation[2] === "service-status" && req.method === "GET") { await reply(200, this.botManager && await this.botManager.owns(botId) ? this.botManager.serviceStatus(botId) : await this.callBot(botId, "service.status", {})); return; }
+        if (operation[2] === "restart" && (req.method === "GET" || req.method === "DELETE")) {
+          const manager = this.botManager;
+          if (!manager || !await manager.owns(botId)) throw new HubError("restart_control_unsupported", 404);
+          if (req.method === "GET") { await reply(200, await manager.restartStatus(botId)); return; }
+          const { generation } = botRestartCancelSchema.parse(await this.jsonBody(req));
+          const status = await manager.cancelRestart(botId, generation, validate);
+          await this.store.audit("instance.restart_cancelled", session.deviceId, { botId });
+          await reply(200, status); return;
+        }
         if (operation[2] === "restart" && req.method === "POST") {
           const input = z.object({ receiptId: idSchema }).strict().parse(await this.jsonBody(req));
           await this.store.audit("instance.restart_requested", session.deviceId, { botId, deferred: true });
@@ -4912,11 +5439,28 @@ export class HubServer {
         await this.store.audit("device.renamed", session.deviceId, { deviceId: input.deviceId }); await reply(200, { ok: true }); return;
       }
       if (route === "/api/notifications" && req.method === "GET") {
-        const preferences = await serial(() => this.store.db.get<{ preferences_json: string | null; options_json: string | null }>("SELECT p.preferences_json,o.options_json FROM devices d LEFT JOIN device_preferences p ON p.device_id=d.id LEFT JOIN device_notification_options o ON o.device_id=d.id WHERE d.id=?", [session.deviceId]));
-        // `customization` tells clients this Hub stores per-topic and preview options.
-        await reply(200, { customization: true, preferences: effectivePreferences(preferences?.preferences_json, preferences?.options_json), mutedConversations: (await serial(() => this.store.db.all<{ conversation_id: string }>("SELECT conversation_id FROM conversation_members WHERE member_type='user' AND member_id=? AND muted=1", [userId]))).map((m) => m.conversation_id), providers: { apns: !!this.options.push?.apns, fcm: !!this.options.push?.fcm, webpush: !!this.options.push?.webpush, unifiedpush: !!this.options.push?.unifiedpush }, vapidPublicKey: this.options.push?.webpush?.publicKey,
+        const { preferences, mutedConversations, mutedBots } = await serial(async () => ({
+          preferences: await this.store.db.get<{ preferences_json: string | null; options_json: string | null }>("SELECT p.preferences_json,o.options_json FROM devices d LEFT JOIN device_preferences p ON p.device_id=d.id LEFT JOIN device_notification_options o ON o.device_id=d.id WHERE d.id=?", [session.deviceId]),
+          mutedConversations: (await this.store.db.all<{ conversation_id: string }>("SELECT conversation_id FROM conversation_members WHERE member_type='user' AND member_id=? AND muted=1", [userId])).map((m) => m.conversation_id),
+          mutedBots: (await this.store.db.all<{ bot_id: string }>("SELECT bot_id FROM device_muted_bots WHERE device_id=? ORDER BY bot_id", [session.deviceId])).map((b) => b.bot_id),
+        }));
+        // `customization` tells clients this Hub stores per-topic and preview options;
+        // `botFilter` tells clients this Hub stores per-device muted Bots.
+        await reply(200, { customization: true, botFilter: true, preferences: effectivePreferences(preferences?.preferences_json, preferences?.options_json), mutedConversations, mutedBots, providers: { apns: !!this.options.push?.apns, fcm: !!this.options.push?.fcm, webpush: !!this.options.push?.webpush, unifiedpush: !!this.options.push?.unifiedpush }, vapidPublicKey: this.options.push?.webpush?.publicKey,
           // Capability: clients declare their own APNs topic only to Hubs listing it.
           ...(this.options.push?.apns ? { apnsTopics: allowedApnsTopics(this.options.push) } : {}) }); return;
+      }
+      if (route === "/api/notifications/bots" && req.method === "PUT") {
+        const input = notificationBotMuteSchema.parse(await this.jsonBody(req));
+        const unique = [...new Set(input.mutedBotIds)].sort();
+        await transaction(async () => {
+          await this.store.db.run("DELETE FROM device_muted_bots WHERE device_id=?", [session.deviceId]);
+          for (const botId of unique) {
+            await this.store.db.run("INSERT OR IGNORE INTO device_muted_bots(device_id,bot_id) VALUES(?,?)", [session.deviceId, botId]);
+          }
+        });
+        for (const client of this.clients) if (client.session?.deviceId === session.deviceId) this.publishClient(client, { v: 1, type: "notifications.changed" });
+        await reply(200, { ok: true, mutedBots: unique }); return;
       }
       if (route === "/api/notifications" && req.method === "PUT") {
         const preferences = notificationPreferencesSchema.parse(await this.jsonBody(req));
@@ -5114,6 +5658,12 @@ export class HubServer {
       res.setHeader("X-DNS-Prefetch-Control", "off");
       res.writeHead(200, { "Content-Type": "text/html", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
         "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src https: wss:; child-src about:; frame-src about:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts allow-forms" });
+      res.end(await readFile(file)); return;
+    }
+    if (relative === "html-preview-sandbox.html") {
+      res.setHeader("X-DNS-Prefetch-Control", "off");
+      res.writeHead(200, { "Content-Type": "text/html", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; worker-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob:; media-src data:; font-src data:; connect-src 'none'; child-src about:; frame-src about:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts" });
       res.end(await readFile(file)); return;
     }
     if (/^assets\/canvas-node\.worker-[A-Za-z0-9_-]+\.js$/.test(relative)) {

@@ -3,13 +3,19 @@ type Behavior = { fail?: number; hold?: boolean; replay?: unknown; remove?: "thr
 type Handle = { name: string; callback: (value: any) => void; removeCalls: number; remove: () => Promise<void> };
 export const bridge = {
   pushRevision: 0, pushToken: undefined as string | undefined, pushFailed: false,
-  platform: "ios", behavior: {} as Record<string, Behavior>, handles: [] as Handle[], calls: [] as string[],
+  platform: "ios", appState: true, behavior: {} as Record<string, Behavior>, handles: [] as Handle[], calls: [] as string[],
   pending: new Map<string, (() => void)[]>(), launch: undefined as string | undefined,
   async read(name: string) {
     this.calls.push(name); const behavior = this.behavior[name] ?? {};
     if (behavior.fail) { behavior.fail--; throw new Error(`${name} failed`); }
     if (behavior.hold) await new Promise<void>((resolve) => { this.pending.set(name, [...this.pending.get(name) ?? [], resolve]); });
     return this.launch;
+  },
+  async readState() {
+    this.calls.push("getState"); const behavior = this.behavior.getState ?? {};
+    if (behavior.fail) { behavior.fail--; throw new Error("getState failed"); }
+    if (behavior.hold) await new Promise<void>((resolve) => { this.pending.set("getState", [...this.pending.get("getState") ?? [], resolve]); });
+    return { isActive: this.appState };
   },
   register(name: string, callback: (value: any) => void) {
     this.calls.push(name); const behavior = this.behavior[name] ?? {};
@@ -34,6 +40,7 @@ export const bridge = {
 export const App = {
   getInfo: async () => ({ id: "com.tarobot.client" }),
   getLaunchUrl: async () => { const url = await bridge.read("launch"); return url ? { url } : undefined; },
+  getState: () => bridge.readState(),
   addListener: (name: string, callback: (value: any) => void) => bridge.register(name, callback),
 };
 export const PushNotifications = {

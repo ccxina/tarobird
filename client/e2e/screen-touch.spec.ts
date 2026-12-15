@@ -15,9 +15,16 @@ test("stationary hold produces only a right click, never a later left click", ()
   const f = fixture(); f.touch.down(1, { x: 200, y: 200 }, 0); f.touch.hold(549); expect(f.events).toEqual([]); f.touch.hold(550); f.touch.up(1);
   expect(f.events.map(value => value.kind === "button" && [value.button, value.down])).toEqual([[2, true], [2, false]]);
 });
-test("a second finger cancels a candidate tap and releases an already committed drag", () => {
+test("one-finger move only moves the pointer while explicit drag releases cleanly on a second finger", () => {
   const f = fixture(); f.touch.down(1, { x: 100, y: 200 }, 0); f.touch.down(2, { x: 300, y: 200 }, 0); f.touch.hold(600); f.touch.up(1); f.touch.up(2); expect(f.events).toEqual([]);
-  f.touch.down(1, { x: 100, y: 200 }, 0); f.touch.move(1, { x: 120, y: 200 }); f.touch.down(2, { x: 300, y: 200 }, 0); f.touch.cancel();
+  f.touch.down(1, { x: 100, y: 200 }, 0); f.touch.move(1, { x: 120, y: 200 }); f.touch.up(1);
+  expect(f.events).toEqual([{ kind: "move", x: .3, y: .5 }]);
+  f.events.length = 0; f.touch.setDragMode(true);
+  f.touch.down(1, { x: 100, y: 200 }, 100); f.touch.move(1, { x: 120, y: 200 }); f.touch.down(2, { x: 300, y: 200 }, 120); f.touch.cancel();
+  expect(f.events.map(value => value.kind === "button" ? value.down : value.kind)).toEqual([true, "move", false]);
+  f.events.length = 0; f.touch.setDragMode(false);
+  f.touch.down(1, { x: 100, y: 200 }, 200); f.touch.up(1, 240); f.events.length = 0;
+  f.touch.down(1, { x: 100, y: 200 }, 360); f.touch.move(1, { x: 120, y: 200 }); f.touch.down(2, { x: 300, y: 200 }, 380); f.touch.cancel();
   expect(f.events.map(value => value.kind === "button" ? value.down : value.kind)).toEqual([true, "move", false]);
 });
 test("parallel two-finger movement scrolls and cannot turn into pinch or click", () => {
@@ -47,7 +54,7 @@ test("pinch stays local, bounds zoom and pan, and transforms target coordinates"
   f.touch.resize({ width: 800, height: 300, imageWidth: 800, imageHeight: 400 }); expect(f.touch.transform).toEqual({ zoom: 1, x: 0, y: 0 });
 });
 test("viewing never emits remote events and control loss clears drag exactly once", () => {
-  const f = fixture(false); f.touch.down(1, { x: 100, y: 200 }, 0); f.touch.hold(900); f.touch.move(1, { x: 200, y: 200 }); f.touch.up(1); expect(f.events).toEqual([]);
+  const f = fixture(false); f.touch.setDragMode(true); f.touch.down(1, { x: 100, y: 200 }, 0); f.touch.hold(900); f.touch.move(1, { x: 200, y: 200 }); f.touch.up(1); expect(f.events).toEqual([]);
   f.touch.setControl(true); f.touch.down(1, { x: 100, y: 200 }, 0); f.touch.move(1, { x: 120, y: 200 }); f.touch.setControl(false); f.touch.cancel(); f.touch.up(1);
   expect(f.events.filter(value => value.kind === "button" && !value.down)).toHaveLength(1);
 });
@@ -67,9 +74,10 @@ test("tap count resets outside the time or distance boundary and never follows a
   }
 });
 
-for(const interrupted of ["hold","drag","two fingers","scroll","pinch","cancel","margin","control loss","resize","fit"] as const)test(`${interrupted} breaks a touch click sequence`,()=>{
+for(const interrupted of ["hold","move","drag","two fingers","scroll","pinch","cancel","margin","control loss","resize","fit"] as const)test(`${interrupted} breaks a touch click sequence`,()=>{
   const f=fixture();tap(f.touch,0);
-  if(interrupted==="hold"){f.touch.down(1,{x:100,y:200},100);f.touch.hold(650);f.touch.up(1);}
+  if(interrupted==="hold"){f.touch.down(1,{x:100,y:200},350);f.touch.hold(900);f.touch.up(1);}
+  else if(interrupted==="move"){f.touch.down(1,{x:200,y:200},100);f.touch.move(1,{x:220,y:200});f.touch.up(1);}
   else if(interrupted==="drag"){f.touch.down(1,{x:100,y:200},100);f.touch.move(1,{x:109,y:200});f.touch.up(1);}
   else if(["two fingers","scroll","pinch"].includes(interrupted)){
     f.touch.down(1,{x:100,y:200},100);f.touch.down(2,{x:300,y:200},100);
@@ -82,7 +90,8 @@ for(const interrupted of ["hold","drag","two fingers","scroll","pinch","cancel",
   else if(interrupted==="fit")f.touch.fit();
   else{f.touch.down(1,{x:100,y:200},100);f.touch.cancel();}
   // A long hold consumes real time; compare its next tap against the hold's start.
-  const next=interrupted==="hold"?700:200;tap(f.touch,next);expect(clicks(f.events).slice(-2)).toEqual([1,1]);
+  const next=interrupted==="hold"?950:200;tap(f.touch,next);expect(clicks(f.events).slice(-2)).toEqual([1,1]);
   tap(f.touch,next+100);expect(clicks(f.events).slice(-2)).toEqual([2,2]);
+  if(interrupted==="hold")expect(f.events.filter(event=>event.kind==="button"&&event.button===2)).toHaveLength(2);
   expect(f.events.filter(event=>event.kind==="button"&&event.button===2).every(event=>event.clicks===1)).toBe(true);
 });

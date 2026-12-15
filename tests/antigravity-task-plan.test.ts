@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { extractAntigravityTaskPlan, parseAntigravityTaskMarkdown } from "../src/codex/antigravity-task-plan.js";
-import { publicPlanPreview, runPlanPreview, serializeRunPlanInput } from "../src/client-protocol/run-plan.js";
+import { extractAntigravityTaskPlan, parseAntigravityTaskMarkdown, parseStructuredStepItems } from "../src/codex/antigravity-task-plan.js";
+import { publicPlanPreview, runPlanItemSchema, runPlanPreview, serializeRunPlanInput } from "../src/client-protocol/run-plan.js";
 import { createRunRecord, recordRunEvent, summarizeRun } from "../src/core/run-record.js";
 import type { RunEntry, RunSummary } from "../src/client-protocol/run.js";
 
@@ -258,5 +258,184 @@ describe("Antigravity task.md to-do list parsing (#95)", () => {
       seq: 1,
       items: [{ content: "v3 updated in place", status: "in_progress" }],
     });
+  });
+
+  it("maps Antigravity update_steps tool calls into native RunPlan todos", () => {
+    const extracted = extractAntigravityTaskPlan({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_steps_1",
+      name: "update_steps",
+      kind: "other",
+      title: "Run update_steps",
+      status: "in_progress",
+      rawInput: {
+        steps: [
+          { title: "Product positioning", status: "done" },
+          { title: "Visual theme", status: "in_progress" },
+          { title: "Tech architecture", status: "in_progress" },
+          { title: "Growth plan", status: "pending" },
+        ],
+      },
+    }, "sess-steps");
+
+    expect(extracted).toEqual({
+      isTaskArtifact: true,
+      todos: [
+        { content: "Product positioning", status: "completed" },
+        { content: "Visual theme", status: "in_progress" },
+        { content: "Tech architecture", status: "in_progress" },
+        { content: "Growth plan", status: "pending" },
+      ],
+    });
+  });
+
+  it("handles space/hyphen update_steps titles, rawInput.steps fallback, and failed/skipped statuses without breaking runPlanItemSchema", () => {
+    const parsed = parseStructuredStepItems([
+      { title: "Gather requirements", status: "done" },
+      { title: "Build API", status: "in-progress" },
+      { title: "Optional docs", status: "skipped" },
+      { title: "Run flaky check", status: "failed" },
+      { title: "Deploy", status: "pending" },
+    ]);
+    expect(parsed).toEqual({
+      todos: [
+        { content: "Gather requirements", status: "completed" },
+        { content: "Build API", status: "in_progress" },
+        { content: "[skipped] Optional docs", status: "completed" },
+        { content: "[failed] Run flaky check", status: "pending" },
+        { content: "Deploy", status: "pending" },
+      ],
+      total: 5,
+      completed: 2,
+      truncated: false,
+    });
+    for (const item of parsed.todos) {
+      expect(() => runPlanItemSchema.parse(item)).not.toThrow();
+    }
+
+    // Space-separated and hyphenated titles without explicit name="update_steps".
+    for (const title of ["Update steps", "update-steps", "Update checklist"]) {
+      const res = extractAntigravityTaskPlan({
+        sessionUpdate: "tool_call",
+        toolCallId: `call_${title}`,
+        kind: "other",
+        title,
+        status: "in_progress",
+        rawInput: {
+          steps: [
+            { title: "Step A", status: "done" },
+            { title: "Step B", status: "failed" },
+          ],
+        },
+      }, "sess-steps-2");
+      expect(res).toEqual({
+        isTaskArtifact: true,
+        todos: [
+          { content: "Step A", status: "completed" },
+          { content: "[failed] Step B", status: "pending" },
+        ],
+      });
+    }
+
+    // Failed update_steps tool call itself must NOT overwrite the checklist.
+    expect(extractAntigravityTaskPlan({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_bad_steps",
+      name: "update_steps",
+      status: "failed",
+      rawInput: { steps: [{ title: "Corrupt", status: "done" }] },
+    }, "sess-steps-2")).toEqual({ isTaskArtifact: true, todos: [] });
+
+    // Edit/execute tools must NOT be hijacked even if rawInput happens to have a steps array.
+    expect(extractAntigravityTaskPlan({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_not_plan",
+      kind: "execute",
+      name: "run_command",
+      title: "Run pipeline",
+      status: "completed",
+      rawInput: { steps: [{ title: "Lint", status: "pending" }] },
+    }, "sess-steps-2")).toBeUndefined();
+  });
+
+  it("applies edit_file Edits arrays on task.md when diff newText is omitted and tracks sequential 0/4 -> 4/4 updates", () => {
+    const sessionId = "sess-multi-edit";
+    const taskPath = `/srv/state/.gemini/antigravity-cli/brain/${sessionId}/task.md`;
+    const initialMd = [
+      "- [/] Step 1",
+      "- [ ] Step 2",
+      "- [ ] Step 3",
+      "- [ ] Step 4",
+    ].join("\n");
+
+    const multiEdit = extractAntigravityTaskPlan({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_multi_1",
+      kind: "edit",
+      status: "completed",
+      name: "edit_file",
+      rawInput: {
+        Path: taskPath,
+        Edits: [
+          { Target: "- [/] Step 1", Replacement: "- [x] Step 1" },
+          { Target: "- [ ] Step 2", Replacement: "- [/] Step 2" },
+        ],
+      },
+    }, sessionId, initialMd);
+    expect(multiEdit).toEqual({
+      isTaskArtifact: true,
+      markdown: "- [x] Step 1\n- [/] Step 2\n- [ ] Step 3\n- [ ] Step 4",
+      todos: [
+        { content: "Step 1", status: "completed" },
+        { content: "Step 2", status: "in_progress" },
+        { content: "Step 3", status: "pending" },
+        { content: "Step 4", status: "pending" },
+      ],
+    });
+
+    // Overlapping or unmatched Edits must fail safely without corrupting markdown.
+    expect(extractAntigravityTaskPlan({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_multi_bad",
+      kind: "edit",
+      status: "completed",
+      name: "edit_file",
+      rawInput: {
+        Path: taskPath,
+        Edits: [
+          { Target: "- [/] Step 1", Replacement: "- [x] Step 1" },
+          { Target: "Step 1", Replacement: "Overlap" },
+        ],
+      },
+    }, sessionId, initialMd)).toEqual({ isTaskArtifact: true, todos: [] });
+
+    // Sequential 0/4 -> 1/4 -> 2/4 -> 3/4 -> 4/4 TodoWrite updates under the same agy-task-plan callId.
+    const record = createRunRecord();
+    const titles = ["Step 1", "Step 2", "Step 3", "Step 4"];
+    for (let doneCount = 0; doneCount <= 4; doneCount++) {
+      const extracted = extractAntigravityTaskPlan({
+        sessionUpdate: "tool_call",
+        toolCallId: `call_seq_${doneCount}`,
+        name: "update_steps",
+        status: "in_progress",
+        rawInput: {
+          steps: titles.map((title, idx) => ({
+            title,
+            status: idx < doneCount ? "done" : idx === doneCount ? "in_progress" : "pending",
+          })),
+        },
+      }, sessionId);
+      expect(extracted?.todos).toHaveLength(4);
+      recordRunEvent(record, {
+        type: "tool_use",
+        toolName: "TodoWrite",
+        toolUseId: `agy-task-plan:${sessionId}`,
+        toolInput: { todos: extracted!.todos },
+      }, 1000 + doneCount * 100);
+      const summary = summarizeRun(record, "running");
+      const preview = publicPlanPreview(record.entries, summary);
+      expect(preview?.items.filter((it) => it.status === "completed")).toHaveLength(doneCount);
+      expect(preview?.items.filter((it) => it.status === "in_progress")).toHaveLength(doneCount < 4 ? 1 : 0);
+    }
   });
 });

@@ -153,7 +153,7 @@ export function isMacKeyboard(platform?: string): boolean {
   if (platform) return /mac|darwin/i.test(platform);
   const native = nativePlatform();
   if (native === "macos") return true;
-  if (native === "windows") return false;
+  if (native === "windows" || native === "linux") return false;
   if (typeof navigator !== "undefined") {
     return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
   }

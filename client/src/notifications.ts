@@ -11,7 +11,8 @@ import { currentSystemPushToken, systemPushResetRevision } from "./native-push-t
 import { stopSystemPushMaintenance } from "./system-push.js";
 import { apnsTopicFor, ApnsTopicError, nativeApnsTopic } from "./apns-topic.js";
 import { runtimeHostId, type RuntimeHost } from "./host-registry.js";
-import { clearDesktopNotifications, desktopNotificationDenied, desktopNotificationPermission, desktopNotificationsSupported, listenDesktopNotifications, observeDesktopNotificationIntent, showDesktopNotification, type DesktopNotificationIntent } from "./desktop-notifications.js";
+import { clearDesktopNotifications, desktopNotificationDenied, desktopNotificationPermission, desktopNotificationsSupported, listenDesktopNotifications, observeDesktopNotificationIntent, showDesktopNotification, type DesktopNotificationIntent, type TeamworkNotificationTarget } from "./desktop-notifications.js";
+import { clearIOSDeliveredNotifications } from "./notification-system-settings.js";
 
 const pushScope = (id: string) => `/push-host/${id}/`;
 // Retain only in-flight work, not a permanent map of removed host identities.
@@ -38,10 +39,18 @@ export class SystemNotificationPermissionError extends Error {
 }
 
 /** `apnsTopics`: present only on Hubs that route APNs per declared App topic. */
-export type NotificationState = { customization?: boolean; preferences: NotificationPreferences; mutedConversations?: string[]; providers: Record<"apns" | "fcm" | "webpush" | "unifiedpush", boolean>; vapidPublicKey?: string; apnsTopics?: string[] };
+export type NotificationState = { customization?: boolean; botFilter?: boolean; preferences: NotificationPreferences; mutedConversations?: string[]; mutedBots?: string[]; providers: Record<"apns" | "fcm" | "webpush" | "unifiedpush", boolean>; vapidPublicKey?: string; apnsTopics?: string[] };
 export async function updateNotificationPreferences(connection: HubConnection, preferences: NotificationPreferences): Promise<void> {
   const write = () => connection.http("/api/notifications", { method: "PUT", body: JSON.stringify(preferences) }).then(() => undefined);
   if (hasUnifiedPush()) await withUnifiedChange(pushScopeFor(connection), write); else await write();
+}
+export async function updateNotificationMutedBots(connection: HubConnection, mutedBotIds: string[]): Promise<string[]> {
+  const normalized = [...new Set(mutedBotIds)].sort();
+  const write = async () => {
+    const result = await connection.http<{ ok?: boolean; mutedBots?: string[] }>("/api/notifications/bots", { method: "PUT", body: JSON.stringify({ mutedBotIds: normalized }) });
+    return Array.isArray(result?.mutedBots) ? result.mutedBots : normalized;
+  };
+  return hasUnifiedPush() ? withUnifiedChange(pushScopeFor(connection), write) : write();
 }
 export async function authorizeDesktopNotifications(active = () => true): Promise<void> {
   const supported = await desktopNotificationsSupported();
@@ -125,7 +134,7 @@ export async function enableNotifications(connection: HubConnection, state: Noti
   }
   await updateNotificationPreferences(connection, { ...state.preferences, enabled: true });
 }
-export function installPushActions(scope = new ListenerScope()): () => void {
+export function installPushActions(scope = new ListenerScope(), openTeamwork?: (target: TeamworkNotificationTarget) => boolean): () => void {
   const navigate = (value: unknown) => { const payload = pushPayloadSchema.safeParse(value); if (payload.success) navigateDeepLink(notificationLink(payload.data)); };
   if (isDesktop()) {
     const intent: DesktopNotificationIntent = { supersededAt: -1, routing: false };
@@ -135,7 +144,7 @@ export function installPushActions(scope = new ListenerScope()): () => void {
     scope.listen<unknown>(async (emit, active) => {
       const supported = await desktopNotificationsSupported(); if (!active()) return;
       if (supported) {
-        return listenDesktopNotifications(scope, active, (target) => navigateDeepLink(notificationLink(target)), intent);
+        return listenDesktopNotifications(scope, active, (target) => "teamwork" in target ? openTeamwork?.(target) ?? true : navigateDeepLink(notificationLink(target)), intent);
       }
       stopEarlyIntent();
       if (isElectron()) throw new Error("native_notifications_unavailable");
@@ -155,6 +164,9 @@ export function installPushActions(scope = new ListenerScope()): () => void {
   else if (Capacitor.isNativePlatform()) scope.listen<unknown>(async (emit, active) => {
     const { PushNotifications } = await import("@capacitor/push-notifications"); if (!active()) return;
     const listener = await PushNotifications.addListener("pushNotificationActionPerformed", (action) => {
+      // iOS delivers dismissals ("dismiss") through the same listener. Only
+      // navigate on an actual tap (or legacy/test envelopes omitting actionId).
+      if (action.actionId && action.actionId !== "tap") return;
       // Native provider envelopes include APNs' aps and may add SDK metadata.
       // Project only the wire fields here; their values still pass the strict
       // shared schema, including host identity and the legacy wire title.
@@ -211,8 +223,13 @@ export async function clearLocalPush(): Promise<void> {
   if (isDesktop()) { if (await desktopNotificationsSupported()) await clearDesktopNotifications(); }
   else if (Capacitor.isNativePlatform()) {
     const { PushNotifications } = await import("@capacitor/push-notifications");
-    await PushNotifications.unregister();
-    await PushNotifications.removeAllDeliveredNotifications();
+    if (Capacitor.getPlatform() === "ios") {
+      await PushNotifications.unregister().catch(() => undefined);
+      await clearIOSDeliveredNotifications();
+    } else {
+      await PushNotifications.unregister();
+      await PushNotifications.removeAllDeliveredNotifications();
+    }
   } else if (!isDesktop() && "serviceWorker" in navigator) {
     const worker = await navigator.serviceWorker.getRegistration();
     // WebKit exposes partial notification APIs in unsupported contexts. Only
@@ -236,6 +253,8 @@ export async function clearHostPush(host: RuntimeHost): Promise<void> {
     if (Capacitor.getPlatform() === "android") {
       await clearUnifiedPush(pushScopeForHost(host));
       await UnifiedPush.clearHostNotifications?.({ hostId: host.id }).catch(() => undefined);
+    } else if (Capacitor.getPlatform() === "ios") {
+      await clearIOSDeliveredNotifications(host.id).catch(() => undefined);
     }
     return;
   }

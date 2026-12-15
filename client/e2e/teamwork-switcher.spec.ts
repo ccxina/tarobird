@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { WebSocket } from "ws";
-import type { TeamworkDetail, TeamworkWorkflow } from "../../src/client-protocol/teamwork.js";
+import type { TeamworkDetail, TeamworkRun, TeamworkWorkflow } from "../../src/client-protocol/teamwork.js";
 import { initializeHost } from "../../src/host-cli/setup.js";
 import { messageHostId } from "../../src/hub/bot-messages.js";
 import { HubServer } from "../../src/hub/server.js";
@@ -34,6 +34,7 @@ const test = base.extend<{ host: {
   create(name: string, nodes?: TeamworkWorkflow["nodes"]): Promise<TeamworkWorkflow>;
   list(): Promise<{ items: TeamworkWorkflow[] }>;
   show(id: string): Promise<TeamworkDetail>;
+  saveRun(workflowId: string, run: TeamworkRun): Promise<TeamworkRun>;
   editorInputs: unknown[];
 } }>({
   host: async ({ page }, use) => {
@@ -93,6 +94,7 @@ const test = base.extend<{ host: {
       await use({
         publicKey: hub.auth.publicKey, openCanvas, create, editorInputs,
         list: () => teamwork("list"), show: id => teamwork("show", id),
+        saveRun: (workflowId, run) => liveHub.teamworks.saveRun("owner", workflowId, { run }),
       });
     } finally {
       bot?.terminate();
@@ -143,7 +145,15 @@ test("shows a slow CLI catalog update in the same open selector without disturbi
   await goal.fill("Unsaved workflow goal");
 
   const assistant = page.getByRole("region", { name: "工作流编辑助手", exact: true });
-  await assistant.getByRole("button", { name: /编辑助手/ }).click();
+  const openAssistant = assistant.getByRole("button", { name: "展开编辑助手", exact: true });
+  await expect(openAssistant).toBeVisible();
+  const world = page.locator(".teamwork-canvas-world");
+  const readScale = () => world.evaluate(element => new DOMMatrixReadOnly(element.style.transform).a);
+  const initialScale = await readScale();
+  await page.getByRole("button", { name: "放大画布", exact: true }).click();
+  await expect.poll(readScale).toBeCloseTo(initialScale + 0.1);
+
+  await openAssistant.click();
   await assistant.getByRole("button", { name: "交给", exact: true }).click();
   await page.getByRole("listbox", { name: "交给", exact: true }).getByRole("option", { name: /Fixture Editor/ }).click();
   const request = assistant.getByRole("textbox");
@@ -151,8 +161,6 @@ test("shows a slow CLI catalog update in the same open selector without disturbi
   await assistant.getByRole("button", { name: "交给 Bot 修改" }).click();
   await expect.poll(() => host.editorInputs.length).toBe(1);
   await expect(assistant).toHaveAttribute("data-tone", "busy");
-  await page.getByRole("button", { name: "放大画布", exact: true }).click();
-  const world = page.locator(".teamwork-canvas-world");
   const transform = await world.evaluate(element => element.style.transform);
 
   const created = await host.create("Created by the CLI");
@@ -205,5 +213,96 @@ test("shows a slow CLI catalog update in the same open selector without disturbi
     await expect(title).toHaveValue(created.name);
   } finally {
     releaseResponse();
+  }
+});
+
+test("loads real Host run history into past goals and clears stale runs immediately while switching workflows", async ({ page, host }) => {
+  const wfEmpty = await host.create("Workflow Empty");
+  const wfWithRuns = await host.create("Workflow With Runs");
+  const now = Date.now();
+  await host.saveRun(wfWithRuns.id, {
+    id: "twr_real_older",
+    workflowId: wfWithRuns.id,
+    goal: "Real Host older run goal",
+    triggerMode: "manual",
+    questionPolicy: "auto_resolve",
+    status: "failed",
+    startedAt: now - 120_000,
+    finishedAt: now - 100_000,
+    nodeStates: {},
+    edgeStates: {},
+    resolvedQuestions: [],
+  });
+  await host.saveRun(wfWithRuns.id, {
+    id: "twr_real_latest",
+    workflowId: wfWithRuns.id,
+    goal: "Real Host latest run goal",
+    triggerMode: "manual",
+    questionPolicy: "auto_resolve",
+    status: "completed",
+    startedAt: now - 30_000,
+    finishedAt: now - 10_000,
+    nodeStates: {},
+    edgeStates: {},
+    resolvedQuestions: [],
+  });
+
+  await host.openCanvas();
+  const title = titleField(page);
+  const goal = goalField(page);
+  const bar = page.locator(".teamwork-command-bar");
+  await expect(title).toHaveValue(wfWithRuns.name);
+
+  // Real Host detail response populates latest goal strip and past-goals dropdown without mocks.
+  const latestBar = bar.locator(".teamwork-latest-goal-bar");
+  await expect(latestBar).toBeVisible();
+  await expect(latestBar).toContainText("Real Host latest run goal");
+  await bar.locator(".teamwork-latest-goal-reuse").click();
+  await expect(goal).toHaveValue("Real Host latest run goal");
+  await goal.fill("");
+
+  await bar.locator(".teamwork-past-goals-btn").click();
+  const popover = bar.locator(".teamwork-past-goals-popover");
+  await expect(popover).toBeVisible();
+  await expect(popover.locator(".teamwork-past-goal-item")).toHaveCount(2);
+  await expect(popover.locator(".teamwork-past-goal-item").nth(0)).toContainText("Real Host latest run goal");
+  await expect(popover.locator(".teamwork-past-goal-item").nth(1)).toContainText("Real Host older run goal");
+  await popover.locator(".teamwork-past-goals-header button").click();
+  await expect(popover).toBeHidden();
+
+  // Hold Workflow Empty's detail fetch in flight while switching workflows.
+  let detailInFlight = false;
+  let releaseDetail!: () => void;
+  const detailGate = new Promise<void>(resolve => { releaseDetail = resolve; });
+  await page.route(url => url.pathname === `/api/teamworks/${wfEmpty.id}`, async route => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    detailInFlight = true;
+    await detailGate;
+    await route.fulfill({ response });
+  });
+
+  try {
+    const switcher = picker(page);
+    await switcher.click();
+    await workflowChoice(page, wfEmpty.name).click();
+    await expect(title).toHaveValue(wfEmpty.name);
+    await expect.poll(() => detailInFlight).toBe(true);
+
+    // Previous workflow's runs must not leak into latest-goal strip or past-goals button while detail is loading.
+    await expect(bar.locator(".teamwork-latest-goal-bar")).toHaveCount(0);
+    await expect(bar.locator(".teamwork-past-goals-btn")).toHaveCount(0);
+
+    releaseDetail();
+    await expect(bar.locator(".teamwork-latest-goal-bar")).toHaveCount(0);
+    await expect(bar.locator(".teamwork-past-goals-btn")).toHaveCount(0);
+
+    // Switching back restores Workflow With Runs' real Host history cleanly.
+    await switcher.click();
+    await workflowChoice(page, wfWithRuns.name).click();
+    await expect(title).toHaveValue(wfWithRuns.name);
+    await expect(latestBar).toContainText("Real Host latest run goal");
+  } finally {
+    releaseDetail();
   }
 });

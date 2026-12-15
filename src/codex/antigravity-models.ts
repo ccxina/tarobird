@@ -6,6 +6,7 @@ import os from "node:os";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { resolvePlatformHome } from "./adapter-account-quota.js";
+import { applyAntigravityChildEnv } from "./antigravity-acp-support.js";
 import { antigravityPreset } from "../client-protocol/antigravity-presets.js";
 import { EFFORT_LEVELS, type EffortLevel } from "../state/config-file-schema.js";
 
@@ -67,12 +68,11 @@ export function discoverAntigravityModels(
   // differ. Include selectors and transport variables used by the native CLI.
   const nativeEnv = Object.entries(env)
     .filter(([name]) => /^(?:AGY_|ANTIGRAVITY_|GEMINI_|GOOGLE_|GCLOUD_|CLOUDSDK_|XDG_|SSL_CERT_|LC_)|^(?:PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|LANG|COMSPEC|NODE_EXTRA_CA_CERTS|(?:HTTPS?|ALL|NO)_PROXY)$/i.test(name))
-    .filter(([name]) => name !== "AGY_CLI_HIDE_ACCOUNT_INFO" && name !== "ANTIGRAVITY_EXECUTABLE")
+    .filter(([name]) => name !== "AGY_CLI_HIDE_ACCOUNT_INFO" && name !== "AGY_CLI_DISABLE_AUTO_UPDATE" && name !== "ANTIGRAVITY_EXECUTABLE")
     .sort(([left], [right]) => left.localeCompare(right));
   const key = createHash("sha256").update(JSON.stringify([executable, cwd, nativeEnv, accountRevision, quotaScope?.credentialRevision])).digest("hex");
   const current = cache.get(key); if (current && (reread ? !current.settled : current.expires > Date.now())) return current.result;
-  const childEnv = { ...env };
-  delete childEnv.TELEGRAM_BOT_TOKEN;
+  const childEnv = applyAntigravityChildEnv(env);
   delete childEnv.CCTB_SEND_TOKEN;
   let command = executable, args = ["models"];
   if (/\.(cmd|bat)$/i.test(command)) { args = ["/d", "/s", "/c", command, ...args]; command = env.ComSpec || "cmd.exe"; }

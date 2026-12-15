@@ -52,12 +52,32 @@ export function antigravityVersionSupportsSwarm(versionOutput: string): boolean 
 
 type VersionProbeStatus = "supported" | "timed_out" | "unavailable" | "unsupported";
 
+/** Apply TaroBird's default Antigravity child environment without overriding
+ * explicit user settings. On Windows, agy's internal background auto-updater
+ * (`agy --bg-updater` -> `agy --version`) launches console children without
+ * CREATE_NO_WINDOW and flashes a console window even when TaroBird spawns
+ * `agy` with `windowsHide: true`. agy only honours the exact value "true"
+ * (checked on agy 1.5.29: "1", "TRUE", "yes" and "on" still start
+ * `--bg-updater`). */
+export function applyAntigravityChildEnv(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const next = { ...env };
+  delete next.TELEGRAM_BOT_TOKEN;
+  next.AGY_CLI_HIDE_ACCOUNT_INFO ??= "1";
+  if (platform === "win32") {
+    next.AGY_CLI_DISABLE_AUTO_UPDATE ??= "true";
+  }
+  return next;
+}
+
 function probeAntigravityVersion(executable: string, env: NodeJS.ProcessEnv, check: (output: string) => boolean): Promise<VersionProbeStatus> {
   return new Promise<VersionProbeStatus>(resolve => {
     let settled = false, output = "";
     const finish = (status: VersionProbeStatus) => { if (settled) return; settled = true; clearTimeout(timer); resolve(status); };
     let child: ReturnType<typeof spawnEngine>;
-    try { child = spawnEngine(executable, ["--version"], { stdio: ["ignore", "pipe", "pipe"], shell: false, env, windowsHide: true }); }
+    try { child = spawnEngine(executable, ["--version"], { stdio: ["ignore", "pipe", "pipe"], shell: false, env: applyAntigravityChildEnv(env), windowsHide: true }); }
     catch { resolve("unavailable"); return; }
     const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* already gone */ } finish("timed_out"); }, VERSION_PROBE_TIMEOUT_MS);
     timer.unref?.();

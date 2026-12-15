@@ -5,6 +5,7 @@ import type { InstanceEngine } from "../state/instance-config.js";
 import { deepseekDesktopLauncher, npmShimEntrypoint, resolveEngineExecutable } from "./engine-process.js";
 import { resolveDeepSeekExecutable } from "./deepseek-executable.js";
 import { resolveOmpExecutable, resolveOmpLaunchCommand } from "./omp-executable.js";
+import { resolveOpenCodeExecutable, resolveOpenCodeLaunchCommand } from "./opencode-executable.js";
 import { resolvePiExecutable, resolvePiLaunchCommand } from "./pi-executable.js";
 
 const MAX_SYMLINK_HOPS = 16;
@@ -80,6 +81,7 @@ export function resolveEngineLaunchCommand(
   if (engine === "deepseek") return resolveDeepSeekExecutable(env, platform);
   if (engine === "pi") return resolvePiExecutable(env, platform);
   if (engine === "omp") return resolveOmpExecutable(env, platform);
+  if (engine === "opencode") return resolveOpenCodeExecutable(env, platform);
   if (engine === "kimi") {
     const explicit = envValue(env, "KIMI_EXECUTABLE", platform);
     if (explicit) return unquote(explicit);
@@ -144,6 +146,10 @@ export function resolveEngineLaunchPath(
   }
   if (engine === "omp") {
     const launch = resolveOmpLaunchCommand(command, env, platform);
+    return { command, resolvedPath: launch ? resolveEngineExecutable(launch, env, platform) : undefined };
+  }
+  if (engine === "opencode") {
+    const launch = resolveOpenCodeLaunchCommand(command, env, platform);
     return { command, resolvedPath: launch ? resolveEngineExecutable(launch, env, platform) : undefined };
   }
   return { command, resolvedPath: resolveEngineExecutable(command, env, platform) };
@@ -804,6 +810,7 @@ export function pickEngineLaunchEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Pla
     "DSH_EXECUTABLE",
     "PI_EXECUTABLE",
     "OMP_EXECUTABLE",
+    "OPENCODE_EXECUTABLE",
   ]);
   const out: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(env)) {

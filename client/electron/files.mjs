@@ -8,6 +8,7 @@ import { resolveElectronLocale, pickElectronCopy } from './locale.mjs';
 const token = z.string().uuid();
 const executable = /\.(?:exe|com|bat|cmd|msi|msp|scr|pif|ps1|vbs|vbe|js|jse|wsf|wsh|hta|lnk|url|reg|cpl|jar|command|terminal|sh)$/i;
 const schemas = {
+  desktop_pick_workspace: z.object({}).strict(),
   desktop_save_begin: z.object({ name: z.string().min(1).max(240).refine(value => !/[\\/\x00-\x1f]/.test(value)), size: z.number().int().min(0).max(2 ** 40) }).strict(),
   desktop_save_write: z.object({ token, data: z.string().max(1398104) }).strict(),
   desktop_save_commit: z.object({ token }).strict(), desktop_save_cancel: z.object({ token }).strict(),
@@ -33,6 +34,21 @@ export class DesktopFiles {
     if (!checked?.success) throw new Error('invalid_desktop_file_args');
     if (!active()) throw new Error('native_document_retired');
     const args = checked.data;
+    if (command === 'desktop_pick_workspace') {
+      // No renderer-supplied starting path or file grant. Only return the folder the user chose.
+      if (this.#choosing) throw new Error('saved_file_busy');
+      this.#choosing = true;
+      try {
+        const properties = this.platform === 'darwin' ? ['openDirectory', 'createDirectory'] : ['openDirectory'];
+        const result = await this.dialog.showOpenDialog(this.window, { properties });
+        if (!active()) throw new Error('native_document_retired');
+        if (result.canceled || !result.filePaths.length) return null;
+        const [folder] = result.filePaths;
+        const paths = this.platform === 'win32' ? path.win32 : path.posix;
+        if (result.filePaths.length !== 1 || !paths.isAbsolute(folder)) throw new Error('invalid_workspace_folder');
+        return folder;
+      } finally { this.#choosing = false; }
+    }
     if (command === 'desktop_save_begin') {
       if (this.#choosing || this.#pending.size >= 8) throw new Error('saved_file_busy');
       this.#choosing = true;

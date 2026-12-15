@@ -1,3 +1,4 @@
+import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS, DEEPSEEK_CATALOG_INTERACTIVE_QUERY } from "../../src/client-protocol/deepseek-catalog-timing.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { HubConnection } from "./connection.js";
 
@@ -16,12 +17,15 @@ export function useBotSettingsRequest<T>(connection: HubConnection, botId: strin
   const request = useCallback(async (method: "GET" | "PUT", body?: unknown, refresh = false) => {
     if (!botId || current.current?.method === "PUT") return;
     cancel();
-    const controller = new AbortController(), operation = { controller, timer: setTimeout(() => controller.abort(), BOT_SETTINGS_REQUEST_TIMEOUT_MS), method };
+    const deepseek = (kind === "model" || kind === "effort") && connection.state.bots.some(bot => bot.id === botId && bot.engine === "deepseek");
+    const timeout = deepseek ? DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS : BOT_SETTINGS_REQUEST_TIMEOUT_MS;
+    const controller = new AbortController(), operation = { controller, timer: setTimeout(() => controller.abort(), timeout), method };
     current.current = operation;
     setResult(previous => ({ connection, botId, ...((method === "PUT" || retainReadData) && previous.connection === connection && previous.botId === botId ? { data: previous.data } : {}), pending: method === "GET" ? "read" : "save" }));
     try {
       const params = new URLSearchParams();
       if (kind === "model" && refresh) params.set("refresh", "1");
+      if (deepseek) params.set(DEEPSEEK_CATALOG_INTERACTIVE_QUERY, "1");
       if (kind === "codex-model") {
         if (refresh) params.set("refresh", "1");
         if (catalogView) params.set("view", catalogView);

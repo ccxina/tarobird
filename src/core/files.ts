@@ -33,7 +33,7 @@ export type DownloadedCoreAttachment = {
  *
  * Feishu's `im.v1.messageResource.get` refuses very large resources with a bare
  * HTTP 400, and the whole body is buffered in memory here before it is written
- * to disk — so a 100 MB+ send used to surface as the generic "准备飞书消息时失败"
+ * to disk — so a 100 MB+ send used to surface as the generic "准备这条消息时失败"
  * after a pointless download attempt. 100 MB is the documented bridge-side cap:
  * anything above it is refused up front with an actionable message.
  */
@@ -120,10 +120,12 @@ export async function prepareCoreFileWorkflow(input: {
   locale?: Locale;
   downloadedAttachments: DownloadedCoreAttachment[];
 }): Promise<FileWorkflowResult | null> {
-  if (input.downloadedAttachments.length === 1 && isDownloadedCoreArchive(input.downloadedAttachments[0]!)) {
+  // App and headless Host turns already have the original files and caption.
+  // Only a legacy channel needs to unpack a ZIP and pause for confirmation.
+  // Keep text-only continuation available for cards created before the upgrade.
+  if (channelProfile() !== "gateway" && input.downloadedAttachments.length === 1 && isDownloadedCoreArchive(input.downloadedAttachments[0]!)) {
     return await prepareAttachmentWorkflow({
       stateDir: input.stateDir,
-      ...(channelProfile() === "gateway" ? { uploadsDir: workspaceArtifactRoot(input.stateDir, "input") } : {}),
       chatId: input.normalized.bridgeChatId,
       userId: input.normalized.bridgeUserId,
       text: input.normalized.text,
@@ -224,7 +226,7 @@ async function downloadCoreAttachmentBody(
   } catch (error) {
     if (isCoreAttachmentTooLargeError(error)) throw error;
     // The SDK surfaces a refused resource as a bare HTTP 400, which used to
-    // fall through classifyFailure into the generic "准备飞书消息时失败".
+    // fall through classifyFailure into the generic "准备这条消息时失败".
     // Name the failure so it classifies as file-workflow and the user is told
     // to try a different/smaller file.
     const detail = error instanceof Error ? error.message : String(error);
@@ -456,8 +458,15 @@ export function safeSegment(value: string): string {
 }
 
 function safeFileName(value: string): string {
-  const base = path.basename(value).replace(/[/\\:]/g, "_");
-  // basename(".." ) === "..", and dots survive the replace above — reject all-dot
+  // A name taken from a download link keeps its query ("clip.mp4?sign=…&t=…").
+  // The query is never part of the file name, so drop it before sanitising.
+  const unqueried = value.replace(/^(.*\.[A-Za-z0-9]{1,8})\?[^?]*=.*$/s, "$1");
+  // Windows refuses <>:"|?* and control characters in a name, a trailing dot
+  // or space, and device names (CON, NUL, COM1…). One such character used to
+  // fail the whole turn with ENOENT on a Windows Host (#842).
+  let base = path.basename(unqueried).replace(/[/\\:<>"|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/, "");
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(base)) base = `_${base}`;
+  // basename("..") === "..", and dots survive the replace above — reject all-dot
   // names so an attachment file_name of ".."/"." can't traverse out of input/.
   if (!base || /^\.+$/.test(base)) {
     return "attachment";

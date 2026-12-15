@@ -10,7 +10,7 @@ afterEach(() => {
   setLocale("zh");
   vi.unstubAllGlobals();
 });
-import { codexSupplementTarget } from "../client/src/use-codex-send-choice.js";
+import { codexChoiceForStatus } from "../client/src/use-codex-send-choice.js";
 import type { HubConnection } from "../client/src/connection.js";
 import type { Message } from "../src/client-protocol/index.js";
 
@@ -35,12 +35,14 @@ function persistedFixture() {
   return { ...f, records, cache, reload: () => ({ http: f.http, cache }) as unknown as HubConnection };
 }
 describe("in-flight input delivery receipts", () => {
-  it("Codex defaults to queue, retains an explicit choice on unknown status, and expires it for idle or a new task", () => {
-    expect(codexSupplementTarget(undefined, { targetId: "turn" })).toBeUndefined();
-    expect(codexSupplementTarget("turn", {})).toBe("turn");
-    expect(codexSupplementTarget("turn", { targetId: "turn" })).toBe("turn");
-    expect(codexSupplementTarget("turn", { targetId: "next" })).toBeUndefined();
-    expect(codexSupplementTarget("turn", { idle: true })).toBeUndefined();
+  it("Codex defaults to supplement only with a confirmed target and preserves the chosen mode while polling is inconclusive", () => {
+    expect(codexChoiceForStatus(undefined, undefined, {})).toBeUndefined();
+    expect(codexChoiceForStatus(undefined, undefined, { targetId: "turn" })).toEqual({ targetId: "turn", next: false });
+    expect(codexChoiceForStatus("turn", undefined, {})).toEqual({ targetId: "turn", next: false });
+    expect(codexChoiceForStatus("turn", "turn", {})).toEqual({ targetId: "turn", next: true });
+    expect(codexChoiceForStatus("turn", "turn", { targetId: "turn" })).toEqual({ targetId: "turn", next: true });
+    expect(codexChoiceForStatus("turn", "turn", { targetId: "next" })).toEqual({ targetId: "next", next: false });
+    expect(codexChoiceForStatus("turn", "turn", { idle: true })).toBeUndefined();
   });
   it("a selected task cannot be replaced by a newer target during explicit preflight", async () => {
     const f = fixture(); f.nextTurn(); f.restore();

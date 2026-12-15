@@ -183,11 +183,14 @@ for (const phone of [false, true]) test(`connection shortcuts and settings categ
     await expect(settings.locator(".settings-danger")).toHaveCount(0);
     await expect(settings.getByRole("button", { name: "添加设备", exact: true })).toBeVisible();
     await closeSettings(page);
-    if (!phone) await page.getByRole("button", { name: /^工作台：/ }).click();
-    const container = phone ? mobileHome(page) : page.getByRole("group", { name: "工作台", exact: true });
-    const connectionEntry = container.getByRole("button", { name: "连接状态与线路", exact: true });
-    const networkEntry = container.getByRole("button", { name: "设备与网络", exact: true });
-    await expect(container.getByRole("button", { name: "屏幕控制设置", exact: true })).toHaveCount(0);
+    if (!phone) {
+      await openSettings(page);
+      await page.locator('.settings-navigation [data-section="network"]').click();
+    }
+    const container = phone ? mobileHome(page) : page.locator(".network-settings");
+    const connectionEntry = container.getByRole("button", { name: /^连接状态与线路/ });
+    const networkEntry = container.getByRole("button", { name: /^设备与网络/ });
+    await expect(container.getByRole("button", { name: /^屏幕控制设置/ })).toHaveCount(0);
     await networkEntry.scrollIntoViewIfNeeded();
     if (phone) expect((await networkEntry.boundingBox())!.y).toBeLessThan((await connectionEntry.boundingBox())!.y);
     else expect((await connectionEntry.boundingBox())!.y).toBeLessThan((await networkEntry.boundingBox())!.y);
@@ -199,7 +202,7 @@ for (const phone of [false, true]) test(`connection shortcuts and settings categ
     await expect(panel.getByRole("combobox")).toHaveCount(0);
     const address = page.getByLabel("主机的直连地址（可选）", { exact: true }); await address.fill("invalid-address");
     await page.getByRole("button", { name: "保存线路", exact: true }).click(); await expect(page.getByText("请输入有效 Hub HTTPS 地址", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "关闭连接状态与线路", exact: true }).click();
+    await page.getByRole("button", { name: phone ? "关闭连接状态与线路" : "返回网络与连接", exact: true }).click();
     await expect(page.getByRole("heading", { name: "放弃未保存的修改？" })).toBeVisible();
     await page.getByRole("button", { name: "继续编辑", exact: true }).click(); await expect(address).toHaveValue("invalid-address");
     await page.keyboard.press("Escape"); await expect(page.getByRole("heading", { name: "放弃未保存的修改？" })).toBeVisible();
@@ -215,8 +218,9 @@ for (const phone of [false, true]) test(`connection shortcuts and settings categ
       await page.screenshot({ path: info.outputPath("connection-editor-320px.png"), animations: "disabled" });
       await page.setViewportSize({ width: 390, height: 844 });
     }
-    await page.getByRole("button", { name: "关闭连接状态与线路", exact: true }).click(); await expect(panel).toHaveCount(0);
+    await page.getByRole("button", { name: phone ? "关闭连接状态与线路" : "返回网络与连接", exact: true }).click(); await expect(panel).toHaveCount(0);
     if (phone) await expect(mobileHome(page).getByRole("button", { name: "连接状态与线路", exact: true })).toBeFocused();
+    else await closeSettings(page);
     await openSettings(page, "devices"); await openDevicePairing(page);
     await expect(page.getByRole("button", { name: "确认配对", exact: true })).toBeDisabled();
     await page.getByRole("button", { name: "扫描新设备配对码", exact: true }).click(); await page.keyboard.press("Escape");

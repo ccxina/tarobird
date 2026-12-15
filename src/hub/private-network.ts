@@ -10,6 +10,7 @@ import {
 } from "../client-protocol/private-network.js";
 import { deviceActionProofText, type DeviceActionProof } from "../client-protocol/device-actions.js";
 import { isDirectRoute, isRelayRoute, type Route } from "../client-protocol/routes.js";
+import { wireDevicePlatform } from "../client-protocol/device-platform.js";
 import { hashSecret, HubAuth, parsePublicKey, type AuthSession } from "./auth.js";
 import { HubError, type Device, type HubStore } from "./store.js";
 import type { HostProfile } from "./host-profile.js";
@@ -266,11 +267,22 @@ export class PrivateNetwork {
   }
   /** Caller holds the database writer/serial guard; never nests db.serial. */
   async requireMessagePeerInTransaction(publicKey: string): Promise<void> {
-    if (publicKey === this.auth.publicKey) return;
+    if (publicKey !== this.auth.publicKey) await this.activeMessagePeer(publicKey);
+  }
+  private async activeMessagePeer(publicKey: string) {
     const state = await this.load(), manifest = this.active(state);
     const target = manifest.hosts.find(h => h.publicKey === publicKey && h.state === "active" && !h.revoked);
     if (state.retiredNetworks.includes(manifest.id) || !target
       || hostGeneration(target) <= maxRevokedHostGeneration(state.revokedHosts, manifest.id, publicKey)) throw new HubError("bot_message_peer_revoked", 403);
+    return { manifest, target };
+  }
+  /** Identical on both members. Rejoining invalidates previous consent, renaming does not. */
+  async messagePairScopeInTransaction(publicKey: string): Promise<string> {
+    if (publicKey === this.auth.publicKey) throw new HubError("bot_message_grant_local_source", 400);
+    const { manifest, target } = await this.activeMessagePeer(publicKey);
+    const own = manifest.hosts.find(h => h.publicKey === this.auth.publicKey && !h.revoked && h.state === "active")!;
+    const members = [own, target].sort((a, b) => a.publicKey < b.publicKey ? -1 : 1);
+    return hashSecret(networkCanonical(["bot-message-pair/v1", manifest.id, ...members.map(h => [h.publicKey, hostGeneration(h)])]));
   }
   private active(state: NetworkState, allowPending = false): NetworkManifest {
     const manifest = state.membership?.manifest;
@@ -348,7 +360,7 @@ export class PrivateNetwork {
     const scopes = await this.auth.originalDeviceScopesInTransaction();
     return rows.filter(device => !device.revoked && !state.imported[device.id] && !state.revokedMembers.includes(networkMemberId(this.auth.publicKey, device.id, gen))
       && !manifest?.devices.some(binding => binding.host === this.auth.publicKey && binding.id === device.id && (binding.publicKey !== device.public_key || deviceGeneration(binding) >= gen && (binding.memberId !== networkMemberId(this.auth.publicKey, device.id, gen) || binding.revoked))))
-      .map(device => networkPublishedEnrollmentSchema.parse({ id: device.id, publicKey: device.public_key, host: this.auth.publicKey, name: device.name, platform: device.platform, ...(scopes.has(device.id) ? { scope: scopes.get(device.id) } : {}) }));
+      .map(device => networkPublishedEnrollmentSchema.parse({ id: device.id, publicKey: device.public_key, host: this.auth.publicKey, name: device.name, platform: wireDevicePlatform(device.platform), ...(scopes.has(device.id) ? { scope: scopes.get(device.id) } : {}) }));
   }
   private async localRevocations(state: NetworkState, manifest?: NetworkManifest): Promise<string[]> {
     const bindings = state.membership?.manifest.devices.filter(device => device.host === this.auth.publicKey) ?? [];
@@ -418,10 +430,10 @@ export class PrivateNetwork {
           if (member.some(binding => binding.scope && binding.scope !== device.scope)) throw new HubError("network_device_scope_conflict", 409);
           for (const binding of member) binding.scope = device.scope;
         }
-        existing.name = device.name; existing.platform = device.platform;
+        existing.name = device.name; existing.platform = wireDevicePlatform(device.platform);
       } else {
         if (manifest.hosts.some(item => item.publicKey === device.publicKey) || manifest.devices.some(item => item.publicKey === device.publicKey)) throw new HubError("network_device_key_reused", 409);
-        manifest.devices.push({ ...device, ...(targetGen > 1 ? { generation: targetGen, originGeneration: targetGen, attestedGeneration: targetGen } : {}), memberId, originHost: host.publicKey, attestedBy: host.publicKey, revoked: manifest.revokedMembers.includes(memberId) || manifest.blockedBindings.some(binding => binding.host === device.host && binding.id === device.id) });
+        manifest.devices.push({ ...device, platform: wireDevicePlatform(device.platform), ...(targetGen > 1 ? { generation: targetGen, originGeneration: targetGen, attestedGeneration: targetGen } : {}), memberId, originHost: host.publicKey, attestedBy: host.publicKey, revoked: manifest.revokedMembers.includes(memberId) || manifest.blockedBindings.some(binding => binding.host === device.host && binding.id === device.id) });
       }
     }
     networkManifestSchema.parse(manifest);
@@ -445,12 +457,13 @@ export class PrivateNetwork {
     if (byKey && byKey.memberId === source.memberId && byKey.host === device.host && !byKey.revoked) return;
     if (byKey || manifest.hosts.some(host => host.publicKey === device.publicKey)) throw new HubError("network_device_key_reused", 409);
     for (const binding of manifest.devices) if (binding.host === device.host && binding.memberId === source.memberId && !binding.revoked) binding.revoked = true;
-    manifest.devices.push({ ...device, ...(targetGen > 1 ? { generation: targetGen } : {}), ...(originGen > 1 ? { originGeneration: originGen } : {}), ...(attestedGen > 1 ? { attestedGeneration: attestedGen } : {}), memberId: source.memberId, originHost: source.originHost, attestedBy: sourceHost, ...(source.scope ? { scope: source.scope } : {}), revoked: false });
+    manifest.devices.push({ ...device, platform: wireDevicePlatform(device.platform), ...(targetGen > 1 ? { generation: targetGen } : {}), ...(originGen > 1 ? { originGeneration: originGen } : {}), ...(attestedGen > 1 ? { attestedGeneration: attestedGen } : {}), memberId: source.memberId, originHost: source.originHost, attestedBy: sourceHost, ...(source.scope ? { scope: source.scope } : {}), revoked: false });
     networkManifestSchema.parse(manifest);
   }
   private async revokeRow(id: string, revoked: string[]): Promise<void> {
     const result = await this.store.db.run("UPDATE devices SET revoked=1,push_json=NULL WHERE id=? AND revoked=0", [id]);
     await this.store.db.run("DELETE FROM push_bindings WHERE device_id=?", [id]);
+    await this.store.db.run("DELETE FROM device_muted_bots WHERE device_id=?", [id]);
     await this.store.db.run("UPDATE push_outbox SET status='cancelled' WHERE device_id=? AND status='pending'", [id]);
     if (result.changes) revoked.push(id);
   }

@@ -26,7 +26,7 @@ path = "src/main.rs"
 # identically (keyring store, rustls verifier, AES-GCM installation binding).
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 base64 = "0.23.1"
 keyring = "4.2.0"
 ed25519-dalek = "3.0.0"

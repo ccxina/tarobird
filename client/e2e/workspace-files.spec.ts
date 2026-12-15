@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { execFile as execFileCallback } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +11,7 @@ import { hashSecret } from "../../src/hub/auth.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { clickAppAction } from "./fixtures/desktop-actions.js";
 import { enterMobileChat, mobileHome, openWorkspacePage, selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
+import { openFilesTab } from "./fixtures/side-panel.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -108,27 +109,16 @@ async function createFixture(page: Page, options: { phone?: boolean; addFrom?: s
   };
 }
 
-test("narrow desktop header keeps tools and the plugin menu reachable with Files open", async ({ page }) => {
+test("narrow desktop header keeps its tools reachable with Files open", async ({ page }) => {
   const f = await createFixture(page);
   try {
     await selectConversation(page, f.convA.title);
-    await openWorkspacePage(page, "插件市场");
-    const modal = page.locator("dialog.plugins-modal-dialog[open]");
-    const scratchCard = modal.locator('[data-plugin-id="tarobird.quick-scratchpad"]').first();
-    await scratchCard.getByRole("button", { name: "安装", exact: true }).click();
-    await modal.getByRole("button", { name: "确认并安装", exact: true }).click();
-    await expect(scratchCard.getByRole("button", { name: "打开", exact: true })).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(modal).toBeHidden();
-
     const header = page.locator(".host-workspace:not([hidden]) .conversation-header");
     const actions = header.locator(".header-actions");
-    const pinned = header.getByRole("button", { name: "速记面板", exact: true });
-    await expect(pinned).toBeVisible();
     await page.setViewportSize({ width: 860, height: 900 });
-    await expect(header).toHaveCSS("height", "64px");
+    await expect(header).toHaveCSS("height", "48px");
     await page.setViewportSize({ width: 761, height: 900 });
-    await actions.getByRole("button", { name: "文件", exact: true }).click();
+    await openFilesTab(page);
     await expect(page.locator("aside.workspace-files-panel")).toBeVisible();
 
     const allActionsFit = () => actions.evaluate(node => {
@@ -140,16 +130,11 @@ test("narrow desktop header keeps tools and the plugin menu reachable with Files
       });
     });
     await expect.poll(allActionsFit).toBe(true);
-    await expect(pinned).toBeHidden();
-    await actions.getByRole("button", { name: "搜索当前对话", exact: true }).click({ trial: true });
+    await actions.getByRole("button", { name: "侧边栏", exact: true }).click({ trial: true });
     await actions.getByRole("button", { name: "更多聊天操作", exact: true }).click({ trial: true });
-    const pluginMenu = actions.getByRole("button", { name: "插件", exact: true });
-    await pluginMenu.focus();
-    await page.keyboard.press("Enter");
-    await expect(actions.getByRole("button", { name: "速记面板", exact: true })).toBeFocused();
-    await page.keyboard.press("Escape");
-    await expect(pluginMenu).toBeFocused();
 
+    // Online the connection pill takes no room; it comes back, labelled, once the Host is unreachable.
+    await expect(actions.getByRole("button", { name: "打开连接设置", exact: true })).toBeHidden();
     await page.context().setOffline(true);
     for (const client of (f.hub as unknown as { clients: Set<{ ws: { terminate(): void } }> }).clients) client.ws.terminate();
     const status = actions.getByRole("button", { name: "打开连接设置", exact: true });
@@ -164,29 +149,13 @@ test("narrow desktop header keeps tools and the plugin menu reachable with Files
   }
 });
 
-async function publishChanges(hub: HubServer, conversationId: string, id: string, files: number) {
-  const at = Date.now();
-  return hub.store.publishBotMessage("bot_a", {
-    id,
-    conversationId,
-    status: "complete",
-    blocks: [{
-      type: "card", title: "完成", elements: [{ type: "markdown", text: "已改好。" }],
-      extra: {
-        nativeRun: { version: 1, id, revision: 1, phase: "done", startedAt: at - 1000, updatedAt: at, endedAt: at, count: files, completed: files, failed: 0, truncated: false },
-        runChanges: { v: 1, runId: id, revision: 1, files, edits: files, additions: files, deletions: 0, unavailable: 0, partial: false, childEdits: 0 },
-      },
-    }],
-  });
-}
-
 test.describe("wide touch displays", () => {
   test.use({ hasTouch: true });
   test("file mentions are visible without hovering", async ({ page }) => {
     const f = await createFixture(page);
     try {
       await selectConversation(page, f.convA.title);
-      await page.getByRole("button", { name: "文件", exact: true }).tap();
+      await openFilesTab(page);
       const row = page.locator(".wf-row", { hasText: "Makefile" });
       const mention = row.locator(".wf-mention-btn");
       await expect(mention).toHaveCSS("opacity", "1");
@@ -217,11 +186,10 @@ test("desktop Files panel hides cleanly when closed, coexists with Workspace rai
 
     // Mutual exclusion with Conversation Workspace rail.
     const workspaceBtn = page.getByRole("button", { name: "会话工作区", exact: true });
-    const filesBtn = page.getByRole("button", { name: "文件", exact: true });
     await workspaceBtn.click();
     await expect(page.locator("aside.conversation-workspace-rail")).toBeVisible();
 
-    await filesBtn.click();
+    await openFilesTab(page);
     await expect(filesPanel).toBeVisible();
     await expect(page.locator("aside.conversation-workspace-rail")).toHaveCount(0);
 
@@ -296,7 +264,7 @@ test("desktop Files panel hides cleanly when closed, coexists with Workspace rai
     await page.unroute("**/workspace-files/preview*");
     // Open Files in Conv B first so both Conv A and Conv B have Files open.
     await selectConversation(page, f.convB.title);
-    await filesBtn.click();
+    await openFilesTab(page);
     await expect(filesPanel.getByText("only-in-b.txt", { exact: true })).toBeVisible();
     // Switch back to Conv A (Files stays visible), expand subA, then switch directly to Conv B (Files stays visible across switch).
     await selectConversation(page, f.convA.title);
@@ -327,7 +295,7 @@ test("desktop Files panel hides cleanly when closed, coexists with Workspace rai
 
     // Group chat: mentioning extensionless / spaced / CJK files must not trigger mentionProblem error.
     await selectConversation(page, f.groupConv.title);
-    await filesBtn.click();
+    await openFilesTab(page);
     await expect(filesPanel.getByText("Makefile", { exact: true })).toBeVisible();
     await filesPanel.getByRole("button", { name: "引用文件：Makefile", exact: true }).click();
     await filesPanel.getByRole("button", { name: "引用文件：My Notes.md", exact: true }).click();
@@ -396,7 +364,7 @@ test("phone Files panel stays non-blocking when hidden, uses horizontal safe-are
 });
 
 
-test("Files panel says where the Bot works and what this turn changed; 文件 is a labelled entry with a count and 本轮改动 opens it", async ({ page }) => {
+test("Files panel says where the Bot works and what this turn changed; 文件 is the side panel's pinned tab and 本轮改动 opens it", async ({ page }) => {
   const f = await createFixture(page, { phone: false });
   try {
     // A finished reply in A that recorded edits to two files.
@@ -413,24 +381,20 @@ test("Files panel says where the Bot works and what this turn changed; 文件 is
     await selectConversation(page, f.convA.title);
     const header = page.locator(".host-workspace:not([hidden]) .conversation-header");
 
-    // Option A: a labelled 「文件」 button with this turn's changed-file count, like 「工作区」.
-    const filesBtn = header.getByRole("button", { name: "文件，本轮改动 2 个", exact: true });
-    await expect(filesBtn).toBeVisible();
-    await expect(filesBtn.locator(".workspace-rail-trigger-label")).toHaveText("文件");
-    await expect(filesBtn.locator(".workspace-rail-trigger-badge")).toHaveText("2");
-    await filesBtn.click();
+    // 文件 is the side panel's pinned first tab: icon only until selected, no change count (owner, 2026-12-12).
+    await expect(header.locator(".files-trigger")).toHaveCount(0);
+    await openFilesTab(page);
     const panel = page.locator("aside.workspace-files-panel");
     await expect(panel).toBeVisible();
-    // Like unread: opening the panel marks this turn's changes as seen, so the count goes away.
-    const trigger = header.locator(".files-trigger");
-    await expect(trigger).toHaveAccessibleName("文件");
-    await expect(trigger.locator(".workspace-rail-trigger-badge")).toHaveCount(0);
+    const filesTab = panel.getByRole("tab", { name: "文件", exact: true });
+    await expect(filesTab).toHaveAttribute("aria-selected", "true");
+    await expect(filesTab).toHaveText("文件");
 
     // The panel's header rule continues the conversation header's rule.
     const ruleY = async (selector: string) => page.locator(selector).evaluate((node) => Math.round(node.getBoundingClientRect().bottom));
     for (const width of [1360, 820, 1360]) {
       await page.setViewportSize({ width, height: 900 });
-      await expect.poll(async () => (await ruleY("aside.workspace-files-panel .wf-header")) - (await ruleY(".host-workspace:not([hidden]) .conversation-header"))).toBe(0);
+      await expect.poll(async () => (await ruleY("aside.workspace-files-panel .side-panel-tabrow")) - (await ruleY(".host-workspace:not([hidden]) .conversation-header"))).toBe(0);
     }
 
     // The left edge resizes the panel like the other side panels.
@@ -495,35 +459,18 @@ test("Files panel says where the Bot works and what this turn changed; 文件 is
     await expect(viewer).toBeHidden();
 
     // Closed panel; the reply's 「本轮改动」 opens it at this turn's changes (not the viewer).
-    await panel.getByRole("button", { name: "关闭文件面板", exact: true }).click();
+    await panel.getByRole("button", { name: "返回聊天", exact: true }).click();
     await expect(panel).toBeHidden();
     await page.locator(".message-body").getByRole("button", { name: "本轮改动", exact: true }).click();
     await expect(panel).toBeVisible();
     await expect(changes).toBeInViewport();
     await expect(viewer).toHaveCount(0);
 
-    // A tighter window with the panel open: the label gives way to the icon (as 「工作区」 does).
-    await page.setViewportSize({ width: 1280, height: 900 });
-    await expect(trigger.locator(".workspace-rail-trigger-label")).toBeHidden();
-    await page.setViewportSize({ width: 1360, height: 900 });
-
-    // Seen stays seen after a reload; a newer turn that changes files brings the count back.
-    await panel.getByRole("button", { name: "关闭文件面板", exact: true }).click();
-    await page.reload(); await waitForClientOnline(page); await selectConversation(page, f.convA.title);
-    await expect(trigger).toHaveAccessibleName("文件");
-    const { message: ask2 } = await f.hub.store.sendMessage("owner", { conversationId: f.convA.id, clientMsgId: "cm_files_turn_2", text: "再改一处", attachments: [], mentions: ["bot_a"], previewUrl: null });
-    await f.hub.store.publishBotMessage("bot_a", { conversationId: f.convA.id, replyTo: ask2.id, status: "complete", blocks: [{ type: "card", title: "完成", elements: [{ type: "markdown", text: "又改好了。" }], extra: {
-      nativeRun: { version: 1, id: "run_files_turn_2", revision: 1, phase: "done", startedAt: end, updatedAt: end + 500, endedAt: end + 500, count: 1, completed: 1, failed: 0, truncated: false },
-      runChanges: { v: 1, runId: "run_files_turn_2", revision: 1, files: 1, edits: 1, additions: 1, deletions: 0, unavailable: 0, partial: false, childEdits: 0 },
-    } }] as never });
-    await expect(trigger).toHaveAccessibleName("文件，本轮改动 1 个");
-    await expect(trigger.locator(".workspace-rail-trigger-badge")).toHaveText("1");
-
-    // A conversation without recorded changes: plain 「文件」, no count.
-    await selectConversation(page, f.convB.title);
-    const plain = header.getByRole("button", { name: "文件", exact: true });
-    await expect(plain).toBeVisible();
-    await expect(plain.locator(".workspace-rail-trigger-badge")).toHaveCount(0);
+    // Another tab leaves 文件 as an icon.
+    await panel.getByRole("button", { name: "新标签页", exact: true }).click();
+    const workbenchFilesTab = page.locator(".workbench").getByRole("tab", { name: "文件", exact: true });
+    await expect(workbenchFilesTab).toHaveAttribute("aria-selected", "false");
+    await expect(workbenchFilesTab).toHaveText("");
   } finally { await f.close(); }
 });
 
@@ -557,99 +504,15 @@ test("group reply changes open the workspace of the Bot that made them", async (
     await expect(panel.locator(".wf-crumb-root")).toContainText("/workspace-b");
     await expect(panel.locator(".wf-row", { hasText: "only-in-b.txt" })).toBeVisible();
     await expect(panel.locator(".wf-row", { hasText: "Makefile" })).toHaveCount(0);
-    await panel.getByRole("button", { name: "关闭文件面板", exact: true }).click();
+    await panel.getByRole("button", { name: "返回聊天", exact: true }).click();
 
-    // 本轮改动 already showed these changes, so the header entry no longer counts them.
-    await page.locator(".conversation-header").getByRole("button", { name: "文件", exact: true }).click();
+    // The 文件 tab opens the same Bot's workspace.
+    await openFilesTab(page);
     await expect(panel.locator(".wf-crumb-root")).toContainText("/workspace-b");
     await expect(panel.getByRole("region", { name: "这轮改动", exact: true })).toContainText("only-in-b.txt");
   } finally {
     await page.close();
     await f.close();
-  }
-});
-
-test("Files keeps the latest count while an older turn or a file preview is showing", async ({ page }) => {
-  const f = await createFixture(page);
-  try {
-    const old = await publishChanges(f.hub, f.convA.id, "older_changes", 1);
-    await selectConversation(page, f.convA.title);
-    const trigger = page.locator(".conversation-header .files-trigger");
-    const panel = page.locator("aside.workspace-files-panel");
-    const summary = panel.getByRole("region", { name: "这轮改动", exact: true });
-    const count = trigger.locator(".workspace-rail-trigger-badge");
-    const close = panel.getByRole("button", { name: "关闭文件面板", exact: true });
-    await expect(count).toHaveText("1");
-    await publishChanges(f.hub, f.convA.id, "latest_changes", 2);
-    await expect(count).toHaveText("2");
-
-    await page.locator(`[data-message-id="${old.id}"]`).getByRole("button", { name: "本轮改动", exact: true }).click();
-    await expect(summary).toContainText("这轮改动 · 1 个文件");
-    await expect(count).toHaveText("2");
-
-    await publishChanges(f.hub, f.convA.id, "newest_changes", 3);
-    await expect(count).toHaveText("3");
-    await expect(summary).toContainText("这轮改动 · 1 个文件");
-
-    await close.click();
-    await trigger.click();
-    await expect(summary).toContainText("这轮改动 · 3 个文件");
-    await expect(count).toHaveCount(0);
-
-    await panel.locator(".wf-row-main", { hasText: "Makefile" }).click();
-    const backToTree = panel.getByRole("button", { name: "返回目录", exact: true });
-    await expect(backToTree).toBeVisible();
-    await publishChanges(f.hub, f.convA.id, "changes_during_preview", 4);
-    await expect(count).toHaveText("4");
-    await expect(summary).toHaveCount(0);
-    await backToTree.click();
-    await expect(summary).toContainText("这轮改动 · 4 个文件");
-    await expect(count).toHaveCount(0);
-  } finally { await f.close(); }
-});
-
-test("Files seen marks persist for both mounted hosts", async ({ page }) => {
-  const a = await createFixture(page);
-  let b: Awaited<ReturnType<typeof createFixture>> | undefined;
-  try {
-    b = await createFixture(page, { addFrom: a.hub.url });
-    const activeHost = page.locator(".host-workspace:not([hidden])");
-    const trigger = activeHost.locator(".conversation-header .files-trigger");
-    const count = trigger.locator(".workspace-rail-trigger-badge");
-    const panel = activeHost.locator("aside.workspace-files-panel");
-    const turnA = await publishChanges(a.hub, a.convA.id, "first_host_changes", 1);
-    const turnB = await publishChanges(b.hub, b.convA.id, "second_host_changes", 2);
-    const choose = async (hub: HubServer, conversationId: string, messageId: string) => {
-      const host = `hub_${createHash("sha256").update(Buffer.from(hub.auth.publicKey, "base64")).digest("hex")}`;
-      const hash = new URLSearchParams({ host, conversation: conversationId, message: messageId }).toString();
-      await page.evaluate(value => { location.hash = value; }, hash);
-      await expect(activeHost).toHaveAttribute("data-active-host", host);
-      await expect(activeHost.locator(`[data-message-id="${messageId}"]`)).toBeVisible();
-    };
-    const acknowledge = async () => {
-      await trigger.click();
-      await expect(panel.getByRole("region", { name: "这轮改动", exact: true })).toBeVisible();
-      await expect(count).toHaveCount(0);
-      await panel.getByRole("button", { name: "关闭文件面板", exact: true }).click();
-    };
-
-    // Both Workspace instances are mounted before either one writes.
-    await choose(a.hub, a.convA.id, turnA.id);
-    await expect(count).toHaveText("1");
-    await acknowledge();
-    await choose(b.hub, b.convA.id, turnB.id);
-    await expect(count).toHaveText("2");
-    await acknowledge();
-
-    await page.reload();
-    await waitForClientOnline(page);
-    await choose(b.hub, b.convA.id, turnB.id);
-    await expect(trigger).toHaveAccessibleName("文件");
-    await choose(a.hub, a.convA.id, turnA.id);
-    await expect(trigger).toHaveAccessibleName("文件");
-  } finally {
-    await page.close();
-    await Promise.all([a.close(), b?.close()]);
   }
 });
 
@@ -809,4 +672,40 @@ test("phone workspace files hand binary, previewable, and confirmed-sensitive fi
     await page.close();
     await f.close();
   }
+});
+
+test("side panel keyboard access and a file query leave the previous preview", async ({ page }) => {
+  const f = await createFixture(page);
+  try {
+    await selectConversation(page, f.convA.title);
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
+    const start = page.locator(".side-panel-start:visible");
+    await expect(start).toBeVisible();
+    await page.getByRole("tab", { name: "新标签页", exact: true }).press("Home");
+    const files = page.getByRole("tab", { name: "文件", exact: true }).filter({ visible: true });
+    await expect(files).toBeFocused();
+    await files.press("Enter");
+    const panel = page.locator("aside.workspace-files-panel");
+    await panel.getByRole("button", { name: /README\.md/ }).first().click();
+    await expect(panel.getByRole("button", { name: "返回目录", exact: true })).toBeVisible();
+    await panel.getByRole("button", { name: "新标签页", exact: true }).click();
+    await start.getByRole("button", { name: "搜索文件", exact: true }).click();
+    const query = panel.getByRole("searchbox", { name: "筛选文件" });
+    await expect(query).toBeFocused();
+    await query.fill("My Notes.md");
+    await expect(panel.getByRole("searchbox", { name: "筛选文件" })).toHaveValue("My Notes.md");
+    await expect(panel.getByText("My Notes.md", { exact: true })).toBeVisible();
+    await expect(panel.getByText("README.md", { exact: true })).toHaveCount(0);
+    await selectConversation(page, f.convB.title);
+    await openFilesTab(page);
+    await expect(panel.getByRole("searchbox", { name: "筛选文件" })).toHaveValue("");
+    await selectConversation(page, f.convA.title);
+    await expect(query).toHaveValue("My Notes.md");
+    await panel.getByRole("button", { name: /My Notes\.md/ }).first().click();
+    await expect(panel.getByRole("button", { name: "返回目录", exact: true })).toBeVisible();
+    await selectConversation(page, f.convB.title);
+    await expect(query).toHaveValue("");
+    await selectConversation(page, f.convA.title);
+    await expect(panel.getByRole("button", { name: "返回目录", exact: true })).toBeVisible();
+  } finally { await f.close(); }
 });

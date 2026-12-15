@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message } from "../../src/client-protocol/index.js";
-import { teamworkEdgeSchema, type TeamworkRun, type TeamworkWorkflow } from "../../src/client-protocol/teamwork.js";
+import { teamworkEdgeSchema, teamworkUpdateSchema, type TeamworkRun, type TeamworkWorkflow } from "../../src/client-protocol/teamwork.js";
 import type { AdhdHost } from "../src/AdhdBoard.js";
 import { teamworkRuntime } from "../src/teamwork/runtime-manager.js";
 import { TeamworkOrchestrator } from "../src/teamwork/orchestrator.js";
@@ -135,6 +135,52 @@ describe("Teamwork storage identity", () => {
     await expect(saveTeamworkRun(workflow.id, run, target)).resolves.toBeUndefined();
     await expect(deleteTeamworkWorkflow(workflow.id, workflow.revision, target)).resolves.toBeUndefined();
     expect(host.http.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "POST", "PUT", "POST", "DELETE"]);
+  });
+
+  it.each([
+    { action: "switching to watch mode", edit: { triggerMode: "watch" as const } },
+    { action: "renaming", edit: { name: "Renamed workflow" } },
+  ])("sends only workflow config when $action from the sidebar", async ({ edit }) => {
+    const host = makeConnection("host_a", "owner_a");
+    host.state.status = "online";
+    const target = teamworkStorageTarget(host.connection);
+    const node = {
+      id: "node_a", kind: "bot" as const, hostId: "host_a", hostPublicKey: "host_a", hostName: "Host A",
+      botId: "bot_a", botName: "Bot A", conversationId: "conv_a", conversationTitle: "Fixture chat",
+      role: "Review the draft", x: 15, y: 20,
+    };
+    const savedConfig = {
+      ...config,
+      description: "Fixture description",
+      draftGoal: "Preserve the draft goal",
+      questionPolicy: "pause_branch" as const,
+      layoutPreset: "vertical" as const,
+      nodes: [node, { ...node, id: "node_b", botId: "bot_b" }],
+      edges: [
+        teamworkEdgeSchema.parse({ id: "edge_ab", fromNodeId: "node_a", toNodeId: "node_b", taskPrompt: "Review this" }),
+        teamworkEdgeSchema.parse({ id: "edge_ba", fromNodeId: "node_b", toNodeId: "node_a" }),
+      ],
+    };
+    const row = {
+      ...workflow,
+      ...savedConfig,
+      latestRun: run,
+      rowKey: JSON.stringify([target.key, workflow.id]),
+      source: { target },
+    };
+    host.http.mockImplementationOnce((_path: string, init: RequestInit) => {
+      const { config: accepted } = teamworkUpdateSchema.parse(JSON.parse(String(init.body)));
+      return Promise.resolve({ ...workflow, ...accepted, revision: "rev_updated" });
+    });
+
+    const expected = { ...savedConfig, ...edit };
+    await expect(updateTeamworkDraft(row, { ...editableWorkflowConfig(row), ...edit }, row.source.target))
+      .resolves.toMatchObject({ ...expected, revision: "rev_updated" });
+    expect(host.http).toHaveBeenCalledTimes(1);
+    const [path, init] = host.http.mock.calls[0]!;
+    expect(path).toBe(`/api/teamworks/${workflow.id}`);
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body)).toEqual({ revision: workflow.revision, config: expected });
   });
 
   it("chooses the explicit host for both lists and canvases even when another host is online", () => {

@@ -62,7 +62,9 @@ async function fixture(page: Page, english: boolean, initialModel = "alpha/org/s
   gateway.onCall = async (method, params, meta) => {
     if (method === "model.get") return { ok: true, settings: f.settings };
     if (method === "model.set") {
-      const input = modelPatchSchema.parse(params);
+      const { deepseekRead, ...patch } = params as Record<string, string>;
+      expect(deepseekRead).toMatch(/^[a-f0-9-]{36}$/);
+      const input = modelPatchSchema.parse(patch);
       const effort = input.effort ?? f.settings.effort;
       const nextConfig = {
         engine: config.engine, locale: config.locale,
@@ -257,6 +259,7 @@ test("DeepSeek quick menus block incomplete catalogs and preserve opaque IDs", a
     f.settings = { ...f.settings, catalogStatus: "ready" };
     await menu.getByRole("button", { name: "重新读取", exact: true }).click();
     await expect.poll(() => new URL(f.modelReads.at(-1)!).searchParams.get("refresh")).toBe("1");
+    expect(new URL(f.modelReads.at(-1)!).searchParams.get("interactiveDeepseek")).toBe("1");
     await menu.getByRole("button", { name: /provider\/team \/ Other model/ }).click();
     await expect(menu).toHaveCount(0);
     await controls.getByRole("button", { name: /^此对话思考强度：/ }).click();

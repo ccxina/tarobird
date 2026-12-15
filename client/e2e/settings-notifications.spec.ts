@@ -6,6 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { HubServer } from "../../src/hub/server.js";
+import { hashSecret } from "../../src/hub/auth.js";
 import { openSettings, closeSettings } from "./fixtures/settings.js";
 
 test("accepted live settings replace an older pending read without reopening the panel", async ({ page, context }) => {
@@ -302,5 +303,150 @@ test("a first macOS permission prompt leaves Settings usable and can be retried 
     expect(await permission.evaluate(f => f.requests())).toBe(1);
   } finally {
     await page.close(); await other.close(); await hub.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("per-Bot notification filter persists to Hub and syncs live to another window of the same device", async ({ page, context }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "notification-bots-live-"));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+  const other = await context.newPage();
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('alpha','Alpha',?,'claude','claude-sonnet-4-6',1)", [hashSecret("secret-alpha")]);
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('beta','Beta',?,'codex','gpt-5.4',1)", [hashSecret("secret-beta")]);
+    await page.goto(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await waitForClientOnline(page);
+    await other.goto(hub.url);
+    await waitForClientOnline(other);
+
+    await openSettings(page, "notifications");
+    await openSettings(other, "notifications");
+    const alphaSwitch = page.getByRole("switch", { name: "Alpha", exact: true });
+    const otherAlphaSwitch = other.getByRole("switch", { name: "Alpha", exact: true });
+    const betaSwitch = page.getByRole("switch", { name: "Beta", exact: true });
+    await expect(alphaSwitch).toHaveAttribute("aria-checked", "true");
+    await expect(betaSwitch).toHaveAttribute("aria-checked", "true");
+    await expect(page.locator(".notification-bots-summary")).toHaveText("全部 Bot（2 个）");
+
+    await alphaSwitch.click();
+    await expect(alphaSwitch).toHaveAttribute("aria-checked", "false");
+    await expect(page.locator(".notification-bots-summary")).toHaveText("已选 1 / 2 个 Bot");
+    await expect(otherAlphaSwitch).toHaveAttribute("aria-checked", "false");
+    await expect(other.locator(".notification-bots-summary")).toHaveText("已选 1 / 2 个 Bot");
+
+    const rows = await hub.store.db.all<{ bot_id: string }>("SELECT bot_id FROM device_muted_bots ORDER BY bot_id");
+    expect(rows).toEqual([{ bot_id: "alpha" }]);
+
+    await closeSettings(page);
+    await openSettings(page, "notifications");
+    await expect(page.getByRole("switch", { name: "Alpha", exact: true })).toHaveAttribute("aria-checked", "false");
+    await expect(page.getByRole("switch", { name: "Beta", exact: true })).toHaveAttribute("aria-checked", "true");
+  } finally {
+    await page.close(); await other.close(); await hub.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("desktop notifications mute a muted Dispatcher's hidden worker while allowing unmuted workers, remote ticket workers, and colliding cross-host peer Bots", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "notification-desktop-worker-remote-"));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,online) VALUES('alpha','Alpha',?,'claude','claude-sonnet-4-6',1)", [hashSecret("secret-alpha")]);
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,role,online) VALUES('disp_muted','Muted Dispatcher',?,'claude','claude-sonnet-4-6','dispatcher',1)", [hashSecret("secret-dm")]);
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,role,online) VALUES('worker_muted','Muted Worker',?,'codex','gpt-5.4','worker',1)", [hashSecret("secret-wm")]);
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,role,online) VALUES('disp_open','Open Dispatcher',?,'claude','claude-sonnet-4-6','dispatcher',1)", [hashSecret("secret-do")]);
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,role,online) VALUES('worker_open','Open Worker',?,'codex','gpt-5.4','worker',1)", [hashSecret("secret-wo")]);
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,role,online) VALUES('rworker','Remote Ticket Worker',?,'codex','gpt-5.4','worker',1)", [hashSecret("secret-rw")]);
+    await hub.store.db.run("INSERT INTO dispatch_workers(dispatcher_bot_id,engine,bot_id) VALUES('disp_muted','codex','worker_muted')");
+    await hub.store.db.run("INSERT INTO dispatch_workers(dispatcher_bot_id,engine,bot_id) VALUES('disp_open','codex','worker_open')");
+
+    const group = (await hub.store.createConversation("owner", ["alpha"], "Cross-Host Room", "create-group", { type: "group" })).id;
+    const convMutedWorker = (await hub.store.createConversation("owner", ["worker_muted"], "Muted Ticket", "create-wm", { dispatchWorker: true })).id;
+    await hub.store.db.run("UPDATE conversations SET hidden=1,ticket_json=? WHERE id=?", [JSON.stringify({ id: "tk_muted", dispatcherBotId: "disp_muted" }), convMutedWorker]);
+    const convOpenWorker = (await hub.store.createConversation("owner", ["worker_open"], "Open Ticket", "create-wo", { dispatchWorker: true })).id;
+    await hub.store.db.run("UPDATE conversations SET hidden=1,ticket_json=? WHERE id=?", [JSON.stringify({ id: "tk_open", dispatcherBotId: "disp_open" }), convOpenWorker]);
+    const convRemoteWorker = (await hub.store.createConversation("owner", ["rworker"], "Remote Ticket", "create-rw", { dispatchWorker: true })).id;
+    await hub.store.db.run("UPDATE conversations SET hidden=1,ticket_json=? WHERE id=?", [JSON.stringify({ id: "rtk_remote", dispatcherBotId: "disp_muted" }), convRemoteWorker]);
+
+    await page.goto(hub.url);
+    await preparePairing(page, hub);
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+    await waitForClientOnline(page);
+
+    const desktopNotices = await page.evaluateHandle(() => {
+      const shown: Array<{ id: string; messageId: string; conversationId: string; kind: string; body: string }> = [];
+      Object.defineProperty(document, "hasFocus", { configurable: true, value: () => false });
+      Object.defineProperty(window, "tarobotDesktop", {
+        configurable: true,
+        value: {
+          version: 1,
+          engine: "electron",
+          platform: "darwin",
+          on: () => () => {},
+          openSocket: () => Promise.reject(new Error("unexpected socket")),
+          async invoke(command: string, args?: { notice?: { id: string; messageId: string; conversationId: string; kind: string; body: string } }) {
+            if (command === "desktop_notifications_supported") return true;
+            if (command === "desktop_notification_permission") return "granted";
+            if (command === "desktop_notification_context") return "e2e-doc";
+            if (command === "desktop_notification_show" && args?.notice) {
+              shown.push(args.notice);
+              return true;
+            }
+            return undefined;
+          },
+        },
+      });
+      return { shown: () => shown };
+    });
+
+    await openSettings(page, "notifications");
+    await page.getByRole("switch", { name: "消息提醒", exact: true }).click();
+    await expect(page.getByRole("switch", { name: "消息提醒", exact: true })).toHaveAttribute("aria-checked", "true");
+    await page.getByRole("switch", { name: "Alpha", exact: true }).click();
+    await expect(page.getByRole("switch", { name: "Alpha", exact: true })).toHaveAttribute("aria-checked", "false");
+    await page.getByRole("switch", { name: "Muted Dispatcher", exact: true }).click();
+    await expect(page.getByRole("switch", { name: "Muted Dispatcher", exact: true })).toHaveAttribute("aria-checked", "false");
+    await closeSettings(page);
+
+    const approvalCard = (requestId: string) => [{
+      type: "card" as const,
+      elements: [{ type: "button" as const, text: "Approve", actionId: "allow", value: { requestId, cctb_lark: "approval", decision: "allow_once" } }],
+    }];
+
+    // Muted local Bot and muted Dispatcher's hidden worker must be suppressed.
+    await hub.store.publishBotMessage("alpha", { conversationId: group, blocks: [{ type: "text", text: "Local alpha muted" }] });
+    await hub.store.publishBotMessage("worker_muted", { conversationId: convMutedWorker, blocks: approvalCard("req_muted") });
+
+    // Unmuted Dispatcher's worker, receiving Host's remote ticket worker (`rtk_*`),
+    // and cross-host remote peer Bot with colliding `authorId: "alpha"` must still notify.
+    const openWorkerMsg = await hub.store.publishBotMessage("worker_open", { conversationId: convOpenWorker, blocks: approvalCard("req_open") });
+    const remoteWorkerMsg = await hub.store.publishBotMessage("rworker", { conversationId: convRemoteWorker, blocks: approvalCard("req_remote_worker") });
+    const remoteAlpha = await hub.store.db.transaction(() => hub.store.publishRemoteBotMessageInTransaction({
+      conversationId: group,
+      botId: "alpha",
+      clientMsgId: "e2e_remote_alpha",
+      blocks: [{ type: "text", text: "Remote alpha reply" }],
+      botSource: {
+        hostId: `hub_${"b".repeat(64)}`,
+        hostName: "Remote Host",
+        botId: "alpha",
+        botName: "Remote Alpha",
+        hops: 1,
+        requestId: "req_remote_alpha",
+      },
+    }));
+    if (remoteAlpha.event) hub.store.emitCommitted([remoteAlpha.event]);
+
+    await expect.poll(() => desktopNotices.evaluate((handle) => handle.shown().map((n) => n.messageId))).toEqual([
+      openWorkerMsg.id,
+      remoteWorkerMsg.id,
+      remoteAlpha.message.id,
+    ]);
+  } finally {
+    await page.close(); await hub.close(); await rm(root, { recursive: true, force: true });
   }
 });

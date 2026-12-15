@@ -37,7 +37,13 @@ export async function enqueueEventPush(db: HubDatabase, event: HubEvent): Promis
   // receiving Host nobody else would see it). It pushes like any other approval.
   if (!waitsForOwner(message) && await db.get("SELECT 1 FROM conversations WHERE id=? AND hidden=1", [event.conversationId])) return;
   const { kind } = notice;
-  const recipients = await db.all<{ id: string; preferences_json: string | null; options_json: string | null }>("SELECT d.id,p.preferences_json,o.options_json FROM devices d JOIN conversation_members m ON m.member_type='user' AND m.member_id=d.user_id LEFT JOIN device_preferences p ON p.device_id=d.id LEFT JOIN device_notification_options o ON o.device_id=d.id WHERE m.conversation_id=? AND m.muted=0 AND d.revoked=0 AND d.push_json IS NOT NULL AND NOT EXISTS(SELECT 1 FROM message_deletions x WHERE x.user_id=d.user_id AND x.message_id=?)", [event.conversationId, message.id]);
+  // Per-Bot mute applies only to local Bot messages (never remote peer Bots with `botSource`),
+  // and muting a Dispatcher Bot also mutes its hidden engine workers in `dispatch_workers`.
+  const localBotAuthor = message.authorType === "bot" && !message.botSource;
+  const recipients = await db.all<{ id: string; preferences_json: string | null; options_json: string | null }>(
+    "SELECT d.id,p.preferences_json,o.options_json FROM devices d JOIN conversation_members m ON m.member_type='user' AND m.member_id=d.user_id LEFT JOIN device_preferences p ON p.device_id=d.id LEFT JOIN device_notification_options o ON o.device_id=d.id WHERE m.conversation_id=? AND m.muted=0 AND d.revoked=0 AND d.push_json IS NOT NULL AND NOT EXISTS(SELECT 1 FROM message_deletions x WHERE x.user_id=d.user_id AND x.message_id=?) AND (? = 0 OR NOT EXISTS(SELECT 1 FROM device_muted_bots mb WHERE mb.device_id=d.id AND (mb.bot_id=? OR mb.bot_id IN (SELECT w.dispatcher_bot_id FROM dispatch_workers w WHERE w.bot_id=?))))",
+    [event.conversationId, message.id, localBotAuthor ? 1 : 0, message.authorId, message.authorId],
+  );
   let preview: string | undefined;
   for (const device of recipients) {
     const preferences = effectivePreferences(device.preferences_json, device.options_json);

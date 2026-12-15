@@ -499,3 +499,97 @@ describe("ordinary prompt that Claude takes into a background-task turn", () => 
     expect(JSON.stringify(f.current)).not.toContain("Review before the prompt.");
   });
 });
+
+describe("background task started by a review that can send files (#846)", () => {
+  const appTools = (signal?: AbortSignal): AppPlatformTools => ({ ...(signal ? { backgroundArtifactSignal: signal } : {}), definitions: [
+    { name: "app_send_file", description: "Send a file", inputSchema: {} },
+    { name: "app_send_batch", description: "Send files", inputSchema: {} },
+  ], instructions: "File tools", isRegistered: async () => false, register: async () => {}, call: vi.fn() });
+  const batch = { artifacts: [{ path: "/fixture/chart.png", kind: "image" }, { path: "/fixture/report.txt", kind: "file" }], caption: "Follow-up output" };
+  type Fixture = Awaited<ReturnType<typeof fixture>>;
+  /** Review of task-bg starts task-b and ends; task-b's own review then asks to send a batch. */
+  async function chain(f: Fixture, options: { session?: string; subagent?: boolean; afterLaunch?: () => void } = {}) {
+    const frame = (value: object) => f.child.frame({ ...(options.session ? { session_id: options.session } : {}), ...value });
+    const review = { origin: { kind: "task-notification" } };
+    if (options.session) frame({ type: "system", subtype: "init", capabilities: CAPS });
+    const parent = options.subagent ? { parent_tool_use_id: "agent-a" } : {};
+    if (options.subagent) frame({ type: "assistant", message: { content: [{ type: "tool_use", id: "agent-a", name: "Agent", input: { description: "Helper", prompt: "Run it" } }] } });
+    frame({ type: "assistant", ...parent, message: { content: [{ type: "tool_use", id: "launch-b", name: "Bash", input: { command: "next", run_in_background: true } }] } });
+    frame({ type: "system", subtype: "task_started", ...parent, task_id: "task-b", tool_use_id: "launch-b", task_type: "local_bash" });
+    options.afterLaunch?.();
+    frame({ type: "result", subtype: "success", is_error: false, result: "Started the follow-up.", ...review });
+    await until(() => f.old.some(e => e.type === "task_notification" && e.taskId === "task-bg"));
+    frame({ type: "system", subtype: "task_notification", ...parent, task_id: "task-b", tool_use_id: "launch-b", status: "completed", summary: "Follow-up" });
+    frame({ type: "system", subtype: "init", capabilities: CAPS });
+    frame({ type: "assistant", message: { content: [{ type: "text", text: "Review of the follow-up." }] } });
+    frame({ type: "assistant", ...parent, message: { content: [{ type: "tool_use", id: "send-b", name: "mcp__tarocub_app__app_send_batch", input: batch }] } });
+    frame({ type: "control_request", request_id: "queue-b", request: { subtype: "mcp_message", server_name: "tarocub_app",
+      message: { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "app_send_batch", arguments: batch, _meta: { "claudecode/toolUseId": "send-b" } } } } });
+    await until(() => f.child.lines.some(line => line.response?.request_id === "queue-b"));
+    const answer: string = f.child.lines.find(line => line.response?.request_id === "queue-b").response.response.mcp_response.result.content[0].text;
+    frame({ type: "result", subtype: "success", is_error: false, result: "Follow-up reviewed.", ...review });
+    await until(() => JSON.stringify(f.old).includes("Follow-up reviewed."));
+    await tick();
+    return { answer, deliveries: [...f.old, ...f.current].filter(e => e.type === "task_notification" && e.backgroundArtifacts?.length) };
+  }
+
+  it("lets the second-generation review queue a batch for the originating conversation, published once", async () => {
+    const f = await fixture({ tools: appTools(new AbortController().signal) });
+    const { answer, deliveries } = await chain(f);
+    expect(answer).toContain("Queued");
+    expect(f.old).toContainEqual(expect.objectContaining({ type: "background_task_started", origin: "bound", taskId: "task-b" }));
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]).toMatchObject({ origin: "bound", taskId: "task-b", sessionId: SESSION,
+      backgroundArtifacts: [{ name: "app_send_batch", arguments: batch, callId: "send-b" }] });
+    expect(deliveries[0]).not.toHaveProperty("note");
+    expect(f.old).toContain(deliveries[0]);
+    expect(f.current).toEqual([]);
+  });
+
+  it("gives nothing to a chain whose originating turn could not send files", async () => {
+    const f = await fixture({ tools: appTools() });
+    const { answer, deliveries } = await chain(f);
+    expect(answer).toContain("No matching active App tool call");
+    expect(deliveries).toEqual([]);
+  });
+
+  it("keeps a background task started by a subagent inside the review without the capability", async () => {
+    const f = await fixture({ tools: appTools(new AbortController().signal) });
+    const { answer, deliveries } = await chain(f, { subagent: true });
+    expect(answer).toContain("No matching active App tool call");
+    expect(deliveries).toEqual([]);
+  });
+
+  it("cancels the whole chain when the originating turn is stopped", async () => {
+    const origin = new AbortController();
+    const f = await fixture({ tools: appTools(origin.signal) });
+    const { answer, deliveries } = await chain(f, { afterLaunch: () => origin.abort(APP_USER_STOP_REASON) });
+    expect(answer).not.toContain("Queued");
+    expect(deliveries).toEqual([]);
+  });
+
+  it("does not carry the capability into a different native session", async () => {
+    const f = await fixture({ tools: appTools(new AbortController().signal) });
+    const { answer, deliveries } = await chain(f, { session: "review-session-next" });
+    expect(answer).toContain("No matching active App tool call");
+    expect(deliveries).toEqual([]);
+  });
+
+  it("inherits only from a plain review of a capable task", async () => {
+    const f = await fixture({ tools: appTools(new AbortController().signal) });
+    type Review = { backgroundArtifactSignal?: AbortSignal; artifactSessionId?: string };
+    type Worker = { pendingTaskNotification?: Review; stopFence?: object };
+    const internals = f.adapter as unknown as { workers: Map<string, Worker>; inheritedArtifactCapability(worker: Worker, review: Review): Review };
+    const worker = internals.workers.get(SESSION)!;
+    const review = worker.pendingTaskNotification!;
+    const inherited = (change: object) => internals.inheritedArtifactCapability(worker, { ...review, ...change });
+    expect(inherited({})).toEqual({ backgroundArtifactSignal: review.backgroundArtifactSignal, artifactSessionId: SESSION });
+    for (const change of [{ isMonitorEvent: true }, { discussionOwned: true }, { parentToolUseId: "agent-a" },
+      { teamworkBackgroundArtifactSignal: new AbortController().signal }, { status: "running" }, { artifactSessionId: "other-session" },
+      { backgroundArtifactSlots: new Map() }, { backgroundArtifactSignal: AbortSignal.abort() }]) {
+      expect(inherited(change), JSON.stringify(Object.keys(change))).toEqual({});
+    }
+    worker.stopFence = {};
+    try { expect(inherited({})).toEqual({}); } finally { delete worker.stopFence; }
+  });
+});

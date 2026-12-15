@@ -5,6 +5,15 @@ import { HubError, type HubStore, type TransactionGuard } from "./store.js";
 import { emptyTeamworkCancellation, teamworkWorkerStopSchema, teamworkTaskStopReceiptSchema, type TeamworkCancellation, type TeamworkWorkBinding, type TeamworkTaskStopReceipt } from "../client-protocol/teamwork-stop.js";
 import { parseStoredDeliveryTurnOutcome } from "../client-protocol/bot-messages.js";
 
+/** Called inside the transaction that retires or stops a prepared plan. */
+export async function sealTeamworkPlan(db: HubDatabase, work: TeamworkWorkBinding) {
+  await db.run("UPDATE teamwork_plans SET sealed=1,plan_json='{}',checkpoint=NULL,touched=? WHERE run_id=? AND coordinator=?",
+    [Date.now(), work.scopeId, work.sourceKey]);
+  await db.run(`DELETE FROM teamwork_steps WHERE run_id=? AND EXISTS (
+    SELECT 1 FROM teamwork_plans WHERE run_id=? AND coordinator=? AND sealed=1)`,
+    [work.scopeId, work.scopeId, work.sourceKey]);
+}
+
 export function teamworkInputBinding(db: HubDatabase, botId: string, messageId: string) {
   return db.get<TeamworkWorkBinding>(
     "SELECT source_key AS sourceKey,scope_id AS scopeId FROM teamwork_inputs WHERE bot_id=? AND message_id=?", [botId, messageId]);
@@ -52,6 +61,7 @@ export class HubTeamworkStop {
     return this.store.db.transaction(async () => {
       await validate?.();
       await this.store.db.run("INSERT OR IGNORE INTO teamwork_stops(source_key,scope_id) VALUES(?,?)", [work.sourceKey, work.scopeId]);
+      if (work.scopeId.startsWith("twp_")) await sealTeamworkPlan(this.store.db, work);
     }).then(() => {
       const key = JSON.stringify([work.sourceKey, work.scopeId]);
       const existing = this.inFlight.get(key);

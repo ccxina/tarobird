@@ -67,11 +67,13 @@ const groupWorkSql = (includeAttention: boolean) => `
   local_room_work AS (
     SELECT i.*, 'local:'||d.bot_id AS member_key,COALESCE(i.handoff_name,b.name,d.bot_id) AS member_name,
            NULL AS host_name, CASE
+      WHEN i.handoff_status='failed' THEN 'failed'
+      WHEN i.handoff_status='answered' THEN 'answered'
       WHEN i.handoff_status='stopped' OR d.status='cancelled' OR json_extract(d.outcome_json,'$.outcome')='cancelled' THEN 'stopped'
-      WHEN i.handoff_status='failed' OR d.status='failed'
+      WHEN d.status='failed'
         OR json_extract(d.outcome_json,'$.outcome') IN ('failed','runtime_limit','inactivity_timeout') THEN 'failed'
       WHEN i.handoff_status='progress' OR h.outcome='progress' THEN 'progress'
-      WHEN i.handoff_status='answered' OR json_extract(d.outcome_json,'$.outcome')='completed' THEN 'answered'
+      WHEN json_extract(d.outcome_json,'$.outcome')='completed' THEN 'answered'
       WHEN json_extract(d.outcome_json,'$.outcome')='incomplete' THEN 'incomplete'
       WHEN d.status='accepted' THEN CASE WHEN reply.status='complete' THEN 'answered'
         WHEN reply.status='error' THEN 'failed' ELSE 'unknown' END
@@ -93,10 +95,11 @@ const groupWorkSql = (includeAttention: boolean) => `
   remote_room_work AS (
     SELECT i.*,q.member_key,COALESCE(i.handoff_name,q.bot_name_snapshot) AS member_name,
            q.host_name, CASE
-      WHEN i.handoff_status='progress' OR h.outcome='progress' THEN 'progress'
       WHEN i.handoff_status='stopped' OR q.stopped_unanswered=1 THEN 'stopped_waiting'
       WHEN i.handoff_status='failed' THEN 'failed'
-      WHEN q.answer_message_id IS NOT NULL OR q.answered_at IS NOT NULL OR i.handoff_status='answered' THEN 'answered'
+      WHEN i.handoff_status='answered' THEN 'answered'
+      WHEN i.handoff_status='progress' OR h.outcome='progress' THEN 'progress'
+      WHEN q.answer_message_id IS NOT NULL OR q.answered_at IS NOT NULL THEN 'answered'
       WHEN q.status='failed' THEN 'delivery_failed'
       WHEN q.status='sending' THEN 'sending'
       WHEN q.status='delivered' THEN 'delivered'
@@ -126,9 +129,12 @@ const groupWorkSql = (includeAttention: boolean) => `
         AND mail.answer_message_id IS NULL AND mail.status IN ('failed','uncertain') AND latest.status IN ('queued','admitted')
         THEN mail.id END AS retry_question_id,
       (SELECT COUNT(*) FROM group_project_task_steps revision
-        WHERE revision.task_id=task.id AND revision.stage='revision') AS revision,
+        WHERE revision.task_id=task.id AND revision.stage='revision'
+          AND NOT EXISTS (SELECT 1 FROM group_question_waits w WHERE w.continuation_id=revision.handoff_id)) AS revision,
       (SELECT reply.id FROM messages reply
         WHERE reply.conversation_id=latest.conversation_id AND reply.author_type='bot' AND reply.status='complete'
+          -- A review waiting for another member cannot be resumed manually.
+          AND NOT EXISTS (SELECT 1 FROM group_question_waits w WHERE w.task_step_id=latest.id AND w.outcome IS NULL)
           AND ((latest.to_key='local:'||reply.author_id AND reply.bot_source_json IS NULL
               AND reply.reply_to=COALESCE(resume.message_id,latest.line_message_id)) OR
             reply.id=(SELECT answer_message_id FROM group_remote_questions q WHERE

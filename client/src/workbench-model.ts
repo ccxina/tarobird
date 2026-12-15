@@ -35,7 +35,8 @@ export function workbenchScope(host: string, user: string, conversation: string)
 }
 export type LayoutAction =
   | { type: "open"; tab: WorkbenchTab }
-  | { type: "select" | "split" | "remove" | "close" | "reopen" | "delete" | "maximize"; id: string }
+  | { type: "select" | "split" | "remove" | "reopen" | "maximize"; id: string }
+  | { type: "close" | "delete"; id: string; restoreId?: string }
   | { type: "tile" } | { type: "single"; id?: string }
   | { type: "set-visible"; ids: string[] }
   | { type: "rename"; id: string; title: string }
@@ -54,6 +55,17 @@ export function changeWorkbench(old: WorkbenchLayout, action: LayoutAction): Wor
     if (!next.visible.length) next.visible = [tab];
     else next.visible.splice(Math.max(0, next.visible.indexOf(next.active ?? "")), 1, tab);
     next.active = tab; next.maximized = null;
+  };
+  const restoreSlot = (slot: number, wasActive: boolean, restoreId?: string, onlyWhenActive = false) => {
+    if (!restoreId || (onlyWhenActive && !wasActive) || !next.tabs.some(value => value.id === restoreId)) return;
+    if (next.visible.includes(restoreId)) {
+      if (wasActive) { next.active = restoreId; if (next.maximized) next.maximized = restoreId; }
+      return;
+    }
+    if (slot >= 0) {
+      next.visible.splice(slot, 0, restoreId);
+      if (wasActive) { next.active = restoreId; next.maximized = null; }
+    } else if (wasActive) replace(restoreId);
   };
   if (action.type === "expanded") next.expanded = action.value;
   else if (action.type === "ratio") next[action.axis] = Math.max(.2, Math.min(.8, action.value));
@@ -90,9 +102,11 @@ export function changeWorkbench(old: WorkbenchLayout, action: LayoutAction): Wor
     const current = action.id ?? next.active ?? next.visible[0] ?? null;
     next.visible = current ? [current] : []; next.active = current; next.maximized = null;
   } else if (action.type === "delete") {
+    const slot = next.visible.indexOf(action.id), wasActive = next.active === action.id;
     next.closed = next.closed.filter(tab => tab.id !== action.id);
     next.tabs = next.tabs.filter(tab => tab.id !== action.id);
     next.visible = next.visible.filter(tab => tab !== action.id);
+    restoreSlot(slot, wasActive, action.restoreId);
   } else {
     const tab = next.tabs.find(value => value.id === action.id); if (!tab) throw new Error("workbench_tab_closed");
     if (action.type === "select") replace(tab.id);
@@ -101,8 +115,13 @@ export function changeWorkbench(old: WorkbenchLayout, action: LayoutAction): Wor
       next.active = tab.id; next.maximized = null;
     } else if (action.type === "remove" || action.type === "close") {
       if (action.type === "close" && next.closed.length >= 64) throw new Error("workbench_closed_limit");
+      const slot = next.visible.indexOf(tab.id), wasActive = next.active === tab.id;
       next.visible = next.visible.filter(id => id !== tab.id);
-      if (action.type === "close") { next.tabs = next.tabs.filter(value => value.id !== tab.id); next.closed = [...next.closed.filter(value => value.id !== tab.id), tab]; }
+      if (action.type === "close") {
+        next.tabs = next.tabs.filter(value => value.id !== tab.id);
+        next.closed = [...next.closed.filter(value => value.id !== tab.id), tab];
+        restoreSlot(slot, wasActive, action.restoreId, true);
+      }
     } else if (action.type === "maximize") {
       if (!next.visible.includes(tab.id)) throw new Error("workbench_region_not_visible");
       next.maximized = next.maximized === tab.id ? null : tab.id; next.active = tab.id;

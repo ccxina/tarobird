@@ -21,16 +21,16 @@ async function digest(file) {
 
 /** Default to owner-review staging. Public RC/stable publication is explicit. */
 export async function publishDesktopUpdate(options, dependencies = {}) {
-  const { installer, publicKey, version, commit, outputDir, notes = '', platform = 'windows', extraArtifacts = [], stage = 'draft' } = options;
+  const { installer, publicKey, version, commit, outputDir, notes = '', platform = 'windows', arch, extraArtifacts = [], stage = 'draft' } = options;
   if (!['draft', 'rc', 'stable'].includes(stage)) throw new Error('Release stage must be draft, rc, or stable');
   const prerelease = stage !== 'stable';
-  const channel = desktopUpdatePlatform(platform);
+  const channel = desktopUpdatePlatform(platform, arch);
   const repository = validateGithubRepository(options.repository);
   if (typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit)) throw new Error('A full verified source commit is required');
   const verifyArtifact = dependencies.verifyArtifact ?? verifyDesktopUpdateArtifact;
   const createBundle = dependencies.createBundle ?? createDesktopUpdateBundle;
   const run = dependencies.run ?? github;
-  const verified = await verifyArtifact({ installer, publicKey, version, platform });
+  const verified = await verifyArtifact({ installer, publicKey, version, platform, ...(arch ? { arch } : {}) });
   if (!Array.isArray(extraArtifacts) || extraArtifacts.length > 8) throw new Error('Invalid additional release artifacts');
   const names = new Set([path.basename(verified.installerFile), path.basename(verified.signatureFile), channel.manifest, 'SHA256SUMS']);
   for (const file of extraArtifacts) {
@@ -96,7 +96,7 @@ export async function publishDesktopUpdate(options, dependencies = {}) {
     const asset = await uploadedAsset(draft, verified.installerFile);
     await uploadedAsset(draft, verified.signatureFile);
     for (const file of extraArtifacts) await uploadedAsset(draft, file);
-    const bundle = await createBundle({ installer, publicKey, version, platform, repository, tag, assetUrl: asset.url, outputDir, notes });
+    const bundle = await createBundle({ installer, publicKey, version, platform, ...(arch ? { arch } : {}), repository, tag, assetUrl: asset.url, outputDir, notes });
     for (const file of extraArtifacts) await appendFile(bundle.checksumFile, `${(await digest(file)).slice(7)}  ${path.basename(file)}\n`);
     await upload(bundle.manifestFile);
     await upload(bundle.checksumFile);

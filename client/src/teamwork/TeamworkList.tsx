@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent } from "react";
-import { Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, ExternalLink, Pencil, Plus, Trash2, Workflow } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, CircleHelp, ExternalLink, Link2Off, Pencil, Plus, Trash2, Workflow } from "lucide-react";
 import type { TeamworkTriggerMode, TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js";
 import { CreationDialog } from "../CreationDialog.js";
 import { DesktopMenu } from "../DesktopMenu.js";
 import { HubHttpError } from "../http-error.js";
 import { t, useLocale } from "../i18n.js";
+import { inspectTeamworkPendingMessage, loadTeamworkPendingMessage } from "./inline-questions.js";
+import { isActiveTeamworkRun, latestTeamworkRun } from "./run-attention.js";
+import { sidebarReminders, rememberReminders, subscribeReminderChanges } from "./sidebar-reminders.js";
+import { summarizeTeamworkSidebar, type TeamworkSidebarStatus, type TeamworkSidebarStatusKind } from "./sidebar-status.js";
 import {
   deleteTeamworkDraft,
   listTeamworkWorkflows,
   subscribeTeamworksChanged,
+  teamworkStorageTarget,
   updateTeamworkDraft,
   workflowConfig,
   type TeamworkStorageTarget,
@@ -17,6 +22,7 @@ import { teamworkRuntime } from "./runtime-manager.js";
 import { TeamworkErrorBoundary } from "./TeamworkErrorBoundary.js";
 import "../conversation-folders.css";
 import "../agent-bus.css";
+import "./teamwork-sidebar.css";
 
 const collapseKey = "tarobot:teamwork-list-collapsed";
 const collapseListeners = new Set<() => void>();
@@ -88,8 +94,134 @@ export function useTeamworkSidebarLists(sources: readonly TeamworkListSource[], 
   return { lists, update };
 }
 
+function StatusIndicator({ kind, label }: { kind: TeamworkSidebarStatusKind; label: string }) {
+  const Icon = kind === "pending" ? CircleHelp
+    : kind === "failed" ? CircleAlert
+      : kind === "disconnected" ? Link2Off
+        : kind === "completed" ? Check : undefined;
+  return (
+    <span className="teamwork-sidebar-indicator" data-state={kind} role="img" aria-label={label} title={label}>
+      {Icon
+        ? <Icon size={13} aria-hidden="true" />
+        : <span className={kind === "running" ? "agent-bus-state-dot is-running" : "teamwork-sidebar-idle-dot"} aria-hidden="true" />}
+    </span>
+  );
+}
+
+function usePendingCardKind(
+  status: TeamworkSidebarStatus,
+  enabled: boolean,
+  sources: readonly TeamworkListSource[],
+) {
+  const node = status.kind === "pending" ? status.node : undefined;
+  const needsLookup = enabled && status.kind === "pending" && status.approval.kind !== "text_reply";
+  const target = needsLookup
+    ? sources.find(source => source.target.connection?.identity.hubPublicKey === node?.hostPublicKey)?.target
+    : undefined;
+  const connection = target?.connection;
+  const scope = target?.key;
+  const online = connection?.state.status === "online";
+  const conversationId = node?.conversationId;
+  const botId = node?.botId;
+  const messageId = status.kind === "pending" ? status.approval.messageId : undefined;
+  const [card, setCard] = useState<{
+    connection: NonNullable<typeof connection>;
+    scope: string;
+    conversationId: string;
+    messageId: string;
+    kind: "question" | "approval";
+  }>();
+  useEffect(() => {
+    if (!connection || !scope || !conversationId || !messageId || !botId) return;
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && !connection.isClosed && teamworkStorageTarget(connection).key === scope;
+    const read = async (allowHttpFallback: boolean) => {
+      if (!current()) return;
+      const loaded = await loadTeamworkPendingMessage(connection, conversationId, messageId, {
+        signal: controller.signal,
+        allowHttpFallback,
+      }).catch(() => undefined);
+      if (!current() || loaded?.message?.authorId !== botId || loaded.message.conversationId !== conversationId) return;
+      const inspected = inspectTeamworkPendingMessage(loaded.message);
+      if (inspected.status === "pending") {
+        setCard({ connection, scope, conversationId, messageId, kind: inspected.kind });
+      }
+    };
+    void read(online);
+    const off = connection.subscribeConversationHistory(conversationId, () => { void read(false); });
+    return () => {
+      controller.abort();
+      off();
+    };
+  }, [botId, connection, conversationId, messageId, online, scope]);
+
+  if (status.kind !== "pending") return;
+  if (status.approval.kind === "text_reply") return "text_reply";
+  if (card && card.connection === connection && card.scope === scope &&
+    card.conversationId === conversationId && card.messageId === messageId) return card.kind;
+}
+
+function TeamworkWorkflowRow({
+  item,
+  status,
+  showHosts,
+  classifyCard,
+  attentionSources,
+  onClick,
+  onContextMenu,
+  onKeyDown,
+}: {
+  item: ListedWorkflow;
+  status: TeamworkSidebarStatus;
+  showHosts: boolean;
+  classifyCard: boolean;
+  attentionSources: readonly TeamworkListSource[];
+  onClick: () => void;
+  onContextMenu: (event: MouseEvent<HTMLButtonElement>) => void;
+  onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
+}) {
+  const kind = usePendingCardKind(status, classifyCard, attentionSources);
+  const label = status.kind === "pending"
+    ? kind === "question" ? t("等你回答") : kind === "text_reply" ? t("等你回复") : kind === "approval" ? t("待你确认") : t("待处理")
+    : status.kind === "failed" ? t("失败")
+      : status.kind === "disconnected" ? t("等待重连")
+        : status.kind === "running" ? t("执行中")
+          : status.kind === "completed" ? t("已完成") : t("待机");
+  const hostName = showHosts ? item.source.hostName : undefined;
+  const nodeLabel = status.node?.conversationTitle || status.node?.botName;
+  const summary = status.kind === "idle"
+    ? `${t("{0} 个节点", item.nodes.length)} · ${item.triggerMode === "watch" ? t("常驻监听") : t("按次运行")}`
+    : label;
+  const description = nodeLabel ? `${nodeLabel} · ${summary}` : summary;
+
+  return (
+    <button
+      type="button"
+      className="agent-bus-saved"
+      data-state={status.kind}
+      aria-label={t("打开 Team work：{0}", hostName ? `${item.name} · ${hostName}` : item.name)}
+      aria-description={description}
+      onClick={onClick}
+      onContextMenu={onContextMenu}
+      onKeyDown={onKeyDown}
+    >
+      <span className="agent-bus-saved-icon"><Workflow size={17} aria-hidden="true" /></span>
+      <span className="agent-bus-saved-copy">
+        <strong>{item.name}</strong>
+        <small className="teamwork-sidebar-detail" title={hostName ? `${hostName} · ${description}` : description}>
+          {hostName && <><span className="teamwork-sidebar-host">{hostName}</span><span aria-hidden="true">·</span></>}
+          {nodeLabel && <><span className="teamwork-sidebar-node">{nodeLabel}</span><span aria-hidden="true">·</span></>}
+          <span className="teamwork-sidebar-label">{summary}</span>
+        </small>
+      </span>
+      <StatusIndicator kind={status.kind} label={label} />
+    </button>
+  );
+}
+
 function TeamworkListContent({
   sources,
+  attentionSources = sources,
   data,
   showHosts,
   visible,
@@ -97,6 +229,7 @@ function TeamworkListContent({
   create,
 }: {
   sources: readonly TeamworkListSource[];
+  attentionSources?: readonly TeamworkListSource[];
   data: ReturnType<typeof useTeamworkSidebarLists>;
   showHosts: boolean;
   visible: boolean;
@@ -117,8 +250,39 @@ function TeamworkListContent({
   });
   const sourceIsCurrent = ({ source }: ListedWorkflow) => sources.some(({ target }) =>
     target.key === source.target.key && target.connection === source.target.connection);
-  const isRunning = (w: ListedWorkflow) => teamworkRuntime.isRunning(w.source.target, w.id) || w.latestRun?.status === "running" || w.latestRun?.status === "watching";
-  const running = items.filter(isRunning).length;
+  const now = Date.now();
+  const rows = items.map(item => {
+    const target = item.source.target;
+    const live = teamworkRuntime.getRun(target, item.id);
+    const latest = latestTeamworkRun(item.latestRun, live);
+    // The runtime also locks changes while admitting a retry of this failed run.
+    const retrying = latest?.status === "failed" && (!live ||
+      (live.status === "failed" && latest.id === live.id && latest.snapshotSequence === live.snapshotSequence))
+      && teamworkRuntime.isRunning(target, item.id);
+    const reminders = sidebarReminders(target.key, item, latest, now);
+    return { item, reminders, status: reminders.status, locked: isActiveTeamworkRun(latest) || retrying };
+  });
+  useEffect(() => {
+    if (!visible) return;
+    for (const { reminders } of rows) rememberReminders(reminders);
+  }, [visible, rows]);
+  const nextExpiry = rows.reduce((soonest, row) => Math.min(soonest, row.reminders.nextExpiry), Infinity);
+  useEffect(() => {
+    if (!visible) return;
+    const refresh = () => setRuntimeTick(tick => tick + 1);
+    const off = subscribeReminderChanges(refresh);
+    const timer = Number.isFinite(nextExpiry) ? setTimeout(refresh, Math.max(0, nextExpiry - Date.now())) : undefined;
+    return () => { off(); clearTimeout(timer); };
+  }, [visible, nextExpiry]);
+  const aggregate = summarizeTeamworkSidebar(rows.map(row => row.status));
+  const { counts } = aggregate;
+  const aggregateLabel = [
+    counts.pending > 0 && t("{0} 项待处理", counts.pending),
+    counts.failed > 0 && t("{0} 个工作流失败", counts.failed),
+    counts.disconnected > 0 && t("{0} 个工作流等待重连", counts.disconnected),
+    counts.running > 0 && t("{0} 个工作流正在运行", counts.running),
+    counts.completed > 0 && t("{0} 个工作流已完成", counts.completed),
+  ].filter(Boolean).join(" · ") || t("待机");
 
   // Right-click (or the context-menu key) on the group heading or on a workflow.
   const menuId = useId();
@@ -131,7 +295,9 @@ function TeamworkListContent({
   const [error, setError] = useState("");
   /** A workflow found deleted after a conflict; its dialog can only be closed. */
   const [missing, setMissing] = useState<string>();
-  const menuWorkflow = menu?.rowKey ? items.find(item => item.rowKey === menu.rowKey) : undefined;
+  const menuRow = menu?.rowKey ? rows.find(row => row.item.rowKey === menu.rowKey) : undefined;
+  const menuWorkflow = menuRow?.item;
+  const deletingRow = deleting ? rows.find(row => row.item.rowKey === deleting.rowKey) : undefined;
   useEffect(() => {
     if (!visible) setMenu(undefined);
   }, [visible]);
@@ -203,6 +369,7 @@ function TeamworkListContent({
           <button
             className="folder-heading agent-bus-list-toggle"
             aria-label={collapsed ? t("展开 Team work 列表") : t("收起 Team work 列表")}
+            aria-description={aggregateLabel}
             aria-expanded={!collapsed}
             aria-controls={contentId}
             onClick={toggleCollapsed}
@@ -220,13 +387,11 @@ function TeamworkListContent({
                 {items.length}
               </span>
             </span>
-            {running > 0 && (
-              <span
-                className="agent-bus-state-dot is-running"
-                role="img"
-                aria-label={t("{0} 个工作流正在运行", running)}
-                title={t("{0} 个工作流正在运行", running)}
-              />
+            {aggregate.kind !== "idle" && (
+              <span className="teamwork-sidebar-aggregate">
+                <StatusIndicator kind={aggregate.kind} label={aggregateLabel} />
+                {counts.pending > 0 && <span className="teamwork-sidebar-pending-count" aria-hidden="true">{counts.pending}</span>}
+              </span>
             )}
           </button>
           {create && (
@@ -238,12 +403,14 @@ function TeamworkListContent({
       )}
       <div id={contentId} hidden={collapsed}>
         <div className="agent-bus-host-list">
-          {items.map(item => (
-            <button
+          {rows.map(({ item, status }) => (
+            <TeamworkWorkflowRow
               key={item.rowKey}
-              className="agent-bus-saved"
-              aria-label={t("打开 Team work：{0}", showHosts ? `${item.name} · ${item.source.hostName}` : item.name)}
-              aria-description={isRunning(item) ? t("执行中") : undefined}
+              item={item}
+              status={status}
+              showHosts={showHosts}
+              classifyCard={visible && !collapsed}
+              attentionSources={attentionSources}
               onClick={() => open(item.source, item.id)}
               onContextMenu={event => {
                 event.preventDefault();
@@ -251,21 +418,7 @@ function TeamworkListContent({
                 openMenu(event, item.rowKey);
               }}
               onKeyDown={event => menuKeys(event, item.rowKey)}
-            >
-              <span className="agent-bus-saved-icon">
-                <Workflow size={17} />
-              </span>
-              <span className="agent-bus-saved-copy">
-                <strong>{item.name}</strong>
-                <small>
-                  {showHosts && `${item.source.hostName} · `}{t("{0} 个节点", item.nodes.length)} · {item.triggerMode === "watch" ? t("常驻监听") : t("按次运行")}
-                </small>
-              </span>
-              <span
-                className={`agent-bus-state-dot ${isRunning(item) ? "is-running" : ""}`}
-                title={isRunning(item) ? t("执行中") : undefined}
-              />
-            </button>
+            />
           ))}
         </div>
       </div>
@@ -282,7 +435,7 @@ function TeamworkListContent({
           point={menu.point}
           className="folder-actions-menu sidebar-list-menu teamwork-list-menu"
         >
-          {menuWorkflow ? (
+          {menuRow && menuWorkflow ? (
             <>
               <p className="folder-action-name">{menuWorkflow.name}</p>
               <button type="button" disabled={busy} onClick={() => { setMenu(undefined); open(menuWorkflow.source, menuWorkflow.id); }}>
@@ -299,18 +452,18 @@ function TeamworkListContent({
                   type="button"
                   data-menu-keep
                   aria-pressed={menuWorkflow.triggerMode === mode}
-                  disabled={busy || isRunning(menuWorkflow)}
+                  disabled={busy || menuRow.locked}
                   onClick={() => setTriggerMode(menuWorkflow, mode)}
                 >
                   {menuWorkflow.triggerMode === mode ? <Check size={18} /> : <span style={{ width: 18, flex: "none" }} aria-hidden="true" />}
                   <span>{mode === "watch" ? t("常驻监听") : t("按次运行")}</span>
                 </button>
               ))}
-              <button type="button" className="danger" disabled={busy || isRunning(menuWorkflow)} onClick={() => { setMenu(undefined); setError(""); setDeleting(menuWorkflow); }}>
+              <button type="button" className="danger" disabled={busy || menuRow.locked} onClick={() => { setMenu(undefined); setError(""); setDeleting(menuWorkflow); }}>
                 <Trash2 size={18} />
                 <span>{t("删除")}</span>
               </button>
-              {isRunning(menuWorkflow) && <p className="folder-action-note">{t("运行中的工作流不能修改运行模式或删除。")}</p>}
+              {menuRow.locked && <p className="folder-action-note">{t("运行中的工作流不能修改运行模式或删除。")}</p>}
             </>
           ) : (
             <>
@@ -377,7 +530,7 @@ function TeamworkListContent({
             <button
               type="button"
               className="danger"
-              disabled={busy || isRunning(deleting) || missing === deleting.rowKey}
+              disabled={busy || deletingRow?.locked || missing === deleting.rowKey}
               onClick={() => {
                 void change(deleting, () => deleteTeamworkDraft(deleting, deleting.source.target)).then(done => {
                   if (done) setDeleting(undefined);

@@ -11,13 +11,15 @@ import { publishMacosUpdate } from '../client/scripts/publish-macos-update.mjs';
 const temporary: string[] = [];
 afterEach(async () => { for (const directory of temporary.splice(0)) await rm(directory, { recursive: true, force: true }); });
 type RepositoryState = { full_name?: unknown; private?: boolean; archived?: unknown };
-async function fixture(platform: string, change: { publicRepo?: boolean; repository?: RepositoryState; laterRepository?: RepositoryState; badDigest?: boolean; wrongTagCommit?: boolean; failCreate?: boolean; wrongAssetRepo?: boolean; publicationLost?: boolean; extraArtifact?: boolean; wrongPrerelease?: boolean } = {}) {
+async function fixture(platform: string, change: { arch?: string; publicRepo?: boolean; repository?: RepositoryState; laterRepository?: RepositoryState; badDigest?: boolean; wrongTagCommit?: boolean; failCreate?: boolean; wrongAssetRepo?: boolean; publicationLost?: boolean; extraArtifact?: boolean; wrongPrerelease?: boolean } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'tarobot-update-publish-')); temporary.push(directory);
-  const installer = path.join(directory, platform === 'macos' ? 'TaroBot.app.tar.gz' : 'TaroBot_1.2.3_x64-setup.exe');
+  const channelPrefix = platform === 'macos' && change.arch === 'x64' ? 'macos-x64' : platform;
+  const targetKey = platform === 'macos' ? (change.arch === 'x64' ? 'darwin-x86_64' : 'darwin-aarch64') : 'windows-x86_64';
+  const installer = path.join(directory, platform === 'macos' ? (change.arch === 'x64' ? 'TaroBird_x64.app.tar.gz' : 'TaroBot.app.tar.gz') : 'TaroBot_1.2.3_x64-setup.exe');
   await writeFile(installer, 'MZ disposable signed-payload fixture'); await writeFile(installer + '.sig', 'signature fixture');
   const extraArtifacts = change.extraArtifact ? [path.join(directory, 'tarobot-0.1.1.tgz')] : [];
   for (const file of extraArtifacts) await writeFile(file, 'matching CLI fixture');
-  const calls: string[][] = [], commit = 'a'.repeat(40), repository = 'example/private-repo', version = '1.2.3', tag = `${platform}-tarobot-v1.2.3`;
+  const calls: string[][] = [], commit = 'a'.repeat(40), repository = 'example/private-repo', version = '1.2.3', tag = `${channelPrefix}-tarobot-v1.2.3`;
   let published = false, prerelease = false, repositoryReads = 0;
   const payloads: Record<string, unknown>[] = [];
   let bundle: Record<string, string> | undefined;
@@ -30,8 +32,8 @@ async function fixture(platform: string, change: { publicRepo?: boolean; reposit
     createBundle: async (input: Record<string, string>) => {
       expect(input.assetUrl).toBe(`https://api.github.com/repos/${repository}/releases/assets/101`);
       expect(input.platform).toBe(platform);
-      const manifestFile = path.join(directory, `${platform}-tarobot-latest.json`), checksumFile = path.join(directory, 'SHA256SUMS');
-      await writeFile(manifestFile, JSON.stringify({ version, platforms: { [platform === 'macos' ? 'darwin-aarch64' : 'windows-x86_64']: { url: input.assetUrl, signature: 'fixture' } } }));
+      const manifestFile = path.join(directory, `${channelPrefix}-tarobot-latest.json`), checksumFile = path.join(directory, 'SHA256SUMS');
+      await writeFile(manifestFile, JSON.stringify({ version, platforms: { [targetKey]: { url: input.assetUrl, signature: 'fixture' } } }));
       await writeFile(checksumFile, 'checksums fixture');
       bundle = { manifestFile, checksumFile, installerFile: installer, signatureFile: installer + '.sig' };
       return bundle;
@@ -66,7 +68,7 @@ async function fixture(platform: string, change: { publicRepo?: boolean; reposit
       return '';
     },
   };
-  return { options: { installer, version, repository, commit, platform, stage: 'stable', extraArtifacts, outputDir: path.join(directory, 'bundle'), publicKey: 'public fixture key', notes: 'Desktop release notes' }, dependencies, calls, payloads, directory };
+  return { options: { installer, version, repository, commit, platform, ...(change.arch ? { arch: change.arch } : {}), stage: 'stable', extraArtifacts, outputDir: path.join(directory, 'bundle'), publicKey: 'public fixture key', notes: 'Desktop release notes' }, dependencies, calls, payloads, directory };
 }
 
 const visibilities = [{ visibility: 'public', publicRepo: true }, { visibility: 'private', publicRepo: false }];
@@ -219,4 +221,19 @@ it.each(['draft', 'rc'])('Mac %s keeps candidate and rollback artifacts for owne
   const result = await publishMacosUpdate({ ...value.options, stage }, { ...value.dependencies, cleanupArtifacts: () => { cleaned = true; } });
   expect(cleaned).toBe(false);
   expect(result.cleanup.status).toBe('retained');
+});
+
+it('Mac Intel x64 publication uses its own release tag and manifest without touching Apple Silicon', async () => {
+  const intel = await fixture('macos', { arch: 'x64', publicRepo: true });
+  const arm = await fixture('macos', { arch: 'arm64', publicRepo: true });
+  const intelResult = await publishMacosUpdate(intel.options, { ...intel.dependencies, cleanupArtifacts: () => ({ status: 'checked' }) });
+  const armResult = await publishMacosUpdate(arm.options, { ...arm.dependencies, cleanupArtifacts: () => ({ status: 'checked' }) });
+  expect(intelResult.tag).toBe('macos-x64-tarobot-v1.2.3');
+  expect(armResult.tag).toBe('macos-tarobot-v1.2.3');
+  expect(intel.payloads[0]).toMatchObject({ tag_name: 'macos-x64-tarobot-v1.2.3', name: 'TaroBird 1.2.3 (macOS Intel)' });
+  expect(arm.payloads[0]).toMatchObject({ tag_name: 'macos-tarobot-v1.2.3', name: 'TaroBird 1.2.3 (macOS)' });
+  const intelUploads = intel.calls.filter(args => args.includes('POST')).slice(1).map(args => decodeURIComponent(args[1]!.split('?name=')[1]!));
+  const armUploads = arm.calls.filter(args => args.includes('POST')).slice(1).map(args => decodeURIComponent(args[1]!.split('?name=')[1]!));
+  expect(intelUploads).toEqual(['TaroBird_x64.app.tar.gz', 'TaroBird_x64.app.tar.gz.sig', 'macos-x64-tarobot-latest.json', 'SHA256SUMS']);
+  expect(armUploads).toEqual(['TaroBot.app.tar.gz', 'TaroBot.app.tar.gz.sig', 'macos-tarobot-latest.json', 'SHA256SUMS']);
 });

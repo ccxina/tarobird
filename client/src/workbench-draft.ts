@@ -10,6 +10,56 @@ export const workbenchDraftSchema = z.object({context:workbenchContextSchema,fil
   if(draft.designCommentVersions && Object.keys(draft.designCommentVersions).some(id=>!draft.designComments?.includes(id)))ctx.addIssue({code:"custom",message:"invalid_workbench_comment_versions"});
 });
 export type WorkbenchDraft = z.infer<typeof workbenchDraftSchema>;
+export type WorkbenchDraftStatus = "ready" | "panel-closed" | "tab-closed" | "missing" | "foreign-device";
+
+export function workbenchDraftTarget(draft: WorkbenchDraft): { kind: "design" | "whiteboard"; id: string } | undefined {
+  if (draft.context.kind === "design") {
+    return draft.context.target.tabId ? { kind: "design", id: draft.context.target.tabId } : undefined;
+  }
+  if (draft.context.kind === "whiteboard") {
+    const id = draft.context.imageEdit?.boardId;
+    return id && draft.context.target.tabId === id ? { kind: "whiteboard", id } : undefined;
+  }
+  return undefined;
+}
+
+/** Fast synchronous check that every whiteboard annotation file's (size, type) pair
+ * is still matched 1-to-1 by distinct entries in the draft's current file list.
+ * Exact SHA-256 verification still runs inside resolveWorkbenchDraft at send time. */
+export function workbenchDraftFilesMatch(draft: WorkbenchDraft, files: readonly File[]): boolean {
+  if (draft.context.kind === "design") return true;
+  const used = new Set<number>();
+  for (const expected of draft.files) {
+    const index = files.findIndex((file, i) => !used.has(i) && file.size === expected.size && file.type === expected.type);
+    if (index < 0) return false;
+    used.add(index);
+  }
+  return true;
+}
+
+/** Classifies whether a persisted workbench draft's original target is currently
+ * ready, hidden/closed, permanently deleted, or owned by another device.
+ * Never returns "missing" before the workbench layout has loaded (state.ready). */
+export function workbenchDraftStatus(
+  draft: WorkbenchDraft,
+  deviceId: string,
+  conversationId: string,
+  state: {
+    visible: boolean;
+    ready: boolean;
+    conversationId?: string;
+    tabs: readonly { id: string; kind: string }[];
+    closed: readonly { id: string; kind: string }[];
+  } | undefined,
+): WorkbenchDraftStatus {
+  if (draft.context.target.deviceId !== deviceId) return "foreign-device";
+  if (!state || !state.ready || (state.conversationId !== undefined && state.conversationId !== conversationId)) return "panel-closed";
+  const target = workbenchDraftTarget(draft);
+  if (!target) return "missing";
+  if (state.tabs.some(tab => tab.id === target.id && tab.kind === target.kind)) return state.visible ? "ready" : "panel-closed";
+  if (state.closed.some(tab => tab.id === target.id && tab.kind === target.kind)) return "tab-closed";
+  return "missing";
+}
 /** Reload creates a new App lease, but never a new board or base revision.
  * Rebind only the original board in this same device/conversation; focus is irrelevant. */
 export function bindWorkbenchDraft(raw: WorkbenchDraft, deviceId: string, conversationId: string, registration?: WorkbenchRegistration): WorkbenchDraft {

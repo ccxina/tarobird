@@ -1,0 +1,168 @@
+/* Keep both readings and the update count on one line on narrow rails. */
+.workspace-rail-footer:has(.cli-updates-trigger) {
+  justify-content: flex-start;
+  padding-inline: 4px;
+  gap: 2px;
+}
+
+.workspace-rail-footer:has(.cli-updates-trigger) .resources-footer-button.has-metrics {
+  padding-inline: 2px;
+  gap: 3px;
+}
+
+.workspace-rail-footer:has(.cli-updates-trigger) .resources-footer-metrics {
+  gap: 3px;
+}
+
+.cli-updates-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 24px;
+  height: 24px;
+  gap: 3px;
+  margin-inline-end: auto;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cli-updates-trigger > svg {
+  flex: none;
+  color: var(--muted);
+}
+
+.cli-updates-trigger:hover,
+.cli-updates-trigger[aria-expanded=true] {
+  background: var(--surface);
+}
+
+.desktop-menu.desktop-menu-floating.cli-updates-panel {
+  width: min(320px, calc(100vw - 16px));
+  background: var(--raised, var(--bg));
+  border-radius: var(--radius-xl, 12px);
+  box-shadow: var(--elev-2, 0 6px 22px #0002);
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+}
+
+.cli-updates-panel-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 3px 8px;
+}
+
+.cli-updates-panel-header > div {
+  min-width: 0;
+}
+
+.cli-updates-panel-header h3,
+.cli-updates-panel-header p {
+  margin: 0;
+}
+
+.cli-updates-panel-header h3 {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.cli-updates-panel-header p {
+  overflow: hidden;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cli-updates-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cli-updates-list > li {
+  min-width: 0;
+  padding: 7px 3px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.cli-updates-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cli-updates-row > div {
+  min-width: 0;
+}
+
+.cli-updates-check-status:not(:empty),
+.cli-updates-row-status:not(:empty) {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.cli-updates-check-status:not(:empty) {
+  padding: 0 3px 7px;
+}
+
+.cli-updates-row-status:not(:empty) {
+  margin-top: 3px;
+}
+
+.cli-updates-list small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.cli-updates-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.cli-updates-action:not([aria-disabled=true]):hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.cli-updates-install {
+  padding-inline: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.cli-updates-action[aria-disabled=true] {
+  cursor: default;
+  opacity: 0.65;
+}

@@ -1,0 +1,64 @@
+.teamwork-sidebar-detail {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.teamwork-sidebar-detail > :is(.teamwork-sidebar-host, .teamwork-sidebar-node, .teamwork-sidebar-label) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.teamwork-sidebar-host,
+.teamwork-sidebar-node {
+  flex: 0 2 auto;
+  min-width: 0;
+}
+
+.teamwork-sidebar-host { max-width: 40%; }
+.agent-bus-saved:not([data-state="idle"]) .teamwork-sidebar-label { flex: none; }
+.agent-bus-saved[data-state="idle"] .teamwork-sidebar-label { min-width: 0; }
+
+.teamwork-sidebar-indicator,
+.teamwork-sidebar-aggregate {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.teamwork-sidebar-indicator {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+}
+
+.teamwork-sidebar-indicator[data-state="pending"] { color: var(--orange); }
+.teamwork-sidebar-indicator[data-state="failed"] { color: var(--red); }
+.teamwork-sidebar-indicator[data-state="completed"] { color: var(--green); }
+.teamwork-sidebar-indicator .agent-bus-state-dot.is-running {
+  background: var(--green);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 20%, transparent);
+}
+
+.teamwork-sidebar-idle-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.teamwork-sidebar-aggregate { gap: 3px; }
+.teamwork-sidebar-pending-count {
+  color: var(--orange);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .teamwork-sidebar-indicator .agent-bus-state-dot.is-running { animation: none; }
+}

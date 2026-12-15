@@ -75,9 +75,9 @@ try {
       await page.goto(studio.url);
       await page.getByLabel(anyReadmeLabel('主机名称')).fill(data.studio);
       await prepareReadmePairing(page, studio); await pairReadmeDevice(page, studio);
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       await readmePreferences(page, locale, 'conversations'); await page.reload();
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       await page.locator('.conversation-row').filter({ has: page.getByText(data.group, { exact: true }) }).click();
       await page.getByRole('heading', { name: data.group, exact: true, level: 1 }).waitFor();
       // The conversation details stay open beside the chat: the member list names each member's Host.

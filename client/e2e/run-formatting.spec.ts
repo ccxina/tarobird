@@ -144,10 +144,10 @@ for (const width of [390, 1360]) for (const theme of ['light', 'dark'] as const)
   const base = await reply.locator('p').first().evaluate(node => parseFloat(getComputedStyle(node).fontSize));
   await expect(reply.locator('p').first()).toHaveCSS('font-weight', '400');
   await expect(reply.locator('p strong').first()).toHaveCSS('font-weight', '600');
-  for (const [tag, ratio] of [['h1', 1.12], ['h2', 1.06], ['h3', 1], ['h4', 1], ['h5', 1], ['h6', 1]] as const) {
+  for (const tag of ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']) {
     const heading = reply.locator(tag);
     const size = await heading.evaluate(node => parseFloat(getComputedStyle(node).fontSize));
-    expect(size).toBeCloseTo(base * ratio, 1);
+    expect(size).toBeCloseTo(base, 1);
     await expect(heading).toHaveCSS('font-weight', '600');
   }
   await expect(reply.locator('h2 strong')).toHaveCSS('font-weight', '600');
@@ -183,9 +183,8 @@ for (const width of [390, 1360]) for (const mode of ['native', 'legacy', 'plain'
     await expect(prose.locator('p').first()).toHaveCSS('font-size', `${size}px`);
     await expect(prose.locator('p').first()).toHaveCSS('font-weight', '400');
     await expect(prose.locator('p strong').first()).toHaveCSS('font-weight', '600');
-    const flat = palette === 'cli';
-    for (const [tag, ratio] of [['h1', flat ? 1 : 1.12], ['h2', flat ? 1 : 1.06], ['h3', 1], ['h4', 1], ['h5', 1], ['h6', 1]] as const) {
-      expect(await prose.locator(tag).evaluate(node => parseFloat(getComputedStyle(node).fontSize)), `${palette}/${mode}/${tag}`).toBeCloseTo(size * ratio, 1);
+    for (const tag of ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']) {
+      expect(await prose.locator(tag).evaluate(node => parseFloat(getComputedStyle(node).fontSize)), `${palette}/${mode}/${tag}`).toBeCloseTo(size, 1);
     }
     if (palette === 'cli') expect(await prose.locator('h2').evaluate(node => getComputedStyle(node, '::before').content)).toContain('##');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -201,7 +200,7 @@ for (const width of [390, 1360]) for (const mode of ['plain', 'user']) test(`tab
   const message = page.locator('.message');
   const weight = mode === 'plain' ? '600' : '700';
   await expect(message.locator('h1')).toBeVisible();
-  expect(await message.locator('h1').evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeCloseTo(mode === 'plain' ? 15.68 : 18.2, 2);
+  expect(await message.locator('h1').evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeCloseTo(mode === 'plain' ? 14 : 18.2, 2);
   await expect(message.locator('p strong').first()).toHaveCSS('font-weight', weight);
   await expect(message.locator('td strong').first()).toHaveCSS('font-weight', weight);
   const expand = message.getByRole('button', { name: '展开表格', exact: true });

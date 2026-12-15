@@ -235,6 +235,12 @@ test("the overall goal grows, caps its height and accepts multiline text and IME
   const measurements = [];
   for (const [width, height] of [[1440, 900], [700, 650], [700, 460]] as const) {
     await page.setViewportSize({ width, height });
+    // On narrow desktops the open assistant occupies the canvas, including the
+    // command bar. Return to the canvas before testing its real click targets.
+    if (width === 700 && height === 650) {
+      await page.getByRole("button", { name: "收起编辑助手" }).click();
+      await expect(page.locator(".teamwork-assistant-launcher")).toBeVisible();
+    }
     await goal.fill("检查模拟方案");
     const short = (await measure()).height;
     await goal.fill(goalText + "先汇总三份模拟测试报告，分别检查桌面布局、连接状态和交接结果。记录每项检查的预期行为、实际表现与复测方法，并为后续评审保留一份可复用的检查清单。");

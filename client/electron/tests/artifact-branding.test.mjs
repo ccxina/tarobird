@@ -26,7 +26,22 @@ test('exported mobile and CLI artifacts get the current brand without changing b
   try {
     const names = releaseArtifactNames('1.2.3');
     assert.equal(names.macos, 'TaroBird_1.2.3_aarch64.dmg');
+    assert.equal(names.macosUpdate, 'TaroBird.app.tar.gz');
+    assert.equal(names.macosX64, 'TaroBird_1.2.3_x64.dmg');
+    assert.equal(names.macosUpdateX64, 'TaroBird_x64.app.tar.gz');
+    const intelNames = releaseArtifactNames('1.2.3', { macosArch: 'x64' });
+    assert.equal(intelNames.macos, 'TaroBird_1.2.3_x64.dmg');
+    assert.equal(intelNames.macosUpdate, 'TaroBird_x64.app.tar.gz');
+    assert.throws(() => releaseArtifactNames('1.2.3', { macosArch: 'ia32' }), /arm64 and x64/);
     assert.equal(names.windows, 'TaroBird_1.2.3_x64-setup.exe');
+    assert.equal(names.linuxTarball, 'TaroBird_1.2.3_linux_x64.tar.gz');
+    assert.equal(names.linuxAppImage, 'TaroBird_1.2.3_x64.AppImage');
+    assert.equal(names.linuxTarballArm64, 'TaroBird_1.2.3_linux_arm64.tar.gz');
+    assert.equal(names.linuxAppImageArm64, 'TaroBird_1.2.3_arm64.AppImage');
+    const arm64Names = releaseArtifactNames('1.2.3', { linuxArch: 'arm64' });
+    assert.equal(arm64Names.linuxTarball, 'TaroBird_1.2.3_linux_arm64.tar.gz');
+    assert.equal(arm64Names.linuxAppImage, 'TaroBird_1.2.3_arm64.AppImage');
+    assert.throws(() => releaseArtifactNames('1.2.3', { linuxArch: 'riscv64' }), /Unsupported Linux architecture/);
     for (const kind of ['android', 'ios', 'cli']) {
       const source = path.join(root, 'exported' + path.extname(names[kind]));
       await writeFile(source, 'signed bytes stay identical');

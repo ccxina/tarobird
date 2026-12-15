@@ -17,7 +17,8 @@ test("generic media attachments recover a playable type without treating active 
   const html = "<script>window.previewExecuted=true</script>";
   expect(await previewAttachment(new Blob([html], { type: "text/html" }), "fake.mp4"))
     .toEqual({ kind: "text", text: html, truncated: false });
-  for (const name of ["fake.svg", "fake.html"]) expect((await previewAttachment(new Blob([html]), name)).kind).toBe("text");
+  expect((await previewAttachment(new Blob([html]), "fake.svg")).kind).toBe("text");
+  for (const name of ["fake.html", "fake.HTM"]) expect(await previewAttachment(new Blob([html]), name)).toEqual({ kind: "html", text: html, truncated: false });
   for (const name of ["fake.mp4.exe", "fake.mp4/unknown", "unknown.bin", "file.constructor"]) expect((await previewAttachment(new Blob([html]), name)).kind).toBe("unsupported");
 });
 
@@ -25,7 +26,7 @@ test("attachment names cannot escape a selected directory and executable text ne
   expect(attachmentFilename("../../CON.txt")).toBe("_CON.txt");
   expect(attachmentFilename("CON .txt")).toBe("_CON.txt");
   expect(attachmentFilename(".env")).toBe(".env");
-  expect(attachmentFilename("C:\\Users\\someone\\a\u202eb.html")).toBe("a_b.html");
+  expect(attachmentFilename("C:\\Users\\example\\a\u202eb.html")).toBe("a_b.html");
   expect(attachmentFilename("... ")).toBe("attachment");
   expect(attachmentFilename("a".repeat(159) + ".txt")).toBe("a".repeat(156) + ".txt");
   expect(attachmentFilename("a".repeat(159) + " name.txt")).toBe("a".repeat(156) + ".txt");

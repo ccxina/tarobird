@@ -9,7 +9,10 @@ const render = () => {
   const lang = params.get('lang') || 'zh'; since = Number(params.get('since')) || Date.now();
   const names = (params.get('names') || '').split('\n').filter(Boolean).slice(0, 2).map(name => name.slice(0, 64));
   const control = params.get('control') === '1';
-  const sharingText = lang === 'ja' ? '画面を共有中' : lang === 'en' ? 'Sharing screen' : '正在共享屏幕';
+  const audio = params.get('audio') === '1';
+  const sharingText = audio
+    ? (lang === 'ja' ? '画面と音声を共有中' : lang === 'en' ? 'Sharing screen & sound' : '正在共享屏幕和声音')
+    : (lang === 'ja' ? '画面を共有中' : lang === 'en' ? 'Sharing screen' : '正在共享屏幕');
   const controlText = lang === 'ja' ? ' · 操作中' : lang === 'en' ? ' · controlling' : ' · 控制中';
   label.textContent = `${sharingText} · ${names.join(', ')}${control ? controlText : ''}`;
   tick();

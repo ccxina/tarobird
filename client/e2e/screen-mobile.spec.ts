@@ -26,6 +26,24 @@ for(const [platform,width,height,english] of [["ios",320,568,false],["ios",320,5
   }finally{await context.close();}
 });
 
+for (const platform of ["android", "ios"]) test(`${platform} keeps an established UDP viewer open through slower native receipts`, async ({ page }) => {
+  await page.goto(url(platform) + "&rtc=mock&rtc-burst");
+  await page.getByRole("button", { name: "连接屏幕", exact: true }).click();
+  const decodedRtc = () => page.evaluate(() => {
+    const fixture = (window as any).screenMobileFixture;
+    return fixture.commands.filter((command: { type: string; frameSequence: number }) => command.type === "ack" && command.frameSequence >= 0x80000000).length;
+  });
+  await expect.poll(decodedRtc).toBeGreaterThanOrEqual(10);
+  const initialFrames = await decodedRtc();
+  await page.evaluate(() => { (window as any).screenMobileFixture.rtcReceiptDelay = 12; });
+  await expect.poll(decodedRtc, { timeout: 6000 }).toBeGreaterThanOrEqual(initialFrames + 120);
+  await expect(page.getByRole("button", { name: "开始控制", exact: true })).toBeEnabled();
+  const fixture = await log(page);
+  expect(fixture.opens).toBe(1);
+  expect(fixture.calls.filter((call: { method: string }) => call.method === "screenClose")).toHaveLength(0);
+  expect(fixture.commands.filter((command: { type: string }) => ["control", "input"].includes(command.type))).toHaveLength(0);
+});
+
 test("mobile background and lock clear pixels and require explicit reconnect and control",async({page})=>{
   await page.goto(url());await page.getByRole("button",{name:"连接屏幕",exact:true}).click();await expect(page.getByRole("button",{name:"开始控制",exact:true})).toBeEnabled();
   await page.getByRole("button",{name:"开始控制",exact:true}).click();await expect(page.getByRole("button",{name:"停止控制",exact:true})).toBeVisible();
@@ -43,15 +61,30 @@ test("mobile touches arbitrate tap, long press, drag, scroll and pinch without m
   await page.getByRole("button",{name:"开始控制",exact:true}).click();await expect(page.getByRole("button",{name:"停止控制",exact:true})).toBeVisible();await page.touchscreen.tap(x,y);
   await expect.poll(async()=> (await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="button").map((v:any)=>[v.event.button,v.event.down])).toEqual([[0,true],[0,false]]);
   const cdp=await context.newCDPSession(page);const touch=(type:string,points:{x:number;y:number;id:number}[])=>cdp.send("Input.dispatchTouchEvent",{type,touchPoints:points});
-  await touch("touchStart",[{x,y,id:1}]);await page.waitForTimeout(600);await touch("touchEnd",[]);
+  await touch("touchStart",[{x:x+40,y,id:1}]);await page.waitForTimeout(600);await touch("touchEnd",[]);
   await expect.poll(async()=> (await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="button").slice(-2).map((v:any)=>[v.event.button,v.event.down])).toEqual([[2,true],[2,false]]);
+  // Default one-finger slide moves the pointer without holding left button.
+  await touch("touchStart",[{x,y,id:1}]);await touch("touchMove",[{x:x+30,y:y+20,id:1}]);await touch("touchEnd",[]);
+  await expect.poll(async()=> (await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="move").length).toBeGreaterThan(0);
+  expect((await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="button")).toHaveLength(4);
+  // Double-tap-and-hold then move presses left button and releases on lift.
+  await touch("touchStart",[{x,y,id:1}]);await touch("touchEnd",[]);
+  await touch("touchStart",[{x,y,id:1}]);await touch("touchMove",[{x:x+30,y:y+20,id:1}]);await touch("touchEnd",[]);
+  await expect.poll(async()=> (await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="button").slice(-4).map((v:any)=>[v.event.button,v.event.down])).toEqual([[0,true],[0,false],[0,true],[0,false]]);
+  // Toolbar drag-mode toggle enables explicit left-button dragging and highlights while active.
+  const dragToggle=page.getByRole("button",{name:"拖拽模式",exact:true});
+  await expect(dragToggle).toHaveAttribute("aria-pressed","false");
+  await dragToggle.tap();
+  await expect(dragToggle).toHaveAttribute("aria-pressed","true");
   await touch("touchStart",[{x,y,id:1}]);await touch("touchMove",[{x:x+30,y:y+20,id:1}]);await touch("touchEnd",[]);
   await expect.poll(async()=> (await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="button").slice(-2).map((v:any)=>[v.event.button,v.event.down])).toEqual([[0,true],[0,false]]);
+  await dragToggle.tap();
+  await expect(dragToggle).toHaveAttribute("aria-pressed","false");
   await touch("touchStart",[{x:x-50,y,id:1},{x:x+50,y,id:2}]);await touch("touchMove",[{x:x-50,y:y+30,id:1},{x:x+50,y:y+30,id:2}]);await page.waitForTimeout(40);await touch("touchEnd",[]);
   await expect.poll(async()=> (await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="wheel").length).toBeGreaterThan(0);
   await touch("touchStart",[{x:x-50,y,id:1},{x:x+50,y,id:2}]);await touch("touchMove",[{x:x-70,y,id:1},{x:x+70,y,id:2}]);await page.waitForTimeout(40);await touch("touchEnd",[]);
   expect(await canvas.evaluate(node=>getComputedStyle(node).transform)).not.toContain("matrix(1,");
-  expect((await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="button")).toHaveLength(6);
+  expect((await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="button")).toHaveLength(10);
   await cdp.detach();
 });
 
@@ -148,6 +181,7 @@ test("unexpected touch capture loss cancels its owned drag and resets the click 
   await page.getByRole("button",{name:"开始控制",exact:true}).tap();await expect(page.getByRole("button",{name:"停止控制",exact:true})).toBeVisible();
   const viewport=page.locator(".screen-viewport"),bounds=await page.locator("canvas").boundingBox();const x=bounds!.x+bounds!.width/2,y=bounds!.y+bounds!.height/2;
   await page.touchscreen.tap(x,y);
+  await page.getByRole("button",{name:"拖拽模式",exact:true}).tap();
   await viewport.evaluate(node=>{node.addEventListener("gotpointercapture",event=>{(window as any).screenCapturedPointer=(event as PointerEvent).pointerId;},{once:true});});
   const cdp=await context.newCDPSession(page);
   try {
@@ -180,4 +214,71 @@ test("portrait mobile performance overlay has 44px More-menu hit target and lets
   await expect(overlay).toBeVisible();
   const geometry=await overlay.evaluate(node=>{const o=node.getBoundingClientRect(), v=document.querySelector(".screen-viewport")!.getBoundingClientRect();return{pe:getComputedStyle(node).pointerEvents,inside:o.left>=v.left&&o.top>=v.top&&o.right<=v.right&&o.bottom<=v.bottom};});
   expect(geometry).toEqual({pe:"none",inside:true});
+});
+
+test("toggling Drag mode while pinch-zoomed in portrait preserves transform and viewport height",async({browser})=>{
+  const context=await browser.newContext({viewport:{width:390,height:844},locale:"en-US",hasTouch:true,isMobile:true});
+  const page=await context.newPage();
+  const errors:string[]=[];
+  page.on("pageerror",error=>errors.push(error.message));
+  const cdp=await context.newCDPSession(page);
+  const touch=(type:string,points:{x:number;y:number;id:number}[])=>cdp.send("Input.dispatchTouchEvent",{type,touchPoints:points});
+  const waitFrames=()=>page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+  try {
+    await page.goto(url("ios")+"&theme=app");
+    await page.getByRole("button",{name:en["连接屏幕"],exact:true}).click();
+    await expect(page.getByRole("button",{name:en["开始控制"],exact:true})).toBeEnabled();
+    await page.getByRole("button",{name:en["开始控制"],exact:true}).click();
+    await expect(page.getByRole("button",{name:en["停止控制"],exact:true})).toBeVisible();
+
+    const viewport=page.locator(".screen-viewport"), surface=page.locator(".screen-surface"), stateLine=page.locator(".screen-state");
+    const dragToggle=page.getByRole("button",{name:en["拖拽模式"],exact:true});
+    const box=await page.locator("canvas").boundingBox();
+    expect(box).not.toBeNull();
+    const cx=box!.x+box!.width/2, cy=box!.y+box!.height/2;
+
+    // Pinch to >2x zoom with a horizontal pan offset.
+    await touch("touchStart",[{x:cx-30,y:cy,id:1},{x:cx+30,y:cy,id:2}]);
+    await touch("touchMove",[{x:cx-90+25,y:cy,id:1},{x:cx+90+25,y:cy,id:2}]);
+    await waitFrames();
+    await touch("touchEnd",[]);
+    await waitFrames();
+
+    const readScale=()=>surface.evaluate(node=>{
+      const m=new DOMMatrixReadOnly(getComputedStyle(node).transform);
+      return {a:Math.round(m.a*100)/100,e:Math.round(m.e),f:Math.round(m.f),raw:getComputedStyle(node).transform};
+    });
+    const zoomed=await readScale();
+    expect(zoomed.a).toBeGreaterThan(2);
+    const beforeViewport=await viewport.boundingBox();
+    const beforeStateHeight=await stateLine.evaluate(node=>Math.round(node.getBoundingClientRect().height));
+    expect(beforeViewport).not.toBeNull();
+
+    // Toggling Drag mode on must keep .screen-state single-line, viewport height unchanged, and zoom/pan intact.
+    await dragToggle.tap();
+    await expect(dragToggle).toHaveAttribute("aria-pressed","true");
+    await expect(stateLine).toContainText(en["正在控制 · 拖拽模式"]);
+    await waitFrames();
+    expect(await stateLine.evaluate(node=>Math.round(node.getBoundingClientRect().height))).toBe(beforeStateHeight);
+    expect((await viewport.boundingBox())!.height).toBeCloseTo(beforeViewport!.height,1);
+    expect(await readScale()).toEqual(zoomed);
+
+    // Dragging while zoomed and Drag mode is active sends left-button down/move/up.
+    await touch("touchStart",[{x:cx,y:cy,id:3}]);
+    await touch("touchMove",[{x:cx+30,y:cy+20,id:3}]);
+    await touch("touchEnd",[]);
+    await expect.poll(async()=>(await log(page)).commands.filter((v:any)=>v.type==="input"&&v.event.kind==="button").map((v:any)=>[v.event.button,v.event.down])).toEqual([[0,true],[0,false]]);
+
+    // Toggling Drag mode back off also keeps viewport height and zoom/pan intact.
+    await dragToggle.tap();
+    await expect(dragToggle).toHaveAttribute("aria-pressed","false");
+    await waitFrames();
+    expect(await stateLine.evaluate(node=>Math.round(node.getBoundingClientRect().height))).toBe(beforeStateHeight);
+    expect((await viewport.boundingBox())!.height).toBeCloseTo(beforeViewport!.height,1);
+    expect(await readScale()).toEqual(zoomed);
+    expect(errors).toEqual([]);
+  } finally {
+    await cdp.detach();
+    await context.close();
+  }
 });

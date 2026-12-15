@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseClaudeModels, parseCodexModels, resetModelDiscoveryCacheForTest } from "../src/runtime/cli-model-discovery.js";
 import { fallbackModelCatalog, modelCatalog, readModelCatalogAnswer } from "../src/runtime/model-catalog.js";
 
-const extendedCodexModels = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"] as const;
+const extendedCodexModels = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.3-astra"] as const;
 
 describe("installed CLI model discovery", () => {
   let root: string;
@@ -19,15 +19,20 @@ describe("installed CLI model discovery", () => {
     const choices = await modelCatalog("claude", env({ CLAUDE_EXECUTABLE: path.resolve("tests/fixtures/claude-models.mjs") }));
     expect(choices.map(choice => [choice.id, choice.label ?? null])).toEqual([
       ["", "Fable 5.2"], ["opus", "Opus 5.5 (opus)"], ["fable", "Fable 5.2 (fable)"], ["haiku", "Haiku 5.5 (haiku)"],
-      ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5-3", "Fable 5.3"],
+      ["claude-haiku-4-5-20251001", "Haiku 4.5"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5-3", "Fable 5.3"],
       // Built-in entries the CLI did not list stay selectable.
       ["claude-opus-5-5[1m]", null], ["sonnet", null],
     ]);
     const efforts = (id: string) => choices.find(choice => choice.id === id)?.efforts;
     expect(efforts("fable")).toEqual(all);
     expect(efforts("claude-fable-5-3")).toEqual(["", "low", "high"]);
-    // Only levels TaroBird also runs: its Haiku rule still allows no effort.
-    expect(efforts("haiku")).toEqual([""]);
+    // Haiku 5.5 advertises all five effort levels; legacy Haiku 4.5 stays effort-free.
+    expect(efforts("haiku")).toEqual(all);
+    expect(efforts("claude-haiku-4-5-20251001")).toEqual([""]);
+    // Older Claude Code CLIs where `haiku` does not support effort still expose [""].
+    expect(parseClaudeModels({
+      models: [{ value: "haiku", resolvedModel: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5", supportsEffort: false }],
+    }).models[0]?.efforts).toEqual([""]);
     // Read-only: a skipped-customisation initialize, never a prompt or a --model.
     const args = JSON.parse(await readFile(path.join(root, "args.json"), "utf8")) as string[];
     expect(args).toEqual(expect.arrayContaining(["-p", "--input-format", "stream-json", "--safe-mode", "--no-chrome"]));
@@ -47,7 +52,7 @@ describe("installed CLI model discovery", () => {
     expect(choices.some(choice => choice.id === "gpt-internal")).toBe(false);
     expect(JSON.parse(await readFile(path.join(root, "args.json"), "utf8"))).toEqual(["app-server"]);
     for (const model of extendedCodexModels) {
-      expect.soft(choices.find(choice => choice.id === model)?.efforts, model).toEqual([...all, "ultra"]);
+      expect.soft(choices.find(choice => choice.id === model)?.efforts, model).toEqual([...all, "ultra", ...(model === "gpt-6.3-astra" ? ["persistent"] : [])]);
     }
   });
 
@@ -66,8 +71,9 @@ describe("installed CLI model discovery", () => {
     expect(fallback.choices.find(choice => choice.id === "gpt-6-luna")?.efforts).toEqual(all);
     expect(fallback.choices.some(choice => choice.id === "gpt-6.2-fixture-sol")).toBe(false);
     for (const model of extendedCodexModels) {
-      expect.soft(fallback.choices.find(choice => choice.id === model)?.efforts, model).toEqual([...all, "ultra"]);
+      expect.soft(fallback.choices.find(choice => choice.id === model)?.efforts, model).toEqual([...all, "ultra", ...(model === "gpt-6.3-astra" ? ["persistent"] : [])]);
     }
+    expect(fallback.choices.filter(choice => choice.efforts.includes("persistent")).map(choice => choice.id)).toEqual(["gpt-6.3-astra"]);
   });
 
   it("ignores malformed rows", () => {

@@ -1,12 +1,12 @@
 {
-  "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
+  "sourceRevision": "f6e49f62ff214760b8336b2a770b9f7e62501db5",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-BLj2BQIV.js",
-    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
-    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+    "file": "assets/index-DnyN24TW.js",
+    "sha256": "f0abf6b963e61c1042b2ebafada7d90cf630690f51718263a086f4aabff70733",
+    "indexSha256": "8a424f4e5332d659efb95f3c9f0ec993bdde015b9493339b21fdafbff49ebbf3"
   },
-  "captured": "2026-12-06T23:30:41.066Z",
+  "captured": "2026-12-13T09:28:56.773Z",
   "source": "Overview assembled from the actual UI recordings referenced in each scene. Synthetic conversations and workflow states; native browser uses an isolated Electron harness and a fictional local website; remote screen data and connection are simulated. No model execution, real repository push, installed-App or physical-device acceptance.",
   "images": [
     {
@@ -24,8 +24,8 @@
           "start": 0,
           "duration": 12.75,
           "source": "inbox-demo-en.gif",
-          "sourceSha256": "39b8b65d458a3f6f04bb63f6d803e8139cdaf6948ee85a8648741f8740a06705",
-          "recordingSha256": "2fb8e8b31105f403f25b3951491ec935a7081d994ce40cb18b28f6705e557849",
+          "sourceSha256": "d3744d4761ae1bf90f0ef40a355522f88fa857b8173a2fb09b6fe79dcd5c8933",
+          "recordingSha256": "2f8564b3541c9ab735a7e4ca97692b1af350fe838735c69b47d51285028d41d6",
           "recordingOffset": 0
         },
         {
@@ -33,8 +33,8 @@
           "start": 12.75,
           "duration": 8.875,
           "source": "adhd-demo-en.gif",
-          "sourceSha256": "692d18d5b9e542a48b9ce865543ab2ada1e0b5e6cae557789bd473e372e634b1",
-          "recordingSha256": "ad1dac44eb95235f69c8d353a231ac282c56258604bec29328ae86b2c1a6989f",
+          "sourceSha256": "eab98360114c831a4b4d73ef0f7bb47bba8dc2f64b0a17f5e421d7424e747223",
+          "recordingSha256": "2e6bf70704785f3a27d372caa83dceb097316f61ca25767edceb0b242d699554",
           "recordingOffset": 0
         },
         {
@@ -42,8 +42,8 @@
           "start": 21.625,
           "duration": 12.375,
           "source": "teamwork-demo-en.gif",
-          "sourceSha256": "0949dbdf759bc0ba94118ebb4da37c719165514f6cfe91654174f2de06c8fbce",
-          "recordingSha256": "95085cd76542bb55b064febcbb463f8b575fbf2434e28b7d34c4e18f79b729d1",
+          "sourceSha256": "0b2fdbbcff366aa0e22f3335c142fcecf00553d54aff176ce7cc29f2fcf07f21",
+          "recordingSha256": "9ebe0f7823f6fe9cd200f242dd9fba1c5a41636ce728d4ce0a49a39bdf7b8148",
           "recordingOffset": 4.8
         },
         {
@@ -51,8 +51,8 @@
           "start": 34,
           "duration": 8.625,
           "source": "browser-demo-en.gif",
-          "sourceSha256": "7de349e6b67d3c92884b6b1597d1ec11eeaa062458fe78d74f8de3212c21ded7",
-          "recordingSha256": "154e5451cd6b8ff24c928bb5e2e32eccaa61e017e0779ba678cfb6399399e6f4",
+          "sourceSha256": "0bfc47c84d4dae6d26e13e26c3ba194837b6b30ddf3209ab7c60e0dae1347659",
+          "recordingSha256": "861893678cea24c6ca14dfa808bb91827cc83f64413a870844570418e67c439c",
           "recordingOffset": 0
         },
         {
@@ -60,8 +60,8 @@
           "start": 42.625,
           "duration": 6.5,
           "source": "workbench-tools-demo-en.gif",
-          "sourceSha256": "31311564f61859aa3f955c9dfaabdfc24e7dc48dc1ca2b5e8204568f1df55a27",
-          "recordingSha256": "17a830dfe34e6728068aef9925d0430911ac9ee26301394f9f76585f63d251c3",
+          "sourceSha256": "4f2af660dc3edf04e256988732e6e5381e15c7be44cc8cfd1e6102c4832273ec",
+          "recordingSha256": "feac61ed6e1f5ed4840804b8cc32a74861af711e92e2d775e19b00e0c3af5f43",
           "recordingOffset": 0
         },
         {
@@ -69,8 +69,8 @@
           "start": 49.125,
           "duration": 4.25,
           "source": "screen-demo-en.gif",
-          "sourceSha256": "d259e9593dd05d1e6cf4913563ae45d1e2275610a0b7f0aa0fd15493b470ff5f",
-          "recordingSha256": "299dd3d30d54ed1e226f1b266e31ef586e89f0a6c408f7fcfb43ab8ea505cd16",
+          "sourceSha256": "a5ea97697cdc61b02a2670a160b969836369b1d1a8de5881ec2a7e0745cf2be8",
+          "recordingSha256": "deac6d54b0caa200d0ec70a1446d4373aee5b594553473fa19225d977893c81d",
           "recordingOffset": 0
         },
         {
@@ -78,18 +78,18 @@
           "start": 53.375,
           "duration": 3.75,
           "source": "chancellor-demo-en.gif",
-          "sourceSha256": "4ae98374e2b6a3a3a979d6247c6fedd343465096a4f7802f10b01863c29c5228",
-          "recordingSha256": "56ac909e95dd3e218d03fd7bc1664d0dce5b0bb23f77d0d0981a0844f9a7084c",
+          "sourceSha256": "7a60e5ef8829163f9c6290b4d9e402f442fdaefcb012f718cd81e66b3386b89b",
+          "recordingSha256": "b7fe2e97dd20d3c3c6433d1d70b37cccb9230200adc7ad25c80f9aa60ac8b14d",
           "recordingOffset": 0
         }
       ],
-      "bytes": 3379105,
-      "sha256": "a52113d38af93bc26b1a61f3e99432cdc2e564f164504e9afbb839a28f5b1e80"
+      "bytes": 3341419,
+      "sha256": "2f076a39ad2181a8dfa9eba2f5be86e723b8d58d0785e3872f002670dfe8022b"
     },
     {
       "file": "demo-zh.gif",
       "locale": "zh",
-      "duration": 57,
+      "duration": 56.75,
       "fps": 8,
       "size": {
         "width": 1280,
@@ -101,8 +101,8 @@
           "start": 0,
           "duration": 12.375,
           "source": "inbox-demo-zh.gif",
-          "sourceSha256": "1616f80aeaf7ae752b9bf8054a59af09023a24754952e0acb119716fca27325c",
-          "recordingSha256": "b0c098fac2d7ff61f1d551b371e40d2a80f1459495f419a2bc0cff0abbb9da69",
+          "sourceSha256": "2bffefc5779add5e30cb3664e6caf9c91271395d37839a7f356929081a3ea1b3",
+          "recordingSha256": "8b2939e555c73943865b277ba822de4e8b92cd6f4579699df0cb3cb2b22c77bf",
           "recordingOffset": 0
         },
         {
@@ -110,8 +110,8 @@
           "start": 12.375,
           "duration": 8.875,
           "source": "adhd-demo-zh.gif",
-          "sourceSha256": "64d4ea211d5258f629d91465f1a039e01dbb058d49df8d56eed42d60486d1270",
-          "recordingSha256": "e5037a69a1ca4ca2a72a316456167c6a75d05aba785293b591ae8e639fce5bd6",
+          "sourceSha256": "7f96e61bcf7414208a988aed2d315a4018016bf248c4bfac3ab1bf1f09268eb6",
+          "recordingSha256": "27ada5240c01ebe3a4296cab82be398e433014e3dd53589e78a720d7db9beb57",
           "recordingOffset": 0
         },
         {
@@ -119,49 +119,49 @@
           "start": 21.25,
           "duration": 12.375,
           "source": "teamwork-demo-zh.gif",
-          "sourceSha256": "cea52b5daeab5f94e31dc6497ce9516d65f2ddc1e5cae9bdac287dc6e59111c1",
-          "recordingSha256": "19073804f79ccc06646a88dbef9cd33bd530459bc085366cd1d7236257051b8e",
+          "sourceSha256": "329146ae9f2db6da44f7b4ad090d0a512395aa419962d5410c8ca3f35b407b75",
+          "recordingSha256": "439955657e0c012f7e5c714c708bf0924e8be7252e114ea482c4381231bf1df0",
           "recordingOffset": 4.8
         },
         {
           "label": "工作台 · 打开网页，阅读资料",
           "start": 33.625,
-          "duration": 8.875,
+          "duration": 8.625,
           "source": "browser-demo-zh.gif",
-          "sourceSha256": "4de3f8d2874c450a3fc58148e89ba3e02f6f56e18a66e5d3e7714e7efb872584",
-          "recordingSha256": "917bcd630947bb8df55fcc99afade304b2468a1311f2e3ea9a2089f6737364e8",
+          "sourceSha256": "7bff84fba53bb42f5d85b7af9f56580712eea4bceedea092fb5170dcacd12797",
+          "recordingSha256": "c186305690c471fcc5bca7d9d97391d2684e4d190a682eac3154f924788aa249",
           "recordingOffset": 0
         },
         {
           "label": "侧边工作台 · 白板与笔记",
-          "start": 42.5,
+          "start": 42.25,
           "duration": 6.5,
           "source": "workbench-tools-demo-zh.gif",
-          "sourceSha256": "15482d97a410dcb23ce7a1f7032f98105b4dea84bb30acc509b8c7e5557b807a",
-          "recordingSha256": "f20a73897550443f5e76440a7f6b2bb0b243824d7d313e6baf58592ac2428c8f",
+          "sourceSha256": "ec0dbc4cb715c8cdd4e364ce85feaa2c6289515415742269cecfb67d8e1cfb8e",
+          "recordingSha256": "ed1e8345b3ff4bb10a33ca9b550ce97a9bc1d7cd7bde821c8405b537adbe2819",
           "recordingOffset": 0
         },
         {
           "label": "屏幕控制 · 查看与接管",
-          "start": 49,
+          "start": 48.75,
           "duration": 4.25,
           "source": "screen-demo-zh.gif",
-          "sourceSha256": "398a3f79e103bd1c4d3c28c11d2140b33cfcb0f01341028e259bdd3232b9f171",
-          "recordingSha256": "f6db084282730a86997415b49ec7e718c14770deb93377bec79270ee7221f1a0",
+          "sourceSha256": "6d444656ad96ce1bbea3bf07defa7758140b77f0fc5e8c5c9638665c47b0acde",
+          "recordingSha256": "54c52ce3713cf7439204b73fb3a11bf03c398b4d6f055ce6515e99e0d0579c7c",
           "recordingOffset": 0
         },
         {
           "label": "幕僚长 · 跟进每张工单",
-          "start": 53.25,
+          "start": 53,
           "duration": 3.75,
           "source": "chancellor-demo-zh.gif",
-          "sourceSha256": "bb1788b3cfd555e1ad0481cbc1fff64746733d5c01bee0c669dc4ff86489a61f",
-          "recordingSha256": "89f8f18628d192cc6ad7495e698020026b23bc173ac2ec8b943b0b3ef418b083",
+          "sourceSha256": "85c26df9c807a142d707d90674c0ee36f33bff0155f1091684ee3b769c488b54",
+          "recordingSha256": "d924a41c19788966454ea27d20198598d3825ae0d9500942e09f2aca280be6b3",
           "recordingOffset": 0
         }
       ],
-      "bytes": 3128922,
-      "sha256": "63b04e2bdb75c0c9c5088478761a00945ccb40c7db466e800bb122138aecf77c"
+      "bytes": 3082583,
+      "sha256": "6df3d676ac9622741f09bb433397bbfec6511193d0a8380a0e7e46a3b395f607"
     },
     {
       "file": "demo-ja.gif",
@@ -178,35 +178,35 @@
           "start": 0,
           "duration": 12.625,
           "source": "inbox-demo-ja.gif",
-          "sourceSha256": "e7dff475bbefb11ef6332c9225fff3752d3099f4836533a29e6fa97724067d3e",
-          "recordingSha256": "8788552193e6cb7c1b113885f5f7981898a7cc644511c1959ee4f66f84e95309",
+          "sourceSha256": "a00cba1e933c48b1e945bbc0e753c9663a7296b66eeadc341d7148bffad2fe07",
+          "recordingSha256": "198289890b98bd0f673f61ed3ec0ee0d7654abed872cd39a10a6bcd41a920cb6",
           "recordingOffset": 0
         },
         {
           "label": "ADHD · 複数の会話を、同時に追う。",
           "start": 12.625,
-          "duration": 8.875,
+          "duration": 9,
           "source": "adhd-demo-ja.gif",
-          "sourceSha256": "c8a68162efca2498f10c1c4212bc9144a4f0d1eefb36aaac91cf757810b0e8af",
-          "recordingSha256": "66dab0de4267a44b8870eb6abf9de4bf2be10b665e38ee18dfaa12a1337d4b33",
+          "sourceSha256": "a5f7ae30d54d80d2ae877ee97498743a08a53e0c325de91cd6f55532c535f4f6",
+          "recordingSha256": "4775115d038ddd66291a2b98d6339ea3eb931e902bcc1abe26266327af3290e0",
           "recordingOffset": 0
         },
         {
           "label": "Team work · チームに仕事を任せる。",
-          "start": 21.5,
+          "start": 21.625,
           "duration": 12.375,
           "source": "teamwork-demo-ja.gif",
-          "sourceSha256": "0eae54fa91b3e65bcc2e1de36d97ce6fd76f5127b3ccc452880d534454e6340d",
-          "recordingSha256": "1cc4785a2457c820c46c76f015da92cb74123d5bffa2ba5d7b8d3e3db7e52822",
+          "sourceSha256": "375f9dabd4905732e6770a59dbc033bbd7b12e04aef3f5a766393271374c3d88",
+          "recordingSha256": "3da3e2af4d4b611fd95db6927c22bd8ad8b7d68c6af65d8fa14c60a2a9456f44",
           "recordingOffset": 4.8
         },
         {
           "label": "Workbench · Web ページを開いて読み進める。",
-          "start": 33.875,
-          "duration": 8.75,
+          "start": 34,
+          "duration": 8.625,
           "source": "browser-demo-ja.gif",
-          "sourceSha256": "ec00eea6d719cb9aca05de9612863c3681d4653e2baed1d2938f323ae06a6d74",
-          "recordingSha256": "7b41d97a810ba0731b019cd88709ff7fd93d886b1ed147d9b3cf57daad3b5794",
+          "sourceSha256": "6952d510db04122c76f1e3592e0f6865a8217f8ef5406eddb814a66dc61974b0",
+          "recordingSha256": "c646ecedd147ba32b3ba5762b0f5f3b1a46f881e1566c6c937753886669abc1b",
           "recordingOffset": 0
         },
         {
@@ -214,8 +214,8 @@
           "start": 42.625,
           "duration": 6.5,
           "source": "workbench-tools-demo-ja.gif",
-          "sourceSha256": "ffac0b9f4438b3d19eebe005d2c9fc3624f3c60386b5c925793f6acdd5d50cbb",
-          "recordingSha256": "9bc9eed2c9bf00bf87cc5956c888e193a50983c5006c9182377f2bc40201ed38",
+          "sourceSha256": "e6f7ce610a3757b947ada20bd63500a2a147ce6f42e411c773765581aa8608d7",
+          "recordingSha256": "a81874bfc30f7a52e776c1d01e536b3505414a2feb7b97a5958064a8864cf8ff",
           "recordingOffset": 0
         },
         {
@@ -223,8 +223,8 @@
           "start": 49.125,
           "duration": 4.25,
           "source": "screen-demo-ja.gif",
-          "sourceSha256": "e4295540367ba9dba1b8c0bd06c39397ea7062ff24640df250f120755ce8eb6a",
-          "recordingSha256": "fb5fa82c28388447d6822b6dbf75e63ab053c8d3ca0f737a762b9d506ab60d07",
+          "sourceSha256": "45a17e63f8806513baab8db5a7aba09aa8e5c98917103919c8eba2ecf42e9c20",
+          "recordingSha256": "07d69f338ba747299ad455566ff46b25b5229c547eae45717227a4146cd74b82",
           "recordingOffset": 0
         },
         {
@@ -232,13 +232,13 @@
           "start": 53.375,
           "duration": 3.75,
           "source": "chancellor-demo-ja.gif",
-          "sourceSha256": "c08f034f2172db728a9930a9d32e09935fbb3b465bbf7d439f3cd7ad5fc7fe5f",
-          "recordingSha256": "ee38d4f9c15f3b03c939cfd60589a9ff5092bc53df5793a21b3aab9a71719c7d",
+          "sourceSha256": "be9d30fd912047131629c9476f72126d00ea50140a57b98347c54e601924ae0f",
+          "recordingSha256": "738903d8dfe5bbfd2dcad9b495b897af54679fa4a838aed4b2273685fccd63bf",
           "recordingOffset": 0
         }
       ],
-      "bytes": 3528676,
-      "sha256": "52952f900c6c796da6aee1fd670deab4aad2709659917f589f36941d1fda7cd1"
+      "bytes": 3530665,
+      "sha256": "a0b0b5cbd1997e7f780e8f5c136779539753a84c129a5e70d1773998d68208bb"
     }
   ]
 }

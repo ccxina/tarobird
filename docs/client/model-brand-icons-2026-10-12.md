@@ -1,10 +1,13 @@
 # Bot model brand marks
 
-Phone and desktop use the same small, monochrome model marks in a separate
+Phone and desktop use the same small, locally bundled model marks in a separate
 slot to the **right** of Bot names, outside their name labels: 12 px beside
 compact conversation/header labels and 14 px in Bot directories and pickers,
-with a 6 px gap. The mascot or custom avatar stays separate. Marks inherit text color
-in light, dark, Monochrome, Terminal CLI and Pixel styles.
+with a 6 px gap. The mascot or custom avatar stays separate. OpenAI, Pi and OpenCode use dark or light artwork to contrast with the
+surface. Claude and DeepSeek use their brand colors. Kimi keeps its blue dot,
+and oh-my-pi uses its gradient mark. In forced colors the icons use the system
+text color. The Gemini slot uses the Antigravity artwork while the tooltip
+still describes the configured model.
 
 ## Meaning and updates
 
@@ -47,7 +50,7 @@ model-first mapping and exclusion of historical-message badges. Placement to
 the right, separate from the name label, follows the owner's final direction.
 The consultation was advisory; implementation and verification were separate.
 
-The five SVGs are locally bundled from [LobeHub icons](https://github.com/lobehub/lobe-icons),
+The OpenAI, Claude, Antigravity, DeepSeek and Kimi marks are bundled from [LobeHub icons](https://github.com/lobehub/lobe-icons),
 pinned at `bcdb7c82792a854c2967f7328e11a30205ea584d`, under its MIT license.
 Source URLs and SHA-256 digests are in
 `client/src/assets/model-brands/provenance.json`; the license is also shipped

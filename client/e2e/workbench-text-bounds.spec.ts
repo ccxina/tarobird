@@ -32,7 +32,7 @@ async function startFixture(page: Page) {
 
   const broker = (hub as unknown as { workbench: WorkbenchBroker }).workbench;
   const actor = { userId: "owner", conversationId: conversation.id, validate: async () => undefined };
-  await page.getByRole("button", { name: "工作台", exact: true }).click();
+  await page.getByRole("button", { name: "侧边栏", exact: true }).click();
   await expect(panel(page)).toBeVisible();
   await expect.poll(async () => (await workbenchContentTargets(broker, actor)).length).toBe(1);
 
@@ -171,7 +171,7 @@ test("whiteboard text patches re-measure auto-resizing bounds, keep fixed wrappi
     await page.reload();
     await waitForClientOnline(page);
     await selectConversation(page, f.conversation.title);
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await expect(panel(page).locator(".workbench-canvas[data-board-saved='true']")).toBeVisible();
     const reopenedTarget = { ...(await f.command({ requestId: "wb-list-after", operation: "tabs.list" })).target, tabId };
     const reopenedRead = await f.command({ requestId: "wb-read-reopened", operation: "whiteboard.read", target: reopenedTarget });

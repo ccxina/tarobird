@@ -20,7 +20,7 @@ test("a failed whiteboard save survives a conversation remount and retries from 
     await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
     await waitForClientOnline(page); await showDisconnectedBots(page); await selectConversation(page, a.title);
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await panel(page).getByRole("button", { name: "白板", exact: true }).click();
     const canvas = panel(page).locator(".workbench-canvas").first();
     await expect(canvas).toHaveAttribute("data-board-saved", "true");
@@ -40,7 +40,7 @@ test("a failed whiteboard save survives a conversation remount and retries from 
     await expect(canvas.getByRole("button", { name: "重新保存", exact: true })).toBeVisible();
     await selectConversation(page, b.title); await expect(canvas).toHaveCount(0);
     await selectConversation(page, a.title);
-    if (!await panel(page).isVisible()) await page.getByRole("button", { name: "工作台", exact: true }).click();
+    if (!await panel(page).isVisible()) await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await expect(canvas).toHaveAttribute("data-board-id", id!);
     await expect(canvas).toHaveAttribute("data-board-saved", "false");
     await expect(canvas.getByRole("button", { name: "重新保存", exact: true })).toBeVisible();
@@ -74,14 +74,14 @@ test("Design tab deletion refuses another live editor, then succeeds after that 
     await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
     await waitForClientOnline(page); await showDisconnectedBots(page); await selectConversation(page, conversation.title);
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await panel(page).getByRole("button", { name: "新建内容", exact: true }).click();
     await panel(page).getByRole("menu").getByRole("button", { name: "设计", exact: true }).click();
     await expect(page.frameLocator(".workbench-design-frame").getByText("设计", { exact: true }).first()).toBeVisible({ timeout: 20000 });
     // Same origin, device and IndexedDB; a real second editor holds a shared Web Lock.
     other = await context.newPage(); await other.goto(hub.url); await waitForClientOnline(other);
     await showDisconnectedBots(other); await selectConversation(other, conversation.title);
-    if (!await panel(other).isVisible()) await other.getByRole("button", { name: "工作台", exact: true }).click();
+    if (!await panel(other).isVisible()) await other.getByRole("button", { name: "侧边栏", exact: true }).click();
     await expect(other.frameLocator(".workbench-design-frame").getByText("设计", { exact: true }).first()).toBeVisible({ timeout: 20000 });
     const remove = async () => {
       await panel(other!).getByRole("tab", { name: "设计", exact: true }).click({ button: "right" });
@@ -98,7 +98,7 @@ test("Design tab deletion refuses another live editor, then succeeds after that 
     await expect(other.locator(".workbench-design-frame")).toHaveCount(0);
     // Persistence readback through a full reload must not resurrect the deleted design.
     await other.reload(); await waitForClientOnline(other); await selectConversation(other, conversation.title);
-    if (!await panel(other).isVisible()) await other.getByRole("button", { name: "工作台", exact: true }).click();
+    if (!await panel(other).isVisible()) await other.getByRole("button", { name: "侧边栏", exact: true }).click();
     await expect(panel(other).getByRole("tab", { name: "设计", exact: true })).toHaveCount(0);
   } finally { await other?.close({ runBeforeUnload: false }); if (!page.isClosed()) await page.close({ runBeforeUnload: false }); await hub.close(); await rm(directory, { recursive: true, force: true }); }
 });

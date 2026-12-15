@@ -2,7 +2,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ScreenRtcReceiver } from "../client/src/screen-rtc-receiver.js";
 import { SCREEN_RTC_HD_PROBE_MS, screenRtcApplyStartBitrate, screenRtcCodecs, screenRtcGather } from "../src/client-protocol/screen-rtc-browser.js";
 import { SCREEN_MAX_CONTROL_BYTES, type ScreenJoin } from "../src/client-protocol/remote-screen.js";
-import { screenRtcBitrateBudget } from "../src/client-protocol/screen-quality.js";
+import {
+  SCREEN_RTC_LAN_ESTIMATE_MULTIPLE, SCREEN_RTC_LAN_GUARD, screenRtcBitrateBudget, screenRtcEstimateHints,
+  screenRtcLanGuardStart, screenRtcLanGuardStep, type ScreenRtcLanGuardReport, type ScreenRtcLanGuardState,
+} from "../src/client-protocol/screen-quality.js";
 import { SCREEN_RTC_INPUT_CHANNEL, SCREEN_RTC_SEQUENCE_START, type ScreenRtcFrame } from "../src/client-protocol/screen-rtc.js";
 
 const session = {
@@ -107,6 +110,51 @@ it.each([true, false])("takes over only with a matching stamp and first picture 
     expect(f.receipt).toHaveBeenCalledExactlyOnceWith(stamp(11));
     expect(f.draw).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(50);
+  } finally {
+    f.receiver.stop();
+    f.releaseClose();
+  }
+});
+
+it("matches late control stamps to recent successful paints exactly once, in sequence", async () => {
+  const f = fixture();
+  try {
+    void f.receiver.start();
+    await vi.advanceTimersByTimeAsync(250);
+    f.receiver.receive(stamp(10));
+    f.tickFrame(10);
+    f.receiver.confirmActiveFrame();
+    const shown = performance.now();
+    f.tickFrame(11);
+    f.tickFrame(13); // Picture 12 never appeared.
+    f.draw.mockReturnValueOnce(false);
+    f.tickFrame(14);
+    f.tickFrame(15);
+    await vi.advanceTimersByTimeAsync(120);
+    f.receiver.receive(stamp(11, "b".repeat(43)));
+    f.receiver.receive(stamp(12));
+    expect(f.receipt).not.toHaveBeenCalled();
+    f.receiver.receive(stamp(11));
+    expect(f.receipt).toHaveBeenCalledExactlyOnceWith(stamp(11), false, shown);
+    f.receiver.receive(stamp(11));
+    f.receiver.receive(stamp(14));
+    expect(f.receipt).toHaveBeenCalledOnce();
+    f.receiver.receive(stamp(13));
+    expect(f.receipt).toHaveBeenCalledTimes(2);
+    f.tickFrame(16);
+    f.tickFrame(17);
+    f.receiver.receive(stamp(16));
+    f.receiver.receive(stamp(15));
+    expect(f.receipt).toHaveBeenCalledTimes(3);
+    f.tickFrame(18);
+    await vi.advanceTimersByTimeAsync(501);
+    f.receiver.receive(stamp(17));
+    expect(f.receipt).toHaveBeenCalledTimes(3);
+    f.receiver.receive(stamp(19));
+    f.receiver.receive(stamp(20));
+    f.tickFrame(20);
+    f.tickFrame(19);
+    expect(f.draw.mock.calls.at(-1)?.[0].stamp).toBeUndefined();
   } finally {
     f.receiver.stop();
     f.releaseClose();
@@ -304,6 +352,70 @@ it("ranks hardware-backed H.264 profiles ahead of OpenH264 42e0 and VP8, and inj
   expect(hinted).toContain("a=fingerprint:sha-256 " + Array(32).fill("aa").join(":"));
 });
 
+it("gives the LAN pin up after three bad receiver reports in a row, and only then (#747)", () => {
+  const budget = screenRtcBitrateBudget("balanced", "lan");
+  const feed = (reports: readonly ScreenRtcLanGuardReport[], state: ScreenRtcLanGuardState = screenRtcLanGuardStart()) =>
+    reports.reduce((next, report) => screenRtcLanGuardStep(next, report, budget), state);
+  const busy = 9_000_000, idle = 300_000;
+  expect(screenRtcLanGuardStart()).toEqual({ bad: 0, tripped: false });
+  expect(SCREEN_RTC_LAN_GUARD.badReports).toBe(3);
+
+  // Loss the receiver counts.
+  expect(feed([{ fractionLost: 0.5 }, { fractionLost: 0.5 }]).tripped).toBe(false);
+  expect(feed([{ fractionLost: 0.1 }, { fractionLost: 0.1 }, { fractionLost: 0.1 }])).toEqual({ bad: 3, tripped: true });
+  // One lost burst at a Wi-Fi spike is not a slow link: the count starts again.
+  expect(feed([{ fractionLost: 0.9 }, { fractionLost: 0.9 }, { fractionLost: 0.05 }, { fractionLost: 0.9 }, { fractionLost: 0.9 }]).tripped).toBe(false);
+  // A report with no figure at all changes nothing.
+  expect(feed([{ fractionLost: 0.5 }, { fractionLost: 0.5 }, {}, { fractionLost: Number.NaN, roundTripTimeMs: -1 }, { fractionLost: 0.5 }]).tripped).toBe(true);
+
+  // Loss repaired by retransmission before the receiver counts it.
+  const resend = (share: number, sentBps = busy): ScreenRtcLanGuardReport => ({ fractionLost: 0, sentBps, resentBps: sentBps * share });
+  expect(feed([resend(0.05), resend(0.3), resend(0.05)]).tripped).toBe(true);
+  expect(feed(Array<ScreenRtcLanGuardReport>(30).fill(resend(0.04))).tripped).toBe(false);
+  // A still screen sends too little for the share to mean anything.
+  expect(feed(Array<ScreenRtcLanGuardReport>(30).fill(resend(0.5, idle))).tripped).toBe(false);
+
+  // A queue on the path: round-trip time 200 ms above the lowest seen, while busy.
+  const rtt = (roundTripTimeMs: number, sentBps = busy): ScreenRtcLanGuardReport => ({ fractionLost: 0, roundTripTimeMs, sentBps });
+  const calm = feed([rtt(8), rtt(6), rtt(9)]);
+  expect(calm).toEqual({ bad: 0, tripped: false, rttBaseMs: 6 });
+  expect(feed([rtt(206), rtt(400), rtt(700)], calm)).toEqual({ bad: 3, tripped: true, rttBaseMs: 6 });
+  expect(feed([rtt(206), rtt(400), rtt(120), rtt(400), rtt(400)], calm).tripped).toBe(false);
+  // Wi-Fi delay spikes of 100-170 ms never count, busy or not.
+  expect(feed(Array<ScreenRtcLanGuardReport>(60).fill(rtt(176)), calm).tripped).toBe(false);
+  // Nor does any delay while little is sent, or while the send rate is unknown.
+  expect(feed(Array<ScreenRtcLanGuardReport>(60).fill(rtt(900, idle)), calm).tripped).toBe(false);
+  expect(feed(Array<ScreenRtcLanGuardReport>(60).fill({ fractionLost: 0, roundTripTimeMs: 900 }), calm).tripped).toBe(false);
+
+  // Once tripped it stays tripped.
+  const tripped = feed([{ fractionLost: 0.5 }, { fractionLost: 0.5 }, { fractionLost: 0.5 }]);
+  expect(feed(Array<ScreenRtcLanGuardReport>(100).fill({ fractionLost: 0, roundTripTimeMs: 5, sentBps: busy, resentBps: 0 }), tripped)).toEqual(tripped);
+});
+
+it("pins the sender's bandwidth estimate above the encoder ceiling on a LAN route only (#747)", () => {
+  expect(SCREEN_RTC_LAN_ESTIMATE_MULTIPLE).toBe(5);
+  for (const quality of ["smooth", "balanced", "qhd", "sharp"] as const) {
+    const budget = screenRtcBitrateBudget(quality, "lan");
+    const pinned = budget.maxKbps * SCREEN_RTC_LAN_ESTIMATE_MULTIPLE;
+    // One value for start, floor and ceiling: the estimate cannot fall back
+    // towards the encoder ceiling after a Wi-Fi delay spike or an idle screen.
+    expect(screenRtcEstimateHints(budget, "lan")).toEqual({ startKbps: pinned, minKbps: pinned, maxKbps: pinned });
+    // The encoder ceiling itself does not move.
+    expect(budget.maxBitrate).toBe(budget.maxKbps * 1000);
+    for (const mode of ["tailscale", "p2p"] as const) {
+      expect(screenRtcEstimateHints(screenRtcBitrateBudget(quality, mode), mode))
+        .toEqual({ startKbps: budget.startKbps, minKbps: budget.minKbps, maxKbps: budget.maxKbps });
+    }
+    const relay = screenRtcBitrateBudget(quality, "relay");
+    expect(screenRtcEstimateHints(relay, "relay")).toEqual({ startKbps: relay.startKbps, minKbps: relay.minKbps, maxKbps: relay.maxKbps });
+  }
+  const sdp = ["v=0", "m=video 9 UDP/TLS/RTP/SAVPF 96", "a=rtpmap:96 H264/90000", "a=fmtp:96 packetization-mode=1"].join("\r\n");
+  const lan = screenRtcApplyStartBitrate(sdp, screenRtcEstimateHints(screenRtcBitrateBudget("balanced", "lan"), "lan"));
+  expect(lan).toContain("a=fmtp:96 packetization-mode=1;x-google-start-bitrate=50000;x-google-min-bitrate=50000;x-google-max-bitrate=50000");
+  const p2p = screenRtcApplyStartBitrate(sdp, screenRtcEstimateHints(screenRtcBitrateBudget("balanced", "p2p"), "p2p"));
+  expect(p2p).toContain("x-google-start-bitrate=4000;x-google-min-bitrate=1000;x-google-max-bitrate=10000");
+});
+
 it("uses direct <video> playback with playoutDelayHint=0, DataChannel input, single fallback snapshot, and tolerates transient HD scale-down", async () => {
   const dcSent: string[] = [];
   const dc: {
@@ -319,7 +431,7 @@ it("uses direct <video> playback with playoutDelayHint=0, DataChannel input, sin
     label: SCREEN_RTC_INPUT_CHANNEL,
     readyState: "connecting",
     bufferedAmount: 0,
-    send: vi.fn((text: string) => dcSent.push(text)),
+    send: vi.fn((text: string) => { if (JSON.parse(text)?.type !== "ping") dcSent.push(text); }),
     close: vi.fn(),
   };
   let callback!: VideoFrameRequestCallback;
@@ -453,6 +565,6 @@ it("screenRtcGather settles early after a matching candidate instead of waiting 
   for (const fn of listeners.get("icecandidate") ?? []) {
     fn({ candidate: { type: "host", candidate: "candidate:1 1 udp 1 127.0.0.1 5555 typ host" } });
   }
-  await vi.advanceTimersByTimeAsync(120);
+  await vi.advanceTimersByTimeAsync(300);
   await expect(gathering).resolves.toContain("127.0.0.1");
 });

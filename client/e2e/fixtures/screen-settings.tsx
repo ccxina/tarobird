@@ -27,7 +27,7 @@ const params = new URLSearchParams(location.search);
 restoreAppearance();
 applyAppearance({theme:"light",palette:"mono",monoAccent:"warm-gray",animations:true});
 const display = { id:"display",nativeId:"1",name:"Mac display",revision:1,x:0,y:0,width:1280,height:720,scale:1,rotation:0 };
-const desktop = { desktopId:"desktop_mini",instanceId:"instance",loginSession:"login",platform:"macos",capture:"granted",accessibility:true,locked:false,displays:[display] };
+const desktop = { desktopId:"desktop_mini",instanceId:"instance",loginSession:"login",platform:params.get("target")==="linux"?"linux":params.get("target")==="windows"?"windows":"macos",capture:"granted",accessibility:true,locked:false,displays:[display] };
 const state = { native:[] as {command:string;args:any}[], reads:[] as string[], configured:[] as any[], opens:[] as string[], stops:[] as string[],
   failRead:false, holdRead:false, release:undefined as undefined|(()=>void), permissionError:false, requestError:false,
   holdConfigure:false, releaseConfigure:undefined as undefined|(()=>void),
@@ -38,6 +38,8 @@ if(params.has("configured")){state.status.desktop=desktop;state.local.registered
 // The native service's own verdict: no target for this computer's platform, or
 // a Mac addon without the screen functions. `platform` only changes the shell.
 if(params.get("native")==="platform")(state as any).local={supported:false,reason:"screen_platform_unsupported"};
+if(params.get("native")==="wayland")(state as any).local={supported:false,reason:"screen_linux_wayland_unsupported"};
+if(params.get("native")==="x11libs")(state as any).local={supported:false,reason:"screen_linux_libs_missing"};
 if(params.get("native")==="addon")(state as any).local={supported:false,reason:"screen_native_unavailable"};
 if(params.has("en"))setLocale("en");
 function connection(key:string) {

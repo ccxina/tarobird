@@ -22,7 +22,7 @@ async function fixture(page: Page) {
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner"); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
   await waitForClientOnline(page); await showDisconnectedBots(page); await selectConversation(page, conversation.title);
   const broker = (hub as unknown as { workbench: WorkbenchBroker }).workbench, actor = { userId: "owner", conversationId: conversation.id, validate: async () => undefined };
-  await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(panel(page)).toBeVisible();
+  await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(panel(page)).toBeVisible();
   await expect.poll(async () => (await workbenchContentTargets(broker, actor)).length).toBe(1);
   return { hub, conversation, targets: () => workbenchContentTargets(broker, actor), command: (request: WorkbenchRequest) => broker.request(actor, request), close: async () => { await page.close({ runBeforeUnload: false }); await hub.close(); await rm(directory, { recursive: true, force: true }); } };
 }
@@ -52,7 +52,7 @@ test('a presentation keeps a nine-slide deck ordered across edits and reopen on 
     await expect(historyDialog.getByRole('button',{name:'恢复整版',exact:true})).toHaveCount(0);
     await historyDialog.getByRole('button',{name:'关闭',exact:true}).click();
     await page.screenshot({path:info.outputPath('presentation-phone.png')});
-    await page.reload();await waitForClientOnline(page);await selectConversation(page,f.conversation.title);await page.getByRole('button',{name:'工作台',exact:true}).click();
+    await page.reload();await waitForClientOnline(page);await selectConversation(page,f.conversation.title);await page.getByRole('button',{name:'侧边栏',exact:true}).click();
     await expect(editor.getByRole('heading',{name:'第 1 页',exact:true})).toBeVisible({timeout:20000});
     const restored=await f.command({requestId:'deck-readback',operation:'design.read',target:{deviceId:(await f.targets())[0].deviceId,windowId:(await f.targets())[0].windowId,tabId:target.tabId},payload:{path:'project/deck.json'}});
     expect(JSON.parse((restored.result as {content:string}).content).order).toEqual(index.order);

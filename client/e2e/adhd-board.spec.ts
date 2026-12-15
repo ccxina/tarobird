@@ -26,7 +26,7 @@ async function pair(page: Page, hub: HubServer, name: string) {
   await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+  await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
 }
 async function bot(hub: HubServer, root: string, id: string, name: string, received: string[], handle?: CoreBridgeLike["handleAuthorizedMessage"]) {
   const stateDir = path.join(root, id); await mkdir(stateDir, { recursive: true }); await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "codex", locale: "zh" }));
@@ -868,9 +868,9 @@ test("ADHD keeps workspace tools and the last composer reachable without outer s
     await page.getByRole("button", { name: "关闭设置", exact: true }).click();
     await expect(footer.getByRole("button", { name: "设置", exact: true })).toBeFocused();
     // Every host tool remains available even before selecting a conversation.
-    for (const label of ["文件中心", "Skills 与 MCP", "定时任务", "运行状态", "已归档对话", "连接状态与线路", "设备与网络"]) {
+    for (const label of ["文件中心", "Skills 与 MCP", "定时任务", "运行状态", "已归档对话"]) {
       await footer.getByRole("button", { name: /^工作台：Mac mini/ }).click();
-      await page.getByRole("group", { name: "工作台", exact: true }).getByRole("button", { name: label, exact: label !== "已归档对话" }).click();
+      await page.getByRole("group", { name: "工作台", exact: true }).getByRole("button", { name: label === "运行状态" ? "Bot 运行状态" : label, exact: label !== "已归档对话" }).click();
       await expect(page.getByRole("dialog", { name: label, exact: true })).toBeVisible();
       if (label === "已归档对话") {
         const dialog = page.getByRole("dialog", { name: label, exact: true });
@@ -888,8 +888,7 @@ test("ADHD keeps workspace tools and the last composer reachable without outer s
       await expect(page.getByRole("dialog", { name: label, exact: true })).toHaveCount(0);
       await expect(page.locator(".adhd-shell")).toBeVisible();
     }
-    await footer.getByRole("button", { name: /^工作台：Mac mini/ }).click();
-    await page.getByRole("group", { name: "工作台", exact: true }).getByRole("button", { name: "设备与网络", exact: true }).click();
+    await clickAppAction(page, "设备与网络");
     await page.getByRole("button", { name: "此设备的连接", exact: true }).click();
     await page.getByRole("button", { name: "设置连接", exact: true }).click();
     await expect(page.getByRole("dialog", { name: "连接状态与线路", exact: true })).toBeVisible();
@@ -899,6 +898,7 @@ test("ADHD keeps workspace tools and the last composer reachable without outer s
     await page.getByRole("button", { name: "关闭连接管理", exact: true }).click();
     await expect(page.getByRole("dialog", { name: "设备与网络", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "关闭设备与网络", exact: true }).click();
+    await page.getByRole("button", { name: "关闭设置", exact: true }).click();
     await expect(page.locator(".adhd-shell")).toBeVisible();
     for (const chat of chats) await page.getByRole("checkbox", { name: `加入面板：Mac mini · ${chat.title}`, exact: true }).check();
     await pane(page, chats[0]!.id).locator(".composer textarea").fill("保留面板草稿");
@@ -1817,7 +1817,7 @@ test("ADHD reuses the folder inbox and isolates persisted text size and four-to-
       const req = store.get("preferences"); req.onsuccess = () => store.put(JSON.stringify({ ...JSON.parse(req.result ?? "{}"), fontSize: 18, sidebarLayout: "conversations" }), "preferences");
       await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error); }); db.close();
     });
-    await page.reload(); await expect(page.locator(".connection-pill.online")).toBeVisible();
+    await page.reload(); await expect(page.locator(".connection-pill.online")).toBeAttached();
     const normal = page.locator(".host-workspace:not([hidden])");
     await normal.locator(`[data-conversation-id="${chats[0]!.id}"]`).click();
     await normal.locator(".composer textarea").fill("保留在原列表里的草稿");
@@ -1825,10 +1825,10 @@ test("ADHD reuses the folder inbox and isolates persisted text size and four-to-
     await expect(normal.locator(".message .markdown").first()).toHaveCSS("font-size", "18px");
     const switcher = normal.getByRole("group", { name: "列表排列方式", exact: true });
     // The Host sidebar and ADHD's own switch both offer 全览.
-    await expect(switcher.getByRole("button")).toHaveText(["按 Bot", "按对话", "ADHD", "全览"]);
+    await expect(switcher.getByRole("button")).toHaveText(["按 Bot", "按对话", "ADHD", "全览", "最近"]);
     await switcher.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
     const board = page.locator(".adhd-shell"), list = board.locator(".sidebar");
-    await expect(board.getByRole("group", { name: "列表排列方式", exact: true }).getByRole("button")).toHaveText(["按 Bot", "按对话", "ADHD", "全览"]);
+    await expect(board.getByRole("group", { name: "列表排列方式", exact: true }).getByRole("button")).toHaveText(["按 Bot", "按对话", "ADHD", "全览", "最近"]);
     await expect(list.locator(".folder-name").filter({ hasText: "工作" })).toBeVisible();
     await expect(list.getByText("保留在原列表里的草稿", { exact: false })).toBeVisible();
     expect(await list.locator("[data-conversation-id]").evaluateAll(nodes => nodes.map(n => (n as HTMLElement).dataset.conversationId))).toEqual(rowOrder);

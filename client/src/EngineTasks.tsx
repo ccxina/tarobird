@@ -1,13 +1,43 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AtSign, Bot, Check, ChevronRight, CircleStop, GitBranch, LayoutList, MoreHorizontal, RefreshCw, Terminal } from "lucide-react";
-import { engineTaskControlResultSchema, engineTaskSnapshotSchema, type EngineTask, type EngineTaskSnapshot, type SwarmMember, type SwarmMemberState, type SwarmSnapshot } from "../../src/client-protocol/engine-tasks.js";
+import {
+  ArrowLeft,
+  AtSign,
+  Bot,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleStop,
+  Code2,
+  Eye,
+  GitBranch,
+  Layers,
+  LayoutList,
+  MoreHorizontal,
+  RefreshCw,
+  Terminal,
+  Wrench,
+} from "lucide-react";
+import {
+  engineTaskControlResultSchema,
+  engineTaskDetailResponseSchema,
+  engineTaskSnapshotSchema,
+  type EngineTask,
+  type EngineTaskDetail,
+  type EngineTaskDetailEntry,
+  type EngineTaskSnapshot,
+  type SwarmMember,
+  type SwarmMemberState,
+  type SwarmSnapshot,
+} from "../../src/client-protocol/engine-tasks.js";
 import { swarmMemberStatusCopy } from "../../src/client-protocol/swarm-member-status.js";
 import type { HubConnection } from "./connection.js";
 import { CreationDialog } from "./CreationDialog.js";
 import { randomNonce } from "./identity.js";
 import { queueRequest } from "./prompt-queue-request.js";
 import { affectedBackgroundTasks } from "./turn-stop.js";
+import { formatRunDuration } from "./run-presentation.js";
 import { t, useLocale } from "./i18n.js";
 import "./engine-tasks.css";
 
@@ -18,7 +48,7 @@ export function swarmMemberStateLabel(state: SwarmMemberState, active?: boolean)
   return t(swarmMemberStatusCopy(state, active).zh);
 }
 
-export function engineTaskStatus(task: EngineTask, swarmActive?: boolean) {
+export function engineTaskStatus(task: Pick<EngineTask, "status" | "swarmState">, swarmActive?: boolean) {
   if (task.swarmState) return swarmMemberStateLabel(task.swarmState, swarmActive);
   return t(task.status === "running" ? "执行中" : task.status === "done" ? "已完成" : task.status === "stopped" ? "已停止" : task.status === "error" ? "失败" : "状态待确认");
 }
@@ -34,6 +64,10 @@ function swarmSourceLabel(source: SwarmSnapshot["source"]): string {
   return t("来源：ACP");
 }
 
+function shortTaskId(taskId: string): string {
+  return taskId.length > 8 ? `#${taskId.slice(-6)}` : `#${taskId}`;
+}
+
 function sortTasksForView(tasks: EngineTask[]): EngineTask[] {
   const rank = (task: EngineTask): number => {
     if (task.swarmState === "working" || task.status === "running" && task.swarmState !== "waiting" && task.swarmState !== "paused") return 0;
@@ -43,6 +77,17 @@ function sortTasksForView(tasks: EngineTask[]): EngineTask[] {
     return 4;
   };
   return [...tasks].sort((a, b) => rank(a) - rank(b) || (a.startedAt ?? a.updatedAt) - (b.startedAt ?? b.updatedAt));
+}
+
+function formatTokenCount(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
+  return String(value);
+}
+
+function formatTimeStamp(ts?: number): string {
+  if (!ts) return "";
+  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 /** Small conversation-local task switcher. Poll only while this pane is visible;
@@ -55,10 +100,22 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
   const [stale, setStale] = useState(false), [error, setError] = useState(""), [revision, setRevision] = useState(0), [bulk, setBulk] = useState(false);
   const [tab, setTab] = useState<"tasks" | "board">("tasks");
   const [workerFilter, setWorkerFilter] = useState<string>("all");
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [workflowReturnId, setWorkflowReturnId] = useState<string | null>(null);
+  const [detailState, setDetailState] = useState<{ taskId: string; loading: boolean; supported: boolean; detail: EngineTaskDetail | null; error: boolean } | null>(null);
+  const [detailRefresh, setDetailRefresh] = useState(0);
+  const [collapsedWorkflows, setCollapsedWorkflows] = useState<Record<string, boolean>>({});
+  const [collapsedBatches, setCollapsedBatches] = useState<Record<string, boolean>>({});
+  const [liveNow, setLiveNow] = useState(Date.now);
   const trigger = useRef<HTMLButtonElement>(null), alive = useRef(true), busy = useRef(new Set<string>()), pendingMention = useRef<string | undefined>(undefined);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const detailStateRef = useRef(detailState);
+  detailStateRef.current = detailState;
   const route = `/api/conversations/${conversationId}/tasks`, stops = requestStore(connection), receiptKey = (id: string) => `${conversationId}:${botId}:${id}`;
   useEffect(() => { alive.current = true; return () => { alive.current = false; onSwarmMembersChange?.([]); }; }, [onSwarmMembersChange]);
-  useEffect(() => { if (!active) setOpened(false); }, [active]);
+  useEffect(() => { if (!active) { setOpened(false); setSelectedTaskId(null); setWorkflowReturnId(null); } }, [active]);
+  useEffect(() => { if (!opened) { setSelectedTaskId(null); setWorkflowReturnId(null); } }, [opened]);
   // Deliver @worker mention after CreationDialog's useLayoutEffect unmount
   // cleanup finishes restoring modal focus, so composer focus is not stolen back.
   useEffect(() => {
@@ -88,8 +145,8 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
     const load = async () => {
       const request = queueRequest([controller.signal], 8000);
       try {
-        // `swarmTasks=1`: opt into post-1.6.0 Swarm task metadata and board snapshots; older Hosts ignore it.
-        const value = engineTaskSnapshotSchema.parse(await request.wait(connection.http(`${route}?botId=${encodeURIComponent(botId)}&swarmTasks=1`, { signal: request.signal })));
+        // `swarmTasks=1&taskDetails=1`: opt into Swarm and workflow/subagent metadata; older Hosts ignore unknown params.
+        const value = engineTaskSnapshotSchema.parse(await request.wait(connection.http(`${route}?botId=${encodeURIComponent(botId)}&swarmTasks=1&taskDetails=1`, { signal: request.signal })));
         if (!controller.signal.aborted) {
           // Only an explicit terminal event can retire a stop receipt. An empty
           // snapshot during reconnect must not permit a duplicate mutation.
@@ -113,10 +170,65 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
     void load(); return () => { controller.abort(); clearTimeout(timer); };
   }, [connection, conversationId, botId, active, online, available, activity, opened, refresh, onSwarmMembersChange]);
 
+  // On-demand read-only task detail loader with 2s live auto-refresh while running (4s retry on transient errors).
+  useEffect(() => {
+    if (!opened || !active || !online || !selectedTaskId) {
+      if (!selectedTaskId) setDetailState(null);
+      return;
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const taskId = selectedTaskId;
+    let lastKnownRunning = (detailStateRef.current?.taskId === taskId ? detailStateRef.current.detail?.status === "running" : undefined)
+      ?? (snapshotRef.current?.tasks.find((item) => item.id === taskId)?.status === "running");
+    setDetailState(prev => prev && prev.taskId === taskId ? { ...prev, error: false } : { taskId, loading: true, supported: true, detail: null, error: false });
+    const loadDetail = async () => {
+      const request = queueRequest([controller.signal], 10_000);
+      let stillRunning = false;
+      let nextDelayMs = 2000;
+      try {
+        const res = engineTaskDetailResponseSchema.parse(await request.wait(
+          connection.http(`${route}/${encodeURIComponent(taskId)}?botId=${encodeURIComponent(botId)}`, { signal: request.signal }),
+        ));
+        if (!controller.signal.aborted) {
+          stillRunning = res.detail?.status === "running";
+          lastKnownRunning = stillRunning;
+          setDetailState({ taskId, loading: false, supported: res.supported, detail: res.detail, error: false });
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          const currentDetail = detailStateRef.current?.taskId === taskId ? detailStateRef.current.detail : null;
+          const snapTask = snapshotRef.current?.tasks.find((item) => item.id === taskId);
+          stillRunning = currentDetail ? currentDetail.status === "running" : snapTask ? snapTask.status === "running" : lastKnownRunning;
+          nextDelayMs = 4000;
+          setDetailState(prev => ({
+            taskId,
+            loading: false,
+            supported: prev?.taskId === taskId ? prev.supported : true,
+            detail: prev?.taskId === taskId ? prev.detail : null,
+            error: true,
+          }));
+        }
+      } finally {
+        request.dispose();
+        if (!controller.signal.aborted && stillRunning) {
+          timer = setTimeout(() => void loadDetail(), nextDelayMs);
+        }
+      }
+    };
+    void loadDetail();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [connection, route, botId, opened, active, online, selectedTaskId, detailRefresh]);
+
   const swarm = snapshot?.swarm;
   useEffect(() => {
     if (snapshot && !swarm && tab === "board") setTab("tasks");
   }, [snapshot, swarm, tab]);
+
+  const openTaskDetail = (taskId: string, fromWorkflowId?: string | null) => {
+    setWorkflowReturnId(fromWorkflowId ?? null);
+    setSelectedTaskId(taskId);
+  };
 
   const stop = async (task: EngineTask, retry = false) => {
     if (!online || !active || stale || !task.canStop || task.status !== "running" || busy.current.has(task.id)) return;
@@ -153,10 +265,63 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
     }
   };
 
-  const tasks = snapshot?.tasks ?? [], running = tasks.filter(task => task.status === "running"), background = running.filter(task => task.mode === "background" && !task.parentId && task.canStop);
-  const primaryTasks = useMemo(() => sortTasksForView(tasks.filter(task => !task.helper)), [tasks]);
+  const tasks = snapshot?.tasks ?? [];
+  const running = tasks.filter(task => task.status === "running");
+  const liveActiveAgents = useMemo(
+    () => tasks.filter(task => task.status === "running" && task.taskKind === "subagent" && !task.swarmState && task.inspectable),
+    [tasks],
+  );
+  useEffect(() => {
+    if (!active || !online || liveActiveAgents.length === 0) return;
+    setLiveNow(Date.now());
+    const timer = setInterval(() => setLiveNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active, online, liveActiveAgents.length]);
+  // Separate workflow trees, grouped parallel subagent batches, regular tasks, and Swarm helper tasks.
+  const workflowIds = useMemo(() => new Set(tasks.filter(task => task.taskKind === "workflow").map(task => task.id)), [tasks]);
+  const topLevelRunning = running.filter(task => !(task.parentId && workflowIds.has(task.parentId)));
+  const runningCount = topLevelRunning.length || running.length;
+  const activeWorkflow = topLevelRunning.find(task => task.taskKind === "workflow");
+  const background = running.filter(task => task.mode === "background" && !task.parentId && task.canStop);
+  const workflowChildrenMap = useMemo(() => {
+    const map = new Map<string, EngineTask[]>();
+    for (const task of tasks) {
+      if (task.parentId && workflowIds.has(task.parentId)) {
+        const list = map.get(task.parentId) ?? [];
+        list.push(task);
+        map.set(task.parentId, list);
+      }
+    }
+    return map;
+  }, [tasks, workflowIds]);
+
+  const primaryTasks = useMemo(() => sortTasksForView(tasks.filter(task => !task.helper && !(task.parentId && workflowIds.has(task.parentId)))), [tasks, workflowIds]);
   const helperTasks = useMemo(() => sortTasksForView(tasks.filter(task => !!task.helper)), [tasks]);
-  const swarmWorkersRunning = tasks.filter(task => task.kind === "subagent" && task.status === "running").length;
+
+  // Group standalone parallel subagents by spawn batch (`groupKey`) when >= 2 share a batch.
+  const groupedPrimaryItems = useMemo(() => {
+    const batchCounts = new Map<string, number>();
+    for (const task of primaryTasks) {
+      if (task.groupKey && task.taskKind === "subagent" && !task.swarmState) {
+        batchCounts.set(task.groupKey, (batchCounts.get(task.groupKey) ?? 0) + 1);
+      }
+    }
+    const items: Array<{ kind: "single"; task: EngineTask } | { kind: "batch"; groupKey: string; tasks: EngineTask[] }> = [];
+    const emittedBatches = new Set<string>();
+    for (const task of primaryTasks) {
+      if (task.groupKey && task.taskKind === "subagent" && !task.swarmState && (batchCounts.get(task.groupKey) ?? 0) >= 2) {
+        if (emittedBatches.has(task.groupKey)) continue;
+        emittedBatches.add(task.groupKey);
+        const members = primaryTasks.filter(candidate => candidate.groupKey === task.groupKey && candidate.taskKind === "subagent" && !candidate.swarmState);
+        items.push({ kind: "batch", groupKey: task.groupKey, tasks: members });
+      } else {
+        items.push({ kind: "single", task });
+      }
+    }
+    return items;
+  }, [primaryTasks]);
+
+  const swarmWorkersRunning = tasks.filter(task => task.swarmState && task.status === "running").length;
   const affected = activity ? affectedBackgroundTasks(snapshot) : [];
   const canStopIndividually = affected.some(task => task.canStop);
   const stopNotice = affected.length
@@ -198,21 +363,129 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
   const compact = !!dock || hasActiveGroups;
   const uncertain = !online || stale;
   const shellCount = running.filter(task => task.kind === "shell" && task.mode === "background" && !task.parentId).length;
-  const swarmRunningCount = swarmWorkersRunning || running.length;
+  const swarmRunningCount = swarmWorkersRunning || runningCount;
+  const baseRunningLabel = t(compactLabel ? "{0} 运行中" : "{0} 个任务执行中", runningCount);
   const triggerLabel = snapshot?.recovery
     ? t("停止尚未确认")
     : swarm?.active
       ? (compactLabel ? `Swarm (${swarmRunningCount})` : t("Swarm · {0} 运行中", swarmRunningCount))
-      : running.length
-        ? t(compactLabel ? "{0} 运行中" : "{0} 个任务执行中", running.length)
+      : runningCount
+        ? (activeWorkflow?.progress && !compactLabel ? `${baseRunningLabel} · ${activeWorkflow.progress}` : baseRunningLabel)
         : swarm
           ? (swarm.statusText === "Stopped by user" ? t("Swarm 已停止") : t("Swarm 已结束"))
           : t(compactLabel ? "任务" : "子代理与后台任务");
-  const managementDescription = [t("查看全部任务"), snapshot?.recovery ? t("停止尚未确认") : running.length ? t("{0} 个任务执行中", running.length) : "", uncertain && t("状态待确认")].filter(Boolean).join(" · ");
+  const managementDescription = [
+    t("查看全部任务"),
+    snapshot?.recovery ? t("停止尚未确认") : runningCount ? (activeWorkflow?.progress ? `${t("{0} 个任务执行中", runningCount)} · ${activeWorkflow.progress}` : t("{0} 个任务执行中", runningCount)) : "",
+    uncertain && t("状态待确认"),
+  ].filter(Boolean).join(" · ");
   const swarmStopReceipt = stops.get(receiptKey("swarm"));
   const swarmStopPending = busy.current.has("swarm");
 
+  const renderWorkflowCard = (task: EngineTask) => {
+    const children = workflowChildrenMap.get(task.id) ?? [];
+    const isCollapsed = collapsedWorkflows[task.id] ?? false;
+    const phaseGroups: Array<{ name: string; agents: EngineTask[] }> = [];
+    const phaseMap = new Map<string, EngineTask[]>();
+    for (const child of children) {
+      const name = child.phase || t("默认阶段");
+      let list = phaseMap.get(name);
+      if (!list) {
+        list = [];
+        phaseMap.set(name, list);
+        phaseGroups.push({ name, agents: list });
+      }
+      list.push(child);
+    }
+    const toneClass = swarmStateTone(undefined, task.status);
+    return (
+      <article className={`engine-task engine-task-workflow ${toneClass}`} key={task.id} aria-label={task.label}>
+        <div className="engine-task-title">
+          <Layers size={16}/>
+          <strong>{task.label}</strong>
+          <span className="engine-task-status">{task.status === "done" && <Check size={12}/>} {engineTaskStatus(task)}</span>
+        </div>
+        <div className="engine-task-chips">
+          <span className="engine-task-chip">{t("工作流")}</span>
+          {task.phase && <span className="engine-task-chip">{t("阶段：{0}", task.phase)}</span>}
+          {children.length > 0 && <span className="engine-task-chip">{t("{0} 路代理", children.length)}</span>}
+        </div>
+        <div className="engine-task-meta">
+          <span>{task.progress || t("后台执行")}</span>
+          {(task.startedAt ?? task.updatedAt) ? <time dateTime={new Date(task.startedAt ?? task.updatedAt).toISOString()}>{new Date(task.startedAt ?? task.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time> : null}
+        </div>
+        <div className="engine-task-actions">
+          {task.inspectable && (
+            <button type="button" className="engine-task-inspect" onClick={() => openTaskDetail(task.id)}>
+              <Eye size={13}/>{t("查看工作流日志与脚本")}
+            </button>
+          )}
+          {children.length > 0 && (
+            <button
+              type="button"
+              className="engine-task-toggle"
+              aria-expanded={!isCollapsed}
+              onClick={() => setCollapsedWorkflows(prev => ({ ...prev, [task.id]: !isCollapsed }))}
+            >
+              {isCollapsed ? <ChevronRight size={13}/> : <ChevronDown size={13}/>}
+              {isCollapsed ? t("展开 {0} 路代理", children.length) : t("收起代理树")}
+            </button>
+          )}
+        </div>
+        {children.length > 0 && !isCollapsed && (
+          <div className="workflow-tree" role="region" aria-label={t("工作流并行代理树")}>
+            {phaseGroups.map(phase => (
+              <div className="workflow-phase" key={phase.name}>
+                <div className="workflow-phase-header">
+                  <span className="workflow-phase-name">{phase.name}</span>
+                  <span className="workflow-phase-count">
+                    {phase.agents.filter(a => a.status === "running").length > 0
+                      ? t("{0}/{1} 运行中", phase.agents.filter(a => a.status === "running").length, phase.agents.length)
+                      : t("{0}/{1} 已完成", phase.agents.filter(a => a.status === "done").length, phase.agents.length)}
+                  </span>
+                </div>
+                <div className="workflow-agent-list">
+                  {phase.agents.map(agent => {
+                    const rowTone = swarmStateTone(undefined, agent.status);
+                    const content = (
+                      <>
+                        <div className="workflow-agent-top">
+                          <span className={`workflow-agent-dot ${rowTone}`} aria-hidden="true"/>
+                          <strong className="workflow-agent-role">{agent.role || agent.label}</strong>
+                          {agent.typeName && <span className="engine-task-chip">{agent.typeName}</span>}
+                          {agent.model && <span className="engine-task-chip is-model">{agent.model}</span>}
+                          <span className={`workflow-agent-status ${rowTone}`}>{engineTaskStatus(agent)}</span>
+                          {agent.inspectable && <ChevronRight size={13} className="workflow-agent-arrow"/>}
+                        </div>
+                        {agent.progress && <p className="workflow-agent-step">{agent.progress}</p>}
+                      </>
+                    );
+                    return agent.inspectable ? (
+                      <button
+                        type="button"
+                        key={agent.id}
+                        className={`workflow-agent-row is-clickable ${rowTone}`}
+                        onClick={() => openTaskDetail(agent.id, task.id)}
+                      >
+                        {content}
+                      </button>
+                    ) : (
+                      <div key={agent.id} className={`workflow-agent-row ${rowTone}`}>
+                        {content}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </article>
+    );
+  };
+
   const renderTaskCard = (task: EngineTask) => {
+    if (task.taskKind === "workflow") return renderWorkflowCard(task);
     const receipt = stops.get(receiptKey(task.id)), pending = busy.current.has(task.id), parent = task.parentId && tasks.find(candidate => candidate.id === task.parentId);
     const toneClass = swarmStateTone(task.swarmState, task.status);
     return <article className={`engine-task ${toneClass}${task.helper ? " is-helper" : ""}`} key={task.id} aria-label={task.label}>
@@ -221,9 +494,11 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
         <strong>{task.label}</strong>
         <span className="engine-task-status">{(task.status === "done" || task.swarmState === "done") && <Check size={12}/>} {engineTaskStatus(task, swarm?.active)}</span>
       </div>
-      {(task.role || task.model) && (
+      {(task.role || task.typeName || task.model || task.inspectable) && (
         <div className="engine-task-chips">
-          {task.role && <span className="engine-task-chip">{task.role}</span>}
+          {task.inspectable && <span className="engine-task-chip is-model">{shortTaskId(task.id)}</span>}
+          {task.role && task.role !== task.label && <span className="engine-task-chip">{task.role}</span>}
+          {task.typeName && <span className="engine-task-chip">{task.typeName}</span>}
           {task.model && <span className="engine-task-chip is-model">{task.model}</span>}
         </div>
       )}
@@ -232,7 +507,14 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
         {(task.startedAt ?? task.updatedAt) ? <time dateTime={new Date(task.startedAt ?? task.updatedAt).toISOString()}>{new Date(task.startedAt ?? task.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time> : null}
       </div>
       {parent && <p className="engine-task-parent">{t("所属任务：{0}", parent.label)}</p>}
-      {task.progress && <details className="engine-task-progress" open={Boolean(swarm)}><summary>{t("最近进展")}</summary><p>{task.progress}</p></details>}
+      {task.progress && <details className="engine-task-progress" open={Boolean(swarm || task.inspectable)}><summary>{t("最近进展")}</summary><p>{task.progress}</p></details>}
+      {task.inspectable && (
+        <div className="engine-task-actions">
+          <button type="button" className="engine-task-inspect" onClick={() => openTaskDetail(task.id)}>
+            <Eye size={13}/>{task.kind === "shell" ? t("查看命令日志") : t("查看思考与工具调用")}
+          </button>
+        </div>
+      )}
       {swarm?.active && onMentionWorker && task.kind === "subagent" && task.status === "running" && !task.parentId && !task.helper && (
         <button type="button" className="engine-task-mention" onClick={() => triggerMentionWorker(task.label)}>
           <AtSign size={12}/>{t("向 @{0} 发消息", task.label)}
@@ -246,26 +528,275 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
     </article>;
   };
 
+  const renderDetailEntry = (entry: EngineTaskDetailEntry) => {
+    const tone = entry.status ? `is-${entry.status}` : "";
+    if (entry.kind === "thinking") {
+      return (
+        <details className="task-detail-entry is-thinking" key={entry.id}>
+          <summary>
+            <Brain size={13}/>
+            <span>{t("思考过程")}</span>
+            {entry.createdAt ? <time>{formatTimeStamp(entry.createdAt)}</time> : null}
+          </summary>
+          {entry.text && <pre className="task-detail-pre">{entry.text}</pre>}
+        </details>
+      );
+    }
+    if (entry.kind === "tool") {
+      return (
+        <details className={`task-detail-entry is-tool ${tone}`} key={entry.id} open={entry.status === "error" || entry.status === "running"}>
+          <summary>
+            <Wrench size={13}/>
+            <span className="task-detail-entry-title">{entry.title || entry.toolName || t("工具调用")}</span>
+            {entry.status && <span className={`task-detail-entry-status ${tone}`}>{engineTaskStatus({ status: entry.status })}</span>}
+          </summary>
+          {entry.output && <pre className="task-detail-pre">{entry.output}</pre>}
+        </details>
+      );
+    }
+    return (
+      <div className={`task-detail-entry is-${entry.kind}`} key={entry.id}>
+        <div className="task-detail-entry-head">
+          <span>{entry.kind === "error" ? t("错误") : entry.kind === "message" ? t("输出") : entry.title || t("系统")}</span>
+          {entry.createdAt ? <time>{formatTimeStamp(entry.createdAt)}</time> : null}
+        </div>
+        {entry.text && <pre className="task-detail-pre">{entry.text}</pre>}
+      </div>
+    );
+  };
+
+  const renderDetailView = () => {
+    const activeDetailState = detailState?.taskId === selectedTaskId ? detailState : null;
+    const detail = activeDetailState?.detail ?? null;
+    const backTarget = workflowReturnId;
+    return (
+      <div className="task-detail-view">
+        <div className="task-detail-nav">
+          <button
+            type="button"
+            className="task-detail-back"
+            onClick={() => {
+              if (backTarget) {
+                setSelectedTaskId(backTarget);
+                setWorkflowReturnId(null);
+              } else {
+                setSelectedTaskId(null);
+              }
+            }}
+          >
+            <ArrowLeft size={14}/>
+            <span>{backTarget ? t("返回工作流") : t("返回任务列表")}</span>
+          </button>
+          <span className="engine-task-chip">{t("只读详情")}</span>
+          <button
+            type="button"
+            className="task-detail-refresh"
+            aria-label={t("刷新任务详情")}
+            disabled={!online}
+            onClick={() => setDetailRefresh(v => v + 1)}
+          >
+            <RefreshCw size={14}/>
+          </button>
+        </div>
+
+        {!online && !detail ? (
+          <p role="status" className="engine-tasks-notice">{t("连接中断，无法加载任务详情，恢复连接后自动刷新。")}</p>
+        ) : activeDetailState?.loading && !detail ? (
+          <p className="engine-tasks-empty">{t("正在加载任务详情…")}</p>
+        ) : activeDetailState?.error && !detail ? (
+          <p role="alert" className="engine-tasks-notice">{t("加载任务详情失败，请稍后重试。")}</p>
+        ) : activeDetailState && !activeDetailState.supported ? (
+          <p className="engine-tasks-empty">{t("当前 Host 或 Bot 暂不支持查看任务详情，请升级后重试。")}</p>
+        ) : !detail ? (
+          <p className="engine-tasks-empty">{t("未找到该任务的详情记录，可能已清理或会话已切换。")}</p>
+        ) : (
+          <div className="task-detail-content">
+            {!online ? (
+              <p role="status" className="engine-tasks-notice">{t("连接中断，任务详情暂停实时刷新。")}</p>
+            ) : activeDetailState?.error ? (
+              <p role="alert" className="engine-tasks-notice">
+                {detail.status === "running"
+                  ? t("刷新任务详情失败，正在重试…")
+                  : t("刷新任务详情失败，当前展示最近一次记录。")}
+              </p>
+            ) : null}
+            <header className={`task-detail-header ${swarmStateTone(undefined, detail.status)}`}>
+              <div className="engine-task-title">
+                {detail.kind === "shell" ? <Terminal size={16}/> : detail.kind === "workflow" ? <Layers size={16}/> : <GitBranch size={16}/>}
+                <strong>{detail.label}</strong>
+                <span className="engine-task-status">{detail.status === "done" && <Check size={12}/>} {engineTaskStatus({ status: detail.status })}</span>
+              </div>
+              <div className="engine-task-chips">
+                <span className="engine-task-chip is-model">{shortTaskId(detail.id)}</span>
+                {detail.role && detail.role !== detail.label && <span className="engine-task-chip">{detail.role}</span>}
+                {detail.typeName && <span className="engine-task-chip">{detail.typeName}</span>}
+                {detail.model && <span className="engine-task-chip is-model">{detail.model}</span>}
+                {detail.phase && <span className="engine-task-chip">{t("阶段：{0}", detail.phase)}</span>}
+                {detail.usage && (detail.usage.inputTokens !== undefined || detail.usage.outputTokens !== undefined) && (
+                  <span className="engine-task-chip is-model">
+                    {t("Token：{0} 入 / {1} 出", formatTokenCount(detail.usage.inputTokens ?? 0), formatTokenCount(detail.usage.outputTokens ?? 0))}
+                  </span>
+                )}
+              </div>
+              {detail.currentStep && <p className="task-detail-current">{detail.currentStep}</p>}
+            </header>
+
+            {detail.truncated && <p className="engine-tasks-notice">{t("内容较长，仅展示最近片段。")}</p>}
+
+            {detail.kind === "workflow" && detail.phases && detail.phases.length > 0 && (
+              <section className="task-detail-section">
+                <h4>{t("阶段与并行代理")}</h4>
+                <div className="workflow-tree">
+                  {detail.phases.map(phase => (
+                    <div className="workflow-phase" key={phase.name}>
+                      <div className="workflow-phase-header">
+                        <span className="workflow-phase-name">{phase.name}</span>
+                        <span className={`workflow-phase-count is-${phase.status}`}>{engineTaskStatus({ status: phase.status })}</span>
+                      </div>
+                      <div className="workflow-agent-list">
+                        {phase.agents.map(agent => {
+                          const rowTone = swarmStateTone(undefined, agent.status);
+                          const body = (
+                            <>
+                              <div className="workflow-agent-top">
+                                <span className={`workflow-agent-dot ${rowTone}`} aria-hidden="true"/>
+                                <strong className="workflow-agent-role">{agent.role || agent.label}</strong>
+                                {agent.typeName && <span className="engine-task-chip">{agent.typeName}</span>}
+                                {agent.model && <span className="engine-task-chip is-model">{agent.model}</span>}
+                                <span className={`workflow-agent-status ${rowTone}`}>{engineTaskStatus({ status: agent.status })}</span>
+                                {agent.inspectable && <ChevronRight size={13} className="workflow-agent-arrow"/>}
+                              </div>
+                              {(agent.currentStep || agent.resultPreview) && (
+                                <p className="workflow-agent-step">{agent.status === "done" && agent.resultPreview ? agent.resultPreview : (agent.currentStep || agent.resultPreview)}</p>
+                              )}
+                            </>
+                          );
+                          return agent.inspectable ? (
+                            <button
+                              type="button"
+                              key={agent.taskId}
+                              className={`workflow-agent-row is-clickable ${rowTone}`}
+                              onClick={() => openTaskDetail(agent.taskId, detail.id)}
+                            >
+                              {body}
+                            </button>
+                          ) : (
+                            <div key={agent.taskId} className={`workflow-agent-row ${rowTone}`}>{body}</div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {detail.kind === "shell" && detail.commandLine && (
+              <section className="task-detail-section">
+                <h4>{t("执行命令")}</h4>
+                <pre className="task-detail-pre is-compact">{detail.commandLine}</pre>
+              </section>
+            )}
+
+            {detail.kind === "subagent" && (
+              <section className="task-detail-section">
+                <h4>{t("思考、工具调用与输出")}</h4>
+                {detail.entries && detail.entries.length > 0 ? (
+                  <div className="task-detail-entries">
+                    {detail.entries.map(renderDetailEntry)}
+                  </div>
+                ) : (
+                  <p className="engine-tasks-empty">{detail.status === "running" ? t("子代理正在启动…") : t("暂无可展示的执行记录。")}</p>
+                )}
+              </section>
+            )}
+
+            {detail.logs && (
+              <section className="task-detail-section">
+                <h4>{t("运行日志")}</h4>
+                <pre className="task-detail-pre">{detail.logs}</pre>
+              </section>
+            )}
+
+            {detail.output && detail.output !== detail.logs && (
+              <section className="task-detail-section">
+                <h4>{t("输出结果")}</h4>
+                <pre className="task-detail-pre">{detail.output}</pre>
+              </section>
+            )}
+
+            {detail.script && (
+              <details className="task-detail-script">
+                <summary><Code2 size={13}/><span>{t("查看工作流脚本")}</span></summary>
+                <pre className="task-detail-pre">{detail.script}</pre>
+              </details>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return <div className="engine-tasks" data-revision={revision}>
+    {showNative && liveActiveAgents.length > 0 && !swarm?.active && (
+      <div className="engine-tasks-live-strip" role="region" aria-label={t("运行中的并行子代理")}>
+        {liveActiveAgents.slice(0, 4).map(agent => {
+          const displayName = agent.typeName && agent.role && agent.typeName.toLowerCase() !== agent.role.toLowerCase()
+            ? `${agent.typeName}: ${agent.role}`
+            : agent.label;
+          const elapsedMs = Math.max(0, liveNow - (agent.startedAt ?? agent.updatedAt));
+          return (
+            <button
+              type="button"
+              key={agent.id}
+              className="engine-tasks-live-row"
+              title={[displayName, agent.model, agent.progress].filter(Boolean).join(" · ")}
+              onClick={() => {
+                setTab("tasks");
+                openTaskDetail(agent.id, agent.parentId ?? null);
+                setOpened(true);
+              }}
+            >
+              <span className={`engine-tasks-live-dot${uncertain ? " is-uncertain" : ""}`} aria-hidden="true"/>
+              <span className="engine-tasks-live-name">{displayName}</span>
+              {agent.model && <span className="engine-tasks-live-model">{agent.model}</span>}
+              {agent.progress && <span className="engine-tasks-live-step">{agent.progress}</span>}
+              <time className="engine-tasks-live-time">{formatRunDuration(elapsedMs)}</time>
+              <ChevronRight size={12} className="engine-tasks-live-arrow" aria-hidden="true"/>
+            </button>
+          );
+        })}
+        {liveActiveAgents.length > 4 && (
+          <button
+            type="button"
+            className="engine-tasks-live-more"
+            onClick={() => { setTab("tasks"); setSelectedTaskId(null); setWorkflowReturnId(null); setOpened(true); }}
+          >
+            {t("还有 {0} 个运行中的子代理，点击查看全部", liveActiveAgents.length - 4)}
+          </button>
+        )}
+      </div>
+    )}
     <div className={`conversation-task-bar${dock ? " has-dock" : ""}${compact ? " is-compact" : ""}`}>
       {dock}
-      {showNative && <button key="management" ref={trigger} type="button" className={`engine-tasks-trigger${compact ? " is-compact" : ""}`} aria-label={t("子代理与后台任务")} aria-description={managementDescription} title={managementDescription} aria-haspopup="dialog" onClick={() => { setTab("tasks"); setOpened(true); }}>
+      {showNative && <button key="management" ref={trigger} type="button" className={`engine-tasks-trigger${compact ? " is-compact" : ""}`} aria-label={t("子代理与后台任务")} aria-description={managementDescription} title={managementDescription} aria-haspopup="dialog" onClick={() => { setTab("tasks"); setSelectedTaskId(null); setWorkflowReturnId(null); setOpened(true); }}>
         {compact ? <>
-          {snapshot?.recovery ? <span>{t("停止尚未确认")}</span> : uncertain ? <span>{t("状态待确认")}</span> : swarm?.active ? <span>Swarm ({swarmRunningCount})</span> : shellCount ? <span>{t("{0} 个后台命令", shellCount)}</span> : !dock ? <span>{t("全部任务")}</span> : null}
+          {snapshot?.recovery ? <span>{t("停止尚未确认")}</span> : uncertain ? <span>{t("状态待确认")}</span> : swarm?.active ? <span>Swarm ({swarmRunningCount})</span> : activeWorkflow?.progress ? <span>{activeWorkflow.progress}</span> : shellCount ? <span>{t("{0} 个后台命令", shellCount)}</span> : !dock ? <span>{t("全部任务")}</span> : null}
           {snapshot?.recovery && uncertain && <small>{t("状态待确认")}</small>}
-          {(running.length > 0 || swarm?.active) && !uncertain && !snapshot?.recovery && <i className="engine-tasks-activity" aria-hidden="true"/>}<MoreHorizontal size={17}/>
+          {(runningCount > 0 || swarm?.active) && !uncertain && !snapshot?.recovery && <i className="engine-tasks-activity" aria-hidden="true"/>}<MoreHorizontal size={17}/>
         </> : <>
           <GitBranch size={14}/><span>{triggerLabel}</span>{uncertain && <small>{t("状态待确认")}</small>}<ChevronRight size={13}/>
         </>}
       </button>}
       {showNative && swarm && !compact && (
-        <button type="button" className="engine-tasks-board-pill" onClick={() => { setTab("board"); setOpened(true); }}>
+        <button type="button" className="engine-tasks-board-pill" onClick={() => { setTab("board"); setSelectedTaskId(null); setWorkflowReturnId(null); setOpened(true); }}>
           <LayoutList size={12}/><span>{t("Swarm 看板")}</span>{swarm.posts.length > 0 && <small>{swarm.posts.length}</small>}
         </button>
       )}
     </div>
     {available && opened && active && createPortal(<CreationDialog title={t("子代理与后台任务")} close={() => setOpened(false)} closeLabel={t("关闭任务列表")} returnFocus={trigger} className="engine-tasks-dialog">
       <div className="engine-tasks-body">
+      {selectedTaskId ? renderDetailView() : <>
       <div className="engine-tasks-toolbar">
         <p>{swarm ? (swarm.title || t("主对话可以继续，后台任务会独立返回结果。")) : t("主对话可以继续，后台任务会独立返回结果。")}</p>
         <button type="button" aria-label={t("刷新任务列表")} disabled={!online} onClick={() => setRefresh(value => value + 1)}><RefreshCw size={15}/></button>
@@ -310,7 +841,29 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
           : !snapshot.supported ? <p className="engine-tasks-empty">{t("当前 Bot 尚不支持原生任务列表。")}</p>
             : !tasks.length ? <p className="engine-tasks-empty">{t("当前会话还没有子代理或后台任务。")}</p>
               : <div className="engine-tasks-list">
-                {primaryTasks.map(renderTaskCard)}
+                {groupedPrimaryItems.map(item => {
+                  if (item.kind === "single") return renderTaskCard(item.task);
+                  const batchRunning = item.tasks.filter(task => task.status === "running").length;
+                  const collapsed = collapsedBatches[item.groupKey] ?? false;
+                  return (
+                    <section className="engine-tasks-batch" key={item.groupKey} aria-label={t("并行子代理批次")}>
+                      <button
+                        type="button"
+                        className="engine-tasks-batch-toggle"
+                        aria-expanded={!collapsed}
+                        onClick={() => setCollapsedBatches(prev => ({ ...prev, [item.groupKey]: !collapsed }))}
+                      >
+                        {collapsed ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}
+                        <span className="engine-tasks-batch-title">
+                          {batchRunning > 0
+                            ? t("并行子代理（{0} 运行中 / {1}）", batchRunning, item.tasks.length)
+                            : t("并行子代理（共 {0} 路）", item.tasks.length)}
+                        </span>
+                      </button>
+                      {!collapsed && <div className="engine-tasks-batch-list">{item.tasks.map(renderTaskCard)}</div>}
+                    </section>
+                  );
+                })}
                 {helperTasks.length > 0 && (
                   <section className="engine-tasks-group" aria-label={t("辅助角色（Monitor / Narrator）")}>
                     <h4 className="engine-tasks-group-title">{t("辅助角色（Monitor / Narrator）")}</h4>
@@ -388,8 +941,9 @@ export function EngineTasks({ connection, conversationId, botId, active, online,
           )}
         </div>
       ) : null}
+      </>}
       </div>
-      {tab === "tasks" && background.length > 1 && <footer><button type="button" className="engine-task-stop" disabled={!online || stale || bulk} onClick={() => void stopBackground()}><CircleStop size={15}/>{t("停止全部后台任务")}</button></footer>}
+      {!selectedTaskId && tab === "tasks" && background.length > 1 && <footer><button type="button" className="engine-task-stop" disabled={!online || stale || bulk} onClick={() => void stopBackground()}><CircleStop size={15}/>{t("停止全部后台任务")}</button></footer>}
     </CreationDialog>, document.body)}
   </div>;
 }

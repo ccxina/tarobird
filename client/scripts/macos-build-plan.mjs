@@ -1,9 +1,14 @@
 import { releaseConfig } from './desktop-release.mjs';
 import { validateGithubRepository } from './desktop-update-manifest.mjs';
 
+const MACOS_RUST_TARGETS = Object.freeze({
+  arm64: 'aarch64-apple-darwin',
+  x64: 'x86_64-apple-darwin',
+});
+
 export function macosBuildPlan({ arch = 'arm64', signedUpdates = true } = {}, env = process.env) {
-  if (arch !== 'arm64') throw new Error('The verified full-host macOS build currently supports Apple Silicon only');
-  const target = 'aarch64-apple-darwin';
+  const target = MACOS_RUST_TARGETS[arch];
+  if (!target) throw new Error('Supported macOS architectures are arm64 and x64');
   const args = ['build', '--target', target, '--bundles', 'app,dmg', '--ci'];
   if (!signedUpdates) return { target, args: [...args, '--no-sign'], updateConfig: undefined };
   const repository = validateGithubRepository(env.TAROBOT_GITHUB_REPOSITORY);

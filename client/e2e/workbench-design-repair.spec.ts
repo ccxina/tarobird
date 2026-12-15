@@ -23,7 +23,7 @@ async function fixture(page: Page) {
   await waitForClientOnline(page); await showDisconnectedBots(page); await selectConversation(page, conversation.title);
   const broker = (hub as unknown as { workbench: WorkbenchBroker }).workbench, actor = { userId: "owner", conversationId: conversation.id, validate: async () => undefined };
   await page.getByRole("textbox", { name: "消息", exact: true }).fill("Keep my existing draft.\n保留我的草稿。");
-  await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(panel(page)).toBeVisible();
+  await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(panel(page)).toBeVisible();
   await expect.poll(async () => (await workbenchContentTargets(broker, actor)).length).toBe(1);
   return { hub, conversation, targets: () => workbenchContentTargets(broker, actor), command: (request: WorkbenchRequest) => broker.request(actor, request), close: async () => { await page.close({ runBeforeUnload: false }); await hub.close(); await rm(directory, { recursive: true, force: true }); } };
 }

@@ -100,7 +100,7 @@ pub async fn desktop_host(app: tauri::AppHandle, action: String, device: Option<
     let directory = native_identity::for_app_data(&app.path().app_data_dir().map_err(|_| "host_directory_unavailable")?)
         .map_err(|code| format!("desktop_host_operation_failed|reason=state_{}", code.strip_prefix("host_directory_").unwrap_or("probe_failed")))?;
     let home = app.path().home_dir().map_err(|_| "host_directory_unavailable")?;
-    let mut paths: Vec<PathBuf> = vec![resources.clone(), home.join(".local/bin"), home.join(".npm-global/bin"), home.join(".kimi-code/bin")];
+    let mut paths: Vec<PathBuf> = vec![resources.clone(), home.join(".local/bin"), home.join(".npm-global/bin"), home.join(".kimi-code/bin"), home.join(".opencode/bin")];
     #[cfg(target_os = "windows")]
     {
         if let Some(roaming) = std::env::var_os("APPDATA") { paths.push(PathBuf::from(roaming).join("npm")); }

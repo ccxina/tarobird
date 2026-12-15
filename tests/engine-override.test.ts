@@ -67,8 +67,11 @@ describe("dispatcher ticket engine override", () => {
     expect(resolveEngineOverride("claude", configured, undefined)).toBe(configured);
     expect(resolveEngineOverride("claude", configured, { effort: "low" })).toEqual({ ...configured, effort: "low" });
     expect(resolveEngineOverride("claude", configured, { model: "claude-sonnet-4-6" })).toEqual({ ...configured, model: "claude-sonnet-4-6", effort: undefined });
-    expect(() => resolveEngineOverride("claude", configured, { model: "haiku", effort: "low" })).toThrow("Invalid model selection: haiku does not support effort");
-    expect(classifyFailure(new Error("Invalid model selection: haiku does not support effort"))).toBe("engine-settings");
+    expect(resolveEngineOverride("claude", configured, { model: "haiku", effort: "low" })).toEqual({ ...configured, model: "haiku", effort: "low" });
+    expect(resolveEngineOverride("claude", configured, { model: "claude-haiku-5-5", effort: "xhigh" })).toEqual({ ...configured, model: "claude-haiku-5-5", effort: "xhigh" });
+    expect(resolveEngineOverride("claude", configured, { model: "haiku" })).toEqual({ ...configured, model: "haiku", effort: "xhigh" });
+    expect(() => resolveEngineOverride("claude", configured, { model: "claude-haiku-4-5-20251001", effort: "low" })).toThrow("Invalid model selection: claude-haiku-4-5-20251001 does not support effort");
+    expect(classifyFailure(new Error("Invalid model selection: claude-haiku-4-5-20251001 does not support effort"))).toBe("engine-settings");
     expect(() => resolveEngineOverride("kimi", {}, { effort: "xhigh" })).toThrow('Invalid model selection: kimi-default has no "xhigh" effort (available: low, high, max)');
     expect(classifyFailure(new Error('Invalid model selection: kimi-default has no "xhigh" effort (available: low, high, max)'))).toBe("engine-settings");
   });

@@ -51,14 +51,32 @@ async function readResponse(response) {
   }
 }
 
+export const LINUX_SECRET_SERVICE_REQUIRED = 'cloud_account_linux_secret_service_required';
+
+/** On Linux, Electron's safeStorage can fall back to `basic_text` (a hardcoded
+ * key, effectively plain text) when no Secret Service (GNOME Keyring / KWallet)
+ * is running. Refuse to store or read cloud credentials in that mode. */
+export function secureVaultStatus(store, platform = process.platform) {
+  if (!store?.isEncryptionAvailable?.()) return { secure: false, reason: 'cloud_account_vault_unavailable' };
+  if (platform === 'linux') {
+    const backend = typeof store.getSelectedStorageBackend === 'function' ? store.getSelectedStorageBackend() : undefined;
+    if (!backend || backend === 'basic_text' || backend === 'unknown') {
+      return { secure: false, backend: backend ?? 'unknown', reason: LINUX_SECRET_SERVICE_REQUIRED };
+    }
+    return { secure: true, backend };
+  }
+  return { secure: true };
+}
+
 /** Only the signed App's fixed Cloud origin and predeclared account endpoints
  * are reachable from this bridge. There is no desktop billing action. */
 export class DesktopCloudAccount {
-  constructor({ origin, profile, safeStorage, shell, fetchImpl = fetch }) {
+  constructor({ origin, profile, safeStorage, shell, fetchImpl = fetch, platform = process.platform }) {
     this.origin = cloudAccountOrigin(origin);
     this.store = safeStorage;
     this.shell = shell;
     this.fetch = fetchImpl;
+    this.platform = platform;
     if (this.origin && profile) {
       const scope = createHash('sha256').update(this.origin).digest('hex').slice(0, 24);
       this.file = path.join(profile, `cloud-account-${scope}.session`);
@@ -69,7 +87,9 @@ export class DesktopCloudAccount {
     const { action, ...input } = args;
     if (action === 'capabilities') {
       checked(empty, input);
-      return { available: Boolean(this.file) };
+      if (!this.file) return { available: false };
+      const vault = secureVaultStatus(this.store, this.platform);
+      return vault.secure ? { available: true } : { available: true, vaultUnavailableReason: vault.reason };
     }
     if (!this.file || !active()) throw new Error('cloud_account_unavailable');
     try {
@@ -87,7 +107,7 @@ export class DesktopCloudAccount {
       }
     } catch (error) {
       // Do not forward raw OS, HTTP or parser errors to the renderer.
-      if (error.message === 'cloud_account_request_invalid') throw error;
+      if (['cloud_account_request_invalid', LINUX_SECRET_SERVICE_REQUIRED, 'cloud_account_vault_unavailable'].includes(error.message)) throw error;
       throw new Error('cloud_account_unavailable');
     }
   }
@@ -104,16 +124,20 @@ export class DesktopCloudAccount {
   }
 
   async load() {
+    const vault = secureVaultStatus(this.store, this.platform);
+    if (!vault.secure) throw new Error(vault.reason);
     let bytes;
     try { bytes = await readFile(this.file); }
     catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-    if (bytes.length > 4096 || !this.store?.isEncryptionAvailable()) throw new Error('cloud_account_vault_unavailable');
+    if (bytes.length > 4096) throw new Error('cloud_account_vault_unavailable');
     const saved = checked(session, JSON.parse(this.store.decryptString(bytes)));
     return Date.parse(saved.expiresAt) > Date.now() ? saved : null;
   }
 
   async save(value, active) {
-    if (!this.store?.isEncryptionAvailable() || Date.parse(value.expiresAt) <= Date.now()) throw new Error('cloud_account_vault_unavailable');
+    const vault = secureVaultStatus(this.store, this.platform);
+    if (!vault.secure) throw new Error(vault.reason);
+    if (Date.parse(value.expiresAt) <= Date.now()) throw new Error('cloud_account_vault_unavailable');
     const encrypted = this.store.encryptString(JSON.stringify(value));
     const temp = `${this.file}.${randomUUID()}.tmp`;
     try {

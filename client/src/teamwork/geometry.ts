@@ -8,6 +8,24 @@ export const NODE_HEIGHT = 152;
 export const NODE_CARD_HEIGHT = 112;
 /** Port circles are 14px and centred on the card border. */
 export const PORT_RADIUS = 7;
+/** Maximum natural width of an edge task pill on a long edge (matches CSS `.teamwork-edge-pill`). */
+export const EDGE_LABEL_MAX_WIDTH = 172;
+/** Minimum stretch of visible line kept clear next to each port circle. */
+export const EDGE_PORT_LINE_CLEARANCE = 16;
+/** Below this available width (roughly four CJK characters + padding), a shrunk
+ * pill would be too narrow to read cleanly and collapses to a round status chip. */
+export const EDGE_LABEL_COLLAPSE_WIDTH = 72;
+/** Diameter of the collapsed round status chip (px). */
+export const EDGE_CHIP_SIZE = 22;
+
+export type EdgeLabelMode = "full" | "shrunk" | "chip";
+
+export interface LabelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 
 export interface Point {
   x: number;
@@ -39,6 +57,12 @@ export interface AdaptiveEdgeGeometry {
   endY: number;
   labelX: number;
   labelY: number;
+  /** How the edge's task label fits along the clear span of the line. */
+  labelMode: EdgeLabelMode;
+  /** Maximum pill width (px) at `(labelX, labelY)` (22px in chip mode, up to 172px otherwise). */
+  labelMaxWidth: number;
+  /** Clear horizontal width (px, up to 172px) available for a standard pill along this edge. */
+  labelAvailableWidth: number;
   angleDeg: number;
   kind: "straight" | "bezier" | "twin-arc" | "step";
   length: number;
@@ -723,11 +747,307 @@ function bestRoute(
   return best!.route;
 }
 
-function overlaps(a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }, pad: number): boolean {
-  return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
+interface RouteExtent {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
 }
 
-function edgeGeometry(route: Route, label: Point): AdaptiveEdgeGeometry {
+interface LabelPlacement {
+  label: Point;
+  labelMode: EdgeLabelMode;
+  labelMaxWidth: number;
+  labelAvailableWidth: number;
+}
+
+/** Sub-polyline covering the first `dist` pixels from the start of `points`. */
+function polylinePrefix(points: readonly Point[], dist: number): Point[] {
+  if (points.length < 2 || dist <= 0) return [];
+  const out: Point[] = [points[0]!];
+  let walked = 0;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!;
+    const b = points[i]!;
+    const step = Math.hypot(b.x - a.x, b.y - a.y);
+    if (!Number.isFinite(step)) return [];
+    if (step === 0) continue;
+    if (walked + step >= dist) {
+      const k = (dist - walked) / step;
+      out.push({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k });
+      return out;
+    }
+    out.push(b);
+    walked += step;
+  }
+  return out;
+}
+
+/** Sub-polyline covering the last `dist` pixels up to the end of `points`. */
+function polylineSuffix(points: readonly Point[], dist: number): Point[] {
+  return polylinePrefix([...points].reverse(), dist);
+}
+
+function portBox(box: NodeBox, side: PortSide): LabelRect {
+  const c = portCenter(box, side);
+  return { x: c.x - PORT_RADIUS, y: c.y - PORT_RADIUS, w: PORT_RADIUS * 2, h: PORT_RADIUS * 2 };
+}
+
+/** Shrinks `maxHalfW` so a centred box `[p.x - hw, p.x + hw] × [p.y - halfH, p.y + halfH]`
+ * stays at least `pad` px clear of `rect`. */
+function limitHalfWidthByRect(p: Point, halfH: number, maxHalfW: number, rect: LabelRect, pad: number): number {
+  const y0 = rect.y - pad;
+  const y1 = rect.y + rect.h + pad;
+  if (p.y + halfH <= y0 + 1e-6 || p.y - halfH >= y1 - 1e-6) return maxHalfW;
+  const x0 = rect.x - pad;
+  const x1 = rect.x + rect.w + pad;
+  if (p.x >= x0 - 1e-6 && p.x <= x1 + 1e-6) return 0;
+  return p.x < x0 ? Math.min(maxHalfW, x0 - p.x) : Math.min(maxHalfW, p.x - x1);
+}
+
+/** Shrinks `maxHalfW` so a centred box never touches any segment of a protected port line stub. */
+function limitHalfWidthByStub(p: Point, halfH: number, maxHalfW: number, stub: readonly Point[]): number {
+  const strokePad = 1.5;
+  for (let i = 1; i < stub.length && maxHalfW > 0; i++) {
+    const a = stub[i - 1]!;
+    const b = stub[i]!;
+    const mostlyHorizontal = Math.abs(b.x - a.x) >= Math.abs(b.y - a.y);
+    const yPad = mostlyHorizontal ? strokePad : 0;
+    const xPad = mostlyHorizontal ? 0 : strokePad;
+    const y0 = p.y - halfH - yPad;
+    const y1 = p.y + halfH + yPad;
+    const segMinY = Math.min(a.y, b.y);
+    const segMaxY = Math.max(a.y, b.y);
+    if (segMaxY <= y0 + 1e-6 || segMinY >= y1 - 1e-6) continue;
+    let tMin = 0;
+    let tMax = 1;
+    if (Math.abs(b.y - a.y) > 1e-9) {
+      const ta = (y0 - a.y) / (b.y - a.y);
+      const tb = (y1 - a.y) / (b.y - a.y);
+      tMin = Math.max(0, Math.min(ta, tb));
+      tMax = Math.min(1, Math.max(ta, tb));
+      if (tMax < tMin) continue;
+    }
+    const xa = a.x + (b.x - a.x) * tMin;
+    const xb = a.x + (b.x - a.x) * tMax;
+    const sx0 = Math.min(xa, xb) - xPad;
+    const sx1 = Math.max(xa, xb) + xPad;
+    if (p.x >= sx0 - 1e-6 && p.x <= sx1 + 1e-6) return 0;
+    maxHalfW = p.x < sx0 ? Math.min(maxHalfW, sx0 - p.x) : Math.min(maxHalfW, p.x - sx1);
+  }
+  return Math.max(0, maxHalfW);
+}
+
+/** Maximum horizontal width (px, up to `EDGE_LABEL_MAX_WIDTH`) of a box of height `height`
+ * centred at `p` that stays clear of all cards, already-placed labels, port circles and port line stubs. */
+function maxClearLabelWidth(
+  p: Point,
+  height: number,
+  boxes: readonly NodeBox[],
+  placed: readonly LabelRect[],
+  startStub: readonly Point[],
+  endStub: readonly Point[],
+  portBoxes: readonly LabelRect[],
+  cardPad: number,
+  labelPad: number,
+  portPad: number,
+): number {
+  if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return EDGE_LABEL_MAX_WIDTH;
+  const halfH = height / 2;
+  let maxHalfW = EDGE_LABEL_MAX_WIDTH / 2;
+  for (const box of boxes) {
+    maxHalfW = limitHalfWidthByRect(p, halfH, maxHalfW, box, cardPad);
+    if (maxHalfW <= 0) return 0;
+  }
+  for (const other of placed) {
+    maxHalfW = limitHalfWidthByRect(p, halfH, maxHalfW, other, labelPad);
+    if (maxHalfW <= 0) return 0;
+  }
+  for (const pb of portBoxes) {
+    maxHalfW = limitHalfWidthByRect(p, halfH, maxHalfW, pb, portPad);
+    if (maxHalfW <= 0) return 0;
+  }
+  if (startStub.length >= 2) {
+    maxHalfW = limitHalfWidthByStub(p, halfH, maxHalfW, startStub);
+    if (maxHalfW <= 0) return 0;
+  }
+  if (endStub.length >= 2) {
+    maxHalfW = limitHalfWidthByStub(p, halfH, maxHalfW, endStub);
+    if (maxHalfW <= 0) return 0;
+  }
+  return Math.max(0, maxHalfW * 2);
+}
+
+function deduplicateFractions(fractions: readonly number[]): number[] {
+  const out: number[] = [];
+  for (const raw of fractions) {
+    const clamped = Math.min(0.84, Math.max(0.16, raw));
+    if (out.every(existing => Math.abs(existing - clamped) > 1e-4)) out.push(clamped);
+  }
+  return out;
+}
+
+function countRouteCrossings(
+  rect: LabelRect,
+  otherRoutes?: { edgeId: string; routes: ReadonlyMap<string, Route>; extent: ReadonlyMap<string, RouteExtent> },
+): number {
+  if (!otherRoutes) return 0;
+  let crossings = 0;
+  const area = { id: "", ...rect };
+  for (const [otherId, other] of otherRoutes.routes) {
+    if (otherId === otherRoutes.edgeId) continue;
+    const b = otherRoutes.extent.get(otherId)!;
+    if (b.maxX < rect.x || b.minX > rect.x + rect.w || b.maxY < rect.y || b.minY > rect.y + rect.h) continue;
+    for (let i = 1; i < other.samples.length; i++) {
+      if (clipLength(other.samples[i - 1]!, other.samples[i]!, area, 0) > 0) crossings++;
+    }
+  }
+  return crossings;
+}
+
+/** Places one edge's label using the two-stage short-edge policy:
+ * 1. Keep full width whenever a clear spot fits with >= 16px visible line next to each port.
+ * 2. Shrink to fit (`>= EDGE_LABEL_COLLAPSE_WIDTH`) when the clear span is narrower than the natural pill.
+ * 3. Collapse to a round status chip (`EDGE_CHIP_SIZE`) when even a shrunk pill would be unreadable. */
+function placeEdgeLabel(
+  route: Route,
+  from: NodeBox,
+  to: NodeBox,
+  boxes: readonly NodeBox[],
+  placed: readonly LabelRect[],
+  requestedWidth: number,
+  preferredT: number,
+  otherRoutes?: { edgeId: string; routes: ReadonlyMap<string, Route>; extent: ReadonlyMap<string, RouteExtent> },
+): LabelPlacement {
+  const desiredWidth = Math.min(EDGE_LABEL_MAX_WIDTH, Math.max(EDGE_CHIP_SIZE, Math.ceil(requestedWidth)));
+  const startStub = polylinePrefix(route.samples, EDGE_PORT_LINE_CLEARANCE);
+  const endStub = polylineSuffix(route.samples, EDGE_PORT_LINE_CLEARANCE);
+  const ports = [portBox(from, route.fromSide), portBox(to, route.toSide)];
+  const primaryTries = deduplicateFractions([0, 0.08, -0.08, 0.16, -0.16, 0.24, -0.24, 0.3, -0.3].map(d => preferredT + d));
+  const searchTries = deduplicateFractions([...primaryTries, 0.5, 0.44, 0.56, 0.38, 0.62, 0.32, 0.68, 0.26, 0.74, 0.2, 0.8]);
+
+  // Stage 1: Full-width pill (unchanged on long edges; checks all searchTries before shrinking).
+  let fullBest: { p: Point; avail: number; crossings: number } | undefined;
+  let bestFullAvail = 0;
+  const candidates: Array<{ t: number; p: Point; avail: number }> = [];
+  for (const t of searchTries) {
+    const p = along(route.samples, t);
+    const avail = maxClearLabelWidth(p, LABEL_HEIGHT, boxes, placed, startStub, endStub, ports, 4, 4, 2);
+    if (avail > bestFullAvail) bestFullAvail = avail;
+    candidates.push({ t, p, avail });
+    if (avail + 1e-6 < desiredWidth) continue;
+    const rect = { x: p.x - desiredWidth / 2, y: p.y - LABEL_HEIGHT / 2, w: desiredWidth, h: LABEL_HEIGHT };
+    const crossings = countRouteCrossings(rect, otherRoutes);
+    if (!fullBest || crossings < fullBest.crossings) {
+      fullBest = { p, avail, crossings };
+      if (crossings === 0) break;
+    }
+  }
+  if (fullBest) {
+    return {
+      label: fullBest.p,
+      labelMode: "full",
+      labelMaxWidth: Math.min(EDGE_LABEL_MAX_WIDTH, Math.max(desiredWidth, Math.floor(fullBest.avail + 1e-6))),
+      labelAvailableWidth: fullBest.avail,
+    };
+  }
+
+  // Stage 2 (A): Shrink the pill to fit the clear span (>= EDGE_LABEL_COLLAPSE_WIDTH).
+  let shrunkBest: { p: Point; width: number; avail: number; score: number } | undefined;
+  for (const { t, p, avail } of candidates) {
+    if (avail + 1e-6 >= desiredWidth) continue;
+    const width = Math.min(desiredWidth, Math.floor(avail + 1e-6));
+    if (width < EDGE_LABEL_COLLAPSE_WIDTH) continue;
+    const rect = { x: p.x - width / 2, y: p.y - LABEL_HEIGHT / 2, w: width, h: LABEL_HEIGHT };
+    const crossings = countRouteCrossings(rect, otherRoutes);
+    const score = width - crossings * 24 - Math.abs(t - preferredT) * 8;
+    if (!shrunkBest || score > shrunkBest.score) {
+      shrunkBest = { p, width, avail, score };
+    }
+  }
+  if (shrunkBest) {
+    return {
+      label: shrunkBest.p,
+      labelMode: "shrunk",
+      labelMaxWidth: shrunkBest.width,
+      labelAvailableWidth: shrunkBest.avail,
+    };
+  }
+
+  // Stage 3 (C): Collapse to a round status chip on the line.
+  // Tier 3a: ideal — chip keeps >= 16px visible line next to each port, clears cards and other labels.
+  let chipIdeal: { p: Point; crossings: number } | undefined;
+  for (const t of searchTries) {
+    const p = along(route.samples, t);
+    const avail = maxClearLabelWidth(p, EDGE_CHIP_SIZE, boxes, placed, startStub, endStub, ports, 4, 4, 2);
+    if (avail + 1e-6 < EDGE_CHIP_SIZE) continue;
+    const rect = { x: p.x - EDGE_CHIP_SIZE / 2, y: p.y - EDGE_CHIP_SIZE / 2, w: EDGE_CHIP_SIZE, h: EDGE_CHIP_SIZE };
+    const crossings = countRouteCrossings(rect, otherRoutes);
+    if (!chipIdeal || crossings < chipIdeal.crossings) {
+      chipIdeal = { p, crossings };
+      if (crossings === 0) break;
+    }
+  }
+  if (chipIdeal) {
+    return {
+      label: chipIdeal.p,
+      labelMode: "chip",
+      labelMaxWidth: EDGE_CHIP_SIZE,
+      labelAvailableWidth: bestFullAvail,
+    };
+  }
+
+  // Tier 3b/3c: ultra-short line (< 16 + 22 + 16 = 54px) where 16px on each side cannot physically fit.
+  // Keep off all cards (and port circles while they fit), centring the chip on the visible gap.
+  const chipTries = deduplicateFractions([0.5, ...searchTries]);
+  const tiers: Array<{ usePorts: boolean; cardPad: number; labelPad: number; portPad: number }> = [
+    { usePorts: true, cardPad: 2, labelPad: 2, portPad: 1 },
+    { usePorts: false, cardPad: 0, labelPad: 2, portPad: 0 },
+    { usePorts: false, cardPad: 0, labelPad: 0, portPad: 0 },
+  ];
+  for (const tier of tiers) {
+    let best: { p: Point; score: number } | undefined;
+    for (const t of chipTries) {
+      const p = along(route.samples, t);
+      const avail = maxClearLabelWidth(
+        p,
+        EDGE_CHIP_SIZE,
+        boxes,
+        placed,
+        [],
+        [],
+        tier.usePorts ? ports : [],
+        tier.cardPad,
+        tier.labelPad,
+        tier.portPad,
+      );
+      if (avail + 1e-6 < EDGE_CHIP_SIZE) continue;
+      const rect = { x: p.x - EDGE_CHIP_SIZE / 2, y: p.y - EDGE_CHIP_SIZE / 2, w: EDGE_CHIP_SIZE, h: EDGE_CHIP_SIZE };
+      const crossings = countRouteCrossings(rect, otherRoutes);
+      const endMargin = Math.min(t, 1 - t) * (Number.isFinite(route.length) ? route.length : 100);
+      const score = endMargin - crossings * 6;
+      if (!best || score > best.score) best = { p, score };
+    }
+    if (best) {
+      return {
+        label: best.p,
+        labelMode: "chip",
+        labelMaxWidth: EDGE_CHIP_SIZE,
+        labelAvailableWidth: bestFullAvail,
+      };
+    }
+  }
+
+  // Tier 3d: cards overlapping during live drag preview (< 22px gap).
+  return {
+    label: along(route.samples, 0.5),
+    labelMode: "chip",
+    labelMaxWidth: EDGE_CHIP_SIZE,
+    labelAvailableWidth: bestFullAvail,
+  };
+}
+
+function edgeGeometry(route: Route, placement: LabelPlacement): AdaptiveEdgeGeometry {
   const dx = route.end.x - route.start.x;
   const dy = route.end.y - route.start.y;
   return {
@@ -736,8 +1056,11 @@ function edgeGeometry(route: Route, label: Point): AdaptiveEdgeGeometry {
     startY: route.start.y,
     endX: route.end.x,
     endY: route.end.y,
-    labelX: label.x,
-    labelY: label.y,
+    labelX: placement.label.x,
+    labelY: placement.label.y,
+    labelMode: placement.labelMode,
+    labelMaxWidth: placement.labelMaxWidth,
+    labelAvailableWidth: placement.labelAvailableWidth,
     angleDeg: (Math.atan2(dy, dx) * 180) / Math.PI,
     kind: route.kind,
     length: route.length,
@@ -747,15 +1070,32 @@ function edgeGeometry(route: Route, label: Point): AdaptiveEdgeGeometry {
   };
 }
 
-/** Follow the existing ports during a card drag without searching for a clear route or label. */
+/** Follow the existing ports during a card drag without searching for a clear route,
+ * while applying the same short-edge pill shrink/collapse policy as settled layout. */
 export function computeEdgeDragPreview(
   from: NodeBox,
   to: NodeBox,
   ports: Pick<AdaptiveEdgeGeometry, "fromSide" | "toSide" | "arcEnd">,
   style: TeamworkCurveStyle = "auto",
+  options: {
+    labelWidth?: number;
+    obstacles?: readonly NodeBox[];
+    placedLabels?: readonly LabelRect[];
+    preferredT?: number;
+  } = {},
 ): AdaptiveEdgeGeometry {
   const route = buildRoute(from, to, ports.fromSide, ports.toSide, style, 0, ports.arcEnd);
-  return edgeGeometry(route, along(route.samples, 0.5));
+  const boxes = options.obstacles ?? [from, to];
+  const placement = placeEdgeLabel(
+    route,
+    from,
+    to,
+    boxes,
+    options.placedLabels ?? [],
+    options.labelWidth ?? 76,
+    options.preferredT ?? 0.5,
+  );
+  return edgeGeometry(route, placement);
 }
 
 /** Lays out every edge of a canvas at once: each edge joins two port
@@ -801,7 +1141,7 @@ export function computeEdgeLayout(
     );
   }
 
-  const extent = new Map(
+  const extent = new Map<string, RouteExtent>(
     [...routes].map(([id, route]) => {
       let minX = Infinity;
       let minY = Infinity;
@@ -816,41 +1156,24 @@ export function computeEdgeLayout(
       return [id, { minX, minY, maxX, maxY }];
     }),
   );
-  const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
+  const placed: LabelRect[] = [];
   const result = new Map<string, AdaptiveEdgeGeometry>();
   for (const edge of edges) {
     const route = routes.get(edge.id);
-    if (!route) continue;
+    const from = byId.get(edge.fromNodeId);
+    const to = byId.get(edge.toNodeId);
+    if (!route || !from || !to) continue;
     const width = options.labelWidth?.(edge.id) ?? 76;
     // Fan-out labels sit near their own target and fan-in labels near their
     // own source, where the lines have already separated.
     const fanOut = (outCount.get(edge.fromNodeId) ?? 0) > 1;
     const fanIn = (inCount.get(edge.toNodeId) ?? 0) > 1;
     const preferred = fanOut && !fanIn ? 0.66 : fanIn && !fanOut ? 0.34 : 0.5;
-    const tries = [0, 0.08, -0.08, 0.16, -0.16, 0.24, -0.24, 0.3, -0.3].map(delta => Math.min(0.84, Math.max(0.16, preferred + delta)));
-    // Prefer a spot that also leaves other edges' lines uncovered.
-    let label = along(route.samples, preferred);
-    let fewest = Infinity;
-    for (const t of tries) {
-      const p = along(route.samples, t);
-      const rect = { x: p.x - width / 2, y: p.y - LABEL_HEIGHT / 2, w: width, h: LABEL_HEIGHT };
-      if (boxes.some(box => overlaps(rect, box, 4)) || placed.some(other => overlaps(rect, other, 4))) continue;
-      let crossings = 0;
-      const area = { id: "", ...rect };
-      for (const [otherId, other] of routes) {
-        if (otherId === edge.id) continue;
-        const b = extent.get(otherId)!;
-        if (b.maxX < rect.x || b.minX > rect.x + rect.w || b.maxY < rect.y || b.minY > rect.y + rect.h) continue;
-        for (let i = 1; i < other.samples.length; i++) if (clipLength(other.samples[i - 1], other.samples[i], area, 0) > 0) crossings++;
-      }
-      if (crossings < fewest) {
-        fewest = crossings;
-        label = p;
-        if (crossings === 0) break;
-      }
-    }
-    placed.push({ x: label.x - width / 2, y: label.y - LABEL_HEIGHT / 2, w: width, h: LABEL_HEIGHT });
-    result.set(edge.id, edgeGeometry(route, label));
+    const placement = placeEdgeLabel(route, from, to, boxes, placed, width, preferred, { edgeId: edge.id, routes, extent });
+    const placedW = placement.labelMode === "chip" ? EDGE_CHIP_SIZE : Math.min(Math.ceil(width), placement.labelMaxWidth);
+    const placedH = placement.labelMode === "chip" ? EDGE_CHIP_SIZE : LABEL_HEIGHT;
+    placed.push({ x: placement.label.x - placedW / 2, y: placement.label.y - placedH / 2, w: placedW, h: placedH });
+    result.set(edge.id, edgeGeometry(route, placement));
   }
   return result;
 }
@@ -863,6 +1186,7 @@ export function computeAdaptiveEdgePath(
     curveStyle?: TeamworkCurveStyle;
     layoutPreset?: TeamworkLayoutPreset;
     obstacles?: readonly Pick<TeamworkNode, "id" | "x" | "y">[];
+    labelWidth?: number;
   } = {},
 ): AdaptiveEdgeGeometry {
   const boxes = new Map<string, NodeBox>();
@@ -870,7 +1194,10 @@ export function computeAdaptiveEdgePath(
   boxes.set(fromNode.id, nodeBox(fromNode));
   boxes.set(toNode.id, nodeBox(toNode));
   const edge = { id: "edge", fromNodeId: fromNode.id, toNodeId: toNode.id, curveStyle: options.curveStyle ?? "auto" };
-  return computeEdgeLayout([...boxes.values()], [edge], { layoutPreset: options.layoutPreset }).get("edge")!;
+  return computeEdgeLayout([...boxes.values()], [edge], {
+    layoutPreset: options.layoutPreset,
+    labelWidth: options.labelWidth === undefined ? undefined : () => options.labelWidth!,
+  }).get("edge")!;
 }
 
 export function hasReverseEdge(edge: TeamworkEdge, edges: readonly TeamworkEdge[]): boolean {

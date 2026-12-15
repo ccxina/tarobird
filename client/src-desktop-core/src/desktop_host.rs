@@ -131,7 +131,7 @@ impl DesktopHost {
 /// then the inherited PATH.
 fn host_path(resources: &Path) -> Result<std::ffi::OsString, String> {
     let home = std::env::home_dir().ok_or("host_directory_unavailable")?;
-    let mut paths: Vec<PathBuf> = vec![resources.to_path_buf(), home.join(".local/bin"), home.join(".npm-global/bin"), home.join(".kimi-code/bin")];
+    let mut paths: Vec<PathBuf> = vec![resources.to_path_buf(), home.join(".local/bin"), home.join(".npm-global/bin"), home.join(".kimi-code/bin"), home.join(".opencode/bin")];
     #[cfg(target_os = "windows")]
     {
         if let Some(roaming) = std::env::var_os("APPDATA") { paths.push(PathBuf::from(roaming).join("npm")); }
@@ -140,6 +140,8 @@ fn host_path(resources: &Path) -> Result<std::ffi::OsString, String> {
     }
     #[cfg(not(target_os = "windows"))]
     paths.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+    #[cfg(target_os = "linux")]
+    paths.extend([home.join(".cargo/bin"), PathBuf::from("/snap/bin")]);
     if let Some(current) = std::env::var_os("PATH") { paths.extend(std::env::split_paths(&current)); }
     std::env::join_paths(paths).map_err(|_| "host_path_unavailable".into())
 }

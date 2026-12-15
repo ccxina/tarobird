@@ -1,13 +1,13 @@
 {
-  "clientVersion": "1.8.0",
-  "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
+  "clientVersion": "1.10.0",
+  "sourceRevision": "f6e49f62ff214760b8336b2a770b9f7e62501db5",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-BLj2BQIV.js",
-    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
-    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+    "file": "assets/index-DnyN24TW.js",
+    "sha256": "f0abf6b963e61c1042b2ebafada7d90cf630690f51718263a086f4aabff70733",
+    "indexSha256": "8a424f4e5332d659efb95f3c9f0ec993bdde015b9493339b21fdafbff49ebbf3"
   },
-  "captured": "2026-12-06T23:14:13.495Z",
+  "captured": "2026-12-13T09:14:12.534Z",
   "source": "Built shared desktop client; isolated loopback Hub; synthetic Bots, replies, streaming state and draft. No model invoked, no native-device acceptance.",
   "images": [
     {
@@ -28,30 +28,35 @@
           "buttons": [
             {
               "label": "Bots",
-              "width": 51.625,
+              "width": 38.109375,
               "fits": true
             },
             {
               "label": "Chats",
-              "width": 58.921875,
+              "width": 45.40625,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 61.6875,
+              "width": 48.171875,
               "fits": true
             },
             {
               "label": "Overview",
-              "width": 78.765625,
+              "width": 65.25,
+              "fits": true
+            },
+            {
+              "label": "Recent",
+              "width": 52.0625,
               "fits": true
             }
           ]
         }
       ],
       "visibleAvatars": [
-        "mini-bluebird",
         "mini-matcha",
+        "mini-bluebird",
         "mini-clownfish",
         "mini-octopus",
         "cream-bunny",
@@ -94,7 +99,7 @@
           "height": 832
         }
       ],
-      "sha256": "340375d842d4235908eeaa14ffa7bafca08dbe957bcd0285887b77699c6a5f84"
+      "sha256": "1f8ad06a8e6ea7bb7ceac813b1d78495f913920a0d9885e9490aeedf64c06446"
     },
     {
       "file": "adhd-zh.png",
@@ -114,22 +119,27 @@
           "buttons": [
             {
               "label": "按 Bot",
-              "width": 64.890625,
+              "width": 53.65625,
               "fits": true
             },
             {
               "label": "按对话",
-              "width": 66.1875,
+              "width": 54.953125,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 65.734375,
+              "width": 54.5,
               "fits": true
             },
             {
               "label": "全览",
-              "width": 54.1875,
+              "width": 42.953125,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 42.9375,
               "fits": true
             }
           ]
@@ -180,7 +190,7 @@
           "height": 832
         }
       ],
-      "sha256": "b03ccf88f1c84e3f9197636c0541563a9df5777cdfc6f4167f29237628d0cc3c"
+      "sha256": "e6ccaba252f68999b27f01bc5a4411b03f80a66ddb2e36976372302b2f6cde22"
     },
     {
       "file": "adhd-ja.png",
@@ -200,22 +210,27 @@
           "buttons": [
             {
               "label": "Bot 別",
-              "width": 58.890625,
+              "width": 48.859375,
               "fits": true
             },
             {
               "label": "チャット別",
-              "width": 84.1875,
+              "width": 74.15625,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 59.734375,
+              "width": 49.703125,
               "fits": true
             },
             {
               "label": "全体",
-              "width": 48.1875,
+              "width": 38.140625,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 38.140625,
               "fits": true
             }
           ]
@@ -266,28 +281,28 @@
           "height": 832
         }
       ],
-      "sha256": "9dcfd9d3dcce2052e4efcd04bc1b3408b69903cdfe6bf8be9cca9aa713501738"
+      "sha256": "bb53c5263195caa48e38315818b128dea4af5644f4bc3bfe012a14325790006b"
     }
   ],
-  "animationClientVersion": "1.8.0",
+  "animationClientVersion": "1.10.0",
   "animationProvenance": {
-    "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
+    "sourceRevision": "f6e49f62ff214760b8336b2a770b9f7e62501db5",
     "sourceDirty": true,
     "clientEntry": {
-      "file": "assets/index-BLj2BQIV.js",
-      "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
-      "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+      "file": "assets/index-DnyN24TW.js",
+      "sha256": "f0abf6b963e61c1042b2ebafada7d90cf630690f51718263a086f4aabff70733",
+      "indexSha256": "8a424f4e5332d659efb95f3c9f0ec993bdde015b9493339b21fdafbff49ebbf3"
     }
   },
-  "animationsCaptured": "2026-12-06T23:14:13.495Z",
+  "animationsCaptured": "2026-12-13T09:14:12.534Z",
   "animationSource": "Real built shared desktop client driven by Playwright clicks in the conversation list and pane header; isolated loopback Hub; synthetic Bots and replies. No model invoked; not native-device acceptance.",
   "animations": [
     {
       "file": "adhd-demo-en.gif",
       "frames": 43,
-      "duration": 8.626,
-      "bytes": 488793,
-      "sha256": "692d18d5b9e542a48b9ce865543ab2ada1e0b5e6cae557789bd473e372e634b1",
+      "duration": 8.641,
+      "bytes": 486386,
+      "sha256": "eab98360114c831a4b4d73ef0f7bb47bba8dc2f64b0a17f5e421d7424e747223",
       "locale": "en",
       "viewport": {
         "width": 1600,
@@ -302,7 +317,6 @@
       "consoleErrors": 0,
       "fixtureCapabilityProbes": {
         "409 tasks": 23,
-        "503 speed": 4,
         "503 steer": 22
       },
       "actions": [
@@ -321,22 +335,27 @@
           "buttons": [
             {
               "label": "Bots",
-              "width": 51.625,
+              "width": 38.109375,
               "fits": true
             },
             {
               "label": "Chats",
-              "width": 58.921875,
+              "width": 45.40625,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 61.6875,
+              "width": 48.171875,
               "fits": true
             },
             {
               "label": "Overview",
-              "width": 78.765625,
+              "width": 65.25,
+              "fits": true
+            },
+            {
+              "label": "Recent",
+              "width": 52.0625,
               "fits": true
             }
           ]
@@ -346,9 +365,9 @@
     {
       "file": "adhd-demo-zh.gif",
       "frames": 43,
-      "duration": 8.708,
-      "bytes": 458819,
-      "sha256": "64d4ea211d5258f629d91465f1a039e01dbb058d49df8d56eed42d60486d1270",
+      "duration": 8.697,
+      "bytes": 433958,
+      "sha256": "7f96e61bcf7414208a988aed2d315a4018016bf248c4bfac3ab1bf1f09268eb6",
       "locale": "zh",
       "viewport": {
         "width": 1600,
@@ -363,8 +382,8 @@
       "consoleErrors": 0,
       "fixtureCapabilityProbes": {
         "409 tasks": 23,
-        "503 speed": 4,
-        "503 steer": 22
+        "503 steer": 22,
+        "503 speed": 4
       },
       "actions": [
         "Check pane 3 in the conversation list",
@@ -382,22 +401,27 @@
           "buttons": [
             {
               "label": "按 Bot",
-              "width": 64.890625,
+              "width": 53.65625,
               "fits": true
             },
             {
               "label": "按对话",
-              "width": 66.1875,
+              "width": 54.953125,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 65.734375,
+              "width": 54.5,
               "fits": true
             },
             {
               "label": "全览",
-              "width": 54.1875,
+              "width": 42.953125,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 42.9375,
               "fits": true
             }
           ]
@@ -407,9 +431,9 @@
     {
       "file": "adhd-demo-ja.gif",
       "frames": 43,
-      "duration": 8.693,
-      "bytes": 527652,
-      "sha256": "c8a68162efca2498f10c1c4212bc9144a4f0d1eefb36aaac91cf757810b0e8af",
+      "duration": 8.744,
+      "bytes": 539290,
+      "sha256": "a5f7ae30d54d80d2ae877ee97498743a08a53e0c325de91cd6f55532c535f4f6",
       "locale": "ja",
       "viewport": {
         "width": 1600,
@@ -443,22 +467,27 @@
           "buttons": [
             {
               "label": "Bot 別",
-              "width": 58.890625,
+              "width": 48.859375,
               "fits": true
             },
             {
               "label": "チャット別",
-              "width": 84.1875,
+              "width": 74.15625,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 59.734375,
+              "width": 49.703125,
               "fits": true
             },
             {
               "label": "全体",
-              "width": 48.1875,
+              "width": 38.140625,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 38.140625,
               "fits": true
             }
           ]

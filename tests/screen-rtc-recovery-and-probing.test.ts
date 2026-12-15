@@ -73,6 +73,8 @@ type StatsMode =
   | "mode_mismatch";
 
 function receiverLab(opts: {
+  direct?: boolean;
+  initialStats?: StatsMode;
   join?: ScreenJoin;
   allowModes?: (mode: ScreenRtcMode) => boolean;
   canBackgroundUpgrade?: () => boolean;
@@ -115,6 +117,7 @@ function receiverLab(opts: {
 
   let latestVideo!: FakeVideo;
   const scratchContext = { drawImage: vi.fn() };
+  const direct = opts.direct ? new FakeVideo() : undefined;
   const makeScratch = () => ({ width: 0, height: 0, getContext: () => scratchContext });
 
   class FakePeer {
@@ -131,8 +134,8 @@ function receiverLab(opts: {
       const nonce = pendingNonce;
       const peer = this;
       const rec: PeerRec = {
-        id: peers.length, mode, nonce, peer, video: undefined as unknown as FakeVideo,
-        statsMode: "ok", closed: false,
+        id: peers.length, mode, nonce, peer, video: direct ?? (undefined as unknown as FakeVideo),
+        statsMode: opts.initialStats ?? "ok", closed: false,
         tick: (rtp, w = 640, h = 360) => rec.video.fire(rtp, w, h),
       };
       this.rec = rec;
@@ -220,7 +223,7 @@ function receiverLab(opts: {
     currentJoin,
     { request, signOffer: async () => signature, verifyAnswer: () => true },
     draw, receipt, stats, fallback, failure,
-    { canBackgroundUpgrade: opts.canBackgroundUpgrade, commitProbe: () => true },
+    { videoElement: direct as unknown as HTMLVideoElement | undefined, canBackgroundUpgrade: opts.canBackgroundUpgrade, commitProbe: () => true },
   );
 
   // Patch FakePeer constructor's video assignment order: in ScreenRtcReceiver, video is created AFTER pc.
@@ -271,6 +274,166 @@ it("does not retire an actively painting UDP connection on a single missing rout
     await vi.advanceTimersByTimeAsync(250);
     expect(lab.fallback).toHaveBeenCalledTimes(1);
     expect(p.closed).toBe(true);
+  } finally {
+    lab.receiver.stop();
+  }
+});
+
+it("keeps only the latest direct video frame while waiting for verified route stats", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
+  const lab = receiverLab({ direct: true, initialStats: "missing_pair" });
+  try {
+    void lab.receiver.start();
+    await vi.advanceTimersByTimeAsync(20);
+    const p = lab.peers[0]!;
+    lab.receiver.receive(makeStamp(1, p.nonce));
+    p.tick(1);
+    p.tick(2);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(lab.draw).not.toHaveBeenCalled();
+    lab.receiver.receive(makeStamp(2, p.nonce));
+    expect(lab.draw).not.toHaveBeenCalled();
+    p.statsMode = "ok";
+    await vi.advanceTimersByTimeAsync(250);
+    expect(lab.draw).toHaveBeenCalledTimes(1);
+    expect(lab.draw.mock.calls[0]?.[0]).toMatchObject({ directVideo: true, stamp: makeStamp(2, p.nonce) });
+  } finally { lab.receiver.stop(); }
+});
+
+it("discards the waiting picture when route verification explicitly fails", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
+  const lab = receiverLab({ direct: true, initialStats: "tcp_protocol" });
+  try {
+    void lab.receiver.start();
+    await vi.advanceTimersByTimeAsync(20);
+    const p = lab.peers[0]!;
+    lab.receiver.receive(makeStamp(1, p.nonce));
+    p.tick(1);
+    await vi.advanceTimersByTimeAsync(250);
+    p.statsMode = "ok";
+    await vi.advanceTimersByTimeAsync(250);
+    expect(lab.draw).not.toHaveBeenCalled();
+    lab.receiver.receive(makeStamp(2, p.nonce));
+    p.tick(2);
+    expect(lab.draw).toHaveBeenCalledOnce();
+  } finally { lab.receiver.stop(); }
+});
+
+it("paces a confirmed stream with repeated missed refreshes and ACKs only the picture actually drawn", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
+  vi.stubGlobal("requestAnimationFrame", (cb: () => void) => setTimeout(cb, 16));
+  vi.stubGlobal("cancelAnimationFrame", clearTimeout);
+  vi.stubGlobal("MediaStream", class {});
+  let input: ReadableStreamDefaultController<VideoFrame> | undefined;
+  const cancel = vi.fn();
+  vi.stubGlobal("MediaStreamTrackProcessor", class {
+    readable = new ReadableStream<VideoFrame>({ start(c) { input = c; }, cancel });
+  });
+  const lab = receiverLab({ direct: true });
+  try {
+    void lab.receiver.start();
+    await vi.advanceTimersByTimeAsync(250);
+    const p = lab.peers[0]!;
+    p.peer.ontrack!({ track: { kind: "video" } });
+    const stats = p.peer.getStats;
+    p.peer.getStats = async () => {
+      const report = await stats();
+      report.get("video")!.framesDecoded = Math.floor(performance.now() * 0.06);
+      return report;
+    };
+    lab.receiver.receive(makeStamp(10, p.nonce));
+    p.tick(10);
+    expect(lab.draw.mock.calls.at(-1)?.[0].directVideo).toBe(true);
+    const advance = async () => {
+      for (let i = 0; i < 45; i++) {
+        await vi.advanceTimersByTimeAsync(33);
+        p.tick(Math.round(performance.now()));
+      }
+    };
+    await advance();
+    expect(input).toBeUndefined();
+    lab.receiver.confirmActiveFrame();
+    await advance();
+    expect(input).toBeDefined();
+    const push = (rtpTimestamp: number) => {
+      const frame = { close: vi.fn(), metadata: () => ({ rtpTimestamp }), displayWidth: 640, displayHeight: 360 };
+      input!.enqueue(frame as unknown as VideoFrame);
+      return frame;
+    };
+    const count = lab.draw.mock.calls.length;
+    const first = push(4000), second = push(4100);
+    await vi.advanceTimersByTimeAsync(1);
+    p.tick(4100);
+    const stamp = makeStamp(4100, p.nonce);
+    lab.receiver.receive(stamp);
+    expect(lab.draw).toHaveBeenCalledTimes(count + 1);
+    expect(lab.receipt).not.toHaveBeenCalled();
+    expect(lab.draw.mock.calls.at(-1)?.[0].picture).toBe(first);
+    expect(first.close).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(16);
+    expect(lab.draw.mock.calls.at(-1)?.[0]).toMatchObject({ picture: second, stamp });
+    expect(lab.draw.mock.calls.at(-1)?.[0].directVideo).toBeFalsy();
+    p.tick(4100);
+    await vi.advanceTimersByTimeAsync(500);
+    p.tick(4200);
+    expect(lab.draw).toHaveBeenCalledTimes(count + 2);
+    const resumed = push(4200), pending = push(4300);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(lab.draw.mock.calls.at(-1)?.[0].picture).toBe(resumed);
+    expect(resumed.close).toHaveBeenCalledOnce();
+    expect(pending.close).not.toHaveBeenCalled();
+    lab.receiver.stop();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(pending.close).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(lab.draw).toHaveBeenCalledTimes(count + 3);
+  } finally { lab.receiver.stop(); }
+});
+
+it("keeps an idle UDP screen but recovers when new frame stamps continue without any video paint", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
+  const lab = receiverLab();
+  try {
+    void lab.receiver.start();
+    await vi.advanceTimersByTimeAsync(250);
+    const p = lab.peers[0]!;
+    lab.receiver.receive(makeStamp(10, p.nonce));
+    p.tick(10);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(p.closed).toBe(false);
+    // Motion after a long idle must get its own grace period.
+    lab.receiver.receive(makeStamp(11, p.nonce));
+    await vi.advanceTimersByTimeAsync(500);
+    p.tick(11);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(p.closed).toBe(false);
+    // Replayed metadata and isolated packets are not sustained motion.
+    for (let i = 0; i < 8; i++) {
+      lab.receiver.receive(makeStamp(12, p.nonce));
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    lab.receiver.receive(makeStamp(13, p.nonce));
+    await vi.advanceTimersByTimeAsync(2_000);
+    lab.receiver.receive(makeStamp(14, p.nonce));
+    expect(p.closed).toBe(false);
+    p.tick(14);
+    // A short burst of lost video recovers before the grace expires.
+    for (let i = 0; i < 5; i++) {
+      lab.receiver.receive(makeStamp(15 + i, p.nonce));
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    p.tick(19);
+    expect(p.closed).toBe(false);
+    // ICE and the route stats remain healthy but video alone is stuck.
+    for (let i = 0; i < 16; i++) {
+      lab.receiver.receive(makeStamp(20 + i, p.nonce));
+      await vi.advanceTimersByTimeAsync(250);
+      if (i < 12) expect(p.closed).toBe(false);
+    }
+    expect(p.closed).toBe(true);
+    expect(lab.fallback).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(lab.peers.length).toBeGreaterThan(1);
   } finally {
     lab.receiver.stop();
   }

@@ -30,25 +30,33 @@ export async function runWorkbenchCommand(directory: string, command: string | u
       appCapabilityInstructions(conversationId, { widgetsEnabled: true }),
     ].join("\n\n"), staticGuide: true };
   }
-  if (!["targets", "run", "context", "publish", "canvas-agent"].includes(command ?? "")) {
-    const usage = "tarobot workbench guide widgets|browser | context CONVERSATION --context-message ID | targets CONVERSATION | run|publish CONVERSATION --from REQUEST.json --request-id ID [--context-message ID] --json | canvas-agent CONVERSATION --from REQUEST.json --context-message ID --json";
+  if (!["targets", "run", "context", "publish", "canvas-agent", "plugin-agent"].includes(command ?? "")) {
+    const usage = "tarobot workbench guide widgets|browser | context CONVERSATION --context-message ID | targets CONVERSATION | run|publish CONVERSATION --from REQUEST.json --request-id ID [--context-message ID] --json | canvas-agent|plugin-agent CONVERSATION --from REQUEST.json --context-message ID --json";
     throw new Error(hostT(process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG, "用法：{0}", usage));
   }
   const conversation = idSchema.parse(conversationId);
   const contextMessageId = options.contextMessageId ?? process.env.TAROBOT_MESSAGE_ID;
   if (contextMessageId) idSchema.parse(contextMessageId);
-  if (command !== "run" && command !== "publish" && command !== "canvas-agent" && (options.from || options.requestId || options.file)) throw new Error(`workbench_${command}_does_not_accept_request`);
-  if (command === "canvas-agent" && options.file) throw new Error("workbench_canvas_agent_does_not_accept_file");
-  if ((command === "context" || command === "canvas-agent") && !contextMessageId) throw new Error("workbench_current_context_required");
+  if (command !== "run" && command !== "publish" && command !== "canvas-agent" && command !== "plugin-agent" && (options.from || options.requestId || options.file)) throw new Error(`workbench_${command}_does_not_accept_request`);
+  if ((command === "canvas-agent" || command === "plugin-agent") && options.file) throw new Error(`workbench_${command.replace("-", "_")}_does_not_accept_file`);
+  if ((command === "context" || command === "canvas-agent" || command === "plugin-agent") && !contextMessageId) throw new Error("workbench_current_context_required");
   let request: WorkbenchRequest | undefined;
   let widget: WidgetInput | undefined;
   let canvasAgentBody: { tool?: string; arguments?: Record<string, unknown>; projectId?: string; method?: string } | undefined;
+  let pluginAgentBody: { tool?: string; arguments?: Record<string, unknown>; pluginId?: string; tabId?: string; method?: string; action?: string } | undefined;
   if (command === "canvas-agent") {
     if (!options.from) throw new Error("workbench_request_file_required");
     if ((await stat(options.from)).size > WORKBENCH_MAX_BYTES) throw new Error("workbench_request_too_large");
     const raw: unknown = JSON.parse(await readFile(options.from, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid_canvas_agent_request");
     canvasAgentBody = raw as typeof canvasAgentBody;
+  }
+  if (command === "plugin-agent") {
+    if (!options.from) throw new Error("workbench_request_file_required");
+    if ((await stat(options.from)).size > WORKBENCH_MAX_BYTES) throw new Error("workbench_request_too_large");
+    const raw: unknown = JSON.parse(await readFile(options.from, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid_plugin_agent_request");
+    pluginAgentBody = raw as typeof pluginAgentBody;
   }
   if (command === "publish") {
     if (!options.from || !options.requestId) throw new Error("workbench_request_file_and_id_required");
@@ -81,6 +89,7 @@ export async function runWorkbenchCommand(directory: string, command: string | u
   };
   if (!botId) {
     if (command === "canvas-agent") throw new Error("canvas_agent_bot_instance_required");
+    if (command === "plugin-agent") throw new Error("plugin_agent_bot_instance_required");
     const client = await LocalHostClient.connect(directory);
     try {
       const designError = request && workbenchDesignError(request); if (designError) throw new Error(designError);
@@ -153,6 +162,45 @@ export async function runWorkbenchCommand(directory: string, command: string | u
     if (Buffer.byteLength(text) > 1024 * 1024) throw new Error("workbench_reply_too_large");
     const result = JSON.parse(text);
     if (!response.ok) throw new HostCliError(result.error?.message ?? result.error ?? "canvas_agent_rejected", response.status);
+    return result;
+  }
+  if (command === "plugin-agent") {
+    const mcpReq = pluginAgentBody?.method === "tools/list" || pluginAgentBody?.action === "list_tools" || pluginAgentBody?.action === "list_sessions"
+      ? {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+          params: {
+            ...(pluginAgentBody?.pluginId ? { pluginId: pluginAgentBody.pluginId } : {}),
+            ...(pluginAgentBody?.tabId ? { tabId: pluginAgentBody.tabId } : {}),
+          },
+        }
+      : {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: pluginAgentBody?.tool ?? "",
+            ...(pluginAgentBody?.pluginId ? { pluginId: pluginAgentBody.pluginId } : {}),
+            ...(pluginAgentBody?.tabId ? { tabId: pluginAgentBody.tabId } : {}),
+            arguments: pluginAgentBody?.arguments ?? {},
+          },
+        };
+    const response = await fetch(new URL("/api/plugin-agent/mcp", base), {
+      method: "POST",
+      signal: AbortSignal.timeout(35_000),
+      headers: {
+        Authorization: `Instance ${botId}:${secret}`,
+        "x-tarobird-conversation-id": conversation,
+        "x-tarobird-context-message": contextMessageId!,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(mcpReq),
+    });
+    const text = await response.text();
+    if (Buffer.byteLength(text) > 1024 * 1024) throw new Error("workbench_reply_too_large");
+    const result = JSON.parse(text);
+    if (!response.ok) throw new HostCliError(result.error?.message ?? result.error ?? "plugin_agent_rejected", response.status);
     return result;
   }
   if (command === "publish") return call("/workbench/publish", "POST", { conversationId: conversation, contextMessageId, requestId: options.requestId, widget });

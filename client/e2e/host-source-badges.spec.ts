@@ -18,7 +18,7 @@ async function pair(page: Page, hub: HubServer, name: string, origin: string, ad
   await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+  await expect(workspace(page).locator(".connection-pill.online")).toBeAttached();
 }
 async function bounded(row: Locator, badge: Locator) {
   await expect(badge).toBeVisible();
@@ -48,6 +48,8 @@ test("source hosts stay on the right and same-name rows keep their owner across 
   const a = await HubServer.start({ stateDir: path.join(root, "a"), origins: [new URL(origin).origin] });
   const b = await HubServer.start({ stateDir: path.join(root, "b"), origins: [new URL(origin).origin] });
   const hostNames = ["Mac mini", "项目工作室的 Windows 主机"];
+  // Both fixture hosts run on this machine, regardless of their display names.
+  const platform = new Map([["darwin", "macOS"], ["win32", "Windows"], ["linux", "Linux"]]).get(process.platform);
   try {
     for (const [hub, text] of [[a, "A 主机的回复"], [b, "B 主机的回复"]] as const) {
       await hub.store.db.run("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [HOST_PROFILE_KEY, JSON.stringify({ name: hostNames[hub === a ? 0 : 1], revision: 1 })]);
@@ -70,7 +72,9 @@ test("source hosts stay on the right and same-name rows keep their owner across 
       await row.click();
       await expect(workspace(page).locator(".message-blocks").filter({ hasText: `${index ? "B" : "A"} 主机的回复` })).toHaveCount(1);
       const header = workspace(page).locator(".conversation-header");
-      await expect(header.locator(".host-source-badge")).toHaveAttribute("title", `运行于 ${name}`);
+      const badge = header.locator(".host-source-badge");
+      await expect(badge).toHaveAttribute("aria-label", `运行于 ${name}`);
+      await expect(badge).toHaveAttribute("title", platform ? `运行于 ${name} · ${platform}` : `运行于 ${name}`);
       await bounded(header, header.locator(".host-source-badge"));
     }
     await workspace(page).getByRole("button", { name: "按对话", exact: true }).click();

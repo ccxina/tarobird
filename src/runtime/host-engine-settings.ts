@@ -20,8 +20,10 @@ import {
 } from "../host-cli/engine-discovery.js";
 import { withFileMutex } from "../state/file-mutex.js";
 import { deepseekExecutableOverride, resolveDeepSeekExecutable } from "./deepseek-executable.js";
+import { enginePlatformSupport } from "./engine-platform-support.js";
 import { resolveEngineExecutable } from "./engine-process.js";
 import { resolveOmpExecutable } from "./omp-executable.js";
+import { resolveOpenCodeExecutable } from "./opencode-executable.js";
 import { resolvePiExecutable } from "./pi-executable.js";
 import {
   cachedWindowsRegistryPathDirectories,
@@ -31,8 +33,8 @@ import {
   setCanonicalWindowsPath,
 } from "./windows-registry-path.js";
 
-export const ENGINE_COMMANDS = { codex: "codex", claude: "claude", antigravity: "agy", kimi: "kimi", deepseek: "dsh", pi: "pi", omp: "omp" } as const;
-export const ENGINE_ENV_KEYS = { codex: "CODEX_EXECUTABLE", claude: "CLAUDE_EXECUTABLE", antigravity: "ANTIGRAVITY_EXECUTABLE", kimi: "KIMI_EXECUTABLE", deepseek: "DSH_EXECUTABLE", pi: "PI_EXECUTABLE", omp: "OMP_EXECUTABLE" } as const;
+export const ENGINE_COMMANDS = { codex: "codex", claude: "claude", antigravity: "agy", kimi: "kimi", deepseek: "dsh", pi: "pi", omp: "omp", opencode: "opencode" } as const;
+export const ENGINE_ENV_KEYS = { codex: "CODEX_EXECUTABLE", claude: "CLAUDE_EXECUTABLE", antigravity: "ANTIGRAVITY_EXECUTABLE", kimi: "KIMI_EXECUTABLE", deepseek: "DSH_EXECUTABLE", pi: "PI_EXECUTABLE", omp: "OMP_EXECUTABLE", opencode: "OPENCODE_EXECUTABLE" } as const;
 export const engineSettingsFile = (directory: string) => path.join(directory, "engine-settings.json");
 export const engineDiscoveryCacheFile = (directory: string) => path.join(directory, "engine-discovery-cache.json");
 export const storedEngineSettingsSchema = z.object({
@@ -312,9 +314,11 @@ function engineCommandFor(engine: HostEngine, env: NodeJS.ProcessEnv, platform: 
     ? resolvePiExecutable(env, platform)
     : engine === "omp"
       ? resolveOmpExecutable(env, platform)
-      : engine === "deepseek"
-        ? resolveDeepSeekExecutable(env, platform)
-        : ENGINE_COMMANDS[engine];
+      : engine === "opencode"
+        ? resolveOpenCodeExecutable(env, platform)
+        : engine === "deepseek"
+          ? resolveDeepSeekExecutable(env, platform)
+          : ENGINE_COMMANDS[engine];
 }
 
 export type ResolvedDiscoveredEngine = {
@@ -324,6 +328,7 @@ export type ResolvedDiscoveredEngine = {
   command: string;
   executable: string | null;
   available: boolean;
+  platformUnsupported?: true;
   rule: EngineDiscoveryRule | null;
   danglingLinks: DanglingLinkInfo[];
   terminalExecutable: string | null;
@@ -464,23 +469,25 @@ export function resolveDiscoveredEngines(options: {
       }
     }
 
-    const cacheablePath = !hasManual && !explicit && executable && isSafeAbsoluteFile(executable, platform)
+    const support = enginePlatformSupport(id, platform);
+    const cacheablePath = support.supported && !hasManual && !explicit && executable && isSafeAbsoluteFile(executable, platform)
       ? executable
       : undefined;
     if (cacheablePath) discoveredPaths[id] = cacheablePath;
 
-    const showTerminalDiff = !hasManual && !explicit && !!terminalExecutable && hostBaselineExecutable !== terminalExecutable;
+    const showTerminalDiff = support.supported && !hasManual && !explicit && !!terminalExecutable && hostBaselineExecutable !== terminalExecutable;
 
     return {
       id,
       override: settings.paths[id] ?? null,
       source: hasManual ? "setting" : explicit ? "environment" : "auto",
       command,
-      executable,
-      available: !!executable,
-      rule,
-      danglingLinks,
-      terminalExecutable,
+      executable: support.supported ? executable : null,
+      available: support.supported && !!executable,
+      ...(support.supported ? {} : { platformUnsupported: true as const }),
+      rule: support.supported ? rule : null,
+      danglingLinks: support.supported ? danglingLinks : [],
+      terminalExecutable: support.supported ? terminalExecutable : null,
       showTerminalDiff,
       ...(cacheablePath ? { cacheablePath } : {}),
     };

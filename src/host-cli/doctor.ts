@@ -1,5 +1,6 @@
 import { resolvePiExecutable } from "../runtime/pi-executable.js";
 import { resolveOmpExecutable } from "../runtime/omp-executable.js";
+import { resolveOpenCodeExecutable } from "../runtime/opencode-executable.js";
 import { ENGINE_SETTINGS_REPAIR_HINT, type EngineDiscoveryRule } from "../client-protocol/engine-settings.js";
 import path from "node:path";
 import {
@@ -98,7 +99,7 @@ export function mergeDiscoveryMetadata(
 }
 
 export type InspectedEngine = {
-  engine: "codex" | "claude" | "pi" | "omp" | "antigravity" | "kimi" | "deepseek";
+  engine: "codex" | "claude" | "pi" | "omp" | "opencode" | "antigravity" | "kimi" | "deepseek";
   installed: boolean;
   executable?: string;
   version?: string | null;
@@ -121,6 +122,7 @@ export function inspectEngines(
     ["codex", env.CODEX_EXECUTABLE || "codex"], ["claude", env.CLAUDE_EXECUTABLE || "claude"],
     ["pi", resolvePiExecutable(env, platform)],
     ["omp", resolveOmpExecutable(env, platform)],
+    ["opencode", resolveOpenCodeExecutable(env, platform)],
     ["antigravity", env.ANTIGRAVITY_EXECUTABLE || "agy"], ["kimi", env.KIMI_EXECUTABLE || "kimi"],
     ["deepseek", resolveDeepSeekExecutable(env, platform)],
   ] as const).map(([engine, command]) => {

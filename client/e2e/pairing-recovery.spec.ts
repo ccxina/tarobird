@@ -25,7 +25,7 @@ test("pending pairing survives a reload and enters chats only after authenticate
     await hub.auth.approve(code, "local-owner");
     await expect(page.getByLabel("配对码", { exact: true })).toHaveCount(0, { timeout: 15_000 });
     expect((await hub.store.devices("owner")).filter(device => device.id !== "pairing_fixture_owner")).toHaveLength(1);
-    await page.reload(); await expect(page.locator(".connection-pill.online")).toBeVisible();
+    await page.reload(); await expect(page.locator(".connection-pill.online")).toBeAttached();
     await expect(page.getByLabel("配对码", { exact: true })).toHaveCount(0);
   } finally { await page.close(); await hub.close(); await rm(dir, { recursive: true, force: true }); }
 });

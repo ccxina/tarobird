@@ -100,8 +100,8 @@ it("lists available peers and residual cross-host edges only; hides local, revok
   const before = await b.store.db.all("SELECT * FROM meta ORDER BY key");
   const snapshot = crossHostMessageGrantsSnapshotSchema.parse(await read());
   expect(snapshot.host).toEqual({ id: winId, name: "Windows" });
-  expect(peers(snapshot)).toEqual([{ id: macId, name: "Mac", available: true }]);
-  expect(snapshot.hosts).toContainEqual({ id: authorityId, name: "Authority", available: true });
+  expect(peers(snapshot)).toEqual([{ id: macId, name: "Mac", available: true, pairScope: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+  expect(snapshot.hosts).toContainEqual({ id: authorityId, name: "Authority", available: true, pairScope: expect.stringMatching(/^[0-9a-f]{64}$/) });
   expect(snapshot.hosts.map(host => host.id)).toEqual([...snapshot.hosts.map(host => host.id)].sort());
   expect(snapshot.bots).toEqual([{ id: "other", name: "Other", online: false }, { id: "source", name: "Source", online: false }, { id: "target", name: "Target", online: false }]);
   expect(snapshot.grants).toEqual([{ sourceHost: macId, sourceBot: "source", targetBot: "target" }]);
@@ -186,7 +186,7 @@ it("keeps drafts across renames, online state, worker creation and local edits; 
   const renamed = await read();
   expect(renamed.revision).toBe(first.revision);
   expect(renamed.host.name).toBe("Windows Renamed");
-  expect(peers(renamed)).toEqual([{ id: macId, name: "Mac Renamed", available: true }]);
+  expect(peers(renamed)).toEqual([{ id: macId, name: "Mac Renamed", available: true, pairScope: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
   expect(renamed.bots).toContainEqual({ id: "target", name: "Renamed", online: true });
   // A cross-host write leaves the local tab's draft valid as well.
   const localRevision = (await b.botMessages.readGrants("owner", guard)).revision;
@@ -208,7 +208,7 @@ it("keeps drafts across renames, online state, worker creation and local edits; 
   await setNetwork((_state, manifest) => { manifest.hosts.push({ publicKey: joined, name: "Linux", routes: [], protocol: 2, state: "active", revoked: false }); manifest.revision++; });
   const withPeer = await read();
   expect(withPeer.revision).not.toBe(revision);
-  expect(withPeer.hosts).toContainEqual({ id: messageHostId(joined), name: "Linux", available: true });
+  expect(withPeer.hosts).toContainEqual({ id: messageHostId(joined), name: "Linux", available: true, pairScope: expect.stringMatching(/^[0-9a-f]{64}$/) });
 });
 
 const pendingHost = (host: any) => Object.assign(host, { state: "pending", proposalNonce: randomBytes(32).toString("base64url"), expiresAt: Date.now() + 60_000 });
@@ -356,4 +356,143 @@ it("approves one direction through the existing queue and reply; the reverse dir
   await update([{ targetBot: "target", allowed: false }]);
   await expect(call(input("send", { text: "After revoke", attachments: [] }, chat.conversationId))).rejects.toThrow("not_authorized_or_revoked");
   await expect(call(wait)).rejects.toThrow("not_authorized_or_revoked");
+});
+
+async function pairCommand(hub: HubServer, enabled: boolean) {
+  const { revision, mutual } = await hub.botMessages.readCrossHostGrants("owner", guard);
+  return { operation: "cross-host-pair-grant", sourceHost: hub === a ? winId : macId, networkId: mutual!.networkId, revision, enabled };
+}
+const pair = async (hub: HubServer, enabled = true) =>
+  hub.botMessages.updateCrossHostGrants("owner", "device_test", await pairCommand(hub, enabled), guard, guard);
+const back = (bot = "source", sender = "target") =>
+  reverse.local({ ...input("resolve"), host: "Mac", bot }, sender, guard, true);
+
+it("requires two matching consents, survives restart, covers future Bots, and leaves manual grants intact", async () => {
+  await update([{ targetBot: "other", allowed: true }]);
+  const rows = await grantRows();
+  await pair(b);
+  await expect(call(input("resolve"))).rejects.toThrow();
+  await expect(back()).rejects.toThrow();
+  const approved = await pair(a);
+  expect(approved.mutual?.sources).toEqual([winId]);
+  expect((await read()).mutual?.sources).toEqual([macId]);
+  const chat = await call(input("resolve"));
+  expect(await call(input("send", { text: "Task", attachments: [] }, chat.conversationId))).toMatchObject({ status: "queued" });
+  expect(await back()).toMatchObject({ botId: "source", hostId: macId });
+  await b.close();
+  b = await HubServer.start({ stateDir: bDir });
+  reverse = new BotMessages(b.store, b.auth, b.network, b.attachments, async (_host, signed, body) => a.botMessages.receive(signed, signed.passport.method, signed.passport.path, body));
+  for (const hub of [a, b]) await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('newbot','Later','fixture')");
+  expect(await back("newbot","newbot")).toMatchObject({ botId: "newbot" });
+  expect(await source.local({ ...input("resolve"), bot: "newbot" }, "newbot", guard, true)).toMatchObject({ botId: "newbot" });
+  await pair(a, false);
+  await expect(back()).rejects.toThrow();
+  await expect(call(input("resolve"))).rejects.toThrow();
+  expect(await call({ ...input("resolve"), bot: "other" })).toMatchObject({ botId: "other" });
+  await pair(b, false);
+  expect(await grantRows()).toEqual(rows);
+  expect((await read()).mutual?.sources).toEqual([]);
+});
+
+it("does not include workers, dispatchers, deleted Bots, unrelated peers or local Bots", async () => {
+  await pair(a); await pair(b);
+  for (const role of ["worker", "dispatcher"]) {
+    await a.store.db.run("INSERT INTO bots(id,name,secret_hash,role) VALUES(?,?,?,?)", [role, role, "fixture", role]);
+    await expect(back(role)).rejects.toThrow();
+    await expect(source.local(input("resolve"), role, guard, true)).rejects.toThrow("not_authorized");
+  }
+  await a.store.db.run("UPDATE bots SET deleted_at=1 WHERE id='other'");
+  await expect(back("other")).rejects.toThrow();
+  await expect(source.local(input("resolve"), "other", guard, true)).rejects.toThrow("source_invalid");
+  await expect(source.local({ ...input("resolve"), host: "Mac" }, "source", guard, true)).rejects.toThrow("not_authorized");
+  const peer = (await read()).hosts.find(h => h.id === authorityId)!;
+  expect(peer.pairScope).toBeTruthy();
+  const outsider = new BotMessages(a.store, a.auth, a.network, a.attachments, async (_, { passport }, body) => {
+    const forged = { ...passport, sourceKey: authority.key, source: { ...passport.source, hostId: authorityId }, nonce: `pair1_${peer.pairScope}_${randomUUID()}` };
+    const { botPassportProof } = await import("../src/client-protocol/bot-messages.js");
+    const signature = sign(null, Buffer.from(botPassportProof(forged)), authority.privateKey).toString("base64");
+    return b.botMessages.receive({ passport: forged, signature }, forged.method, forged.path, body);
+  });
+  await expect(outsider.local(input("resolve"), "source", guard, true)).rejects.toThrow("not_authorized");
+});
+
+it("binds pair consent and pending edits to both membership generations", async () => {
+  await pair(a); await pair(b);
+  const old = await pairCommand(b, true);
+  await setNetwork((_, manifest) => { entry(manifest, a.auth.publicKey).revoked = true; });
+  expect((await read()).mutual?.sources).toEqual([]);
+  await expect(call(input("resolve"))).rejects.toThrow();
+  await setNetwork((_, manifest) => { Object.assign(entry(manifest, a.auth.publicKey), { generation: 2, revoked: false }); });
+  expect((await read()).mutual?.sources).toEqual([]);
+  await expect(b.botMessages.updateCrossHostGrants("owner", "test", old, guard, guard)).rejects.toThrow("grants_changed");
+  await pair(b);
+  await expect(call(input("resolve"))).rejects.toThrow("not_authorized");
+  await expect(back()).rejects.toThrow("not_authorized");
+});
+
+it("requires fresh owner proof over the entire pair command and refuses stale or wrong-network changes", async () => {
+  const cmd = await pairCommand(b, true);
+  await b.store.db.run("INSERT INTO users VALUES('member','Member','member')");
+  const apply = (value: unknown) => b.botMessages.updateCrossHostGrants("owner", "test", value, guard, guard);
+  await expect(b.botMessages.updateCrossHostGrants("member", "test", cmd, guard, guard)).rejects.toThrow();
+  await expect(apply({ ...cmd, networkId: "net_" + "0".repeat(64) })).rejects.toThrow("grants_changed");
+  await expect(apply({ ...cmd, sourceBot: "other" })).rejects.toThrow();
+  await withOwnerClient(async client => {
+    const route = "/api/bot-messages/cross-host-grants";
+    const wrong = await proofFor(client, { ...cmd, enabled: false });
+    await expect(client.request(route, "POST", { command: cmd, proof: wrong })).rejects.toThrow("device_action_invalid");
+    const proof = await proofFor(client, cmd);
+    await client.request(route, "POST", { command: cmd, proof });
+    await expect(client.request(route, "POST", { command: cmd, proof })).rejects.toThrow("device_action_expired");
+  });
+  await expect(apply({ ...cmd, enabled: false })).rejects.toThrow("grants_changed");
+  expect((await read()).mutual?.sources).toEqual([macId]);
+});
+
+it("keeps group and topic data out of pair-only discovery and delivery without weakening individual grants", async () => {
+  await pair(a); await pair(b);
+  const group = await b.store.createConversation("owner", ["target", "other"], "Private group", randomUUID());
+  const topic = await b.store.createConversation("owner", ["target"], "Private topic", randomUUID());
+  await b.store.db.run("UPDATE conversations SET parent_id=? WHERE id=?", [group.id, topic.id]);
+  const direct = await call(input("resolve"));
+  const list = await call(input("list"));
+  expect(list.conversations.map((c: {id: string}) => c.id)).toEqual([direct.conversationId]);
+  for (const id of [group.id, topic.id]) {
+    await expect(call(input("resolve", {}, id))).rejects.toThrow();
+    await expect(call(input("send", { text: "Do not route here", attachments: [] }, id))).rejects.toThrow();
+  }
+  await update([{ targetBot: "target", allowed: true }]);
+  expect(await call(input("resolve", {}, group.id))).toMatchObject({ conversationId: group.id });
+});
+
+it("retains the legacy v1 wire shape and rechecks pair consent after route selection", async () => {
+  await pair(a); await pair(b);
+  let observed = false;
+  const paced = new BotMessages(a.store, a.auth, a.network, a.attachments, async (_, signed, body, beforeSend) => {
+    expect(Object.keys(signed.passport).sort()).toEqual(["digest", "expiresAt", "method", "nonce", "path", "source", "sourceKey", "targetBot", "targetKey", "v"]);
+    expect(signed.passport.nonce).toMatch(/^pair1_[a-f0-9]{64}_[0-9a-f-]{36}$/);
+    observed = true;
+    await pair(a, false);
+    await beforeSend!();
+    return b.botMessages.receive(signed, signed.passport.method, signed.passport.path, body);
+  });
+  await expect(paced.local(input("resolve"), "source", guard, true)).rejects.toThrow("grant_revoked");
+  expect(observed).toBe(true);
+});
+
+it("uses the same local owner consent from the headless CLI and never claims a peer accepted", async () => {
+  await withOwnerClient(async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    await runHostCli(["messages", "pair", "--host", macId, "--enabled", "on", "--state-dir", bDir, "--json"]);
+    expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toEqual({ host: winId, peer: macId, localConsent: true, requiresPeerConsent: true });
+    log.mockRestore();
+    await expect(call(input("resolve"))).rejects.toThrow("not_authorized");
+    await pair(a);
+    expect(await call(input("resolve"))).toMatchObject({ botId: "target" });
+    expect(await runBotMessagesCommand(bDir, "pair", { host: macId })).toMatchObject({ localConsent: true });
+    expect(await runBotMessagesCommand(bDir, "pair", { host: macId, enabled: "off" })).toMatchObject({ localConsent: false });
+    await expect(back()).rejects.toThrow("not_authorized");
+    vi.stubEnv("TAROBOT_INSTANCE", "target");
+    await expect(runBotMessagesCommand(bDir, "pair", { host: macId, enabled: "on" })).rejects.toThrow("requires_owner_controller");
+  });
 });

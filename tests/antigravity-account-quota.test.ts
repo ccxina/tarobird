@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { quotaSnapshotSchema } from "../src/client-protocol/engine-quota.js";
-import { isAntigravityQuotaSupportedVersion, parseAntigravityQuota, withAntigravityModelIds } from "../src/codex/account-quota.js";
+import { antigravityQuotaArgs, parseAntigravityQuota, withAntigravityModelIds } from "../src/codex/account-quota.js";
 import { quotaReadingExpired } from "../src/client-protocol/engine-quota.js";
 import { poolCoversModel } from "../client/src/usage-readings.js";
 import { ProcessAntigravityAdapter } from "../src/codex/antigravity-adapter.js";
@@ -155,6 +155,41 @@ it("uses Windows legacy sign-in file metadata without opening its contents", asy
   expect(cache.response(cleared, options)?.snapshot).toMatchObject({ state: "login_required", pools: [] });
 });
 
+it.each([
+  { timeoutMs: 15_000, usageMs: 5_000, reads: 1, mapped: true },
+  { timeoutMs: 6_000, usageMs: 5_000, reads: 1, mapped: false },
+  { timeoutMs: 6_000, usageMs: 5_900, reads: 0, mapped: false },
+])("keeps valid quota with a slow model catalog ($timeoutMs ms budget, $usageMs ms usage)", async ({ timeoutMs, usageMs, reads, mapped }) => {
+  const f = await agyFixture();
+  const cache = new AdapterQuotaCache("antigravity", "agy", f.env);
+  const captureScope = () => cache.capture("process");
+  const model = { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" };
+  const payload = currentUsagePayload();
+  payload.command.data.groups[0]!.description = "Models within this group: " + model.label;
+  const spawn = (_executable: string, args: string[]) => {
+    const child = new MockChild();
+    if (args[0] === "--version") child.finish(0, "1.5.30");
+    else setTimeout(() => child.finish(0, JSON.stringify(payload)), usageMs);
+    return child;
+  };
+  const modelCatalog = vi.fn(async () => {
+    await new Promise(resolve => setTimeout(resolve, 4_700));
+    return [model];
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    const reading = readOwnedAntigravityQuota({
+      executable: "agy", cwd: f.root, env: f.env, cache, scope: captureScope(),
+      spawn, options: { refresh: true, timeoutMs }, captureScope, modelCatalog,
+    });
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    const { snapshot } = await reading;
+    expect(snapshot.state).toBe("ready");
+    expect(modelCatalog).toHaveBeenCalledTimes(reads);
+    expect(snapshot.pools[0]?.models).toEqual(mapped ? [model.label, model.id] : [model.label]);
+  } finally { vi.useRealTimers(); }
+});
+
 it("discards quota when the credential scope changes during model discovery", async () => {
   const f = await agyFixture();
   const cache = new AdapterQuotaCache("antigravity", "agy", f.env);
@@ -180,10 +215,10 @@ it("discards quota when the credential scope changes during model discovery", as
 describe("Antigravity quota version check and parser", () => {
   it("accepts CLI versions >= 1.1.11 and rejects older or malformed versions", () => {
     for (const ok of ["1.1.11", "1.1.12\n", "1.2.0", "1.5.14", "2.0.0", "v1.5.14", "1.5.14-beta.1"]) {
-      expect(isAntigravityQuotaSupportedVersion(ok)).toBe(true);
+      expect(antigravityQuotaArgs(ok)).toBeDefined();
     }
     for (const bad of ["1.1.10", "1.1.0", "1.0.99", "0.9.9", "", "unknown", "1.1"]) {
-      expect(isAntigravityQuotaSupportedVersion(bad)).toBe(false);
+      expect(antigravityQuotaArgs(bad)).toBeUndefined();
     }
   });
 
@@ -266,13 +301,21 @@ describe("Antigravity quota version check and parser", () => {
 });
 
 describe("ProcessAntigravityAdapter account quota", () => {
-  it("never spawns on cached read, checks version then reads /usage on refresh, and caches result", async () => {
+  it.each([
+    ["1.5.14", ["-p", "/usage", "--output-format", "json"]],
+    ["1.5.21", ["-p", "/usage", "--output-format", "json"]],
+    ["1.5.22-rc.1", ["-p", "/usage", "--output-format", "json"]],
+    ["1.5.22", ["usage", "--json"]],
+    ["v1.5.30", ["usage", "--json"]],
+    ["1.10.0", ["usage", "--json"]],
+    ["2.0.0", ["usage", "--json"]],
+  ])("reads quota on demand via print with agy %s and reuses the snapshot without another process", async (version, argsForUsage) => {
     const f = await agyFixture();
     const calls: string[][] = [];
     const spawn = vi.fn((_cmd: string, args: string[]) => {
       calls.push(args);
       const child = new MockChild();
-      if (args.includes("--version")) child.finish(0, "1.5.14\n");
+      if (args.includes("--version")) child.finish(0, version + "\n");
       else child.finish(0, JSON.stringify(currentUsagePayload()));
       return child;
     });
@@ -285,13 +328,33 @@ describe("ProcessAntigravityAdapter account quota", () => {
     expect(cached.value).toMatchObject({ state: "unknown", reason: "not_loaded", capability: { mode: "active" }, help: "antigravity_usage" });
 
     const refreshed = await run({ scopeId: "bot-agy", refresh: true, expectedRevision: cached.revision });
-    expect(calls).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+    expect(calls).toEqual([["--version"], argsForUsage]);
     expect(refreshed.value).toMatchObject({ state: "ready", authMode: "subscription", help: "antigravity_usage" });
     expect(refreshed.value.pools[0]?.windows[0]).toMatchObject({ id: "gemini-weekly", usedPercent: 37.14 });
 
     const again = await run({ scopeId: "bot-agy", refresh: false });
     expect(again.value.state).toBe("ready");
     expect(spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [1, "", "429 Too Many Requests", "rate_limited"],
+    [1, "", "Authentication required", "login_required"],
+    [0, "not JSON", "", "invalid_response"],
+    [0, JSON.stringify({ ...sampleUsagePayload, num_turns: 1 }), "", "invalid_response"],
+    [0, JSON.stringify({ ...sampleUsagePayload, command: { name: "context", data: {} } }), "", "invalid_response"],
+  ] as const)("does not retry a failed standalone read via print mode (%#)", async (code, stdout, stderr, reason) => {
+    const f = await agyFixture();
+    const spawn = vi.fn((_cmd: string, args: string[]) => {
+      const child = new MockChild();
+      if (args[0] === "--version") child.finish(0, "1.5.30");
+      else child.finish(code, stdout, stderr);
+      return child;
+    });
+    const adapter = new ProcessAntigravityAdapter("agy", f.env, spawn as any, undefined, undefined, f.root);
+    disposals.push(() => adapter.destroy());
+    expect((await adapter.getAccountQuota({ refresh: true })).snapshot).toMatchObject({ reason, pools: [] });
+    expect(spawn.mock.calls.map(([, args]) => args)).toEqual([["--version"], ["usage", "--json"]]);
   });
 
   it("waits for an answer that takes nine seconds, and gives up on one that never comes", async () => {
@@ -502,13 +565,16 @@ describe("Antigravity ACP runtime account quota", () => {
     disposals.push(() => adapter.destroy());
     return { adapter, acpSpawn };
   }
-  it("reads quota with the same one-shot /usage read as the print runtime and starts no ACP server", async () => {
+  it.each([
+    ["1.5.14", ["-p", "/usage", "--output-format", "json"]],
+    ["1.5.30", ["usage", "--json"]],
+  ])("reads quota on demand via ACP with agy %s and reuses the snapshot without another process", async (version, argsForUsage) => {
     const f = await agyFixture();
     const calls: string[][] = [];
     const spawn = vi.fn((_cmd: string, args: string[]) => {
       calls.push(args);
       const child = new MockChild();
-      if (args.includes("--version")) child.finish(0, "1.5.14\n"); else child.finish(0, JSON.stringify(currentUsagePayload()));
+      if (args.includes("--version")) child.finish(0, version + "\n"); else child.finish(0, JSON.stringify(currentUsagePayload()));
       return child;
     });
     const { adapter, acpSpawn } = acp(f, spawn);
@@ -517,7 +583,7 @@ describe("Antigravity ACP runtime account quota", () => {
     expect(spawn).not.toHaveBeenCalled();
     expect(cached.value).toMatchObject({ state: "unknown", reason: "not_loaded", capability: { mode: "active" } });
     const refreshed = await run({ scopeId: "bot-agy", refresh: true, expectedRevision: cached.revision });
-    expect(calls).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+    expect(calls).toEqual([["--version"], argsForUsage]);
     expect(refreshed.value).toMatchObject({ state: "ready", authMode: "subscription" });
     expect(refreshed.value.pools.map(pool => pool.label)).toEqual(["Gemini Models", "Claude and GPT models", "Gemini 4 Argon"]);
     expect((await run({ scopeId: "bot-agy", refresh: false })).value.state).toBe("ready");
@@ -577,5 +643,60 @@ describe("Windows quota visibility (#205)", () => {
     expect(poolCoversModel(enriched.pools[0]!.models!, "gemini-pro-orchestrator-neon")).toBe(true);
     expect(poolCoversModel(enriched.pools[0]!.models!, "gemini-4-neon")).toBe(false);
     expect(withAntigravityModelIds(snapshot, [])).toBe(snapshot);
+  });
+
+  it("defaults AGY_CLI_DISABLE_AUTO_UPDATE=true on Windows without overriding explicit settings or non-Windows platforms", async () => {
+    const { applyAntigravityChildEnv } = await import("../src/codex/antigravity-acp-support.js");
+    const winDefault = applyAntigravityChildEnv({ PATH: "C:\\Windows", TELEGRAM_BOT_TOKEN: "secret" }, "win32");
+    expect(winDefault.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
+    expect(winDefault.AGY_CLI_HIDE_ACCOUNT_INFO).toBe("1");
+    expect(winDefault.TELEGRAM_BOT_TOKEN).toBeUndefined();
+
+    const winExplicit = applyAntigravityChildEnv({ AGY_CLI_DISABLE_AUTO_UPDATE: "0" }, "win32");
+    expect(winExplicit.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("0");
+
+    const macDefault = applyAntigravityChildEnv({ PATH: "/usr/bin" }, "darwin");
+    expect(macDefault.AGY_CLI_DISABLE_AUTO_UPDATE).toBeUndefined();
+    expect(macDefault.AGY_CLI_HIDE_ACCOUNT_INFO).toBe("1");
+
+    const linuxDefault = applyAntigravityChildEnv({ PATH: "/usr/bin" }, "linux");
+    expect(linuxDefault.AGY_CLI_DISABLE_AUTO_UPDATE).toBeUndefined();
+  });
+
+  it("routes probeAntigravityAcpResume child env through applyAntigravityChildEnv", async () => {
+    const { PassThrough } = await import("node:stream");
+    const { probeAntigravityAcpResume } = await import("../src/codex/antigravity-acp-adapter.js");
+    let capturedEnv: NodeJS.ProcessEnv | undefined;
+    let capturedWindowsHide: boolean | undefined;
+    const spawn = vi.fn((_cmd: string, _args: string[], opts: { env?: NodeJS.ProcessEnv; windowsHide?: boolean }) => {
+      capturedEnv = opts.env;
+      capturedWindowsHide = opts.windowsHide;
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: vi.fn(),
+      });
+      queueMicrotask(() => {
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("exit", 1, null);
+        child.emit("close", 1, null);
+      });
+      return child;
+    });
+    const status = await probeAntigravityAcpResume(
+      "agy",
+      { PATH: "/usr/bin", TELEGRAM_BOT_TOKEN: "secret" },
+      "full-auto",
+      spawn as any,
+    );
+    expect(status).toBe("unavailable");
+    expect(capturedWindowsHide).toBe(true);
+    expect(capturedEnv?.AGY_CLI_HIDE_ACCOUNT_INFO).toBe("1");
+    expect(capturedEnv?.TELEGRAM_BOT_TOKEN).toBeUndefined();
+    if (process.platform === "win32") {
+      expect(capturedEnv?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
+    }
   });
 });

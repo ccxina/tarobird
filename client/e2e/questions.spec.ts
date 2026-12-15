@@ -19,6 +19,55 @@ import type { Message } from "../../src/client-protocol/index.js";
 import type { ClientCache } from "../src/storage.js";
 import { questionDraftKey, type QuestionData } from "../src/question-draft.js";
 
+async function measureContrast(page: Page, selector: string) {
+  return page.evaluate((sel) => {
+    const parse = (color: string): [number, number, number] => {
+      const m = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      if (!m) throw new Error(`unexpected color: ${color}`);
+      return [Number(m[1]), Number(m[2]), Number(m[3])];
+    };
+    const lum = ([r, g, b]: [number, number, number]) => {
+      const c = [r, g, b].map((v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); });
+      return 0.2126 * c[0]! + 0.7152 * c[1]! + 0.0722 * c[2]!;
+    };
+    const ratio = (a: [number, number, number], b: [number, number, number]) => {
+      const l1 = lum(a), l2 = lum(b);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const el = document.querySelector(sel);
+    if (!el) throw new Error(`missing ${sel}`);
+    const card = el.closest(".rich-card") ?? document.body;
+    const style = getComputedStyle(el);
+    const cardStyle = getComputedStyle(card);
+    const bg = parse(style.backgroundColor);
+    const fg = parse(style.color);
+    const surface = parse(cardStyle.backgroundColor);
+    return { textContrast: ratio(fg, bg), surfaceContrast: ratio(bg, surface), bg: style.backgroundColor, fg: style.color };
+  }, selector);
+}
+
+async function assertQuestionHeaderBodyAligned(page: Page) {
+  const alignment = await page.evaluate(() => {
+    const card = document.querySelector(".rich-card.is-question-card");
+    const header = card?.querySelector<HTMLElement>(":scope > .card-header");
+    const body = card?.querySelector<HTMLElement>(":scope > .card-body");
+    const progress = card?.querySelector<HTMLElement>(".question-progress");
+    if (!header || !body || !progress) throw new Error("missing question card header/body/progress");
+    const headerStyle = getComputedStyle(header);
+    const bodyStyle = getComputedStyle(body);
+    return {
+      inlineBodyPadding: body.style.padding,
+      headerPaddingLeft: parseFloat(headerStyle.paddingLeft),
+      bodyPaddingLeft: parseFloat(bodyStyle.paddingLeft),
+      headerTextLeft: header.getBoundingClientRect().left + parseFloat(headerStyle.paddingLeft),
+      progressLeft: progress.getBoundingClientRect().left,
+    };
+  });
+  expect(alignment.inlineBodyPadding).toBe("");
+  expect(alignment.bodyPaddingLeft).toBe(alignment.headerPaddingLeft);
+  expect(Math.abs(alignment.headerTextLeft - alignment.progressLeft)).toBeLessThanOrEqual(1);
+}
+
 test("native questions preserve edits, custom answers and limits, and resolve across devices", async ({ browser }, info) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "native-questions-")), stateDir = path.join(root, "instance");
   await mkdir(stateDir); await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "claude", locale: "zh" }));
@@ -48,7 +97,50 @@ test("native questions preserve edits, custom answers and limits, and resolve ac
     for (const page of [desktop, phone]) {
       await expect(page.getByRole("radio", { name: "自动选择（推荐）", exact: true })).not.toBeChecked();
       await expect(page.getByText("在家使用局域网，外出时切换到已配置的远程线路。", { exact: true })).toBeVisible();
+      await assertQuestionHeaderBodyAligned(page);
     }
+    // Verify brand-theme.css wins over lazy-loaded question-form.css in production builds:
+    // unanswered current .question-step-index must stay legible in dark mode across palettes,
+    // and theme tokens (--radius, --muted, --raised) must not be clobbered.
+    for (const palette of ["mono", "white-violet", "cli"] as const) {
+      await desktop.evaluate((p) => {
+        document.documentElement.dataset.theme = "dark";
+        document.documentElement.dataset.palette = p;
+      }, palette);
+      const stepIndexSelector = '.question-steps button.question-step[aria-current="step"] .question-step-index';
+      await expect.poll(async () => (await measureContrast(desktop, stepIndexSelector)).textContrast).toBeGreaterThanOrEqual(4.5);
+      const stepIndexContrast = await measureContrast(desktop, stepIndexSelector);
+      expect(stepIndexContrast.textContrast).toBeGreaterThanOrEqual(4.5);
+      if (palette === "mono") {
+        await desktop.locator(".rich-card.is-question-card").screenshot({ path: info.outputPath("native-question-desktop-dark-unanswered.png"), animations: "disabled" });
+        const tokens = await desktop.evaluate(() => {
+          const probe = document.createElement("div");
+          probe.style.display = "none";
+          probe.style.color = "var(--muted)";
+          probe.style.backgroundColor = "var(--raised)";
+          document.body.appendChild(probe);
+          const expectedMuted = getComputedStyle(probe).color;
+          const expectedRaised = getComputedStyle(probe).backgroundColor;
+          probe.remove();
+          const option = document.querySelector<HTMLElement>(".question-option")!;
+          const progress = document.querySelector<HTMLElement>(".question-progress")!;
+          return {
+            optionRadius: getComputedStyle(option).borderTopLeftRadius,
+            optionBg: getComputedStyle(option).backgroundColor,
+            progressColor: getComputedStyle(progress).color,
+            expectedMuted,
+            expectedRaised,
+          };
+        });
+        expect(tokens.optionRadius).toBe("8px");
+        expect(tokens.optionBg).toBe(tokens.expectedRaised);
+        expect(tokens.progressColor).toBe(tokens.expectedMuted);
+      }
+    }
+    await desktop.evaluate(() => {
+      document.documentElement.dataset.theme = "light";
+      document.documentElement.dataset.palette = "mono";
+    });
     // Unsubmitted native answers must survive changing chats and a page reload,
     // including which question was being edited. They must not auto-submit.
     await desktop.locator('textarea[name="q0_other"]').fill("桌面尚未提交的草稿");
@@ -611,6 +703,446 @@ test("answering an AskUserQuestion card places follow-up output below the card l
     await desktopContext.close().catch(() => {});
     await phoneContext.close().catch(() => {});
     await gateway.disconnect();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity 4-question Chinese card uses compact steps, parsed options, expandable Other, and high-contrast CTA across light/dark and desktop/mobile (#803)", async ({ browser }, info) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agy-803-e2e-")), stateDir = path.join(root, "instance"), workspace = path.join(root, "workspace");
+  await mkdir(stateDir); await mkdir(workspace);
+  await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "antigravity", antigravityRuntime: "acp", approvalMode: "normal", locale: "zh" }));
+
+  const q1Prompt = "这份示例报告你希望写多长?";
+  const q2Prompt = "封面配色选哪一种？（上一份刚用过浅蓝方案）";
+  const q3Prompt = "附录图示想怎么搭配?";
+  const q4Prompt = "结论部分的表述风格怎么定?";
+  const q1Opt1 = "(Recommended) 中等篇幅（约 1200 字，要点完整、便于快速阅读）";
+  const q1Opt2 = "较长篇幅（约 1600 字，把 5 个模块和细节全部讲透）";
+  const q1Opt3 = "简短篇幅（约 800 字，只列结论和下一步）";
+  const q2Opt1 = "(Recommended) 浅灰极简方案（干净利落、突出数据图表）";
+  const q2Opt2 = "深色高对比方案（层次分明、适合投屏演示）";
+  const q3Opt1 = "数据汇总表格（集中对比各项指标）";
+  const q3Opt2 = "流程示意图（直观展示处理步骤）";
+  const q3Opt3 = "简笔示意图（轻松易懂、适合过渡）";
+  const q4Opt1 = "(Recommended) 客观陈述为主（列出依据、语气平实）";
+  const q4Opt2 = "直接给出建议（观点更鲜明）";
+
+  let elicitationResult: Record<string, unknown> | undefined;
+  let pendingPromptId: number | string | undefined;
+  let childStdout: EventEmitter | undefined;
+  const emit = (msg: Record<string, unknown>) => childStdout?.emit("data", `${JSON.stringify(msg)}\n`);
+  const spawnFn: SpawnAgyAcp = (() => {
+    const stdout = new EventEmitter();
+    const stderr = new EventEmitter();
+    childStdout = stdout;
+    let buf = "";
+    const stdin = {
+      write(chunk: string | Buffer, cb?: (err?: Error | null) => void) {
+        buf += chunk.toString();
+        const lines = buf.split("\n"); buf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line) as { id?: number | string; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown> };
+          if (!msg.method && msg.id === "elicit-803") {
+            elicitationResult = msg.result;
+            emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "agy-803-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "好的，已按你的 4 项选择开始构思示例报告。" } } } });
+            if (pendingPromptId !== undefined) emit({ jsonrpc: "2.0", id: pendingPromptId, result: { stopReason: "end_turn" } });
+            continue;
+          }
+          if (msg.method === "initialize") {
+            emit({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.21" }, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } }, authMethods: [] } });
+          } else if (msg.method === "session/new") {
+            emit({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-803-1", modes: { currentModeId: "default", availableModes: [] }, configOptions: [] } });
+          } else if (msg.method === "session/resume") {
+            emit({ jsonrpc: "2.0", id: msg.id, result: { modes: { currentModeId: "default", availableModes: [] }, configOptions: [] } });
+          } else if (msg.method === "session/prompt") {
+            pendingPromptId = msg.id;
+            const toolCallId = "call_e2e_803";
+            emit({
+              jsonrpc: "2.0", method: "session/update",
+              params: {
+                sessionId: "agy-803-1",
+                update: {
+                  sessionUpdate: "tool_call", toolCallId, name: "ask_question", status: "pending", kind: "other", title: "Run ask_question",
+                  rawInput: {
+                    questions: [
+                      { question: q1Prompt, options: [q1Opt1, q1Opt2, q1Opt3], is_multi_select: false },
+                      { question: q2Prompt, options: [q2Opt1, q2Opt2], is_multi_select: false },
+                      { question: q3Prompt, options: [q3Opt1, q3Opt2, q3Opt3], is_multi_select: true },
+                      { question: q4Prompt, options: [q4Opt1, q4Opt2], is_multi_select: false },
+                    ],
+                  },
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0", id: "elicit-803", method: "elicitation/create",
+              params: {
+                sessionId: "agy-803-1", toolCallId, mode: "form", message: "The agent has 4 questions.",
+                requestedSchema: {
+                  type: "object",
+                  properties: {
+                    q1: { type: "string", title: q1Prompt, oneOf: [{ const: "1", title: q1Opt1 }, { const: "2", title: q1Opt2 }, { const: "3", title: q1Opt3 }] },
+                    q1_other: { type: "string", title: "Other", description: `Optional free-form answer to: ${q1Prompt}` },
+                    q2: { type: "string", title: q2Prompt, oneOf: [{ const: "1", title: q2Opt1 }, { const: "2", title: q2Opt2 }] },
+                    q2_other: { type: "string", title: "Other", description: `Optional free-form answer to: ${q2Prompt}` },
+                    q3: { type: "array", title: q3Prompt, items: { anyOf: [{ const: "1", title: q3Opt1 }, { const: "2", title: q3Opt2 }, { const: "3", title: q3Opt3 }] } },
+                    q3_other: { type: "string", title: "Other", description: `Optional free-form answer to: ${q3Prompt}` },
+                    q4: { type: "string", title: q4Prompt, oneOf: [{ const: "1", title: q4Opt1 }, { const: "2", title: q4Opt2 }] },
+                    q4_other: { type: "string", title: "Other", description: `Optional free-form answer to: ${q4Prompt}` },
+                  },
+                },
+              },
+            });
+          } else if (msg.method === "session/close") {
+            emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+          }
+        }
+        cb?.(null); return true;
+      },
+      end(cb?: () => void) { cb?.(); },
+      destroy() {},
+    };
+    const child = new EventEmitter() as EventEmitter & AgyAcpChildProcess & { pid: number; killed: boolean; kill: () => boolean };
+    child.pid = 99803; child.stdout = stdout as unknown as AgyAcpChildProcess["stdout"]; child.stderr = stderr as unknown as AgyAcpChildProcess["stderr"];
+    child.stdin = stdin as unknown as AgyAcpChildProcess["stdin"]; child.killed = false;
+    child.kill = () => { child.killed = true; queueMicrotask(() => child.emit("close", null, "SIGTERM")); return true; };
+    return child;
+  }) as SpawnAgyAcp;
+
+  const adapter = new AntigravityAcpAdapter("agy", { configPath: path.join(stateDir, "config.json"), workspacePath: workspace, spawnFn, killProcessTreeFn: () => {}, supportsSwarmFn: async () => true });
+  const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
+  const secret = randomBytes(32).toString("base64url");
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('agy-sample','示例 AGY 助手',?)", [hashSecret(secret)]);
+  const gateway = await attachGateway({
+    stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", botId: "agy-sample", secret, engine: "antigravity", runtime: createCoreServiceRuntime(),
+    bridge: { handleAuthorizedMessage: async (input) => {
+      const { sessionId } = await adapter.createSession(1);
+      return adapter.sendUserMessage(sessionId, { text: input.text, files: [], locale: "zh", onApprovalRequest: input.onApprovalRequest });
+    } },
+  });
+  await hub.store.createConversation("owner", ["agy-sample"], "示例报告构思", "agy-803");
+  const desktopContext = await browser.newContext({ viewport: { width: 1360, height: 900 } });
+  const phoneContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const desktop = await desktopContext.newPage(), phone = await phoneContext.newPage();
+
+  async function pair(page: Page) {
+    await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await waitForClientOnline(page);
+    await selectConversation(page, "示例报告构思");
+  }
+
+  async function assertSingleRowSteps(page: Page) {
+    const rows = await page.locator(".native-question .question-steps button").evaluateAll((buttons) =>
+      buttons.map((b) => {
+        const r = b.getBoundingClientRect();
+        return { top: Math.round(r.top), height: Math.round(r.height) };
+      }),
+    );
+    expect(rows).toHaveLength(4);
+    const minTop = Math.min(...rows.map((r) => r.top));
+    const maxTop = Math.max(...rows.map((r) => r.top));
+    expect(maxTop - minTop).toBeLessThanOrEqual(2);
+    const navHeight = (await page.locator(".native-question .question-steps").boundingBox())!.height;
+    expect(navHeight).toBeLessThanOrEqual(44);
+  }
+
+  try {
+    await pair(desktop); await pair(phone);
+    await desktop.getByRole("textbox", { name: "消息", exact: true }).fill("帮我构思一份示例报告");
+    await desktop.getByRole("button", { name: "发送消息", exact: true }).click();
+
+    for (const page of [desktop, phone]) {
+      const form = page.getByRole("region", { name: "回答问题", exact: true });
+      await expect(form).toBeVisible();
+      await expect(form.locator(".question-progress")).toContainText("问题 1 / 4");
+      await expect(form.locator(".question-progress")).toContainText("已回答 0 项");
+      await expect(form.locator(".question-steps button")).toHaveText(["第 1 题", "第 2 题", "第 3 题", "第 4 题"]);
+      await expect(form.locator(".question-steps")).not.toContainText(q1Prompt);
+      await expect(form.getByRole("button", { name: `第 1 题：${q1Prompt}`, exact: true })).toHaveAttribute("aria-current", "step");
+      await assertQuestionHeaderBodyAligned(page);
+      await assertSingleRowSteps(page);
+      // Touch targets: phone step pills stay >= 36px; footer buttons >= 40px on desktop and 44px on phone.
+      const targetHeights = async (selector: string) => form.locator(selector).evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+      if (page === phone) expect(Math.min(...await targetHeights(".question-steps button"))).toBeGreaterThanOrEqual(36);
+      expect(Math.min(...await targetHeights(".question-footer button"))).toBeGreaterThanOrEqual(page === phone ? 44 : 40);
+
+      // Parsed option presentation: sleek title + recommended badge + muted description.
+      const firstOption = form.locator(".question-option").first();
+      await expect(firstOption.locator(".question-option-title")).toHaveText("中等篇幅");
+      await expect(firstOption.locator(".question-recommended-badge")).toHaveText("推荐");
+      await expect(firstOption.locator(".question-description")).toHaveText("约 1200 字，要点完整、便于快速阅读");
+      await expect(firstOption).not.toContainText("(Recommended)");
+      await expect(form.getByRole("radio", { name: q1Opt1, exact: true })).toBeVisible();
+
+      // Compact Other textarea starts single-line (< 60px) and visible.
+      const other = form.locator('textarea[name="q0_other"]');
+      await expect(other).toBeVisible();
+      const collapsedBox = (await other.boundingBox())!;
+      expect(collapsedBox.height).toBeLessThan(60);
+
+      // Readable primary CTA in light mode. Default Mono + warm-gray uses the accent's pale fill like every other primary button.
+      const lightCta = await measureContrast(page, ".question-footer button.primary");
+      expect(lightCta.textContrast).toBeGreaterThanOrEqual(4.5);
+
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+
+    // Capture desktop & mobile screenshots in light mode, dark mode, and Porcelain light.
+    await desktop.locator(".rich-card.is-question-card").screenshot({ path: info.outputPath("agy-803-desktop-light.png"), animations: "disabled" });
+    await phone.screenshot({ path: info.outputPath("agy-803-mobile-light.png"), animations: "disabled" });
+
+    for (const [label, page] of [["desktop", desktop], ["mobile", phone]] as const) {
+      await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+      await expect.poll(async () => (await measureContrast(page, ".question-footer button.primary")).surfaceContrast).toBeGreaterThanOrEqual(4.5);
+      const darkCta = await measureContrast(page, ".question-footer button.primary");
+      expect(darkCta.textContrast).toBeGreaterThanOrEqual(4.5);
+      expect(darkCta.surfaceContrast).toBeGreaterThanOrEqual(4.5);
+      if (label === "desktop") await page.locator(".rich-card.is-question-card").screenshot({ path: info.outputPath("agy-803-desktop-dark.png"), animations: "disabled" });
+      else await page.screenshot({ path: info.outputPath("agy-803-mobile-dark.png"), animations: "disabled" });
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      await expect.poll(async () => (await measureContrast(page, ".question-footer button.primary")).textContrast).toBeGreaterThanOrEqual(4.5);
+    }
+
+    await desktop.evaluate(() => { document.documentElement.dataset.palette = "white-violet"; });
+    await expect.poll(async () => (await measureContrast(desktop, ".question-footer button.primary")).bg).not.toBe("rgb(17, 17, 17)");
+    await desktop.locator(".rich-card.is-question-card").screenshot({ path: info.outputPath("agy-803-desktop-porcelain-light.png"), animations: "disabled" });
+    await desktop.evaluate(() => { document.documentElement.dataset.palette = "mono"; });
+    // Under Mono the question CTA follows the chosen accent exactly like the other primary buttons.
+    // Compare the CTA with a plain primary button in the same footer (colours may be oklab()).
+    const ctaVsPrimary = () => desktop.evaluate(() => {
+      const footer = document.querySelector(".question-footer")!;
+      const cta = getComputedStyle(footer.querySelector("button.question-primary")!);
+      const probe = document.createElement("button");
+      probe.type = "button"; probe.className = "primary"; probe.textContent = "probe";
+      footer.appendChild(probe);
+      const plain = getComputedStyle(probe);
+      const result = { cta: `${cta.backgroundColor} / ${cta.color}`, primary: `${plain.backgroundColor} / ${plain.color}` };
+      probe.remove();
+      return result;
+    });
+    for (const accent of ["none", "warm-gray", "mist"] as const) {
+      await desktop.evaluate((a) => { document.documentElement.dataset.monoAccent = a; }, accent);
+      await expect.poll(async () => { const r = await ctaVsPrimary(); return r.cta === r.primary; }).toBe(true);
+      const { cta } = await ctaVsPrimary();
+      if (accent === "none") expect(cta.startsWith("rgb(17, 17, 17)")).toBe(true);
+      else expect(cta.startsWith("rgb(17, 17, 17)")).toBe(false);
+    }
+    await desktop.evaluate(() => { document.documentElement.dataset.monoAccent = "warm-gray"; });
+
+    // Check narrow 320px mobile width has zero horizontal overflow.
+    await phone.setViewportSize({ width: 320, height: 844 });
+    expect(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await phone.setViewportSize({ width: 390, height: 844 });
+
+    // Answer all 4 questions on desktop, testing compact Other expansion, answered chip indicators, and exact payload delivery.
+    const dForm = desktop.getByRole("region", { name: "回答问题", exact: true });
+    await dForm.getByRole("radio", { name: q1Opt1, exact: true }).check();
+    await expect(dForm.locator(".question-progress")).toContainText("已回答 1 项");
+    await expect(dForm.getByRole("button", { name: `第 1 题：${q1Prompt}`, exact: true })).toHaveAttribute("data-answered", "true");
+    await dForm.getByRole("button", { name: "下一题", exact: true }).click();
+
+    // Step 2: expand compact Other textarea and enter custom answer.
+    const q2Other = dForm.locator('textarea[name="q1_other"]');
+    expect((await q2Other.boundingBox())!.height).toBeLessThan(60);
+    await q2Other.fill("浅灰主色 + 少量蓝色点缀");
+    expect((await q2Other.boundingBox())!.height).toBeGreaterThanOrEqual(70);
+    await expect(dForm.locator(".question-custom.is-compact")).toHaveClass(/is-filled/);
+    await desktop.locator(".rich-card.is-question-card").screenshot({ path: info.outputPath("agy-803-desktop-light-answered.png"), animations: "disabled" });
+    await dForm.getByRole("button", { name: "下一题", exact: true }).click();
+
+    // Step 3: multi-select options.
+    await dForm.getByRole("checkbox", { name: q3Opt1, exact: true }).check();
+    await dForm.getByRole("checkbox", { name: q3Opt2, exact: true }).check();
+    await dForm.getByRole("button", { name: "下一题", exact: true }).click();
+
+    // Step 4: answer final question and verify 4/4 answered state + single-row check chips on mobile too.
+    await dForm.getByRole("radio", { name: q4Opt1, exact: true }).check();
+    await expect(dForm.locator(".question-progress")).toContainText("已回答 4 项");
+    await expect(dForm.locator(".question-progress-fill")).toHaveAttribute("data-complete", "true");
+
+    // Verify all 4 answered chips still sit cleanly on one row at 390px phone width.
+    const pForm = phone.getByRole("region", { name: "回答问题", exact: true });
+    for (const [stepIndex, prompt, option] of [[0, q1Prompt, q1Opt1], [1, q2Prompt, q2Opt1], [2, q3Prompt, q3Opt1], [3, q4Prompt, q4Opt1]] as const) {
+      await pForm.getByRole("button", { name: `第 ${stepIndex + 1} 题：${prompt}`, exact: true }).click();
+      if (stepIndex === 2) await pForm.getByRole("checkbox", { name: option, exact: true }).check();
+      else await pForm.getByRole("radio", { name: option, exact: true }).check();
+    }
+    await assertSingleRowSteps(phone);
+    await phone.screenshot({ path: info.outputPath("agy-803-mobile-all-answered.png"), animations: "disabled" });
+
+    // Submit on desktop and verify exact AGY wire payload.
+    await dForm.getByRole("button", { name: "提交", exact: true }).click();
+    for (const page of [desktop, phone]) {
+      await expect(page.locator(".message-body").getByText("好的，已按你的 4 项选择开始构思示例报告。", { exact: true })).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByRole("region", { name: "回答问题", exact: true })).toHaveCount(0);
+    }
+    expect(elicitationResult).toEqual({
+      action: "accept",
+      content: {
+        q1: "1",
+        q2_other: "浅灰主色 + 少量蓝色点缀",
+        q3: ["1", "2"],
+        q4: "1",
+      },
+    });
+  } finally {
+    await desktopContext.close().catch(() => {});
+    await phoneContext.close().catch(() => {});
+    await gateway.disconnect();
+    await adapter.destroy();
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("compact Other textarea prevents placeholder/iOS clipping, clears manual resize on collapse/step change, and handles blank headers cleanly (#805)", async ({ browser }, info) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "question-805-regressions-"));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve("dist") });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const desktopContext = await browser.newContext({ viewport: { width: 1024, height: 768 } });
+  const phone = await context.newPage();
+  const desktop = await desktopContext.newPage();
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','发布助手','fixture')");
+    const chat = await hub.store.createConversation("owner", ["alpha"], "提问回归验证", "q-805-reg");
+    const q1Prompt = "请选择发布通道";
+    const q2Prompt = "确认回滚策略";
+    const data: QuestionData = {
+      version: 1,
+      requestId: "req-805-reg",
+      questions: [
+        {
+          header: "",
+          question: q1Prompt,
+          multiSelect: false,
+          required: true,
+          allowFreeText: true,
+          input: { kind: "text", placeholder: "当てはまるものがない場合は回答を入力" },
+          options: [{ label: "稳定版" }, { label: "预览版" }],
+        },
+        {
+          header: "   ",
+          question: q2Prompt,
+          multiSelect: false,
+          required: true,
+          allowFreeText: true,
+          input: { kind: "text", placeholder: "Something else? Write your answer" },
+          options: [{ label: "自动回滚" }, { label: "人工确认" }],
+        },
+      ],
+    };
+    await hub.store.publishBotMessage("alpha", {
+      conversationId: chat.id,
+      blocks: [{
+        type: "card",
+        title: "2 个问题",
+        layout: { direction: "vertical", padding: "12px 12px 12px 12px" },
+        elements: [{
+          type: "form",
+          extra: { tarocub_questions: data },
+          children: [{ type: "button", name: "askq_submit", actionId: "reg-answer", extra: { form_action_type: "submit" } }],
+        }],
+      }],
+    });
+
+    for (const page of [phone, desktop]) {
+      await page.goto(hub.url);
+      await preparePairing(page, hub);
+      await page.getByRole("button", { name: "配对此设备", exact: true }).click();
+      await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
+      await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
+      await waitForClientOnline(page);
+      await showDisconnectedBots(page);
+      await selectConversation(page, chat.title);
+    }
+
+    // 1. Blank/whitespace headers degrade cleanly: compact step chips, fallback aria-label/title, no empty focusable h3.
+    const pForm = phone.getByRole("region", { name: "回答问题", exact: true });
+    await expect(pForm).toBeVisible();
+    await assertQuestionHeaderBodyAligned(phone);
+    await expect(pForm.locator(".question-steps button")).toHaveText(["第 1 题", "第 2 题"]);
+    const step1Btn = pForm.getByRole("button", { name: `第 1 题：${q1Prompt}`, exact: true });
+    const step2Btn = pForm.getByRole("button", { name: `第 2 题：${q2Prompt}`, exact: true });
+    await expect(step1Btn).toHaveAttribute("title", q1Prompt);
+    await expect(step2Btn).toHaveAttribute("title", q2Prompt);
+    await expect(pForm.locator("h3")).toHaveCount(0);
+    await expect(pForm.getByRole("heading", { name: q1Prompt, exact: true })).toHaveCount(1);
+
+    // 2. Japanese placeholder at 390px must stay single-line without vertical clipping.
+    const jaMetrics = await pForm.locator('textarea[name="q0_other"]').evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        height: el.getBoundingClientRect().height,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        whiteSpace: style.whiteSpace,
+        textOverflow: style.textOverflow,
+      };
+    });
+    expect(jaMetrics.height).toBeLessThan(60);
+    expect(jaMetrics.scrollHeight).toBeLessThanOrEqual(jaMetrics.clientHeight);
+    expect(jaMetrics.whiteSpace).toBe("nowrap");
+    expect(jaMetrics.textOverflow).toBe("ellipsis");
+    await phone.screenshot({ path: info.outputPath("question-805-ja-mobile-390.png"), animations: "disabled" });
+
+    // Switching to step 2 focuses the prompt heading (not an empty h3) and English placeholder at 320px does not clip.
+    await step2Btn.click();
+    await expect(pForm.locator("h3")).toHaveCount(0);
+    await expect(pForm.getByRole("heading", { name: q2Prompt, exact: true })).toBeFocused();
+    await phone.setViewportSize({ width: 320, height: 844 });
+    const enMetrics = await pForm.locator('textarea[name="q1_other"]').evaluate((el) => ({
+      height: el.getBoundingClientRect().height,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(enMetrics.height).toBeLessThan(60);
+    expect(enMetrics.scrollHeight).toBeLessThanOrEqual(enMetrics.clientHeight);
+    await phone.setViewportSize({ width: 390, height: 844 });
+
+    // 3. Simulated iOS >= 761px with fine pointer (16px textarea font floor) must not clip vertically.
+    const dForm = desktop.getByRole("region", { name: "回答问题", exact: true });
+    await expect(dForm).toBeVisible();
+    await assertQuestionHeaderBodyAligned(desktop);
+    await desktop.evaluate(() => { document.documentElement.dataset.platform = "ios"; });
+    const iosMetrics = await dForm.locator('textarea[name="q0_other"]').evaluate((el) => ({
+      fontSize: parseFloat(getComputedStyle(el).fontSize),
+      height: el.getBoundingClientRect().height,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(iosMetrics.fontSize).toBeGreaterThanOrEqual(16);
+    expect(iosMetrics.height).toBeLessThan(60);
+    expect(iosMetrics.scrollHeight).toBeLessThanOrEqual(iosMetrics.clientHeight);
+    await desktop.evaluate(() => { delete document.documentElement.dataset.platform; });
+
+    // 4. Manual vertical resize on expanded compact Other must reset on collapse (radio click) and step navigation.
+    const dOther0 = dForm.locator('textarea[name="q0_other"]');
+    await dOther0.focus();
+    await expect(dForm.locator(".question-custom.is-compact")).toHaveClass(/is-expanded/);
+    await dOther0.evaluate((el) => { el.style.height = "180px"; });
+    expect((await dOther0.boundingBox())!.height).toBeGreaterThanOrEqual(175);
+
+    // Selecting a radio option collapses the compact field and clears inline height.
+    await dForm.getByRole("radio", { name: "稳定版", exact: true }).check();
+    await expect(dForm.locator(".question-custom.is-compact")).not.toHaveClass(/is-expanded/);
+    expect(await dOther0.evaluate((el) => el.style.height)).toBe("");
+    expect((await dOther0.boundingBox())!.height).toBeLessThan(60);
+
+    // Expanding, resizing, and navigating to step 2 must not leak inline height to step 2's collapsed textarea.
+    await dOther0.focus();
+    await dOther0.evaluate((el) => { el.style.height = "180px"; });
+    expect((await dOther0.boundingBox())!.height).toBeGreaterThanOrEqual(175);
+    await dForm.getByRole("button", { name: `第 2 题：${q2Prompt}`, exact: true }).click();
+    const dOther1 = dForm.locator('textarea[name="q1_other"]');
+    await expect(dForm.locator(".question-custom.is-compact")).not.toHaveClass(/is-expanded/);
+    expect(await dOther1.evaluate((el) => el.style.height)).toBe("");
+    expect((await dOther1.boundingBox())!.height).toBeLessThan(60);
+  } finally {
+    await context.close().catch(() => {});
+    await desktopContext.close().catch(() => {});
     await hub.close();
     await rm(root, { recursive: true, force: true });
   }

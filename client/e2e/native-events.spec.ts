@@ -1,14 +1,15 @@
+import { generateKeyPairSync } from "node:crypto";
 import { test, expect, type Page } from "@playwright/test";
 import type { ViteDevServer } from "vite";
 import { fileURLToPath } from "node:url";
 import { createServer } from "./fixtures/vite.js";
 
 type Fixture = {
-  configure(platform: string, behavior?: Record<string, { fail?: number; hold?: boolean; replay?: unknown; remove?: "throw" | "reject"; removeEmit?: { name: string; value: unknown } }>, launch?: string): void;
+  configure(platform: string, behavior?: Record<string, { fail?: number; hold?: boolean; replay?: unknown; remove?: "throw" | "reject"; removeEmit?: { name: string; value: unknown } }>, launch?: string, appState?: boolean): void;
   mountHost(): void; mountUpdates(): Promise<void>; unmountUpdates(): void; mountWorkspace(): Promise<void>; start(kind: "native" | "push"): void; stop(): void; emit(name: string, value: unknown): void; release(name: string): void;
-  setAcceptNavigate(value: boolean): void; navigationReady(): void;
+  setAcceptNavigate(value: boolean): void; navigationReady(): void; navigateDeepLink(raw: string): boolean;
   enable(): void;
-  snapshot(): { resumes: number; enabling: string; navigations: { conversationId: string; hostId?: string }[]; errors: string[]; active: boolean; activeChanges: boolean[]; calls: string[]; handles: { name: string; removeCalls: number }[] };
+  snapshot(): { resumes: number; enabling: string; navigations: { conversationId: string; hostId?: string }[]; pairingImports: { serial: number; source?: string; payload?: { hubPublicKey: string; invite?: string }; error?: string }[]; errors: string[]; active: boolean; activeChanges: boolean[]; calls: string[]; handles: { name: string; removeCalls: number }[] };
 };
 declare global { interface Window { nativeEventsFixture: Fixture } }
 let server: ViteDevServer;
@@ -74,10 +75,11 @@ test("retained mobile events work while registration is still pending", async ({
 });
 
 test("stop fences pending native registrations and removes late handles exactly once", async ({ page }) => {
-  await page.evaluate(() => { const f = window.nativeEventsFixture; f.configure("ios", { launch: { hold: true }, appUrlOpen: { hold: true }, appStateChange: { hold: true } }, "tarocub://conversation/old"); f.start("native"); });
+  await page.evaluate(() => { const f = window.nativeEventsFixture; f.configure("ios", { launch: { hold: true }, appUrlOpen: { hold: true }, appStateChange: { hold: true }, pause: { hold: true } }, "tarocub://conversation/old"); f.start("native"); });
   await expect.poll(async () => (await snap(page)).calls).toContain("appStateChange");
-  await page.evaluate(() => { const f = window.nativeEventsFixture; f.stop(); f.stop(); f.emit("appStateChange", { isActive: true }); f.emit("appUrlOpen", { url: "tarocub://conversation/old" }); f.release("launch"); f.release("appUrlOpen"); f.release("appStateChange"); });
-  await expect.poll(async () => (await snap(page)).handles.map((h) => h.removeCalls)).toEqual([1, 1]);
+  await expect.poll(async () => (await snap(page)).calls).toContain("pause");
+  await page.evaluate(() => { const f = window.nativeEventsFixture; f.stop(); f.stop(); f.emit("appStateChange", { isActive: true }); f.emit("pause", undefined); f.emit("appUrlOpen", { url: "tarocub://conversation/old" }); f.release("launch"); f.release("appUrlOpen"); f.release("appStateChange"); f.release("pause"); });
+  await expect.poll(async () => (await snap(page)).handles.map((h) => h.removeCalls)).toEqual([1, 1, 1]);
   const state = await snap(page); expect(state.resumes).toBe(0); expect(state.navigations).toEqual([]);
 });
 
@@ -86,7 +88,7 @@ test("HostApp unmount cleans completed listeners without waiting for a pending p
   await expect.poll(async () => (await snap(page)).calls).toContain("appStateChange");
   await expect.poll(async () => (await snap(page)).calls).toContain("pushNotificationActionPerformed");
   await page.evaluate(() => window.nativeEventsFixture.stop());
-  await expect.poll(async () => (await snap(page)).handles.filter((h) => h.name !== "pushNotificationActionPerformed").map((h) => h.removeCalls)).toEqual([1, 1]);
+  await expect.poll(async () => (await snap(page)).handles.filter((h) => h.name !== "pushNotificationActionPerformed").map((h) => h.removeCalls)).toEqual([1, 1, 1]);
   await page.evaluate(() => {
     const f = window.nativeEventsFixture;
     f.emit("pushNotificationActionPerformed", { notification: { data: { id: "notice", title: "TaroCub", body: "test", conversationId: "old", messageId: "message", kind: "answer", at: 1 } } });
@@ -100,7 +102,7 @@ test("cleanup errors cannot retain active callbacks or prevent sibling cleanup",
   await page.evaluate(() => { const f = window.nativeEventsFixture; f.configure("ios", { appUrlOpen: { remove: "throw", removeEmit: { name: "appStateChange", value: { isActive: true } } }, appStateChange: { remove: "reject" } }); f.start("native"); });
   await expect.poll(async () => (await snap(page)).calls).toContain("appStateChange");
   await page.evaluate(() => { const f = window.nativeEventsFixture; f.stop(); f.emit("appStateChange", { isActive: true }); f.emit("appUrlOpen", { url: "tarocub://conversation/old" }); });
-  expect((await snap(page)).handles.map((h) => h.removeCalls)).toEqual([1, 1]);
+  expect((await snap(page)).handles.map((h) => h.removeCalls)).toEqual([1, 1, 1]);
   expect((await snap(page)).resumes).toBe(0); expect((await snap(page)).navigations).toEqual([]);
 });
 
@@ -217,7 +219,7 @@ for (const app of ["HostApp", "Workspace"] as const) test(`${app} closes native 
   await expect.poll(async () => (await snap(page)).calls).toContain("pushNotificationActionPerformed");
   await page.evaluate(() => window.nativeEventsFixture.stop());
   expect((await snap(page)).navigations).toEqual([]);
-  expect((await snap(page)).handles.map((h) => h.removeCalls)).toEqual([1, 1, 1]);
+  expect((await snap(page)).handles.map((h) => h.removeCalls)).toEqual([1, 1, 1, 1]);
 });
 
 test("cached conversations without Bot members remain readable without phantom Bot actions", async ({ page }) => {
@@ -441,4 +443,84 @@ test("Android appStateChange publishes inactive and active native presence trans
   expect(state.activeChanges).toEqual([false, true]);
   expect(state.active).toBe(true);
   expect(state.resumes).toBe(1);
+});
+
+test("push notification action listener ignores dismiss actions and navigates only on tap or omitted actionId", async ({ page }) => {
+  await page.evaluate(() => { const f = window.nativeEventsFixture; f.configure("ios"); f.start("push"); });
+  await expect.poll(async () => (await snap(page)).calls).toContain("pushNotificationActionPerformed");
+  await page.evaluate(() => {
+    const f = window.nativeEventsFixture;
+    const base = { id: "notice", title: "TaroCub", body: "Done", messageId: "msg1", hostId: "hub_" + "a".repeat(64), kind: "answer", at: 1 };
+    f.emit("pushNotificationActionPerformed", { actionId: "dismiss", notification: { data: { ...base, conversationId: "dismissed_chat" } } });
+    f.emit("pushNotificationActionPerformed", { actionId: "custom_other", notification: { data: { ...base, conversationId: "other_chat" } } });
+    f.emit("pushNotificationActionPerformed", { actionId: "tap", notification: { data: { ...base, conversationId: "tapped_chat" } } });
+    f.emit("pushNotificationActionPerformed", { notification: { data: { ...base, conversationId: "legacy_chat" } } });
+  });
+  expect((await snap(page)).navigations.map((n) => n.conversationId)).toEqual(["tapped_chat", "legacy_chat"]);
+});
+
+test("iOS startup App.getState and pause sync inactive presence without clobbering newer transitions", async ({ page }) => {
+  await page.evaluate(() => { const f = window.nativeEventsFixture; f.configure("ios", {}, undefined, false); f.start("native"); });
+  await expect.poll(async () => (await snap(page)).active).toBe(false);
+  expect((await snap(page)).activeChanges).toEqual([false]);
+  await page.evaluate(() => {
+    const f = window.nativeEventsFixture;
+    f.emit("appStateChange", { isActive: true });
+    f.emit("pause", undefined);
+  });
+  let state = await snap(page);
+  expect(state.active).toBe(false);
+  expect(state.activeChanges).toEqual([false, true, false]);
+  expect(state.resumes).toBe(1);
+
+  // A delayed startup App.getState({ isActive: false }) must not overwrite a
+  // newer appStateChange({ isActive: true }) that arrived while it was pending.
+  await page.evaluate(() => {
+    const f = window.nativeEventsFixture;
+    f.stop();
+    f.configure("ios", { getState: { hold: true } }, undefined, false);
+    f.start("native");
+  });
+  await expect.poll(async () => (await snap(page)).calls.filter((c) => c === "getState").length).toBe(2);
+  await page.evaluate(() => {
+    const f = window.nativeEventsFixture;
+    f.emit("appStateChange", { isActive: true });
+    f.release("getState");
+  });
+  await page.waitForTimeout(30);
+  state = await snap(page);
+  expect(state.active).toBe(true);
+});
+
+test("Linux HostApp delivers deferred tarobird://pair and live tarocub://pair deep links into Pairing", async ({ page }) => {
+  const hubKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const invite = "i".repeat(43);
+  const data = encodeURIComponent(JSON.stringify({ v: 1, kind: "connect", hubPublicKey: hubKey, routes: [{ name: "Direct", url: "https://100.64.0.1:8788" }] }));
+  const tarobirdLink = `tarobird://pair?data=${data}&invite=${invite}`;
+  const tarocubLink = `tarocub://pair?data=${data}&invite=${"j".repeat(43)}`;
+
+  const preMountHandled = await page.evaluate((link) => {
+    const f = window.nativeEventsFixture;
+    f.configure("web");
+    // Phase 1 registers pairing deep links in the Linux desktop App only.
+    Object.assign(window, { tarobotDesktop: { version: 1, engine: "electron", platform: "linux", on: () => () => {}, openSocket: async () => {},
+      invoke: async (command: string) => command === "desktop_launch_links" ? [] : command === "desktop_host" ? { running: false } : undefined } });
+    const handled = f.navigateDeepLink(link);
+    f.mountHost();
+    return handled;
+  }, tarobirdLink);
+  expect(preMountHandled).toBe(false);
+  await expect.poll(async () => (await snap(page)).pairingImports.length).toBe(1);
+  expect((await snap(page)).pairingImports[0]).toMatchObject({
+    source: "deep-link",
+    payload: { hubPublicKey: hubKey, invite },
+  });
+
+  const liveHandled = await page.evaluate((link) => window.nativeEventsFixture.navigateDeepLink(link), tarocubLink);
+  expect(liveHandled).toBe(true);
+  await expect.poll(async () => (await snap(page)).pairingImports.length).toBe(2);
+  expect((await snap(page)).pairingImports[1]).toMatchObject({
+    source: "deep-link",
+    payload: { hubPublicKey: hubKey, invite: "j".repeat(43) },
+  });
 });

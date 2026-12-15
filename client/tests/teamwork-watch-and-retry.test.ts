@@ -2,7 +2,7 @@ import type { TeamworkRun } from "../../src/client-protocol/teamwork.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { jsonSchema, type Message } from "../../src/client-protocol/index.js";
-import { teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork.js";
+import { teamworkPendingApprovalSchema, teamworkRunSchema, teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork.js";
 import { applyCoreEngineEvent, initialCoreRunState, renderCoreRunCard, renderCoreRunCardCompact } from "../../src/core/card-renderer.js";
 import { withChannelProfile } from "../../src/core/channel-profile.js";
 import { createRunRecord, recordRunEvent } from "../../src/core/run-record.js";
@@ -506,4 +506,453 @@ it("settles parallel App nodes on stop and discards a late result after a new ru
   expect(orchestrator.currentRun).toEqual(second);
   expect(execute.mock.calls.filter(([input]) => input.run.goal === "First").map(([input]) => input.node.id)).toEqual([a!.id, "b", "c"]);
   expect(vi.mocked(callbacks.onRunUpdate).mock.calls.at(-1)?.[0].id).toBe(second.id);
+});
+
+function questionCardMessage(
+  id: string,
+  conversationId: string,
+  replyTo: string,
+  botId: string,
+  title: string,
+  questions: Array<{ header: string; question: string; options: Array<{ label: string; description?: string }> }>,
+): Message {
+  return message(id, conversationId, {
+    authorId: botId,
+    replyTo,
+    blocks: [{
+      type: "card",
+      title,
+      elements: [{
+        type: "form",
+        name: "askq_form",
+        extra: {
+          tarocub_questions: {
+            version: 1,
+            requestId: `req_${id}`,
+            questions: questions.map(q => ({
+              ...q,
+              multiSelect: false,
+              required: true,
+              allowFreeText: true,
+            })),
+          },
+        },
+        children: [{
+          type: "button",
+          name: "askq_submit",
+          text: "Submit",
+          actionId: `act_${id}`,
+          extra: { form_action_type: "submit" },
+        }],
+      }],
+    }],
+  });
+}
+
+it.each(["auto_resolve", "upstream_resolve"] as const)(
+  "pauses side-effect confirmation cards in the App runner under %s without submitting or consulting upstream",
+  async (questionPolicy) => {
+    const { orchestrator, workflow, messages, send, start } = fixture("manual");
+    workflow.questionPolicy = questionPolicy;
+    const running = start("Produce and publish");
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+      const inputA = messages.conv_a![0]!;
+      messages.conv_a!.push(message("reply_a", "conv_a", { authorId: "bot_a", replyTo: inputA.id }));
+
+      await vi.advanceTimersByTimeAsync(1_500);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+      const inputB = messages.conv_b![0]!;
+      messages.conv_b!.push(questionCardMessage(
+        "confirm_pub",
+        "conv_b",
+        inputB.id,
+        "bot_b",
+        "发布确认",
+        [{
+          header: "发布确认",
+          question: "是否立即发布到小红书？",
+          options: [{ label: "确认发布（推荐）" }, { label: "先不发" }],
+        }],
+      ));
+
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(orchestrator.currentRun?.nodeStates.b).toMatchObject({
+        status: "blocked",
+        pendingApproval: { messageId: "confirm_pub", title: "发布确认" },
+      });
+      // Must neither auto-submit interaction.submit nor consult upstream node A.
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls.some(([frame]) => (frame as { type?: string }).type === "interaction.submit")).toBe(false);
+    } finally {
+      orchestrator.stop();
+      await running;
+    }
+  },
+);
+
+it("still auto-resolves routine choice cards in the App runner under auto_resolve", async () => {
+  const { orchestrator, workflow, messages, send, start } = fixture("manual");
+  workflow.questionPolicy = "auto_resolve";
+  const running = start("Choose backend");
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const inputA = messages.conv_a![0]!;
+    messages.conv_a!.push(questionCardMessage(
+      "routine_q",
+      "conv_a",
+      inputA.id,
+      "bot_a",
+      "Storage",
+      [{
+        header: "Storage",
+        question: "Which persistence backend should we use?",
+        options: [{ label: "In-memory only" }, { label: "SQLite (Recommended)" }],
+      }],
+    ));
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    await vi.waitFor(() => expect(
+      send.mock.calls.some(([frame]) => (frame as { type?: string }).type === "interaction.submit"),
+    ).toBe(true));
+    const submitCall = send.mock.calls.find(([frame]) => (frame as { type?: string }).type === "interaction.submit")![0] as unknown as {
+      messageId: string;
+      values: Record<string, unknown>;
+    };
+    expect(submitCall).toMatchObject({ messageId: "routine_q", values: { q0: "1" } });
+    expect(orchestrator.currentRun?.resolvedQuestions).toHaveLength(1);
+    expect(orchestrator.currentRun?.resolvedQuestions[0]!.chosenAnswer).toBe("SQLite (Recommended)");
+  } finally {
+    orchestrator.stop();
+    await running;
+  }
+});
+
+it("pauses Codex MCP consent cards under upstream_resolve without consulting upstream or submitting", async () => {
+  const { orchestrator, workflow, messages, send, start } = fixture("manual");
+  workflow.questionPolicy = "upstream_resolve";
+  const running = start("Send customer summary");
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const inputA = messages.conv_a![0]!;
+    messages.conv_a!.push(message("reply_a", "conv_a", { authorId: "bot_a", replyTo: inputA.id }));
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    const inputB = messages.conv_b![0]!;
+    messages.conv_b!.push(questionCardMessage(
+      "mcp_consent",
+      "conv_b",
+      inputB.id,
+      "bot_b",
+      "Gmail · 确认",
+      [{
+        header: "Gmail · 确认",
+        question: "是否允许调用工具？\n\nMCP 服务: gmail\n\n工具: send_email",
+        options: [{ label: "允许本次" }, { label: "本会话允许" }, { label: "始终允许" }, { label: "拒绝" }],
+      }],
+    ));
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(orchestrator.currentRun?.nodeStates.b).toMatchObject({
+      status: "blocked",
+      pendingApproval: { messageId: "mcp_consent", title: "Gmail · 确认" },
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls.some(([frame]) => (frame as { type?: string }).type === "interaction.submit")).toBe(false);
+  } finally {
+    orchestrator.stop();
+    await running;
+  }
+});
+
+it.each([
+  ["header", "H".repeat(260), "Short title"],
+  ["title", "   ", "T".repeat(260)],
+] as const)("clamps pausedQuestionApproval.title to schema-valid <=200 chars for overlong %s", async (_source, header, title) => {
+  const { orchestrator, workflow, messages, send, start } = fixture("manual");
+  workflow.questionPolicy = "pause_branch";
+  const running = start("Review long header");
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const inputA = messages.conv_a![0]!;
+    messages.conv_a!.push(questionCardMessage(
+      "long_q",
+      "conv_a",
+      inputA.id,
+      "bot_a",
+      title,
+      [{
+        header,
+        question: "Q".repeat(450),
+        options: [{ label: "Continue" }, { label: "Cancel" }],
+      }],
+    ));
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    const approval = orchestrator.currentRun?.nodeStates.a?.pendingApproval;
+    expect(approval).toBeDefined();
+    expect(approval!.title!.length).toBeLessThanOrEqual(180);
+    expect(approval!.title!.length).toBeGreaterThan(0);
+    expect(approval!.detail!.length).toBeLessThanOrEqual(320);
+    expect(() => teamworkPendingApprovalSchema.parse(approval)).not.toThrow();
+    expect(() => teamworkRunSchema.parse(orchestrator.currentRun)).not.toThrow();
+  } finally {
+    orchestrator.stop();
+    await running;
+  }
+});
+
+it.each(["pause_branch", "auto_resolve"] as const)(
+  "waits for the Bot's resumed final reply after an owner submits a paused question card (%s)",
+  async (questionPolicy) => {
+    const { orchestrator, workflow, messages, send, start } = fixture("manual");
+    workflow.questionPolicy = questionPolicy;
+    workflow.nodes = [workflow.nodes[0]!];
+    workflow.edges = [];
+    const running = start("Confirm before proceeding");
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+      const inputA = messages.conv_a![0]!;
+      const qMsg = questionCardMessage(
+        `paused_q_${questionPolicy}`,
+        "conv_a",
+        inputA.id,
+        "bot_a",
+        "发布确认",
+        [{
+          header: "发布确认",
+          question: "是否立即发布到公开渠道？",
+          options: [{ label: "确认发布 (Recommended)" }, { label: "先不发" }],
+        }],
+      );
+      messages.conv_a!.push(qMsg);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(orchestrator.currentRun?.nodeStates.a).toMatchObject({
+        status: "blocked",
+        pendingApproval: { messageId: qMsg.id },
+      });
+
+      // Owner submits -> Core flips card in place to "✅ 已提交" while Bot is still generating.
+      qMsg.version = 2;
+      qMsg.status = "complete";
+      qMsg.blocks = [{
+        type: "card",
+        title: "✅ 已提交",
+        summary: "已提交",
+        elements: [{ type: "markdown", text: "**发布确认**: 先不发\n答案已收到，无需重复提交。" }],
+      }];
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(orchestrator.currentRun?.status).toBe("running");
+      expect(orchestrator.currentRun?.nodeStates.a?.status).toBe("running");
+      expect(orchestrator.currentRun?.nodeStates.a?.pendingApproval).toBeUndefined();
+
+      // A reply on the original input alone is insufficient. The Host binds
+      // the final continuation to the action that answered this exact card.
+      const state = initialCoreRunState("test", "private");
+      state.status = "done";
+      state.nativeRun = createRunRecord();
+      state.nativeRun.phase = "done";
+      state.nativeRun.endedAt = Date.now();
+      state.blocks = [{ kind: "text", content: "PUBLISH_DECISION=先不发", streaming: false }];
+      const resumed = nativeReplyCard(state);
+      resumed.extra = { ...resumed.extra, teamworkConfirmedBy: [qMsg.id] };
+      messages.conv_a!.push(message("resumed_reply", "conv_a", {
+        replyTo: inputA.id,
+        blocks: [resumed],
+      }));
+      await vi.advanceTimersByTimeAsync(1_500);
+      const done = await running;
+      expect(done.status).toBe("completed");
+      expect(done.resolvedQuestions).toEqual([]);
+      expect(done.nodeStates.a).toMatchObject({
+        status: "completed",
+        lastMessageId: "resumed_reply",
+        fullOutput: "PUBLISH_DECISION=先不发",
+      });
+    } finally {
+      orchestrator.stop();
+      await running.catch(() => undefined);
+    }
+  },
+);
+
+it("does not complete prematurely when an owner-answered question or approval card flips in place before the Bot replies", async () => {
+  const { orchestrator, workflow, messages, send, start } = fixture("manual");
+  workflow.questionPolicy = "pause_branch";
+  workflow.nodes = [workflow.nodes[0]!];
+  workflow.edges = [];
+  const running = start("Confirm environment");
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const inputA = messages.conv_a![0]!;
+
+    // 1. Bot emits an AskUserQuestion card and pauses the node.
+    const qMsg: Message = message("ask_env", "conv_a", {
+      authorId: "bot_a",
+      replyTo: inputA.id,
+      blocks: [{
+        type: "card",
+        title: "选择环境",
+        elements: [{
+          type: "form",
+          name: "askq_form",
+          extra: {
+            tarocub_questions: {
+              version: 1,
+              requestId: "req_env",
+              questions: [{
+                header: "Target Env",
+                question: "Pick Staging or Production",
+                multiSelect: false,
+                required: true,
+                allowFreeText: true,
+                options: [{ label: "Staging" }, { label: "Production" }],
+              }],
+            },
+          },
+          children: [{
+            type: "button",
+            name: "askq_submit",
+            text: "提交",
+            actionId: "act_env",
+            extra: { form_action_type: "submit" },
+          }],
+        }],
+      }],
+    });
+    messages.conv_a!.push(qMsg);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(orchestrator.currentRun?.nodeStates.a).toMatchObject({
+      status: "blocked",
+      pendingApproval: { messageId: "ask_env" },
+    });
+
+    // 2. Owner answers inline -> Core flips ask_env in place to "✅ 已提交" while Bot is still generating.
+    qMsg.version = 2;
+    qMsg.status = "complete";
+    qMsg.blocks = [{
+      type: "card",
+      title: "✅ 已提交",
+      summary: "已提交",
+      elements: [{ type: "markdown", text: "**Target Env**: Staging\n答案已收到，无需重复提交。" }],
+    }];
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(orchestrator.currentRun?.status).toBe("running");
+    expect(orchestrator.currentRun?.nodeStates.a?.status).toBe("running");
+    expect(orchestrator.currentRun?.nodeStates.a?.pendingApproval).toBeUndefined();
+
+    // 3. Bot requests a tool approval card, owner approves -> card flips in place before final reply.
+    const apprMsg: Message = message("appr_tool", "conv_a", {
+      authorId: "bot_a",
+      replyTo: inputA.id,
+      blocks: [{
+        type: "card",
+        summary: "请求审批：Bash",
+        elements: [
+          { type: "markdown", text: "**请求审批**\nBash" },
+          {
+            type: "button",
+            text: "允许本次",
+            actionId: "act_allow",
+            style: "primary",
+            value: { cctb_lark: "approval", requestId: "req_appr_1", decision: "allow_once" },
+          },
+        ],
+      }],
+    });
+    messages.conv_a!.push(apprMsg);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(orchestrator.currentRun?.nodeStates.a).toMatchObject({
+      status: "blocked",
+      pendingApproval: { messageId: "appr_tool" },
+    });
+
+    apprMsg.version = 2;
+    apprMsg.status = "complete";
+    apprMsg.blocks = [{
+      type: "card",
+      summary: "已允许 — Bash",
+      elements: [{ type: "markdown", text: "**请求审批**\nBash" }, { type: "markdown", text: "已允许" }],
+    }];
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(orchestrator.currentRun?.status).toBe("running");
+    expect(orchestrator.currentRun?.nodeStates.a?.status).toBe("running");
+
+    // 4. Bot finally posts its resumed output -> node completes with CONFIRMED_ENV=Staging!
+    messages.conv_a!.push(message("final_env", "conv_a", {
+      authorId: "bot_a",
+      replyTo: inputA.id,
+      blocks: [{ type: "text", text: "CONFIRMED_ENV=Staging" }],
+    }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    const done = await running;
+    expect(done.status).toBe("completed");
+    expect(done.nodeStates.a).toMatchObject({
+      status: "completed",
+      lastMessageId: "final_env",
+      fullOutput: "CONFIRMED_ENV=Staging",
+    });
+  } finally {
+    orchestrator.stop();
+    await running.catch(() => undefined);
+  }
+});
+
+
+it.each(["manual", "watch"] as const)("hands off only the answer to a marked choice in %s mode", async mode => {
+  const { orchestrator, messages, send, start } = fixture(mode);
+  const running = start(mode === "manual" ? "Prepare an example" : "");
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    if (mode === "watch") messages.conv_a!.push(input("watched", "ordinary"));
+    const original = messages.conv_a![0]!.id;
+    const pending = message("confirmation", "conv_a", {
+      replyTo: original,
+      blocks: [{ type: "card", title: "[本人确认] Publish?", elements: [
+        { type: "button", text: "Wait", actionId: "wait",
+          value: { cctb_lark: "choice", conversationKey: "example", label: "Wait" } },
+      ] }],
+    });
+    messages.conv_a!.push(pending, message("draft", "conv_a", {
+      replyTo: original, blocks: [{ type: "text", text: "PRE_CONFIRMATION_DRAFT" },
+        { type: "file", attachmentId: "old_attachment", mime: "text/plain", name: "draft.txt", size: 4 }],
+    }));
+    await vi.advanceTimersByTimeAsync(2_600);
+    expect(orchestrator.currentRun?.nodeStates.a).toMatchObject({ status: "blocked", pendingApproval: { messageId: pending.id } });
+    const downstream = () => send.mock.calls.filter(([frame]) => frame.conversationId === "conv_b");
+    expect(downstream()).toHaveLength(0);
+
+    pending.blocks = [{ type: "card", title: "✅ Choice received", summary: "Choice received", elements: [] }];
+    pending.version++;
+    await vi.advanceTimersByTimeAsync(2_600);
+    expect(downstream()).toHaveLength(0);
+
+    messages.conv_a!.push(message("unrelated", "conv_a", { replyTo: original }));
+    await vi.advanceTimersByTimeAsync(2_600);
+    expect(downstream()).toHaveLength(0);
+
+    const state = initialCoreRunState("test", "private");
+    state.status = "done";
+    state.nativeRun = createRunRecord();
+    state.nativeRun.phase = "done";
+    state.nativeRun.endedAt = Date.now();
+    state.blocks = [{ kind: "text", content: "OWNER_CHOSE_WAIT", streaming: false }];
+    const reply = nativeReplyCard(state);
+    reply.extra = { ...reply.extra, teamworkConfirmedBy: [pending.id] };
+    messages.conv_a!.push(message("answer", "conv_a", { replyTo: pending.id, blocks: [reply] }));
+    await vi.advanceTimersByTimeAsync(5_200);
+    expect(downstream()).toHaveLength(1);
+    expect(downstream()[0]![0]).toMatchObject({ text: expect.stringContaining("OWNER_CHOSE_WAIT"), attachments: [] });
+    expect(downstream()[0]![0].text).not.toMatch(/PRE_CONFIRMATION_DRAFT|unrelated/);
+  } finally {
+    orchestrator.stop();
+    await running;
+  }
 });

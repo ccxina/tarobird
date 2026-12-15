@@ -4,7 +4,7 @@ import { focusComposerBackground, useComposerPaste } from "./composer-paste.js";
 import { ComposerVoiceButton, ComposerVoiceRecording } from "./ComposerVoice.js";
 import { useVoiceRecorder } from "./useVoiceRecorder.js";
 import { useComposerSize } from "./useComposerSize.js";
-import { useEffect, useLayoutEffect, useRef, useState, Fragment, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, Fragment, type ReactNode, type RefObject } from "react";
 import { ArrowDown, ArrowUp, CircleStop, Copy, PanelRight, RotateCcw, TextQuote, X } from "lucide-react";
 import { MarkdownText } from "./MarkdownText.js";
 import { AttachmentImage } from "./AttachmentImage.js";
@@ -19,7 +19,7 @@ import { t, useLocale } from "./i18n.js";
 import { hasPendingBubbleTiming, hasPendingComposerTiming, markSendTimingComposerCleared, markSendTimingSideVisible } from "./send-timing.js";
 import "./side-conversation.css";
 
-export function SideConversation({ side, online, visible, appearance, mainRecording, recordingChanged, close, returnToComposer, insert, trigger }: { side: SideConversationController; online: boolean; visible: boolean; appearance: string; mainRecording: boolean; recordingChanged(busy: boolean): void; close(): void; returnToComposer(): void; insert(text: string): void; trigger: RefObject<HTMLButtonElement | null> }) {
+export function SideConversation({ side, tabRow, online, visible, appearance, mainRecording, recordingChanged, close, returnToComposer, insert, trigger }: { side: SideConversationController; tabRow?: ReactNode; online: boolean; visible: boolean; appearance: string; mainRecording: boolean; recordingChanged(busy: boolean): void; close(): void; returnToComposer(): void; insert(text: string): void; trigger: RefObject<HTMLButtonElement | null> }) {
   const locale = useLocale();
   const panel = useRef<HTMLElement>(null), input = useRef<HTMLTextAreaElement>(null), log = useRef<HTMLDivElement>(null), compose = useRef<HTMLFormElement>(null);
   const follow = useRef(side.scroll.follow);
@@ -84,7 +84,8 @@ export function SideConversation({ side, online, visible, appearance, mainRecord
     if (!side.draft && !side.files.length && !side.view?.exchanges.length && !busy && !voice.busy) closePanel(); else returnToComposer();
   }}>
     <SidePanelResize panel={panel} visible={visible} controls="side-conversation" label={t("调整侧边对话宽度")}/>
-    <header className="side-heading"><div><h2><PanelRight size={16}/>{t("侧边对话")}</h2></div><div className="side-heading-actions"><button className="icon-button" disabled={!online} aria-label={t("基于最新主对话重新开始")} title={t("基于最新主对话重新开始")} onClick={() => { void side.open(side.draft, true); focusInput(); }}><RotateCcw size={16}/></button><button className="icon-button" aria-label={t("关闭侧边对话")} title={t("关闭侧边对话")} onClick={closePanel}><X size={18}/></button></div></header>
+    {tabRow}
+    <header className="side-heading"><div><h2><PanelRight size={16}/>{t("侧边对话")}</h2></div><div className="side-heading-actions"><button className="icon-button" disabled={!online} aria-label={t("基于最新主对话重新开始")} title={t("基于最新主对话重新开始")} onClick={() => { void side.open(side.draft, true); focusInput(); }}><RotateCcw size={16}/></button>{!tabRow && <button className="icon-button" aria-label={t("关闭侧边对话")} title={t("关闭侧边对话")} onClick={closePanel}><X size={18}/></button>}</div></header>
     <div ref={log} className="side-log" role="log" aria-live="off" onScroll={event => { const node = event.currentTarget; follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48; side.scroll.top = node.scrollTop; side.scroll.follow = follow.current; if (follow.current) setLatest(false); }}>
       {!side.view?.exchanges.length && <div className="side-empty"><span className="side-empty-icon"><PanelRight size={24}/></span><h3>{t("问问主对话")}</h3><p>{t("理清一个细节，再回到正在做的事。")}</p><div className="side-suggestions">{["总结目前进展", "解释上一条回复", "还有哪些风险或遗漏？"].map(text => <button key={text} disabled={busy} onClick={() => choose(t(text))}>{t(text)}<ArrowUp size={13}/></button>)}</div></div>}
       {!!side.view?.omitted && <p className="side-omitted">{t("已省略 {0} 轮较早的侧边问答", side.view.omitted)}</p>}

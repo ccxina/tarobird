@@ -6,8 +6,8 @@ import { discoverEngineDirectories } from "./engine-discovery.js";
 import { deepseekExecutableOverride } from "../runtime/deepseek-executable.js";
 import { isLiveHostEnvironment, markLiveHostEnvironment, mergeWindowsPathEntries, readWindowsPathEntries, setCanonicalWindowsPath } from "../runtime/windows-registry-path.js";
 
-export const HOST_ENGINE_EXECUTABLE_KEYS = ["CODEX_EXECUTABLE", "CLAUDE_EXECUTABLE", "ANTIGRAVITY_EXECUTABLE", "KIMI_EXECUTABLE", "DSH_EXECUTABLE", "PI_EXECUTABLE", "OMP_EXECUTABLE"] as const;
-export const HOST_CONFIG_DIRECTORY_KEYS = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "DSH_HOME", "TAROBOT_DSH_DESKTOP_HOME", "KIMI_CODE_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_CONFIG_DIR", "OMP_CONFIG_DIR", "OMP_PROFILE"] as const;
+export const HOST_ENGINE_EXECUTABLE_KEYS = ["CODEX_EXECUTABLE", "CLAUDE_EXECUTABLE", "ANTIGRAVITY_EXECUTABLE", "KIMI_EXECUTABLE", "DSH_EXECUTABLE", "PI_EXECUTABLE", "OMP_EXECUTABLE", "OPENCODE_EXECUTABLE"] as const;
+export const HOST_CONFIG_DIRECTORY_KEYS = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "DSH_HOME", "TAROBOT_DSH_DESKTOP_HOME", "KIMI_CODE_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_CONFIG_DIR", "OMP_CONFIG_DIR", "OMP_PROFILE", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] as const;
 export const HOST_PROXY_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"] as const;
 export const HOST_PRESERVED_ENVIRONMENT_KEYS = [...HOST_ENGINE_EXECUTABLE_KEYS, ...HOST_CONFIG_DIRECTORY_KEYS, ...HOST_PROXY_KEYS] as const;
 export type HostEnvironmentOptions = { platform?: NodeJS.Platform; home?: string; executable?: string; env?: NodeJS.ProcessEnv };
@@ -17,7 +17,7 @@ export function hostProcessEnvironment(options: HostEnvironmentOptions = {}): No
   const platform = options.platform ?? process.platform, windows = platform === "win32", p = windows ? path.win32 : path.posix;
   const home = options.home ?? os.homedir(), env = options.env ?? process.env;
   const lookup = (key: string) => env[key] ?? (windows ? Object.entries(env).find(([name]) => name.toUpperCase() === key)?.[1] : undefined);
-  const paths = [p.dirname(options.executable ?? process.execPath), p.join(home, ".local/bin"), p.join(home, ".npm-global/bin"), p.join(home, ".kimi-code/bin")];
+  const paths = [p.dirname(options.executable ?? process.execPath), p.join(home, ".local/bin"), p.join(home, ".npm-global/bin"), p.join(home, ".kimi-code/bin"), p.join(home, ".opencode/bin")];
   if (windows) {
     if (lookup("APPDATA")) paths.push(p.join(lookup("APPDATA")!, "npm"));
     paths.push(p.join(home, ".cargo/bin"), p.join(home, "scoop/shims"));

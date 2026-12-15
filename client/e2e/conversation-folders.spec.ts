@@ -1,4 +1,4 @@
-import { openFolderManager } from './fixtures/mobile.js';
+import { openFolderManager, setListOption, showDisconnectedBots, mobileHome, openMobileHome, waitForClientOnline } from './fixtures/mobile.js';
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { test, expect, type Locator, type Page, type WebSocketRoute } from '@playwright/test';
 import { createHash } from 'node:crypto';
@@ -8,7 +8,6 @@ import path from 'node:path';
 import { HOST_PROFILE_KEY } from "../../src/hub/host-profile.js";
 import { HubServer } from '../../src/hub/server.js';
 import { ConversationFolders } from '../../src/hub/conversation-folders.js';
-import { showDisconnectedBots, mobileHome, openMobileHome, waitForClientOnline } from './fixtures/mobile.js';
 import { clickAppAction } from './fixtures/desktop-actions.js';
 import { colorPalettes } from '../src/palettes.js';
 
@@ -791,7 +790,7 @@ test('desktop and phone share folders, moves, rename and deletion without losing
     await composer.fill('草稿要保留');
     await sidebar(page).getByRole('button', { name: '按对话', exact: true }).click();
     await createFolder(page, '工作');
-    await expect(mobileHome(phone).getByRole('button', { name: /^工作/ })).toBeVisible();
+    await expect(mobileHome(phone).locator('.folder-heading').filter({ hasText: '工作' })).toBeVisible();
     await desktopMove(page, chat.id, '工作');
     await desktopMove(page, group.id, '工作');
     const state = await new ConversationFolders(hub.store.db).read('owner');
@@ -1023,4 +1022,285 @@ for (const width of [1360, 390]) test(`folder dialogs release modal state when n
     expect((await new ConversationFolders(a.store.db).read('owner')).folders.map(folder => folder.name)).toEqual(['已保存分组']);
     expect((await new ConversationFolders(b.store.db).read('owner')).folders).toEqual([]);
   } finally { await page.close(); await a.close(); await b.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+async function startAvatarFolderDrag(page: Page, avatar: Locator) {
+  await expect(avatar).toBeVisible();
+  const box = (await avatar.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await expect(page.locator('.folder-drag-preview')).toBeVisible({ timeout: 2000 });
+  return { x, y };
+}
+
+test('desktop long-press on conversation avatar drags to collapsed folders and temporary Unfiled while short click selects', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1360, height: 900 });
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folder-avatar-drag-'));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve('dist') });
+  const folders = new ConversationFolders(hub.store.db);
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','助手','fixture')");
+    const chat = await hub.store.createConversation('owner', ['bot'], '方案讨论', 'chat');
+    const other = await hub.store.createConversation('owner', ['bot'], '周报整理', 'other');
+    await folders.change('owner', { type: 'create', id: 'work', name: '工作', conversationId: chat.id, revision: 0 });
+    await folders.change('owner', { type: 'move', conversationId: other.id, folderId: 'work', revision: 1 });
+    await folders.change('owner', { type: 'create', id: 'life', name: '生活', revision: 2 });
+
+    await pair(page, hub);
+    await sidebar(page).getByRole('button', { name: '按对话', exact: true }).click();
+
+    // Unfiled starts hidden because all conversations are inside "work".
+    await expect(sidebar(page).locator('.conversation-folder[data-folder-id=""]')).toHaveCount(0);
+
+    // Short click on the avatar still selects the conversation immediately without starting drag.
+    const chatRow = sidebar(page).locator(`[data-conversation-id="${chat.id}"]`);
+    const otherRow = sidebar(page).locator(`[data-conversation-id="${other.id}"]`);
+    await chatRow.locator('[data-folder-drag-avatar]').click();
+    await expect(chatRow).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('.folder-drag-preview')).toHaveCount(0);
+    const composer = workspace(page).getByRole('textbox', { name: '消息', exact: true });
+    await composer.fill('拖动其他对话时保留草稿');
+
+    // Collapse "life" so we verify dropping directly onto a collapsed folder heading.
+    const lifeSection = sidebar(page).locator('.conversation-folder[data-folder-id="life"]');
+    const lifeHeading = lifeSection.locator('.folder-heading');
+    await lifeHeading.click();
+    await expect(lifeHeading).toHaveAttribute('aria-expanded', 'false');
+
+    // Long-press other's avatar and drag onto collapsed "life".
+    await startAvatarFolderDrag(page, otherRow.locator('[data-folder-drag-avatar]'));
+    await expect(otherRow).toHaveAttribute('data-folder-dragging', 'true');
+    await expect(lifeSection).toHaveAttribute('data-folder-drop-eligible', 'true');
+    await expect(sidebar(page).locator('[data-folder-temp-unfiled="true"]')).toBeVisible();
+
+    const lifeBox = (await lifeHeading.boundingBox())!;
+    await page.mouse.move(lifeBox.x + lifeBox.width / 2, lifeBox.y + lifeBox.height / 2, { steps: 8 });
+    await expect(lifeSection).toHaveAttribute('data-folder-drop-over', 'true');
+    await expect(page.locator('.folder-drag-preview')).toContainText('周报整理');
+    await expect(page.locator('.folder-drag-preview')).toContainText('移至「生活」');
+    await page.screenshot({ path: info.outputPath('desktop-avatar-drag-light.png'), animations: 'disabled' });
+    await page.mouse.up();
+
+    // Collapsed folder stays collapsed, current chat & draft stay untouched, and move commits.
+    await expect(page.locator('.folder-drag-preview')).toHaveCount(0);
+    await expect(lifeHeading).toHaveAttribute('aria-expanded', 'false');
+    await expect(chatRow).toHaveAttribute('aria-current', 'page');
+    await expect(composer).toHaveValue('拖动其他对话时保留草稿');
+    await expect.poll(async () => (await folders.read('owner')).assignments.find(a => a.conversationId === other.id)?.folderId).toBe('life');
+
+    // Expand "life" and drag "other" into the temporary Unfiled drop zone.
+    await lifeHeading.click();
+    await expect(lifeSection.locator(`[data-conversation-id="${other.id}"]`)).toBeVisible();
+    await startAvatarFolderDrag(page, lifeSection.locator(`[data-conversation-id="${other.id}"] [data-folder-drag-avatar]`));
+    const tempUnfiled = sidebar(page).locator('[data-folder-temp-unfiled="true"]');
+    await expect(tempUnfiled).toBeVisible();
+    const unfiledBox = (await tempUnfiled.boundingBox())!;
+    await page.mouse.move(unfiledBox.x + unfiledBox.width / 2, unfiledBox.y + unfiledBox.height / 2, { steps: 8 });
+    await expect(tempUnfiled).toHaveAttribute('data-folder-drop-over', 'true');
+    await expect(page.locator('.folder-drag-preview')).toContainText('移至「未分组」');
+    await page.mouse.up();
+
+    await expect(sidebar(page).locator(`.conversation-folder[data-folder-id=""] [data-conversation-id="${other.id}"]`)).toBeVisible();
+    await expect.poll(async () => (await folders.read('owner')).assignments.some(a => a.conversationId === other.id)).toBe(false);
+
+    // Escape cancels mid-drag without changing assignments or selecting another row.
+    const lifeBoxAfterMove = (await lifeHeading.boundingBox())!;
+    await startAvatarFolderDrag(page, chatRow.locator('[data-folder-drag-avatar]'));
+    await page.mouse.move(lifeBoxAfterMove.x + lifeBoxAfterMove.width / 2, lifeBoxAfterMove.y + lifeBoxAfterMove.height / 2, { steps: 6 });
+    await expect(lifeSection).toHaveAttribute('data-folder-drop-over', 'true');
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await expect(page.locator('.folder-drag-preview')).toHaveCount(0);
+    await expect(sidebar(page).locator('[data-folder-drop-over="true"]')).toHaveCount(0);
+    await expect(sidebar(page).locator(`[data-folder-id="work"] [data-conversation-id="${chat.id}"]`)).toBeVisible();
+
+    await page.reload();
+    await waitForClientOnline(page);
+    await expect(sidebar(page).locator(`[data-folder-id="work"] [data-conversation-id="${chat.id}"]`)).toBeVisible();
+    await expect(sidebar(page).locator(`[data-folder-id=""] [data-conversation-id="${other.id}"]`)).toBeVisible();
+  } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('desktop avatar drag enforces host boundaries in combined and host-grouped multi-host sidebars', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1360, height: 900 });
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folder-avatar-drag-hosts-'));
+  const a = await HubServer.start({ stateDir: path.join(root, 'a'), clientDir: path.resolve('dist') });
+  const b = await HubServer.start({ stateDir: path.join(root, 'b'), origins: [a.url] });
+  const foldersA = new ConversationFolders(a.store.db);
+  const foldersB = new ConversationFolders(b.store.db);
+  try {
+    for (const hub of [a, b]) {
+      await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','助手','fixture')");
+      await hub.store.db.run("INSERT INTO conversations(id,type,title,owner_id,created_at,client_action_id) VALUES('same','direct','同名对话','owner',1,'same')");
+      await hub.store.db.run("INSERT INTO conversation_members VALUES('same','user','owner',0),('same','bot','bot',0)");
+    }
+    await foldersA.change('owner', { type: 'create', id: 'work', name: 'A 工作', conversationId: 'same', revision: 0 });
+    await foldersA.change('owner', { type: 'create', id: 'life', name: 'A 生活', revision: 1 });
+    await foldersB.change('owner', { type: 'create', id: 'work', name: 'B 工作', conversationId: 'same', revision: 0 });
+
+    await pair(page, a, '主机 A');
+    await sidebar(page).getByRole('button', { name: '按对话', exact: true }).click();
+    await pair(page, b, '主机 B', true);
+
+    const idA = hostId(a), idB = hostId(b);
+    const folderAWork = () => sidebar(page).locator(`.conversation-folder[data-host-id="${idA}"][data-folder-id="work"]`);
+    const folderALife = () => sidebar(page).locator(`.conversation-folder[data-host-id="${idA}"][data-folder-id="life"]`);
+    const folderBWork = () => sidebar(page).locator(`.conversation-folder[data-host-id="${idB}"][data-folder-id="work"]`);
+
+    // 1. Combined multi-host sidebar: cross-host drop is rejected; same-host drop commits.
+    await expect(sidebar(page).locator('.host-heading')).toHaveCount(0);
+    await startAvatarFolderDrag(page, folderAWork().locator('[data-conversation-id="same"] [data-folder-drag-avatar]'));
+    const bWorkBox = (await folderBWork().boundingBox())!;
+    await page.mouse.move(bWorkBox.x + bWorkBox.width / 2, bWorkBox.y + 18, { steps: 8 });
+    await expect(folderBWork()).toHaveAttribute('data-folder-drop-invalid', 'true');
+    await expect(page.locator('.folder-drag-preview')).toContainText('仅可移至同主机分组');
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+    await page.screenshot({ path: info.outputPath('desktop-avatar-drag-cross-host-dark.png'), animations: 'disabled' });
+    await page.mouse.up();
+    expect((await foldersA.read('owner')).assignments).toEqual([{ conversationId: 'same', folderId: 'work' }]);
+    expect((await foldersB.read('owner')).assignments).toEqual([{ conversationId: 'same', folderId: 'work' }]);
+
+    await startAvatarFolderDrag(page, folderAWork().locator('[data-conversation-id="same"] [data-folder-drag-avatar]'));
+    const aLifeBox = (await folderALife().boundingBox())!;
+    await page.mouse.move(aLifeBox.x + aLifeBox.width / 2, aLifeBox.y + 18, { steps: 8 });
+    await expect(folderALife()).toHaveAttribute('data-folder-drop-over', 'true');
+    await page.mouse.up();
+    await expect(folderALife().locator('[data-conversation-id="same"]')).toBeVisible();
+    expect((await foldersA.read('owner')).assignments).toEqual([{ conversationId: 'same', folderId: 'life' }]);
+    expect((await foldersB.read('owner')).assignments).toEqual([{ conversationId: 'same', folderId: 'work' }]);
+
+    // 2. Host-grouped multi-host sidebar: cross-host drop is still rejected; same-host drop commits.
+    await setListOption(page, '按主机分组', true);
+    await expect(sidebar(page).locator('.host-heading')).toHaveCount(2);
+
+    await startAvatarFolderDrag(page, folderALife().locator('[data-conversation-id="same"] [data-folder-drag-avatar]'));
+    const groupedBWorkBox = (await folderBWork().boundingBox())!;
+    await page.mouse.move(groupedBWorkBox.x + groupedBWorkBox.width / 2, groupedBWorkBox.y + 18, { steps: 8 });
+    await expect(folderBWork()).toHaveAttribute('data-folder-drop-invalid', 'true');
+    await expect(page.locator('.folder-drag-preview')).toContainText('仅可移至同主机分组');
+    await page.mouse.up();
+    expect((await foldersA.read('owner')).assignments).toEqual([{ conversationId: 'same', folderId: 'life' }]);
+
+    await startAvatarFolderDrag(page, folderALife().locator('[data-conversation-id="same"] [data-folder-drag-avatar]'));
+    const groupedAWorkBox = (await folderAWork().boundingBox())!;
+    await page.mouse.move(groupedAWorkBox.x + groupedAWorkBox.width / 2, groupedAWorkBox.y + 18, { steps: 8 });
+    await expect(folderAWork()).toHaveAttribute('data-folder-drop-over', 'true');
+    await page.mouse.up();
+    await expect(folderAWork().locator('[data-conversation-id="same"]')).toBeVisible();
+    expect((await foldersA.read('owner')).assignments).toEqual([{ conversationId: 'same', folderId: 'work' }]);
+    expect((await foldersB.read('owner')).assignments).toEqual([{ conversationId: 'same', folderId: 'work' }]);
+  } finally { await page.close(); await a.close(); await b.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('scrollable desktop sidebar keeps move-failure alert visible in viewport and ignores stationary bottom-edge hold', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1360, height: 720 });
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folder-avatar-drag-scroll-error-'));
+  const hub = await HubServer.start({ stateDir: root, clientDir: path.resolve('dist') });
+  const folders = new ConversationFolders(hub.store.db);
+  try {
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('bot','助手','fixture')");
+    const chats: { id: string; title: string }[] = [];
+    for (let i = 0; i < 16; i++) {
+      const created = await hub.store.createConversation('owner', ['bot'], `项目对话 ${i + 1}`, `chat_${i}`);
+      chats.push({ id: created.id, title: created.title });
+    }
+    await folders.change('owner', { type: 'create', id: 'work', name: '工作', conversationId: chats[0]!.id, revision: 0 });
+    let revision = 1;
+    for (let i = 1; i < chats.length; i++) {
+      await folders.change('owner', { type: 'move', conversationId: chats[i]!.id, folderId: 'work', revision: revision++ });
+    }
+    await folders.change('owner', { type: 'create', id: 'life', name: '生活', revision: revision++ });
+    await folders.change('owner', { type: 'pin', id: 'life', pinned: true, revision: revision++ });
+
+    await pair(page, hub);
+    await sidebar(page).getByRole('button', { name: '按对话', exact: true }).click();
+
+    const directory = sidebar(page).locator('.host-directory');
+    await expect(directory).toBeVisible();
+    const scrollMetrics = await directory.evaluate(el => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight + 120);
+
+    // 1. Find a conversation row whose avatar sits inside the bottom 44px of .host-directory
+    // where the sticky .folder-unfiled-dropzone mounts on activation.
+    const dirBox = (await directory.boundingBox())!;
+    let bottomEdgeId = '';
+    for (const chat of chats) {
+      const box = await sidebar(page).locator(`[data-conversation-id="${chat.id}"] [data-folder-drag-avatar]`).boundingBox();
+      if (!box) continue;
+      const centerY = box.y + box.height / 2;
+      if (centerY >= dirBox.y + dirBox.height - 44 && centerY <= dirBox.y + dirBox.height - 4) {
+        bottomEdgeId = chat.id;
+        break;
+      }
+    }
+    if (!bottomEdgeId) {
+      const lastVisible = sidebar(page).locator(`[data-conversation-id="${chats[5]!.id}"]`);
+      await lastVisible.evaluate(el => el.scrollIntoView({ block: 'end' }));
+      bottomEdgeId = chats[5]!.id;
+    }
+
+    const scrollBeforeHold = await directory.evaluate(el => el.scrollTop);
+    const edgeAvatar = sidebar(page).locator(`[data-conversation-id="${bottomEdgeId}"] [data-folder-drag-avatar]`);
+    const edgePoint = await startAvatarFolderDrag(page, edgeAvatar);
+    const tempUnfiled = sidebar(page).locator('[data-folder-temp-unfiled="true"]');
+    await expect(tempUnfiled).toBeVisible();
+    const tempUnfiledBox = (await tempUnfiled.boundingBox())!;
+    expect(edgePoint.y).toBeGreaterThanOrEqual(tempUnfiledBox.y);
+    expect(edgePoint.y).toBeLessThanOrEqual(tempUnfiledBox.y + tempUnfiledBox.height);
+    await expect(page.locator('.folder-drag-preview')).toContainText('当前分组');
+    await expect(tempUnfiled).not.toHaveAttribute('data-folder-drop-over', 'true');
+    // Hold briefly to verify no edge auto-scroll fires before pointer movement.
+    await page.waitForTimeout(160);
+    expect(await directory.evaluate(el => el.scrollTop)).toBe(scrollBeforeHold);
+    await page.mouse.up();
+    await expect(page.locator('.folder-drag-preview')).toHaveCount(0);
+    expect((await folders.read('owner')).assignments.find(a => a.conversationId === bottomEdgeId)?.folderId).toBe('work');
+
+    // 2. Scroll back to the top and fail the folder move PATCH request; the sticky error alert
+    // must remain inside the visible .host-directory viewport without scrolling to the bottom.
+    await directory.evaluate(el => { el.scrollTop = 0; });
+    await page.route('**/api/conversation-folders', async route => {
+      if (route.request().method() === 'PATCH') {
+        await route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'folders_changed' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const lifeSection = sidebar(page).locator('.conversation-folder[data-folder-id="life"]');
+    await expect(lifeSection).toBeVisible();
+
+    const topRowAvatar = sidebar(page).locator('.conversation-folder[data-folder-id="work"] .conversation-row').first().locator('[data-folder-drag-avatar]');
+    await startAvatarFolderDrag(page, topRowAvatar);
+    const lifeBox = (await lifeSection.locator('.folder-heading').boundingBox())!;
+    await page.mouse.move(lifeBox.x + lifeBox.width / 2, lifeBox.y + lifeBox.height / 2, { steps: 6 });
+    await expect(lifeSection).toHaveAttribute('data-folder-drop-over', 'true');
+    await page.mouse.up();
+
+    const alert = sidebar(page).locator('.folder-drag-error[role="alert"]');
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText('分组已在其他设备更新，请重试');
+    expect(await directory.evaluate(el => el.scrollTop)).toBe(0);
+
+    const alertBox = (await alert.boundingBox())!;
+    const currentDirBox = (await directory.boundingBox())!;
+    expect(alertBox.height).toBeGreaterThan(0);
+    expect(alertBox.y).toBeGreaterThanOrEqual(currentDirBox.y - 1);
+    expect(alertBox.y + alertBox.height).toBeLessThanOrEqual(currentDirBox.y + currentDirBox.height + 1);
+    expect(alertBox.y + alertBox.height).toBeLessThanOrEqual(720);
+
+    await page.screenshot({ path: info.outputPath('desktop-avatar-drag-error-sticky.png'), animations: 'disabled' });
+
+    await alert.getByRole('button', { name: '关闭提示', exact: true }).click();
+    await expect(alert).toHaveCount(0);
+  } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });

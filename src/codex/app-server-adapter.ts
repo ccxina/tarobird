@@ -317,6 +317,8 @@ type PendingTurn = {
   /** Structured `codexErrorInfo` and `willRetry` from that same notification. */
   notificationErrorInfo?: unknown;
   notificationWillRetry?: boolean;
+  terminalErrorTimer?: ReturnType<typeof setTimeout>;
+  abortAfterTerminalError?: (error: Error) => void;
   mixedArtifactTurn?: true;
   /** Child agents this turn started or continued (collabAgentToolCall). */
   childWork?: CodexChildWorkLedger;
@@ -2392,9 +2394,8 @@ export class CodexAppServerAdapter implements CodexAdapter {
 
     if (typeof parsed.method === "string") {
       this.recordNotificationDiagnostic(parsed.method, parsed.params);
-      // Any thread-scoped notification proves the turn is alive (item starts,
-      // command-output deltas, ...), not just the explicitly handled methods —
-      // otherwise a quiet long tool execution trips the inactivity watchdog.
+      // Tool output can be the only sign of progress. A retry or another
+      // turn on the same thread must not keep this turn alive indefinitely.
       const notificationThreadId = this.readString(parsed.params?.threadId);
       const notificationTurnId = this.readTurnIdFromParams(parsed.params);
       if (notificationThreadId && notificationTurnId && this.retiredTurnIds.has(`${notificationThreadId}:${notificationTurnId}`)) return;
@@ -2405,7 +2406,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         return;
       }
       if (notificationThreadId) {
-        this.noteTurnActivity(notificationThreadId, parsed.method);
+        if (parsed.method !== "error") this.noteTurnActivity(notificationThreadId, parsed.method, notificationTurnId);
         const watcher = this.goalWatchers.get(notificationThreadId);
         if (watcher?.activeTurnId === notificationTurnId && watcher.finalTurnTimer) {
           clearTimeout(watcher.finalTurnTimer);
@@ -2817,6 +2818,8 @@ export class CodexAppServerAdapter implements CodexAdapter {
         this.addGeneratedImageTag(pending, threadId, generatedImagePath);
       }
 
+      clearTimeout(pending.terminalErrorTimer);
+      pending.terminalErrorTimer = undefined;
       pending.inactivityTimeout && clearTimeout(pending.inactivityTimeout);
       pending.inactivityTimeout = undefined;
       // The total-turn timer must die with the turn: completeTurn may still be
@@ -2915,9 +2918,8 @@ export class CodexAppServerAdapter implements CodexAdapter {
       const threadId = this.readString(parsed.params?.threadId);
       // Same turn-id scoping as turn/completed: a /goal pursuit's error must not
       // poison an unrelated user turn running on the same thread.
-      const pending = threadId
-        ? this.matchPendingTurn(threadId, this.readString(parsed.params?.turnId))
-        : undefined;
+      const turnId = this.readTurnIdFromParams(parsed.params);
+      const pending = threadId ? this.matchPendingTurn(threadId, turnId) : undefined;
       const errorMessage = this.readErrorMessage(parsed.params?.error);
 
       if (pending && errorMessage) {
@@ -2928,6 +2930,17 @@ export class CodexAppServerAdapter implements CodexAdapter {
         pending.notificationErrorMessage = errorMessage;
         pending.notificationErrorInfo = readCodexErrorInfo(parsed.params?.error);
         pending.notificationWillRetry = typeof parsed.params?.willRetry === "boolean" ? parsed.params.willRetry : undefined;
+        // Allow the authoritative completion to arrive first. Repeated errors
+        // cannot extend this grace period. Never interrupt by thread alone.
+        if (threadId && turnId && pending.notificationWillRetry === false && !pending.terminalErrorTimer && !pending.scopedStopRequested) {
+          pending.terminalErrorTimer = setTimeout(() => {
+            pending.terminalErrorTimer = undefined;
+            if (pending.scopedStopRequested || !this.isPendingTurnTracked(threadId, pending) || pending.turnId !== turnId) return;
+            this.rememberRetiredTurn(threadId, turnId);
+            pending.abortAfterTerminalError?.(this.withDiagnostics(errorMessage, pending.stderrOffset));
+          }, 10_000);
+          pending.terminalErrorTimer.unref?.();
+        }
       }
       return;
     }
@@ -3595,7 +3608,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
     this.recordNotificationDiagnostic(request.method, request.params);
     const threadId = this.readString(request.params?.threadId);
     if (threadId) {
-      this.noteTurnActivity(threadId, request.method);
+      this.noteTurnActivity(threadId, request.method, this.readTurnIdFromParams(request.params));
     }
 
     if (request.method === "item/tool/call") {
@@ -4573,6 +4586,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         pendingTurn.timeout = undefined;
         pendingTurn.inactivityTimeout && clearTimeout(pendingTurn.inactivityTimeout);
         pendingTurn.inactivityTimeout = undefined;
+        clearTimeout(pendingTurn.terminalErrorTimer);
         pendingTurn.abortCleanup?.();
         pendingTurn.abortCleanup = undefined;
         this.forgetTurnId(pendingTurn);
@@ -4584,6 +4598,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         pendingTurn.timeout = undefined;
         pendingTurn.inactivityTimeout && clearTimeout(pendingTurn.inactivityTimeout);
         pendingTurn.inactivityTimeout = undefined;
+        clearTimeout(pendingTurn.terminalErrorTimer);
         pendingTurn.abortCleanup?.();
         pendingTurn.abortCleanup = undefined;
         this.forgetTurnId(pendingTurn);
@@ -4651,6 +4666,7 @@ export class CodexAppServerAdapter implements CodexAdapter {
         }, timeoutMs);
       }
 
+      pendingTurn.abortAfterTerminalError = abortTurn;
       this.pendingTurns.set(threadId, pendingTurn);
       this.scheduleTurnInactivityTimeout(
         threadId,
@@ -4817,10 +4833,13 @@ export class CodexAppServerAdapter implements CodexAdapter {
     return pending;
   }
 
-  private noteTurnActivity(threadId: string, method: string): void {
-    const pending = this.pendingTurns.get(threadId);
-    if (!pending) {
-      return;
+  private noteTurnActivity(threadId: string, method: string, turnId?: string | null): void {
+    const current = this.pendingTurns.get(threadId);
+    const pending = this.matchPendingTurn(threadId, turnId, { adopt: false }) ?? (!current?.turnId ? current : undefined);
+    if (!pending) return;
+    if (turnId && pending.turnId === turnId && pending.terminalErrorTimer) {
+      clearTimeout(pending.terminalErrorTimer);
+      pending.terminalErrorTimer = undefined;
     }
 
     const now = Date.now();

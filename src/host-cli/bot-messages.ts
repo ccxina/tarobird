@@ -1,3 +1,4 @@
+import { crossHostMessageGrantsSnapshotSchema, crossHostPairGrantCommandSchema, messageHostIdSchema } from "../client-protocol/bot-message-grants.js";
 import { networkCanonical } from "../client-protocol/private-network.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -5,21 +6,21 @@ import { lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import { request } from "node:http";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CHUNK_BYTES, MAX_FILE_BYTES, MAX_TEXT_BYTES, idSchema, uploadFieldsSchema, uploadSchema } from "../client-protocol/index.js";
+import { CHUNK_BYTES, MAX_TEXT_BYTES, idSchema, uploadFieldsSchema, uploadSchema } from "../client-protocol/index.js";
 import { AUTO_ENGINE_TARGET_BOT_PREFIX, BOT_LOCAL_REQUEST_TIMEOUT_MS, botMessageTargetSchema, parseAutoEngineTarget, parseBotDestination, type BotLocalRequest } from "../client-protocol/bot-messages.js";
 import { botMessageDeliverySchema, botMessageSteeringProofPayload, botMessageSteeringSnapshotSchema, type BotMessageDelivery } from "../client-protocol/bot-message-delivery.js";
 import { LocalHostClient, HostCliError } from "./client.js";
 import { inspectHubService } from "../hub/service.js";
 import { isLoopback } from "../hub/network.js";
-import { CORE_FILE_UPLOAD_MAX_BYTES, preflightCoreDeliveryPath, resolveCoreDeliveryRoots } from "../core/delivery-preflight.js";
-import { channelProfile, withChannelProfile } from "../core/channel-profile.js";
+import { preflightCoreDeliveryPath, resolveCoreDeliveryRoots } from "../core/delivery-preflight.js";
+import { withChannelProfile } from "../core/channel-profile.js";
 import { loadInstanceConfig, resolveInstanceWorkspacePath } from "../state/instance-config.js";
 
 export type BotMessageOptions = { host?: string; bot?: string; engine?: string; model?: string; to?: string; "source-bot"?: string; "text-file"?: string; file?: string[];
   "new-conversation"?: string; message?: string; timeout?: string; out?: string; "request-id"?: string; "context-message"?: string; from?: string; "cross-host"?: boolean;
   delivery?: string; "follow-up-to"?: string; enabled?: string };
 type Call = (body: BotLocalRequest) => Promise<any>;
-const replyFileSchema = uploadFieldsSchema.omit({ conversationId: true }).extend({ id: idSchema, size: uploadFieldsSchema.shape.size.max(MAX_FILE_BYTES) });
+const replyFileSchema = uploadFieldsSchema.omit({ conversationId: true }).extend({ id: idSchema });
 
 async function connect(directory: string): Promise<{ call: Call; grant: (data: unknown) => Promise<unknown>; close: () => void }> {
   const botId = process.env.TAROBOT_ACTIVE_INSTANCE ?? process.env.TAROBOT_INSTANCE;
@@ -69,7 +70,6 @@ export async function instanceEndpoint(directory: string, botId: string): Promis
     });
   } };
 }
-const mib = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(bytes % (1024 * 1024) ? 1 : 0)} MiB`;
 /**
  * A refusal's code, then what it means. The code stays first and unchanged:
  * callers and scripts match on it.
@@ -82,14 +82,9 @@ const FILE_REFUSALS: Record<string, [string, string]> = {
   "permission-denied": ["没有读取这个附件的权限。", "The attachment cannot be read (permission denied)."],
   "read-error": ["附件不是可读取的普通文件。", "The attachment is not a readable regular file."],
 };
-function fileRefusal(reason: string, fileBytes: number | undefined): Error {
+function fileRefusal(reason: string): Error {
+  if (reason === "too-large") return new Error("bot_message_file_size");
   const code = `bot_message_file_${reason}`;
-  if (reason === "too-large") {
-    // The same boundary the preflight just applied.
-    const limit = channelProfile() === "gateway" ? MAX_FILE_BYTES : CORE_FILE_UPLOAD_MAX_BYTES, size = fileBytes === undefined ? "" : ` ${mib(fileBytes)}，`;
-    return explained(code, `附件${size}超过 Bot 消息单个附件的上限 ${mib(limit)}，请压缩或拆分后再发送。`,
-      `The attachment${fileBytes === undefined ? "" : ` is ${mib(fileBytes)},`} over the ${mib(limit)} limit for one Bot-message attachment; compress or split it and send again.`);
-  }
   const text = FILE_REFUSALS[reason];
   return text ? explained(code, text[0], text[1]) : new Error(code);
 }
@@ -98,21 +93,30 @@ function explainBotMessageError(error: unknown): unknown {
   if (error instanceof HostCliError && error.code === "bot_message_control_forbidden") {
     error.message = `${error.code}: Bot 之间的消息不能是斜杠命令（以 /model、/thinking、/compact、/new 这类 /名称 开头）：这些命令只有主人本人能在 App 里发送。要发送普通文字，请不要让消息以“/名称”开头。 / A Bot message cannot be a slash command (text starting with a /name such as /model, /thinking, /compact or /new); only the owner can send those, in the App. To send ordinary text, do not start the message with a /name.`;
   }
+  if (error instanceof HostCliError && error.code === "file_too_large") {
+    error.message = `${error.code}: 附件超过接收主机允许的大小。 / The attachment exceeds the receiving host's file size limit.`;
+  }
   return error;
 }
 
-async function fileHandle(file: string, maximum: number) {
+// Streamed attachments use the wire size range. The receiving Hub enforces its upload policy.
+async function fileHandle(file: string, maximum = Number.MAX_SAFE_INTEGER) {
   const stateDir = process.env.TAROBOT_ACTIVE_STATE_DIR ?? process.env.TAROBOT_STATE_DIR;
   const config = stateDir ? await loadInstanceConfig(stateDir) : undefined;
   const roots = await withChannelProfile("gateway", () => resolveCoreDeliveryRoots({ stateDir, workspaceOverride: config ? resolveInstanceWorkspacePath(config) : undefined }));
   if (!stateDir) roots.allowAnyAbsolutePath = true; // Explicit local operator; credentials are still forbidden.
-  const checked = await preflightCoreDeliveryPath(path.resolve(file), roots);
-  if (!checked.ok) throw fileRefusal(checked.reason, "fileBytes" in checked ? checked.fileBytes : undefined);
+  const checked = await preflightCoreDeliveryPath(path.resolve(file), roots, maximum);
+  if (!checked.ok) throw fileRefusal(checked.reason);
   const handle = await open(checked.realPath, constants.O_RDONLY | constants.O_NOFOLLOW);
-  const before = await handle.stat();
-  if (!before.isFile() || before.size <= 0 || before.size > maximum) { await handle.close(); throw new Error("bot_message_file_size"); }
-  const unchanged = async () => { const after = await handle.stat(); if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw new Error("bot_message_file_changed"); };
-  return { handle, before, unchanged };
+  try {
+    const before = await handle.stat();
+    if (!before.isFile() || before.size <= 0 || before.size > maximum) throw new Error("bot_message_file_size");
+    const unchanged = async () => { const after = await handle.stat(); if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw new Error("bot_message_file_changed"); };
+    return { handle, before, unchanged };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
 }
 const required = (value: string | undefined, name: string) => { if (!value) throw new Error(`missing_${name}`); return value; };
 
@@ -148,7 +152,7 @@ function replyFilename(id: string, value: string): string {
 export async function runBotMessagesCommand(directory: string, command: string, options: BotMessageOptions, signal: AbortSignal = new AbortController().signal) {
   const allow: Record<string, string[]> = {
     list: ["host", "bot", "source-bot"], send: ["to", "host", "engine", "model", "source-bot", "text-file", "file", "new-conversation", "request-id", "context-message", "delivery", "follow-up-to"],
-    wait: ["to", "source-bot", "message", "timeout", "out"], allow: ["from", "bot"], revoke: ["from", "bot"], grants: ["cross-host"], steering: ["bot", "enabled"],
+    wait: ["to", "source-bot", "message", "timeout", "out"], allow: ["from", "bot"], revoke: ["from", "bot"], grants: ["cross-host"], pair: ["host", "enabled"], steering: ["bot", "enabled"],
   };
   if (!allow[command]) throw new Error("unknown_bot_message_command");
   for (const [key, value] of Object.entries(options)) if (value !== undefined && !allow[command]!.includes(key)) throw new Error(`unsupported_option_${key}`);
@@ -162,6 +166,32 @@ export async function runBotMessagesCommand(directory: string, command: string, 
         throw new Error("请先更新接收主机；当前运行的主机尚不支持查看跨主机消息授权。 / Update the receiving host before listing cross-host message permissions.");
       }
       throw error;
+    } finally { owner.close(); }
+  }
+  if (command === "pair") {
+    if (process.env.TAROBOT_INSTANCE || process.env.TAROBOT_ACTIVE_INSTANCE) throw new Error("bot_message_grant_requires_owner_controller");
+    const sourceHost = messageHostIdSchema.parse(required(options.host, "host"));
+    if (options.enabled !== undefined && options.enabled !== "on" && options.enabled !== "off") throw new Error("enabled_must_be_on_or_off");
+    const owner = await LocalHostClient.connect(directory);
+    const route = "/api/bot-messages/cross-host-grants";
+    try {
+      const read = async () => crossHostMessageGrantsSnapshotSchema.parse(await owner.request(route));
+      const current = await read();
+      if (!current.mutual) throw new Error("bot_message_pair_unsupported_or_network_not_joined");
+      const peer = current.hosts.find(h => h.id === sourceHost && h.available && h.pairScope);
+      if (!peer) throw new Error("bot_message_host_not_found");
+      const enabled = options.enabled === "on";
+      if (options.enabled !== undefined && current.mutual.sources.includes(sourceHost) !== enabled) {
+        const change = crossHostPairGrantCommandSchema.parse({ operation: "cross-host-pair-grant", sourceHost, enabled,
+          revision: current.revision, networkId: current.mutual.networkId });
+        const proof = await owner.deviceAction({ operation: "bot-message-grant", target: createHash("sha256").update(networkCanonical(change)).digest("hex") });
+        await owner.request(route, "POST", { command: change, proof });
+      }
+      const after = options.enabled === undefined ? current : await read();
+      if (after.mutual?.networkId !== current.mutual.networkId || !after.hosts.some(h => h.id === sourceHost && h.pairScope === peer.pairScope)) {
+        throw new Error("bot_message_grants_changed");
+      }
+      return { host: after.host.id, peer: sourceHost, localConsent: after.mutual.sources.includes(sourceHost), requiresPeerConsent: true };
     } finally { owner.close(); }
   }
   if (command === "steering") {
@@ -224,7 +254,16 @@ export async function runBotMessagesCommand(directory: string, command: string, 
     if (command === "send") {
       const source = await fileHandle(required(options["text-file"], "text_file"), MAX_TEXT_BYTES);
       let text: string;
-      try { text = new TextDecoder("utf-8", { fatal: true }).decode(await source.handle.readFile()); await source.unchanged(); } finally { await source.handle.close(); }
+      try {
+        const bytes = Buffer.alloc(source.before.size);
+        for (let offset = 0; offset < bytes.length;) {
+          const { bytesRead } = await source.handle.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) throw new Error("bot_message_file_changed");
+          offset += bytesRead;
+        }
+        await source.unchanged();
+        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } finally { await source.handle.close(); }
       const attachments: string[] = [];
       if ((options.file?.length ?? 0) > 50) throw new Error("too_many_files");
       for (const file of options.file ?? []) {
@@ -232,11 +271,12 @@ export async function runBotMessagesCommand(directory: string, command: string, 
         if (!uploadSchema.shape.name.safeParse(path.basename(file)).success) {
           throw explained("invalid_request", "附件的文件名不能含换行、斜杠或其他控制字符，请改名后再发送。", "An attachment's file name cannot contain line breaks, slashes or other control characters; rename it and send again.");
         }
-        const source = await fileHandle(file, MAX_FILE_BYTES);
+        const source = await fileHandle(file);
         try {
           const sha = createHash("sha256");
           const buffer = Buffer.alloc(Math.min(CHUNK_BYTES, source.before.size));
           for (let offset = 0; offset < source.before.size;) {
+            signal.throwIfAborted();
             const read = await source.handle.read(buffer, 0, Math.min(buffer.length, source.before.size - offset), offset);
             if (!read.bytesRead) throw new Error("bot_message_file_changed");
             sha.update(buffer.subarray(0, read.bytesRead)); offset += read.bytesRead;
@@ -244,7 +284,7 @@ export async function runBotMessagesCommand(directory: string, command: string, 
           await source.unchanged();
           const upload = await call("upload", { name: path.basename(file), mime: "application/octet-stream", size: source.before.size, sha256: sha.digest("hex") });
           for (let offset = 0, index = 0; offset < source.before.size; offset += CHUNK_BYTES, index++) {
-            const chunk = Buffer.alloc(Math.min(CHUNK_BYTES, source.before.size - offset));
+            const chunk = buffer.subarray(0, Math.min(buffer.length, source.before.size - offset));
             const read = await source.handle.read(chunk, 0, chunk.length, offset);
             if (read.bytesRead !== chunk.length) throw new Error("bot_message_file_changed");
             await call("chunk", { uploadId: upload.id, index, bytes: chunk.toString("base64") });
@@ -308,7 +348,7 @@ export async function runBotMessagesCommand(directory: string, command: string, 
         for (let offset = 0; offset < file.size;) {
           const chunk = await call("download", { messageId, attachmentId: file.id, offset });
           const bytes = Buffer.from(chunk.bytes, "base64");
-          if (!bytes.length || chunk.offset !== offset || offset + bytes.length > file.size) throw new Error("reply_file_invalid");
+          if (!bytes.length || chunk.offset !== offset || bytes.length > file.size - offset) throw new Error("reply_file_invalid");
           await handle.writeFile(bytes); hash.update(bytes); offset += bytes.length;
         }
         if (hash.digest("hex") !== file.sha256) throw new Error("reply_file_hash_mismatch");

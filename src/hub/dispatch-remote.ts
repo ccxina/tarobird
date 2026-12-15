@@ -5,8 +5,8 @@ import { z } from "zod";
 import { blocksText, idSchema, type Block, type Conversation, type HubEvent } from "../client-protocol/index.js";
 import { isBotControl } from "../client-protocol/bot-messages.js";
 import {
-  DISPATCH_ENGINES, REMOTE_DISPATCH_TARGET_BOT, crossHostDispatchGrantCommandSchema, crossHostDispatchGrantsSnapshotSchema,
-  engineHealthSchema, hostLoadReportSchema, remoteDispatchRunRequestSchema, remoteDispatchRunResponseSchema,
+  DISPATCH_ENGINES, REMOTE_DISPATCH_TARGET_BOT, acceptedDispatchEngines, crossHostDispatchGrantCommandSchema, crossHostDispatchGrantsSnapshotSchema,
+  engineHealthSchema, hostLoadReportFor, hostLoadReportSchema, remoteDispatchRunRequestSchema, remoteDispatchRunResponseSchema,
   remoteDispatchStatusResponseSchema, remoteDispatchStopRequestSchema, remoteDispatchStopResponseSchema,
   type CrossHostDispatchGrantsSnapshot, type DispatchEngine, type EngineHealth, type HostEngineCapacity, type HostLoadReport,
   type RemoteDispatchRunResponse, type RemoteDispatchStatusResponse, type RemoteDispatchStopResponse, type TicketArtifact, type TicketFailure,
@@ -406,7 +406,7 @@ export async function handleRemoteDispatchRequest(
     }
     const health = await ctx.store.db.serial(() => healthList(ctx));
     const load = await readLocalHostLoad(ctx, health);
-    return hostLoadReportSchema.parse({ ...load, authorized: true });
+    return hostLoadReportSchema.parse(hostLoadReportFor({ ...load, authorized: true }, acceptedDispatchEngines(data.acceptEngines)));
   }
 
   const authorized = await ctx.store.db.serial(() => isRemoteDispatchAuthorizedInTransaction(ctx, sourceKey, source.botId, targetBot));

@@ -5,6 +5,7 @@ import remarkMath from "remark-math";
 import remarkRehype from "remark-rehype";
 import type { Nodes, Root } from "hast";
 import type { Root as MarkdownRoot } from "mdast";
+import { isMarkdownFileLabel } from "./markdown-file-label.js";
 import { markdownImageUrl } from "./markdown-image.js";
 import { remarkMathBoundaries } from "./markdown-math-boundaries.js";
 import { remarkCjkStrong } from "./markdown-cjk-strong.js";
@@ -69,9 +70,13 @@ function safeUrl(value: string): string {
   const boundary = value.search(/[/?#]/);
   return colon < 0 || boundary >= 0 && boundary < colon || /^(?:https?|ircs?|mailto|xmpp)$/i.test(value.slice(0, colon)) ? value : "";
 }
-function clean(node: Nodes, linked = false): void {
+function clean(node: Nodes, linked = false, fenced = false): void {
   delete node.position;
   if (node.type === "element") {
+    if (node.tagName === "code" && !linked && !fenced && node.children.length === 1 &&
+        node.children[0]?.type === "text" && isMarkdownFileLabel(node.children[0].value)) {
+      node.properties.className = ["reply-file"];
+    }
     if (node.tagName === "img") {
       const href = markdownImageUrl(node.properties.src);
       const alt = typeof node.properties.alt === "string" ? node.properties.alt : "";
@@ -87,7 +92,7 @@ function clean(node: Nodes, linked = false): void {
       if (typeof node.properties[key] === "string") node.properties[key] = safeUrl(String(node.properties[key]));
     }
   }
-  if ("children" in node) node.children.forEach(child => clean(child, linked || node.type === "element" && node.tagName === "a"));
+  if ("children" in node) node.children.forEach(child => clean(child, linked || node.type === "element" && node.tagName === "a", node.type === "element" && node.tagName === "pre"));
 }
 export async function parseMarkdownChunks(text: string, options: Options = {}): Promise<string[]> {
   if (text.length > 1024 * 1024) throw new Error("markdown_too_large");

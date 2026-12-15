@@ -32,7 +32,7 @@ function restingPhase(id: string) {
  * rows then hop gently; both finished states keep their badge and expression.
  * A cold start or remount never replays the entrance gesture. */
 export type AgentAvatarTickets = { connection: HubConnection; botId?: string; botIds?: readonly string[]; conversationId?: string; conversationIds?: readonly string[] };
-export function AgentAvatar({ signal: own, size, className, dispatcher = false, tickets, children }: { signal: AgentSignal; size: number; className: string; dispatcher?: boolean; tickets?: AgentAvatarTickets; children: ReactNode }) {
+export function AgentAvatar({ signal: own, size, className, dispatcher = false, folderDragAvatar = false, tickets, children }: { signal: AgentSignal; size: number; className: string; dispatcher?: boolean; folderDragAvatar?: boolean; tickets?: AgentAvatarTickets; children: ReactNode }) {
   // A dispatcher's row also shows its tickets, which run in hidden conversations.
   const botIds = tickets?.botIds ?? (tickets?.botId ? [tickets.botId] : undefined);
   const conversationIds = tickets?.conversationIds ?? (tickets?.conversationId ? [tickets.conversationId] : undefined);
@@ -60,7 +60,7 @@ export function AgentAvatar({ signal: own, size, className, dispatcher = false, 
   const label = badge === "done" ? t("已完成") : badge === "failed" ? t("回复失败") : badge === "ask" ? t("待处理") : undefined;
   const visibleEnter = animated ? enter : undefined;
   return <AgentAvatarContext.Provider value={state && animated ? { state, enter: visibleEnter } : undefined}><RoleStarSuppressed.Provider value={true}>
-    <span className={className} data-agent-state={state} data-agent-enter={visibleEnter} data-agent-motion={animated ? "on" : "off"} style={state ? { "--agent-avatar": `${size}px`, ...(state === "done" ? { "--agent-phase": restingPhase(rowId) } : {}) } as CSSProperties : undefined}>
+    <span className={className} data-folder-drag-avatar={folderDragAvatar ? "true" : undefined} data-agent-state={state} data-agent-enter={visibleEnter} data-agent-motion={animated ? "on" : "off"} style={state ? { "--agent-avatar": `${size}px`, ...(state === "done" ? { "--agent-phase": restingPhase(rowId) } : {}) } as CSSProperties : undefined}>
       {children}
       {/* A sibling of the picture: row motion transforms only `> .profile-avatar`. */}
       {dispatcher && <RoleStar/>}

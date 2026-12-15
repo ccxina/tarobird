@@ -155,7 +155,7 @@ export function pickEngineForNodes(
   options: { force?: boolean; allowManualHostIds?: ReadonlySet<string> } = {},
 ): DispatchEngine | undefined {
   if (preferredEngine) return preferredEngine;
-  const candidates = allowedEngines?.length ? allowedEngines : (["codex", "claude", "deepseek", "kimi", "antigravity"] as const);
+  const candidates = allowedEngines?.length ? allowedEngines : (["codex", "claude", "deepseek", "kimi", "antigravity", "opencode"] as const);
   let bestEngine: DispatchEngine | undefined;
   let bestScore = -Infinity;
   for (const engine of candidates) {

@@ -218,6 +218,7 @@ export async function resolveCoreDeliveryRoots(
 export async function preflightCoreDeliveryPath(
   rawPath: string,
   roots: ResolvedCoreDeliveryRoots,
+  maxFileBytes = channelProfile() === "gateway" ? MAX_FILE_BYTES : CORE_FILE_UPLOAD_MAX_BYTES,
 ): Promise<CorePathPreflightResult> {
   const candidate = rawPath.trim();
   if (!candidate) {
@@ -266,12 +267,12 @@ export async function preflightCoreDeliveryPath(
         workspaceRoot: roots.workspaceRoot,
       };
     }
-    if (fileStat.size > (channelProfile() === "gateway" ? MAX_FILE_BYTES : CORE_FILE_UPLOAD_MAX_BYTES)) {
+    if (fileStat.size > maxFileBytes) {
       return {
         ok: false,
         reason: "too-large",
         realPath,
-        detail: `${fileStat.size} bytes > ${CORE_FILE_UPLOAD_MAX_BYTES}`,
+        detail: `${fileStat.size} bytes > ${maxFileBytes}`,
         fileBytes: fileStat.size,
         workspaceRoot: roots.workspaceRoot,
       };

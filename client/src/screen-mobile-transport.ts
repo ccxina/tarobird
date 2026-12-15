@@ -1,4 +1,5 @@
 import { screenStreamSchema, screenViewerCommandSchema, screenViewerEventSchema, type ScreenJoin } from "../../src/client-protocol/remote-screen.js";
+import { SCREEN_RTC_SEQUENCE_START } from "../../src/client-protocol/screen-rtc.js";
 import { readScreenFrame, SCREEN_PACKET_LIMIT } from "../../src/client-protocol/screen-wire.js";
 import type { ScreenViewerPort, ScreenViewerTransport } from "./screen-viewer-transport.js";
 
@@ -42,6 +43,7 @@ export function createMobileScreenViewerTransport(bridge: ScreenNativeBridge): S
     // Stream configs counted as they arrive: native delivers each before its generation's packets.
     let streams = 0, streamBinaries = 0, capacity = BINARY_WINDOW;
     let incoming = Promise.resolve(), outgoing = Promise.resolve();
+    const pendingRtcAcks = new Set<Promise<void>>();
     const receipts = new Map<number, { deliverySequence: number; bytes: number; stream: number }>();
     const close = (reason?: string) => {
       if (closed) return;
@@ -83,13 +85,24 @@ export function createMobileScreenViewerTransport(bridge: ScreenNativeBridge): S
           const bytes = size(command);
           const admittedFocus = focusGeneration;
           if (++commands > capacity + PENDING_SLACK || (commandBytes += bytes) > CONTROL_BYTES) throw new Error("screen_congested");
-          outgoing = outgoing.then(async () => {
+          // Native enqueues each screenSend on the ordered bridge. Only the
+          // response to a painted RTC frame may overlap the next one. Waiting
+          // a WebView round trip per frame otherwise fills even a healthy
+          // viewer's command window. TCP credits and control stay serialized.
+          const rtcAck = command.type === "ack" && command.frameSequence >= SCREEN_RTC_SEQUENCE_START;
+          const ready = !rtcAck && pendingRtcAcks.size ? Promise.all([outgoing, ...pendingRtcAcks]) : outgoing;
+          const sent: Promise<void> = ready.then(async () => {
             if ((command.type === "input" || command.type === "renew") && (!focused || admittedFocus !== focusGeneration)) return;
             if (live()) await bridge.invoke("net_screen_send", { id: allocation!.id, command }).catch(error => {
               if ((command.type === "input" || command.type === "renew") && error instanceof Error && error.message === CONTROL_ENDED) return;
               throw error;
             });
-          }).catch(fail).finally(() => { commands--; commandBytes -= bytes; });
+          }).catch(fail).finally(() => {
+            pendingRtcAcks.delete(sent);
+            commands--; commandBytes -= bytes;
+          });
+          if (rtcAck) pendingRtcAcks.add(sent);
+          else outgoing = sent;
         } catch (error) { fail(error); }
       },
     };
@@ -109,11 +122,26 @@ export function createMobileScreenViewerTransport(bridge: ScreenNativeBridge): S
           const data = (value.value as { type?: unknown })?.type === "stream" ? screenStreamSchema.parse(value.value) : screenViewerEventSchema.parse(value.value);
           if ("sessionId" in data && data.sessionId !== join.session.id || "session" in data && (data.session.id !== join.session.id || data.session.generation !== join.session.generation) || "generation" in data && data.generation !== join.session.generation) throw new Error("screen_session_changed");
           if (data.type === "stream") { streams++; streamBinaries = 0; }
-          incoming = incoming.then(async () => {
-            if (closed) return;
-            if (!receive) throw new Error("screen_protocol_invalid");
-            receive(data); await ack(deliverySequence);
-          }).catch(fail).finally(() => { jsonCount--; jsonBytes -= bytes; });
+          const releaseDelivery = () => { jsonCount--; jsonBytes -= bytes; };
+          incoming = incoming.then(() => {
+            try {
+              if (live()) {
+                if (!receive) throw new Error("screen_protocol_invalid");
+                receive(data);
+              }
+            } catch (error) {
+              releaseDelivery();
+              fail(error);
+              return;
+            }
+            // Keep delivery ordered, but let native receipts finish independently.
+            // Both RTC stamps and frame-ready events can arrive once per frame.
+            // Unacknowledged deliveries still occupy their original count/byte budget.
+            void ack(deliverySequence).then(releaseDelivery, error => {
+              releaseDelivery();
+              if (live()) fail(error);
+            });
+          });
         } else if (value.kind === "binary") {
           const bytes = value.byteLength as number;
           if (!Number.isSafeInteger(bytes) || bytes <= 32 || bytes > SCREEN_PACKET_LIMIT) throw new Error("screen_congested");

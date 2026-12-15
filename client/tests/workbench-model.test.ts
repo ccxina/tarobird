@@ -183,3 +183,46 @@ describe("explicit split selection", () => {
     expect(() => changeWorkbench(old, { type: "set-visible", ids: ["b", "d"] })).toThrow("workbench_tab_closed"); expect(old).toEqual(before);
   });
 });
+
+describe("atomic popup dismissal with opener restore", () => {
+  const browserTab = (id: string) => ({ id, kind: "browser" as const, title: id, url: `https://${id}.example` });
+  it("restores the opener into the exact visible slot in 1/2/3-pane splits without touching closed archive", () => {
+    let split = changeWorkbench(emptyWorkbench(), { type: "open", tab: tab("notes") });
+    split = changeWorkbench(split, { type: "open", tab: browserTab("app") });
+    split = changeWorkbench(split, { type: "set-visible", ids: ["notes", "app"] });
+    split = changeWorkbench(split, { type: "select", id: "app" });
+    split = changeWorkbench(split, { type: "open", tab: browserTab("popup") });
+    expect(split).toMatchObject({ visible: ["notes", "popup"], active: "popup" });
+    const restored = changeWorkbench(split, { type: "delete", id: "popup", restoreId: "app" });
+    expect(restored).toMatchObject({ visible: ["notes", "app"], active: "app", closed: [] });
+    expect(restored.tabs.map(item => item.id)).toEqual(["notes", "app"]);
+
+    // 3-pane split with popup in middle slot keeps both siblings in order.
+    let three = changeWorkbench(split, { type: "open", tab: tab("chart") });
+    three = changeWorkbench(three, { type: "set-visible", ids: ["notes", "popup", "chart"] });
+    three = changeWorkbench(three, { type: "select", id: "popup" });
+    const restoredThree = changeWorkbench(three, { type: "delete", id: "popup", restoreId: "app" });
+    expect(restoredThree).toMatchObject({ visible: ["notes", "app", "chart"], active: "app", closed: [] });
+
+    // If opener is already visible alongside popup, focus moves to opener without duplicating it.
+    let sideBySide = changeWorkbench(split, { type: "set-visible", ids: ["app", "popup"] });
+    sideBySide = changeWorkbench(sideBySide, { type: "maximize", id: "popup" });
+    const closedSide = changeWorkbench(sideBySide, { type: "delete", id: "popup", restoreId: "app" });
+    expect(closedSide).toMatchObject({ visible: ["app"], active: "app", maximized: null });
+  });
+
+  it("keeps active pane unchanged when a non-active visible popup self-closes and falls back cleanly if opener is gone", () => {
+    let split = changeWorkbench(emptyWorkbench(), { type: "open", tab: tab("notes") });
+    split = changeWorkbench(split, { type: "open", tab: browserTab("app") });
+    split = changeWorkbench(split, { type: "set-visible", ids: ["notes", "app"] });
+    split = changeWorkbench(split, { type: "select", id: "app" });
+    split = changeWorkbench(split, { type: "open", tab: browserTab("popup") });
+    split = changeWorkbench(split, { type: "select", id: "notes" });
+    const restored = changeWorkbench(split, { type: "delete", id: "popup", restoreId: "app" });
+    expect(restored).toMatchObject({ visible: ["notes", "app"], active: "notes" });
+
+    // If opener was already closed, delete still removes popup cleanly.
+    const noOpener = changeWorkbench(changeWorkbench(split, { type: "close", id: "app" }), { type: "delete", id: "popup", restoreId: "app" });
+    expect(noOpener).toMatchObject({ visible: ["notes"], active: "notes" });
+  });
+});

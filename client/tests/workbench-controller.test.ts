@@ -45,6 +45,18 @@ async function fixture(layout: WorkbenchLayout = { ...emptyWorkbench(), tabs: [{
 }
 
 describe("workbench App command fencing", () => {
+  it("Home hides the active context without changing a saved split", async () => {
+    const { controller } = await fixture();
+    const before = controller.getSnapshot().layout;
+    expect(controller.getRegistration()?.activeTabId).toBe("a");
+    controller.setStartPage(true);
+    expect(controller.getRegistration()?.activeTabId).toBeUndefined();
+    expect(await controller.context()).toBeUndefined();
+    expect(controller.getSnapshot().layout).toBe(before);
+    await controller.change({ type: "select", id: "a" });
+    expect(controller.getRegistration()?.activeTabId).toBe("a");
+    expect(controller.getSnapshot().layout.visible).toEqual(["a", "b"]);
+  });
   it("starts the bounded visible-board reads together before opening a saved split", async () => {
     const f = await fixture(emptyWorkbench()); f.controller.dispose();
     const ids = ["one", "two", "three", "four"];
@@ -335,6 +347,147 @@ describe("workbench App command fencing", () => {
     await vi.waitFor(() => expect(f.controller.markdownSession("note")).toBeDefined());
     const note = f.controller.markdownSession("note")!; note.setWritable(true); note.local("unsaved");
     expect(await f.controller.context()).toBeUndefined(); expect(f.controller.getSnapshot().error).toBe("markdown_context_not_saved"); expect(note.text()).toBe("unsaved");
+  });
+
+  it("rejects unsupported or oversized images in openImage before creating a blank board", async () => {
+    const f = await fixture(emptyWorkbench());
+    const svg = new File(["<svg xmlns='http://www.w3.org/2000/svg'/>"], "vector.svg", { type: "image/svg+xml" });
+    await expect(f.controller.openImage(svg)).rejects.toThrow("whiteboard_image_limit");
+    expect(f.controller.getSnapshot().layout.tabs).toHaveLength(0);
+    expect(f.stored().tabs).toHaveLength(0);
+
+    const emptyPng = new File([], "empty.png", { type: "image/png" });
+    await expect(f.controller.openImage(emptyPng)).rejects.toThrow("whiteboard_image_limit");
+    expect(f.controller.getSnapshot().layout.tabs).toHaveLength(0);
+  });
+
+  it("preserves early popup takeover/state during async open and restores opener focus on self-close", async () => {
+    const f = await fixture({ ...emptyWorkbench(), tabs: [{ id: "a", kind: "browser", title: "App", url: "https://app.example" }], visible: ["a"], active: "a" });
+    const openGate = gate<void>();
+    const origSave = f.cache.saveWorkbench.bind(f.cache);
+    let gated = true;
+    vi.spyOn(f.cache, "saveWorkbench").mockImplementation(async (scope, expected, next) => {
+      if (gated) { gated = false; await openGate.promise; }
+      return origSave(scope, expected, next);
+    });
+    f.emit({ kind: "opened", tab: "popup", opener: "a", url: "https://accounts.google.com/o/oauth2/v2/auth", control: "user" });
+    // Takeover is initialized immediately on `opened`, before async IndexedDB save finishes.
+    expect(f.controller.getSnapshot().browserTabs.get("popup")).toMatchObject({ tab: "popup", opener: "a", takeover: true });
+    // Early `state` events arriving while `open` is in flight are NOT dropped.
+    f.emit({ kind: "state", tab: "popup", title: "Sign in - Google Accounts", url: "https://accounts.google.com/v3/signin", loading: true, control: "user" });
+    expect(f.controller.getSnapshot().browserTabs.get("popup")).toMatchObject({ title: "Sign in - Google Accounts", url: "https://accounts.google.com/v3/signin", loading: true, takeover: true });
+    openGate.resolve();
+    await vi.waitFor(() => expect(f.controller.getSnapshot().layout.active).toBe("popup"));
+    expect(f.controller.getSnapshot().layout.visible).toEqual(["popup"]);
+    expect(f.controller.getSnapshot().browserTabs.get("popup")?.takeover).toBe(true);
+    // When the OAuth popup calls window.close(), focus returns atomically to opener without polluting Recently Closed.
+    const layoutsSeen: string[][] = [];
+    const unsubscribe = f.controller.subscribe(() => layoutsSeen.push([...f.controller.getSnapshot().layout.visible]));
+    f.emit({ kind: "closed", tab: "popup", reason: "page" });
+    await vi.waitFor(() => expect(f.controller.getSnapshot().layout.active).toBe("a"));
+    unsubscribe();
+    expect(f.controller.getSnapshot().layout.tabs.map(tab => tab.id)).toEqual(["a"]);
+    expect(f.controller.getSnapshot().layout.visible).toEqual(["a"]);
+    expect(f.controller.getSnapshot().layout.closed).toEqual([]);
+    expect(f.controller.getSnapshot().browserTabs.has("popup")).toBe(false);
+    expect(layoutsSeen.some(visible => visible.length === 0)).toBe(false);
+  });
+
+  it("handles fast popup close racing async open without leaving a zombie tab", async () => {
+    // Sub-case A: `closed` arrives before `open` reaches IndexedDB (while an earlier layout operation holds the queue).
+    const f1 = await fixture({ ...emptyWorkbench(), tabs: [{ id: "a", kind: "browser", title: "App", url: "https://app.example" }], visible: ["a"], active: "a" });
+    const blocker = gate<void>();
+    const origSave1 = f1.cache.saveWorkbench.bind(f1.cache);
+    let blockFirst = true;
+    vi.spyOn(f1.cache, "saveWorkbench").mockImplementation(async (scope, expected, next) => {
+      if (blockFirst) { blockFirst = false; await blocker.promise; }
+      return origSave1(scope, expected, next);
+    });
+    const prior = f1.controller.change({ type: "expanded", value: true });
+    f1.emit({ kind: "opened", tab: "fast1", opener: "a", url: "https://accounts.google.com/o/oauth2/v2/auth", control: "user" });
+    f1.emit({ kind: "closed", tab: "fast1", reason: "page" });
+    blocker.resolve();
+    await prior;
+    await f1.controller.change({ type: "expanded", value: false });
+    expect(f1.controller.getSnapshot().layout.tabs.map(tab => tab.id)).toEqual(["a"]);
+    expect(f1.controller.getSnapshot().layout.visible).toEqual(["a"]);
+    expect(f1.controller.getSnapshot().layout.active).toBe("a");
+    expect(f1.controller.getSnapshot().layout.closed).toEqual([]);
+    expect(f1.controller.getSnapshot().browserTabs.has("fast1")).toBe(false);
+    expect(f1.controller.getSnapshot().error).toBeUndefined();
+
+    // Sub-case B: `closed` arrives while `open`'s own `saveWorkbench` is already in flight.
+    const f2 = await fixture({ ...emptyWorkbench(), tabs: [{ id: "notes", kind: "markdown", title: "Notes" }, { id: "a", kind: "browser", title: "App", url: "https://app.example" }], visible: ["notes", "a"], active: "a" });
+    const saveStarted = gate<void>(), releaseSave = gate<void>();
+    const origSave2 = f2.cache.saveWorkbench.bind(f2.cache);
+    let interceptOpen = true;
+    vi.spyOn(f2.cache, "saveWorkbench").mockImplementation(async (scope, expected, next) => {
+      if (interceptOpen && next.tabs.some(tab => tab.id === "fast2")) {
+        interceptOpen = false;
+        saveStarted.resolve();
+        await releaseSave.promise;
+      }
+      return origSave2(scope, expected, next);
+    });
+    f2.emit({ kind: "opened", tab: "fast2", opener: "a", url: "https://accounts.google.com/o/oauth2/v2/auth", control: "user" });
+    await saveStarted.promise;
+    f2.emit({ kind: "closed", tab: "fast2", reason: "page" });
+    releaseSave.resolve();
+    await vi.waitFor(() => expect(f2.controller.getSnapshot().layout.tabs.map(tab => tab.id)).toEqual(["notes", "a"]));
+    expect(f2.controller.getSnapshot().layout.visible).toEqual(["notes", "a"]);
+    expect(f2.controller.getSnapshot().layout.active).toBe("a");
+    expect(f2.controller.getSnapshot().layout.closed).toEqual([]);
+    expect(f2.controller.getSnapshot().browserTabs.has("fast2")).toBe(false);
+    expect(f2.controller.getSnapshot().error).toBeUndefined();
+  });
+
+  it("closing an OAuth popup in a split layout preserves sibling panes and succeeds at workbench_closed_limit", async () => {
+    const fullClosed = Array.from({ length: 64 }, (_, i) => ({ id: `old_${i}`, kind: "browser" as const, title: `Old ${i}`, url: `https://old.example/${i}` }));
+    const f = await fixture({
+      ...emptyWorkbench(),
+      tabs: [{ id: "notes", kind: "markdown", title: "Notes" }, { id: "a", kind: "browser", title: "App", url: "https://app.example" }],
+      closed: fullClosed,
+      visible: ["notes", "a"],
+      active: "a",
+    });
+    f.emit({ kind: "opened", tab: "oauth", opener: "a", url: "https://accounts.google.com/o/oauth2/v2/auth?code=secret", control: "user" });
+    await vi.waitFor(() => expect(f.controller.getSnapshot().layout.visible).toEqual(["notes", "oauth"]));
+    expect(f.controller.getSnapshot().layout.active).toBe("oauth");
+
+    f.emit({ kind: "closed", tab: "oauth", reason: "page" });
+    await vi.waitFor(() => expect(f.controller.getSnapshot().layout.visible).toEqual(["notes", "a"]));
+    expect(f.controller.getSnapshot().layout.active).toBe("a");
+    expect(f.controller.getSnapshot().layout.tabs.map(tab => tab.id)).toEqual(["notes", "a"]);
+    expect(f.controller.getSnapshot().layout.closed).toHaveLength(64);
+    expect(f.controller.getSnapshot().layout.closed.some(tab => tab.id === "oauth")).toBe(false);
+    expect(f.controller.getSnapshot().error).toBeUndefined();
+
+    // When the opener is already visible alongside the popup, closing the popup focuses opener without duplicating it.
+    f.emit({ kind: "opened", tab: "oauth2", opener: "a", url: "https://accounts.google.com/o/oauth2/v2/auth", control: "user" });
+    await vi.waitFor(() => expect(f.controller.getSnapshot().layout.active).toBe("oauth2"));
+    await f.controller.change({ type: "set-visible", ids: ["a", "oauth2"] });
+    await f.controller.change({ type: "select", id: "oauth2" });
+    f.emit({ kind: "closed", tab: "oauth2", reason: "page" });
+    await vi.waitFor(() => expect(f.controller.getSnapshot().layout.tabs.map(tab => tab.id)).toEqual(["notes", "a"]));
+    expect(f.controller.getSnapshot().layout.visible).toEqual(["a"]);
+    expect(f.controller.getSnapshot().layout.active).toBe("a");
+  });
+
+  it("populates sleeping and takeover state immediately when Bot open pauses on Google sign-in", async () => {
+    const f = await fixture();
+    const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo";
+    vi.spyOn(f.controller.browser, "execute").mockResolvedValue({
+      status: "needs_user",
+      error: "google_sign_in_requires_user",
+      state: "sleeping",
+      control: "user",
+      url: authUrl,
+    });
+    const receipt = await f.controller.handleCommand(f.frame({ requestId: "bot-google-open", operation: "browser", payload: { action: "open", url: authUrl } }));
+    expect(receipt).toMatchObject({ status: "not_executed", error: "google_sign_in_requires_user" });
+    const openedTab = f.controller.getSnapshot().layout.tabs.at(-1)!;
+    expect(openedTab.url).toBe(authUrl);
+    expect(f.controller.getSnapshot().browserTabs.get(openedTab.id)).toMatchObject({ sleeping: true, takeover: true, url: authUrl });
   });
 
 });

@@ -30,7 +30,7 @@ import {
 import { isLogicalSessionId } from "../runtime/logical-session.js";
 import { AdapterQuotaCache, type EngineQuotaReadOptions, type EngineQuotaReadResult } from "./adapter-account-quota.js";
 import { cancelOwnedAntigravityQuotaReads, readOwnedAntigravityQuota, type AntigravityQuotaSpawn } from "./antigravity-account-quota.js";
-import { antigravitySupportsSwarm } from "./antigravity-acp-support.js";
+import { antigravitySupportsSwarm, applyAntigravityChildEnv } from "./antigravity-acp-support.js";
 import { AcpHistoryReplay } from "./acp-history-replay.js";
 import {
   applySwarmAcpUpdate,
@@ -50,6 +50,12 @@ import {
   type ParsedSwarmFiles,
   type SwarmBoardFileCache,
 } from "./antigravity-swarm.js";
+import { boundAntigravityTasks, readAntigravityTaskDetail, readAntigravityTasks } from "./antigravity-tasks.js";
+import {
+  AntigravityScopedMonitor,
+  extractBackgroundTaskKeyFromOutput,
+  extractSubagentConversationIdFromOutput,
+} from "./antigravity-scoped-events.js";
 import { spawnEngine } from "../runtime/engine-process.js";
 import { APP_STOP_PROCESS_GRACE_MS, appStopKillOptions } from "../runtime/turn-cancellation.js";
 import { DEFAULT_APPROVAL_MODE, normalizeApprovalMode, renderAntigravityLegacyCommandUnavailable, type ApprovalMode } from "../state/approval-mode.js";
@@ -66,6 +72,7 @@ import type {
   EngineContextUsage,
   EngineStreamEvent,
   EngineTask,
+  EngineTaskDetail,
   EngineTaskSnapshot,
   EngineSessionRestartOptions,
   EngineSessionRestartResult,
@@ -126,7 +133,7 @@ export type AntigravityAcpAdapterOptions = {
   /** Optional version capability check override for `/swarm` availability. */
   supportsSwarmFn?: () => Promise<boolean>;
   spawnFn?: SpawnAgyAcp;
-  /** Starts the one-shot `agy -p /usage` read; never the ACP server. */
+  /** Starts the one-shot account quota read; never the ACP server. */
   quotaSpawnFn?: AntigravityQuotaSpawn;
   localQuotaProbe?: boolean | Partial<import("./antigravity-local-server.js").AntigravityLocalProbeDeps>;
   killProcessTreeFn?: (pid: number | undefined, options?: { graceMs: number }) => void;
@@ -215,10 +222,22 @@ type TurnWatchdog = {
 type Turn = {
   wholeTurnApproval: boolean;
   worker: Worker;
+  /** Session key passed to sendUserMessage (may be logical before native binding) for lifecycle checks. */
+  requestedSessionId: string;
   prompts: PromptEntry[];
   text: string;
   usage: AdapterUsage | undefined;
   toolSeen: boolean;
+  /** True once agy emitted pre-output execution activity (thought, plan, usage, permission, elicitation) or settled a prompt with a result. */
+  sawActivity: boolean;
+  /** True once any steering prompt has been sent during this turn. */
+  steerAttempted: boolean;
+  /** Optional notice appended to the settled reply text (e.g. inline-media fallback). */
+  replySuffix?: string;
+  /** One-shot path-only fallback prompt used if the initial inline-media prompt is rejected before execution. */
+  inlineMediaFallbackPrompt?: ContentBlock[];
+  /** AbortSignal for this turn, checked defensively before any internal fallback retry. */
+  abortSignal?: AbortSignal;
   /** Last emitted TodoWrite payload JSON to deduplicate identical task.md updates. */
   lastPlanJson?: string;
   /** Tool calls that emitted permission_request in this turn, so their matching tool_result is never orphaned. */
@@ -257,7 +276,8 @@ type Turn = {
  * Output agy pushes to an idle session (a background command or subagent
  * finished). It carries no request id and no end marker: it ends after the
  * last usage_update once nothing arrives for a quiet period, unless a tool
- * started after that model call is still running.
+ * started after that model call is still running. A terminal tool event or
+ * text can also be the last event when agy omits usage_update.
  */
 type Wake = {
   text: string;
@@ -295,6 +315,8 @@ type Worker = {
   swarmTimerDeadline?: number;
   /** Cached stat/parse result for synchronous board-file checks. */
   swarmFileCache?: SwarmBoardFileCache;
+  /** Tails spawned invoke_subagent / run_workflow children and emits Claude-compatible scoped run events. */
+  scopedMonitor?: AntigravityScopedMonitor;
   /** Waiters unblocked if this worker closes while waiting for available_commands_update. */
   commandCloseWaiters: Set<() => void>;
   wake: Wake | null;
@@ -307,6 +329,8 @@ type Worker = {
   contextUsage?: { used: number; size: number };
   stderrTail: string;
   lastActivityAt: number;
+  /** Spawn time; brain entries with no activity since then were left by an earlier agy process. */
+  startedAt: number;
   quotaCredentialAtSpawn: string;
   removed: boolean;
   /** Set while initialize and the session request are in flight; ends that wait when the worker is removed. */
@@ -347,6 +371,9 @@ const MAX_ACP_LINE_BYTES = 64 * 1024 * 1024;
 const MAX_STDERR_TAIL_CHARS = 8_000;
 const MAX_INSTRUCTIONS_CHARS = 16_000;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_MEDIA_BYTES = MAX_IMAGE_BYTES;
+/** Audio/PDF/video only (images keep their own per-file limit); larger totals are unmeasured, so they go path-only. */
+const MAX_TOTAL_INLINE_MEDIA_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_ATTACHMENT_BYTES = 1024 * 1024;
 const DEFAULT_INITIALIZE_TIMEOUT_MS = 60_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 3_000;
@@ -392,6 +419,34 @@ const ANTIGRAVITY_EFFORTS: ReadonlySet<string> = new Set(ANTIGRAVITY_EFFORT_LEVE
 const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
 };
+// Only formats probed against agy 1.5.28; others stay path-only.
+const AUDIO_MIME: Record<string, string> = {
+  ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".ogg": "audio/ogg",
+};
+const EMBEDDED_MEDIA_MIME: Record<string, string> = {
+  ".pdf": "application/pdf", ".mp4": "video/mp4", ".mov": "video/quicktime",
+};
+
+type PromptMediaCapabilities = {
+  image?: boolean;
+  audio?: boolean;
+  embeddedContext?: boolean;
+};
+
+/** The audio and PDF/video blob blocks the path-only fallback drops; images are sent exactly as before. */
+function isInlineMediaContentBlock(block: ContentBlock): boolean {
+  if (block.type === "audio") return true;
+  return block.type === "resource" && "blob" in block.resource;
+}
+
+/** Only a media-related message arms the fallback; a bare -32602 "Invalid params" is shown as is. */
+function isInlineMediaRejectionRpcError(rawError: unknown): boolean {
+  const message = rpcErrorMessage(rawError);
+  if (/\b(auth|unauthorized|unauthenticated|forbidden|quota|rate.?limit|billing|timeout|timed out|cancelled|canceled)\b/i.test(message)) {
+    return false;
+  }
+  return /\b(unsupported|mime|media|audio|video|pdf|blob|content.?block|attachment|payload|too.?large|size.?limit|exceeds?)\b/i.test(message);
+}
 
 function permissionFlags(mode: ApprovalMode): string[] {
   if (mode === "bypass") return ["--dangerously-skip-permissions"];
@@ -447,10 +502,15 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
 /** Check the installed transport without opening a session or submitting input. */
 type AcpResumeProbe = "supported" | "timed_out" | "unavailable" | "resume_unsupported" | "protocol_unsupported" | "exit_unconfirmed";
 
-export async function probeAntigravityAcpResume(executable: string, env: NodeJS.ProcessEnv, mode: ApprovalMode): Promise<AcpResumeProbe> {
+export async function probeAntigravityAcpResume(
+  executable: string,
+  env: NodeJS.ProcessEnv,
+  mode: ApprovalMode,
+  spawnFn: typeof spawnEngine = spawnEngine,
+): Promise<AcpResumeProbe> {
   const invocation = buildCommandInvocation(executable, ["acp", ...permissionFlags(mode)]);
-  const child = spawnEngine(invocation.command, invocation.args, {
-    stdio: ["pipe", "pipe", "pipe"], shell: invocation.shell, env, windowsHide: true,
+  const child = spawnFn(invocation.command, invocation.args, {
+    stdio: ["pipe", "pipe", "pipe"], shell: invocation.shell, env: applyAntigravityChildEnv(env), windowsHide: true,
   });
   const exited = observeEngineProcessExit(child);
   let rejectTransport!: (error: Error) => void;
@@ -859,19 +919,50 @@ function renderSwarmUnavailableMessage(reason: "version" | "not_advertised", loc
 function isPlanSlashCommand(text: string): boolean {
   return /^\/plan(?:\s|$)/i.test(text.trimStart());
 }
-async function attachmentBlocks(files: string[]): Promise<ContentBlock[]> {
+async function attachmentBlocks(
+  files: string[],
+  capabilities?: PromptMediaCapabilities,
+): Promise<{ blocks: ContentBlock[]; hasInlineMedia: boolean; oversizedMedia: boolean }> {
   const blocks: ContentBlock[] = [];
+  const canInlineImage = capabilities?.image !== false;
+  const canInlineAudio = capabilities?.audio === true;
+  const canInlineEmbeddedMedia = capabilities?.embeddedContext === true;
+  let inlineMediaBytes = 0;
+  /** Audio or PDF/video blob blocks were added (images do not count). */
+  let hasInlineMedia = false;
+  /** Audio or PDF/video that could have been inlined went path-only because of the size limits. */
+  let oversizedMedia = false;
+
   for (const file of files) {
     const uri = pathToFileURL(file).href;
-    const mime = IMAGE_MIME[path.extname(file).toLowerCase()];
+    const ext = path.extname(file).toLowerCase();
+    const imageMime = IMAGE_MIME[ext];
+    const audioMime = AUDIO_MIME[ext];
+    const embeddedMediaMime = EMBEDDED_MEDIA_MIME[ext];
     try {
       const info = await stat(file);
       if (!info.isFile()) continue;
-      if (mime && info.size <= MAX_IMAGE_BYTES) {
-        blocks.push({ type: "image", mimeType: mime, data: (await readFile(file)).toString("base64"), uri });
+      if (imageMime) {
+        if (canInlineImage && info.size <= MAX_IMAGE_BYTES) {
+          blocks.push({ type: "image", mimeType: imageMime, data: (await readFile(file)).toString("base64"), uri });
+        }
         continue;
       }
-      if (!mime && info.size <= MAX_TEXT_ATTACHMENT_BYTES) {
+      if (audioMime || embeddedMediaMime) {
+        if (audioMime ? !canInlineAudio : !canInlineEmbeddedMedia) continue;
+        if (info.size > MAX_MEDIA_BYTES || inlineMediaBytes + info.size > MAX_TOTAL_INLINE_MEDIA_BYTES) {
+          oversizedMedia = true;
+          continue;
+        }
+        const data = (await readFile(file)).toString("base64");
+        blocks.push(audioMime
+          ? { type: "audio", mimeType: audioMime, data }
+          : { type: "resource", resource: { uri, mimeType: embeddedMediaMime!, blob: data } });
+        inlineMediaBytes += info.size;
+        hasInlineMedia = true;
+        continue;
+      }
+      if (info.size <= MAX_TEXT_ATTACHMENT_BYTES) {
         const bytes = await readFile(file);
         if (!bytes.includes(0)) {
           try {
@@ -886,7 +977,7 @@ async function attachmentBlocks(files: string[]): Promise<ContentBlock[]> {
       // An unreadable attachment is still named by path below.
     }
   }
-  return blocks;
+  return { blocks, hasInlineMedia, oversizedMedia };
 }
 
 function formatExit(stderr: string, code: number | null, signal?: NodeJS.Signals | null): string {
@@ -946,9 +1037,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   private readonly quotaCache: AdapterQuotaCache;
 
   constructor(private readonly executable: string, private readonly options: AntigravityAcpAdapterOptions) {
-    const env = { ...(options.childEnv ?? process.env) };
-    delete env.TELEGRAM_BOT_TOKEN;
-    env.AGY_CLI_HIDE_ACCOUNT_INFO ??= "1";
+    const env = applyAntigravityChildEnv(options.childEnv ?? process.env);
     this.childEnv = env;
     this.brainDir = resolveAntigravityBrainDir(env, options.brainDir);
     this.spawnFn = options.spawnFn ?? (spawnEngine as unknown as SpawnAgyAcp);
@@ -1058,7 +1147,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       if (signal.aborted || this.destroyed) throw new AcpHistoryError("cancelled");
       if (this.pendingWorkers.has(sessionId) || this.sessionRestartPending(sessionId)
         || this.liveWorker(sessionId) !== worker || worker?.turn || worker?.reserved || worker?.closing || worker?.pendingPermissions) throw new AcpHistoryError("busy");
-      if (worker && (worker.wake || this.hasOpenBackgroundTools(worker))) throw new AcpHistoryError("background_work");
+      if (worker && (worker.wake || worker.scopedMonitor?.hasActiveScopes() || this.hasOpenBackgroundTools(worker))) throw new AcpHistoryError("background_work");
       const swarmFiles = worker ? this.syncSwarmFromFilesSync(worker) : readSwarmBoardFilesSync(this.brainDir, sessionId).parsed;
       const swarm = mergeSwarmSnapshots(worker?.swarm, swarmFiles, { sessionId });
       if (swarm && !this.endedSwarmSessions.has(sessionId) && hasActiveSwarmExecution(swarm)) throw new AcpHistoryError("background_work");
@@ -1197,7 +1286,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   }
 
   /** Quota belongs to the login, not to the runtime: prefers the running `agy acp` / local Antigravity
-   * language server (zero new processes), falling back to `agy -p /usage` when no local server answers. */
+   * language server (zero new processes), falling back to the version-appropriate quota command. */
   async getAccountQuota(options: EngineQuotaReadOptions): Promise<EngineQuotaReadResult> {
     const captureScope = () => this.quotaCache.capture("process");
     const scope = captureScope();
@@ -1282,7 +1371,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const now = Date.now();
     for (const worker of new Set(this.workers.values())) {
       if (worker.removed || worker.closing) continue;
-      if (worker.turn || worker.reserved || worker.pendingPermissions > 0 || worker.wake) return true;
+      if (worker.turn || worker.reserved || worker.pendingPermissions > 0 || worker.wake || worker.scopedMonitor?.hasActiveScopes()) return true;
       const fileSwarm = this.syncSwarmFromFilesSync(worker);
       if (worker.swarm && this.isSwarmWithinHardCap(worker.swarm, now)) {
         const merged = mergeSwarmSnapshots(worker.swarm, fileSwarm, { sessionId: worker.sessionId ?? undefined });
@@ -1306,10 +1395,19 @@ export class AntigravityAcpAdapter implements CodexAdapter {
 
   private async loadSwarmBoard(sessionId: string, worker: Worker | undefined) {
     const effectiveSessionId = worker?.sessionId ?? (!isLogicalSessionId(sessionId) ? sessionId : undefined);
-    if (!effectiveSessionId) return { effectiveSessionId, swarm: undefined };
+    const swarmConversationIds = new Set<string>();
+    if (!effectiveSessionId) return { effectiveSessionId, swarm: undefined, swarmConversationIds };
 
     const rawFileSwarm = await readSwarmBoardFiles(this.brainDir, effectiveSessionId);
     const fileSwarm = worker ? this.syncSwarmFromFileResult(worker, rawFileSwarm) : rawFileSwarm;
+    for (const member of fileSwarm.members) {
+      if (member.conversationId) swarmConversationIds.add(member.conversationId);
+    }
+    if (worker?.swarm) {
+      for (const member of worker.swarm.members.values()) {
+        if (member.conversationId) swarmConversationIds.add(member.conversationId);
+      }
+    }
     const endedReason = this.endedSwarmSessions.get(effectiveSessionId) ?? this.endedSwarmSessions.get(sessionId);
     const endedFallback: AcpSwarmState | undefined = !worker?.swarm && endedReason
       ? {
@@ -1327,27 +1425,39 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       worker.swarm.active = swarm.active;
       this.syncSwarmCeilingTimer(worker);
     }
-    return { effectiveSessionId, swarm };
+    return { effectiveSessionId, swarm, swarmConversationIds };
   }
 
   /**
-   * Background commands and swarm workers still running in this session. ACP has
-   * no per-task stop (only session/cancel and session/close), so each entry is
-   * read-only (`canStop: false`); stopping the conversation or swarm closes the session.
+   * Background commands, parallel subagents, dynamic workflows, and swarm workers
+   * in this session. ACP has no per-task stop (only session/cancel and session/close),
+   * so each entry is read-only (`canStop: false`); stopping the conversation or swarm
+   * closes the session.
    */
   async listTasks(sessionId: string): Promise<EngineTaskSnapshot> {
     const worker = this.liveWorker(sessionId);
-    const { effectiveSessionId, swarm } = await this.loadSwarmBoard(sessionId, worker);
+    const { effectiveSessionId, swarm, swarmConversationIds } = await this.loadSwarmBoard(sessionId, worker);
     if (!effectiveSessionId) return { supported: true, tasks: [] };
-    const tasks: EngineTask[] = swarmMembersToEngineTasks(effectiveSessionId, swarm, worker?.swarm?.startedAt);
+    const swarmTasks: EngineTask[] = swarmMembersToEngineTasks(effectiveSessionId, swarm, worker?.swarm?.startedAt);
+    const workerLive = Boolean(worker && !worker.exited && !worker.closing);
 
+    const discovered = await readAntigravityTasks(this.brainDir, effectiveSessionId, {
+      workerLive,
+      workerStartedAt: worker?.startedAt,
+      excludeConversationIds: swarmConversationIds,
+      excludeSwarm: Boolean(swarm),
+    });
+
+    const liveToolTasks: EngineTask[] = [];
     if (worker) {
       for (const tool of worker.tools.values()) {
         if (!tool.background || (tool.status !== "pending" && tool.status !== "in_progress")) continue;
         if (tool.name === "run_command" || (tool.kind === "execute" && !tool.name)) {
           const commandLine = asRecord(tool.rawInput)?.CommandLine;
+          const cmdText = typeof commandLine === "string" ? commandLine.trim().toLowerCase() : "";
           const label = (tool.title || (typeof commandLine === "string" ? commandLine : "") || "run_command").slice(0, 500);
-          tasks.push({
+          if ((cmdText && discovered.shellCommands.has(cmdText)) || discovered.shellCommands.has(label.trim().toLowerCase())) continue;
+          liveToolTasks.push({
             id: tool.token, label, kind: "shell", mode: "background", status: "running", canStop: false,
             startedAt: tool.startedAt, updatedAt: tool.updatedAt, owner: tool.turn ? "bound" : "unattributed",
           });
@@ -1355,26 +1465,46 @@ export class AntigravityAcpAdapter implements CodexAdapter {
           const input = asRecord(tool.rawInput);
           const desc = typeof input?.Description === "string" ? input.Description : typeof input?.Role === "string" ? input.Role : "";
           const label = (tool.title || desc || tool.name || "workflow").slice(0, 500);
-          tasks.push({
-            id: tool.token, label, kind: "subagent", mode: "background", status: "running", canStop: false,
+          const normDesc = desc.trim().toLowerCase();
+          const normLabel = label.trim().toLowerCase();
+          if (tool.name === "invoke_subagent" && ((normDesc && discovered.subagentRoles.has(normDesc)) || discovered.subagentRoles.has(normLabel))) continue;
+          if (tool.name === "run_workflow" && ((normDesc && discovered.workflowLabels.has(normDesc)) || discovered.workflowLabels.has(normLabel))) continue;
+          liveToolTasks.push({
+            id: tool.token, label, kind: "subagent",
+            ...(tool.name === "run_workflow" ? { taskKind: "workflow" as const } : tool.name === "invoke_subagent" ? { taskKind: "subagent" as const } : {}),
+            mode: "background", status: "running", canStop: false,
             startedAt: tool.startedAt, updatedAt: tool.updatedAt, owner: tool.turn ? "bound" : "unattributed",
           });
         }
       }
     }
 
+    const bounded = boundAntigravityTasks(swarmTasks, discovered.tasks, liveToolTasks, 128);
     return {
       supported: true,
-      tasks: tasks.slice(-128),
+      tasks: bounded,
       ...(swarm?.active ? { foregroundStopScope: "all" as const } : {}),
       ...(swarm ? { swarm: toSwarmV1Snapshot(swarm) } : {}),
     };
   }
 
+  async getTaskDetail(sessionId: string, taskId: string): Promise<EngineTaskDetail | null> {
+    const worker = this.liveWorker(sessionId);
+    const { effectiveSessionId, swarm, swarmConversationIds } = await this.loadSwarmBoard(sessionId, worker);
+    if (!effectiveSessionId) return null;
+    const workerLive = Boolean(worker && !worker.exited && !worker.closing);
+    return readAntigravityTaskDetail(this.brainDir, effectiveSessionId, taskId, {
+      workerLive,
+      workerStartedAt: worker?.startedAt,
+      excludeConversationIds: swarmConversationIds,
+      excludeSwarm: Boolean(swarm),
+    });
+  }
+
   async stopBackgroundWork(sessionId: string, input?: EngineBackgroundStopOptions): Promise<{ stopped: boolean; summary?: string }> {
     const worker = this.liveWorker(sessionId);
     if (!worker || worker.closing) return { stopped: false };
-    const swarmOnly = input?.scope !== "all";
+    const swarmOnly = input?.scope !== "all" && input?.scope !== "conversation";
     const swarmActive = await this.isSwarmActive(worker);
     if (swarmOnly) {
       if (!swarmActive) return { stopped: false };
@@ -1382,7 +1512,19 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       // Do not bypass session/cancel grace for an active non-swarm foreground turn.
       if (worker.turn && !worker.turn.done && !swarmActive) return { stopped: false };
       const hasTools = this.hasOpenBackgroundTools(worker);
-      if (!swarmActive && !hasTools && worker.pendingPermissions === 0) return { stopped: false };
+      const hasActiveScopes = Boolean(worker.scopedMonitor?.hasActiveScopes());
+      let hasActiveBrainTasks = false;
+      if (!swarmActive && !hasTools && !hasActiveScopes && worker.pendingPermissions === 0 && worker.sessionId) {
+        const { swarmConversationIds } = await this.loadSwarmBoard(sessionId, worker);
+        const discovered = await readAntigravityTasks(this.brainDir, worker.sessionId, {
+          workerLive: !worker.exited,
+          workerStartedAt: worker.startedAt,
+          excludeConversationIds: swarmConversationIds,
+          excludeSwarm: true,
+        });
+        hasActiveBrainTasks = discovered.tasks.some((task) => task.status === "running");
+      }
+      if (!swarmActive && !hasTools && !hasActiveScopes && !hasActiveBrainTasks && worker.pendingPermissions === 0) return { stopped: false };
     }
 
     if (swarmActive) {
@@ -1429,7 +1571,11 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     };
   }
 
-  private async buildPrompt(input: CodexUserMessageInput, unwrapWorkerMention = false): Promise<ContentBlock[]> {
+  private async buildPrompt(
+    input: CodexUserMessageInput,
+    unwrapWorkerMention = false,
+    capabilities?: PromptMediaCapabilities,
+  ): Promise<{ blocks: ContentBlock[]; fallbackBlocks?: ContentBlock[]; hasInlineMedia: boolean; oversizedMedia: boolean }> {
     // The Host passes the stable channel contract in input.instructions.
     const instructions = combineInstructions(null, input.instructions ?? null);
     const bounded = instructions && instructions.length > MAX_INSTRUCTIONS_CHARS
@@ -1444,11 +1590,19 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const turnInstructions = renderPrivateTurnInstructions(input.turnInstructions);
     if (turnInstructions) blocks.push({ type: "text", text: turnInstructions });
     if (!unwrapped) blocks.push({ type: "text", text: ["<user_message>", input.text, "</user_message>"].join("\n") });
+    let hasInlineMedia = false;
+    let oversizedMedia = false;
     if (input.files.length) {
       blocks.push({ type: "text", text: input.files.map((file) => `Attachment: ${file}`).join("\n") });
-      blocks.push(...await attachmentBlocks(input.files));
+      const attached = await attachmentBlocks(input.files, capabilities);
+      blocks.push(...attached.blocks);
+      hasInlineMedia = attached.hasInlineMedia;
+      oversizedMedia = attached.oversizedMedia;
     }
-    return blocks;
+    const fallbackBlocks = hasInlineMedia
+      ? blocks.filter((block) => !isInlineMediaContentBlock(block))
+      : undefined;
+    return { blocks, ...(fallbackBlocks ? { fallbackBlocks } : {}), hasInlineMedia, oversizedMedia };
   }
 
   /** session/close, then the `agy acp` process tree of this session only; the next turn loads the session again. */
@@ -1528,6 +1682,8 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (worker.turn || worker.reserved) throw new Error("Antigravity session already has an in-flight turn");
     worker.reserved = true;
     let prompt: ContentBlock[];
+    let fallbackPrompt: ContentBlock[] | undefined;
+    let replySuffix: string | undefined;
     const entersPlanMode = isPlanSlashCommand(input.text);
     try {
       if (swarmCmd) {
@@ -1540,7 +1696,12 @@ export class AntigravityAcpAdapter implements CodexAdapter {
         }
       }
       const unwrapMention = await this.shouldUnwrapSwarmMention(worker, input.text);
-      prompt = await this.buildPrompt(input, unwrapMention);
+      const built = await this.buildPrompt(input, unwrapMention, worker.initialized?.agentCapabilities?.promptCapabilities);
+      prompt = built.blocks;
+      fallbackPrompt = built.fallbackBlocks;
+      if (built.oversizedMedia) {
+        replySuffix = hostT(input.locale ?? "en", "部分音频、PDF 或视频附件超过 {0} 的内联上限，已改为仅以文件路径提供。", `${MAX_TOTAL_INLINE_MEDIA_BYTES / 1024 / 1024} MiB`);
+      }
       try {
         await this.applySessionConfig(worker, config, entersPlanMode);
       } catch (error) {
@@ -1553,16 +1714,21 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     } finally {
       worker.reserved = false;
     }
-    if (worker.removed) throw worker.failure ?? new Error("Antigravity ACP worker is no longer available");
+    if (this.destroyed) throw worker.failure ?? new Error("Adapter destroyed");
+    if (worker.removed || worker.closing || worker.exited) throw worker.failure ?? new Error("Antigravity ACP worker is no longer available");
+    if (this.historySessions.has(sessionId) || (worker.sessionId && this.historySessions.has(worker.sessionId))) throw new AcpHistoryError("busy");
     // Legacy Normal has already granted its one approval. Unexpected native
     // permission requests are declined instead of prompting a second time.
-    return await this.runTurn(worker, prompt, input, wholeTurnApproval);
+    return await this.runTurn(worker, sessionId, prompt, input, wholeTurnApproval, {
+      ...(fallbackPrompt ? { inlineMediaFallbackPrompt: fallbackPrompt } : {}),
+      ...(replySuffix ? { replySuffix } : {}),
+    });
   }
 
   /** The worker for a message. A stop while agy acp is still starting ends that process and the message. */
   private async startedWorker(requestedId: string, workspace: string, launchKey: string, approvalMode: ApprovalMode, signal?: AbortSignal): Promise<Worker> {
     if (signal?.aborted) throw new Error(STOPPED_BY_USER);
-    const creation = this.getOrCreateWorker(requestedId, workspace, launchKey, approvalMode);
+    const creation = this.getOrCreateWorker(requestedId, workspace, launchKey, approvalMode, signal);
     if (!signal) return await creation;
     let onAbort: (() => void) | undefined;
     const stopped = new Promise<never>((_resolve, reject) => {
@@ -1581,12 +1747,14 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     }
   }
 
-  private async getOrCreateWorker(requestedId: string, workspace: string, launchKey: string, approvalMode: ApprovalMode): Promise<Worker> {
+  private async getOrCreateWorker(requestedId: string, workspace: string, launchKey: string, approvalMode: ApprovalMode, signal?: AbortSignal): Promise<Worker> {
+    if (signal?.aborted) throw new Error(STOPPED_BY_USER);
+    if (this.destroyed) throw new Error("Adapter destroyed");
     if (this.historySessions.has(requestedId)) throw new AcpHistoryError("busy");
     if (this.sessionRestartPending(requestedId)) throw new Error("Antigravity's old process is still exiting");
     let sessionId = requestedId;
     const existing = this.liveWorker(sessionId);
-    if (existing) {
+    if (existing && (existing.launchKey !== launchKey || !this.pendingWorkers.has(sessionId))) {
       if (existing.launchKey === launchKey && !existing.closing) return existing;
       if (existing.turn || existing.reserved) throw new Error("Cannot reconfigure Antigravity session while a turn is in flight");
       sessionId = existing.sessionId ?? sessionId;
@@ -1595,10 +1763,19 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const pending = this.pendingWorkers.get(sessionId);
     if (pending) {
       // Another message started this process, maybe with other approval flags or another workspace.
-      const started = await pending;
+      let started: Worker;
+      try {
+        started = await pending;
+      } catch (error) {
+        // Only the owner of the cancelled startup was stopped. No input was admitted.
+        if (!(error instanceof Error) || error.message.split("\n", 1)[0] !== STOPPED_BY_USER
+          || signal?.aborted || this.pendingWorkers.get(sessionId) === pending) throw error;
+        return this.getOrCreateWorker(sessionId, workspace, launchKey, approvalMode, signal);
+      }
       if (started.launchKey === launchKey) return started;
       throw new Error("Antigravity approval or workspace settings changed while agy acp was starting; send the message again");
     }
+    if (signal?.aborted) throw new Error(STOPPED_BY_USER);
     const creation = this.createWorker(sessionId, workspace, launchKey, approvalMode);
     this.pendingWorkers.set(sessionId, creation);
     try {
@@ -1634,7 +1811,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     worker = {
       child, connection, sessionId: null, workspacePath: workspace, launchKey, configOptions: [], planModeRequested: false, announceSession: false, turn: null, reserved: false,
       commandCloseWaiters: new Set(), wake: null, promptSeq: 0,
-      tools: new Map(), finishedTools: new Set(), pendingPermissions: 0, stderrTail: "", lastActivityAt: Date.now(), quotaCredentialAtSpawn, removed: false, exited: false,
+      tools: new Map(), finishedTools: new Set(), pendingPermissions: 0, stderrTail: "", lastActivityAt: Date.now(), startedAt: Date.now(), quotaCredentialAtSpawn, removed: false, exited: false,
     };
     this.workers.set(requestedId, worker);
     const decoder = new TextDecoder();
@@ -1688,6 +1865,10 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       worker.rejectStart = undefined;
       this.rekey(worker, worker.sessionId);
       if (!worker.announceSession) this.syncSwarmFromFilesSync(worker);
+      // Snapshot pre-existing subagent/task files before any turn runs so newly
+      // spawned children/workflows never race with lazy baseline initialization.
+      await this.ensureScopedMonitor(worker).prepareBaseline();
+      if (worker.removed) throw worker.failure ?? new Error("Antigravity ACP worker is no longer available");
       return worker;
     } catch (error) {
       worker.rejectStart = undefined;
@@ -1764,11 +1945,21 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     else worker.configOptions = worker.configOptions.map((option) => option.id === configId ? { ...option, currentValue: value } : option);
   }
 
-  private runTurn(worker: Worker, prompt: ContentBlock[], input: CodexUserMessageInput, wholeTurnApproval = false): Promise<CodexAdapterResponse> {
+  private runTurn(
+    worker: Worker,
+    requestedSessionId: string,
+    prompt: ContentBlock[],
+    input: CodexUserMessageInput,
+    wholeTurnApproval = false,
+    options?: { inlineMediaFallbackPrompt?: ContentBlock[]; replySuffix?: string },
+  ): Promise<CodexAdapterResponse> {
     return new Promise<CodexAdapterResponse>((resolve, reject) => {
       const turn: Turn = {
-        worker, wholeTurnApproval, prompts: [], text: "", usage: undefined, toolSeen: false, permissionTools: new Map(), compact: input.text.trim() === "/compact",
+        worker, requestedSessionId, wholeTurnApproval, prompts: [], text: "", usage: undefined, toolSeen: false, sawActivity: false, steerAttempted: false, permissionTools: new Map(), compact: input.text.trim() === "/compact",
         hasAsyncSubagent: false, awaitingReactiveWake: false, sawStepSinceUsage: false, locale: input.locale,
+        replySuffix: options?.replySuffix,
+        inlineMediaFallbackPrompt: options?.inlineMediaFallbackPrompt,
+        abortSignal: input.abortSignal,
         onProgress: input.onProgress, onEngineEvent: input.onEngineEvent, onApprovalRequest: wholeTurnApproval ? undefined : input.onApprovalRequest,
         approvals: new AbortController(), eventChain: Promise.resolve(), stopRequested: false,
         timeoutsDisabled: input.disableRuntimeTimeout === true, done: false, resolve, reject,
@@ -1819,6 +2010,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   /** One session/prompt of a turn. The newest outstanding prompt owns the turn's result. */
   protected sendPrompt(turn: Turn, prompt: ContentBlock[], admission?: PromptEntry["admission"]): PromptEntry {
     const worker = turn.worker;
+    if (admission) turn.steerAttempted = true;
     const entry: PromptEntry = { seq: ++worker.promptSeq, settled: false, ...(admission ? { admission, steer: true } : {}) };
     turn.prompts.push(entry);
     turn.awaitingReactiveWake = false;
@@ -1833,7 +2025,10 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   protected promptSettled(turn: Turn, entry: PromptEntry, outcome: PromptOutcome): void {
     entry.settled = true;
     entry.outcome = outcome;
-    if (outcome.result) turn.usage = addUsage(turn.usage, usageFromPrompt(outcome.result));
+    if (outcome.result) {
+      turn.sawActivity = true;
+      turn.usage = addUsage(turn.usage, usageFromPrompt(outcome.result));
+    }
     // A refused steer never joined the run, even when its admission wait has
     // already ended; the prompt before it still owns the turn. A steer agy took
     // over owns the run: when it fails, that failure is the turn's outcome.
@@ -1852,17 +2047,45 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   protected finishIfSettled(turn: Turn): void {
     if (turn.done || turn.prompts.some((candidate) => !candidate.settled)) return;
     const newest = turn.prompts.at(-1);
-    if (newest?.outcome) this.finishTurn(turn, newest.outcome);
+    if (newest?.outcome) this.finishTurn(turn, newest, newest.outcome);
   }
 
-  private finishTurn(turn: Turn, outcome: PromptOutcome): void {
+  private finishTurn(turn: Turn, entry: PromptEntry, outcome: PromptOutcome): void {
     if (turn.done) return;
     const worker = turn.worker;
     const stopReason = outcome.result?.stopReason;
     let error: Error | undefined;
     if (outcome.error !== undefined) {
       error = turn.stopRequested ? new Error(STOPPED_BY_USER) : this.withStderr(worker, new Error(rpcErrorMessage(outcome.error)));
-      if (!turn.stopRequested && (turn.toolSeen || turn.text.trim())) error = new EngineIncompleteResponseError(error.message, "interrupted");
+      if (!turn.stopRequested && (turn.toolSeen || turn.text.trim())) {
+        error = new EngineIncompleteResponseError(error.message, "interrupted");
+      } else if (
+        !turn.stopRequested
+        && turn.inlineMediaFallbackPrompt
+        && !turn.sawActivity
+        && !turn.steerAttempted
+        && turn.prompts.length === 1
+        && entry === turn.prompts[0]
+        && !entry.steer
+        && isInlineMediaRejectionRpcError(outcome.error)
+      ) {
+        const fallbackPrompt = turn.inlineMediaFallbackPrompt;
+        turn.inlineMediaFallbackPrompt = undefined;
+        if (turn.abortSignal?.aborted) {
+          error = new Error(STOPPED_BY_USER);
+        } else if (this.destroyed || worker.removed || worker.closing || worker.exited) {
+          error = worker.failure ?? (this.destroyed ? new Error("Adapter destroyed") : error);
+        } else if (
+          worker.turn === turn
+          && !this.historySessions.has(turn.requestedSessionId)
+          && !(worker.sessionId && this.historySessions.has(worker.sessionId))
+        ) {
+          turn.replySuffix = hostT(turn.locale ?? "en", "部分附件未能直接内联读取，已改为仅以文件路径提供。");
+          turn.prompts = [];
+          this.sendPrompt(turn, fallbackPrompt);
+          return;
+        }
+      }
     } else if (stopReason === "cancelled") {
       error = turn.stopRequested ? new Error(STOPPED_BY_USER) : new EngineIncompleteResponseError("Antigravity turn was cancelled: the answer is incomplete", "interrupted");
     } else if (stopReason === "refusal") {
@@ -1892,6 +2115,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   private settleTurn(turn: Turn, error?: Error, reply?: string): void {
     if (turn.done) return;
     turn.done = true;
+    turn.inlineMediaFallbackPrompt = undefined;
     if (error) error = withFailedTurnUsage(error, turn.usage);
     const worker = turn.worker;
     if (worker.turn === turn) worker.turn = null;
@@ -1907,7 +2131,8 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       turn.reject(error);
       return;
     }
-    const text = reply ?? turn.text.trim();
+    const baseText = reply ?? turn.text.trim();
+    const text = !error && turn.replySuffix ? (baseText ? `${baseText}\n\n${turn.replySuffix}` : turn.replySuffix) : baseText;
     if (!error) this.emit(turn, { type: "result", text, sessionId: worker.sessionId! });
     void turn.eventChain.then(() => {
       if (error) turn.reject(error);
@@ -2278,6 +2503,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const turn = worker.turn;
     let usageChanged = false;
     if (kind === "usage_update") {
+      if (turn) turn.sawActivity = true;
       if (typeof update.used === "number" && typeof update.size === "number") {
         const prevUsage = turn ? turn.lastUsage : worker.contextUsage;
         usageChanged = prevUsage?.used !== update.used || prevUsage?.size !== update.size;
@@ -2302,6 +2528,12 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     }
     let madeProgress = false;
     if (kind === "tool_call" || kind === "tool_call_update") {
+      // Ignore stale calls before both activity tracking and idle wake tracking.
+      // Otherwise a late "in_progress" can reopen a finished tool indefinitely.
+      const id = update.toolCallId;
+      if (!turn && kind === "tool_call_update" && typeof id === "string" && !worker.tools.has(id)
+        && !["pending", "in_progress", "completed", "failed"].includes(String(update.status))) return;
+      if (typeof id === "string" && !worker.tools.has(id) && worker.finishedTools.has(id)) return;
       const toolProgressed = this.trackTool(worker, update, turn);
       if (toolProgressed && turn) {
         turn.awaitingReactiveWake = false;
@@ -2379,6 +2611,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (turn) {
       const sessionId = worker.sessionId!;
       if (kind === "agent_message_chunk") {
+        turn.sawActivity = true;
         const content = asRecord(update.content);
         if (content?.type === "text" && typeof content.text === "string" && content.text) {
           turn.text += content.text;
@@ -2391,6 +2624,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
           }
         }
       } else if (kind === "agent_thought_chunk") {
+        turn.sawActivity = true;
         const content = asRecord(update.content);
         if (content?.type === "text" && typeof content.text === "string" && content.text) {
           this.emit(turn, { type: "thinking", text: content.text, sessionId });
@@ -2401,6 +2635,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
           }
         }
       } else if (kind === "plan") {
+        turn.sawActivity = true;
         const plan = parseAcpPlanSummary(update.entries);
         if (plan.todos.length) {
           const prevPlan = turn.lastPlanJson;
@@ -2446,27 +2681,28 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (worker.swarm?.ownerTurn?.onEngineEvent) wake.owner ??= worker.swarm.ownerTurn.onEngineEvent;
     if (wake.timer) clearTimeout(wake.timer);
     wake.timer = undefined;
-    const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
-    const finished = update.status === "completed" || update.status === "failed";
+    const toolId = (kind === "tool_call" || kind === "tool_call_update") && typeof update.toolCallId === "string"
+      ? update.toolCallId : undefined;
+    const finished = toolId && (update.status === "completed" || update.status === "failed");
     if (kind === "agent_message_chunk") {
       const content = asRecord(update.content);
       if (content?.type === "text" && typeof content.text === "string") wake.text += content.text;
-      if (!wake.openTools.size && wake.text.trim()) {
-        wake.timer = setTimeout(() => this.flushWake(worker), Math.max(this.wakeQuietMs * 2, 200));
-        wake.timer.unref?.();
-      }
-      return;
-    } else if (kind === "tool_call" && id && !finished) {
-      wake.openTools.add(id);
-    } else if (kind === "tool_call_update" && id && finished) {
-      wake.openTools.delete(id);
-      const owner = worker.tools.get(id)?.turn;
+    } else if (toolId && finished) {
+      wake.openTools.delete(toolId);
+      const owner = worker.tools.get(toolId)?.turn;
       if (owner?.onEngineEvent) wake.owner ??= owner.onEngineEvent;
+    } else if (toolId && (kind === "tool_call" || update.status === "in_progress" || update.status === "pending")) {
+      wake.openTools.add(toolId);
     } else if (kind === "usage_update") {
       wake.openTools.clear();
     }
-    if (kind !== "usage_update" || wake.openTools.size) return;
-    wake.timer = setTimeout(() => this.flushWake(worker), this.wakeQuietMs);
+    // A silent terminal update may be the last signal. Keep its owner for a
+    // trailing reply, but do not let an empty wake block idle restart forever.
+    // An intervening chunk must rearm an existing timer, never just erase it.
+    if (wake.openTools.size) return;
+    const usage = kind === "usage_update";
+    const quietMs = usage ? this.wakeQuietMs : Math.max(this.wakeQuietMs * 2, 200);
+    wake.timer = setTimeout(() => this.flushWake(worker), quietMs);
     wake.timer.unref?.();
   }
 
@@ -2489,10 +2725,6 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     if (!id) return false;
     const now = Date.now();
     let tool = worker.tools.get(id);
-    if (!tool && worker.finishedTools.has(id)) {
-      // Duplicate or late update for an already-finished tool call: ignore without re-emitting or extending inactivity.
-      return false;
-    }
     const isNew = !tool;
     if (!tool) {
       tool = { id, token: randomUUID(), name: "", status: "pending", startedAt: now, updatedAt: now, ...(turn ? { turn } : {}), background: !turn, emittedUse: false, emittedResult: false, emittedPermission: false };
@@ -2572,15 +2804,18 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     }
     if (!owner) return false;
     const isOwnerTurn = owner === turn;
+    if (isOwnerTurn) owner.sawActivity = true;
     const statusChanged = tool.status !== prevStatus;
     const diffChanged = tool.lastDiffNewText !== prevDiff;
     const taskPlanChanged = Boolean(taskPlan?.isTaskArtifact && taskPlan.markdown !== undefined && taskPlan.markdown !== prevTaskMd);
     const substantive = isOwnerTurn && (isNew || statusChanged || hasNewOutput || diffChanged || taskPlanChanged);
     const sessionId = worker.sessionId!;
+    const prevPlanJson = owner.lastPlanJson;
     if (tool.isTaskArtifact) {
       tool.diffs = undefined;
       if (taskPlan?.todos.length) this.emitPlan(owner, sessionId, taskPlan);
-      if (!tool.emittedUse && !tool.emittedPermission) return substantive;
+      const planUpdated = owner.lastPlanJson !== prevPlanJson;
+      if (!tool.emittedUse && !tool.emittedPermission) return substantive || planUpdated;
       owner.toolSeen = true;
       const toolName = tool.name || tool.title || "Antigravity tool";
       if (tool.emittedPermission && !tool.emittedUse && tool.status === "in_progress") {
@@ -2599,18 +2834,55 @@ export class AntigravityAcpAdapter implements CodexAdapter {
           isError: tool.status === "failed", sessionId,
         });
       }
-      return substantive;
+      return substantive || planUpdated;
     }
     owner.toolSeen = true;
     const toolName = tool.name || tool.title || "Antigravity tool";
     if (!tool.emittedUse) {
       tool.emittedUse = true;
+      if (owner.onEngineEvent && (tool.name === "invoke_subagent" || tool.name === "run_workflow")) {
+        const monitor = this.ensureScopedMonitor(worker);
+        void monitor.prepareBaseline();
+        if (tool.name === "run_workflow" && tool.status !== "completed" && tool.status !== "failed") {
+          monitor.trackWorkflowLaunch({ parentCallId: id, emit: owner.onEngineEvent });
+        }
+      }
       this.emit(owner, { type: "tool_use", toolName, ...(tool.rawInput !== undefined ? { toolInput: tool.rawInput } : {}), toolUseId: id, sessionId });
     }
     if ((tool.status === "completed" || tool.status === "failed") && !tool.emittedResult) {
       tool.emittedResult = true;
       if (tool.status === "completed" && spawnsReactiveSubagent(tool)) {
         owner.hasAsyncSubagent = true;
+      }
+      if (tool.status === "failed" && tool.name === "run_workflow") {
+        worker.scopedMonitor?.cancelPendingWorkflow(id);
+      } else if (tool.status === "completed" && owner.onEngineEvent) {
+        if (tool.name === "invoke_subagent") {
+          const rawIn = asRecord(tool.rawInput);
+          const rawOut = asRecord(update.rawOutput);
+          const directCid = typeof rawOut?.conversationId === "string" ? rawOut.conversationId.trim() : undefined;
+          const conversationId = directCid || extractSubagentConversationIdFromOutput(nextOutput);
+          const role = typeof rawIn?.Role === "string" ? rawIn.Role : undefined;
+          const typeName = typeof rawIn?.TypeName === "string" ? rawIn.TypeName : undefined;
+          this.ensureScopedMonitor(worker).trackSubagentLaunch({
+            conversationId,
+            role,
+            typeName,
+            parentCallId: id,
+            emit: owner.onEngineEvent,
+          });
+        } else if (tool.name === "run_workflow") {
+          const taskKey = extractBackgroundTaskKeyFromOutput(nextOutput);
+          if (taskKey) {
+            this.ensureScopedMonitor(worker).trackWorkflowLaunch({
+              taskKey,
+              parentCallId: id,
+              emit: owner.onEngineEvent,
+            });
+          } else {
+            worker.scopedMonitor?.cancelPendingWorkflow(id);
+          }
+        }
       }
       const capturedDiffs = tool.diffs;
       tool.diffs = undefined;
@@ -2656,6 +2928,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     const option = (kind: string) => request.options.find((candidate) => candidate.kind === kind)?.optionId;
     const reject = option("reject_once");
     const turn = worker.turn;
+    if (turn && !turn.done) turn.sawActivity = true;
     // A request made while no turn owns this session (an idle wake-up or post-turn
     // worker) has no owner who could answer it: it is declined, never borrowed by another turn.
     const ask = turn?.onApprovalRequest;
@@ -2755,10 +3028,14 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   }
 
   private async handleElicitation(worker: Worker, request: CreateElicitationRequest): Promise<CreateElicitationResponse> {
-    if (!worker || worker.removed || !CreateElicitationRequestGuard.isForm(request) || !("sessionId" in request) || request.sessionId !== worker.sessionId) {
+    if (!worker || worker.removed || !("sessionId" in request) || request.sessionId !== worker.sessionId) {
       return { action: "cancel" };
     }
     const turn = worker.turn;
+    if (turn && !turn.done) turn.sawActivity = true;
+    if (!CreateElicitationRequestGuard.isForm(request)) {
+      return { action: "cancel" };
+    }
     // An elicitation request arriving while no turn owns this session has no
     // owner who could answer it: decline cleanly rather than borrowing a previous turn's handler.
     const ask = turn?.onApprovalRequest;
@@ -3116,9 +3393,21 @@ export class AntigravityAcpAdapter implements CodexAdapter {
     this.killProcessTreeFn(worker.child.pid);
   }
 
+  private ensureScopedMonitor(worker: Worker): AntigravityScopedMonitor {
+    if (!worker.scopedMonitor) {
+      worker.scopedMonitor = new AntigravityScopedMonitor({
+        brainDir: this.brainDir,
+        getSessionId: () => worker.sessionId,
+        isWorkerLive: () => !worker.removed && !worker.exited && !worker.closing,
+      });
+    }
+    return worker.scopedMonitor;
+  }
+
   private removeWorker(worker: Worker): void {
     worker.removed = true;
     this.clearSwarmCeilingTimer(worker);
+    void worker.scopedMonitor?.close("stopped");
     for (const notify of worker.commandCloseWaiters) notify();
     worker.commandCloseWaiters.clear();
     worker.rejectStart?.(worker.failure ?? new Error("Antigravity ACP worker is no longer available"));
@@ -3137,6 +3426,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
       this.removeWorker(worker);
       this.flushWake(worker);
       if (turn && !turn.done) this.settleTurn(turn, error ?? new Error("Antigravity ACP worker was closed"));
+      await worker.scopedMonitor?.close("stopped");
       const close = worker.initialized?.agentCapabilities?.sessionCapabilities?.close;
       if (worker.sessionId && close && !worker.exited) {
         await withTimeout(worker.connection.agent.request(acpMethods.agent.session.close, { sessionId: worker.sessionId }),
@@ -3177,6 +3467,7 @@ export class AntigravityAcpAdapter implements CodexAdapter {
   private async isReapable(worker: Worker): Promise<boolean> {
     if (worker.pendingPermissions > 0) return false;
     if (this.hasOpenBackgroundTools(worker)) return false;
+    if (worker.scopedMonitor?.hasActiveScopes()) return false;
     if (await this.hasGenuinelyActiveSwarmWithinCap(worker)) return false;
     return true;
   }

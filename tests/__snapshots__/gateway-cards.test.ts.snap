@@ -2288,6 +2288,10 @@ exports[`Gateway card translation > translates actual config, board, status, res
               "value": "antigravity",
             },
             {
+              "label": "OpenCode",
+              "value": "opencode",
+            },
+            {
               "label": "Pi",
               "value": "pi",
             },
@@ -2610,6 +2614,42 @@ exports[`Gateway card translation > translates actual config, board, status, res
                       "conversationKey": "lark:fixture",
                       "larkChatId": "fixture",
                       "revision": "render_revision_fixture",
+                      "value": "opencode",
+                    },
+                  },
+                ],
+              },
+              "layout": {
+                "width": "fill",
+              },
+              "style": "default",
+              "text": "OpenCode",
+              "type": "button",
+              "value": {
+                "action": "engine",
+                "bridgeChatId": 42,
+                "bridgeChatType": "private",
+                "cctb_lark": "config",
+                "conversationKey": "lark:fixture",
+                "larkChatId": "fixture",
+                "revision": "render_revision_fixture",
+                "value": "opencode",
+              },
+            },
+            {
+              "actionId": "action:2.0.7",
+              "extra": {
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "action": "engine",
+                      "bridgeChatId": 42,
+                      "bridgeChatType": "private",
+                      "cctb_lark": "config",
+                      "conversationKey": "lark:fixture",
+                      "larkChatId": "fixture",
+                      "revision": "render_revision_fixture",
                       "value": "pi",
                     },
                   },
@@ -2633,7 +2673,7 @@ exports[`Gateway card translation > translates actual config, board, status, res
               },
             },
             {
-              "actionId": "action:2.0.7",
+              "actionId": "action:2.0.8",
               "extra": {
                 "behaviors": [
                   {

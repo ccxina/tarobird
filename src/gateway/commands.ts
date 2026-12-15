@@ -19,8 +19,15 @@ export const GATEWAY_COMMAND_POLICIES: Readonly<Record<string, "shared" | "nativ
   "approve-session": "shared", deny: "shared", meeting: "feishu",
 };
 
+const OPENCODE_APP_COMMANDS = [
+  { command: "plan", description: { defaultValue: "Switch to read-only Plan mode (or run a task in Plan mode)", i18n: { en_us: "Switch to read-only Plan mode (or run a task in Plan mode)", zh_cn: "切换到 Plan（只读规划）模式，或以规划模式执行任务", ja_jp: "読み取り専用の Plan モードに切り替え（または Plan モードで実行）" } } },
+  { command: "build", description: { defaultValue: "Switch back to Build mode (default agent)", i18n: { en_us: "Switch back to Build mode (default agent)", zh_cn: "切换回 Build（默认执行）模式", ja_jp: "Build（既定エージェント）モードに戻す" } } },
+  { command: "init", description: { defaultValue: "Guided AGENTS.md setup", i18n: { en_us: "Guided AGENTS.md setup", zh_cn: "引导生成或更新工作区 AGENTS.md", ja_jp: "AGENTS.md のガイド付きセットアップ" } } },
+  { command: "review", description: { defaultValue: "Review changes [commit|branch|pr]", i18n: { en_us: "Review changes [commit|branch|pr]", zh_cn: "审查代码改动 [commit|branch|pr]", ja_jp: "変更をレビュー [commit|branch|pr]" } } },
+] as const;
+
 /** `engineCommands`: the live engine's own commands (Antigravity ACP). A Host command of the same name wins, since the Host handles it first. */
-export function gatewayCommands(engine: string, query = "", engineCommands: ReadonlyArray<{ name: string; description?: string }> = [], supportsRestart = engine === "claude" || engine === "pi" || engine === "kimi") {
+export function gatewayCommands(engine: string, query = "", engineCommands: ReadonlyArray<{ name: string; description?: string }> = [], supportsRestart = engine === "claude" || engine === "pi" || engine === "kimi" || engine === "opencode") {
   const shared = CORE_SLASH_COMMANDS.filter(({ command }) =>
     (GATEWAY_COMMAND_POLICIES[command] === "shared" || command === "group")
     && (command !== "fast" || engine === "codex" || engine === "claude")
@@ -38,18 +45,37 @@ export function gatewayCommands(engine: string, query = "", engineCommands: Read
         },
       },
     });
+  if (engine === "opencode") {
+    const prefix = query.replace(/^\//, "").toLowerCase();
+    const taken = new Set(CORE_SLASH_COMMANDS.map(({ command }) => command));
+    const seen = new Set<string>();
+    const curated = OPENCODE_APP_COMMANDS.filter(({ command }) => {
+      const lower = command.toLowerCase();
+      if (taken.has(lower) || seen.has(lower)) return false;
+      seen.add(lower);
+      return lower.startsWith(prefix);
+    });
+    const nativeCommands = engineCommands.flatMap(({ name, description }) => {
+      const command = name.toLowerCase();
+      if (taken.has(command) || seen.has(command) || !command.startsWith(prefix)) return [];
+      seen.add(command);
+      const text = description?.trim() || name;
+      return [{ command: name, description: { defaultValue: text, i18n: { en_us: text, zh_cn: text, ja_jp: text } } }];
+    });
+    return [...shared, ...curated, ...nativeCommands];
+  }
   if (engine === "omp" && engineCommands.length) {
     const prefix = query.replace(/^\//, "").toLowerCase();
     const taken = new Set(CORE_SLASH_COMMANDS.map(({ command }) => command));
     const seen = new Set<string>();
-    const omp = engineCommands.flatMap(({ name, description }) => {
+    const nativeCommands = engineCommands.flatMap(({ name, description }) => {
       const command = name.toLowerCase();
       if ((taken.has(command) && command !== "fast") || seen.has(command) || !command.startsWith(prefix)) return [];
       seen.add(command);
       const text = description?.trim() || name;
       return [{ command: name, description: { defaultValue: text, i18n: { en_us: text, zh_cn: text, ja_jp: text } } }];
     });
-    return [...shared, ...omp];
+    return [...shared, ...nativeCommands];
   }
   if (engine === "antigravity") {
     const prefix = query.replace(/^\//, "").toLowerCase();
@@ -182,7 +208,11 @@ export function renderGatewayHelp(engine: string, locale: Locale, supportsRestar
       en: "Pi model and thinking commands apply to the current conversation; Bot defaults remain separate. While Pi is replying, plain-text Send supplements that task; choose Next turn to use the Host queue. If the task can no longer receive input and delivery is definitely rejected, the unchanged message goes to the next turn; uncertain delivery is never resent automatically. Extension commands wait for their own turn; templates and skills can supplement the current task. Use Pi conversation settings to adjust the live model. Login, logout and terminal-only actions explain their native terminal route.",
       zh: "Pi 的模型和思考强度命令只调整当前对话，Bot 默认设置另行管理。回复中发送纯文字会补充当前任务；选择「下一轮」进入主机队列。任务已不能接收补充且确认未送达时，未改动的消息会转到下一轮；结果待确认时不会自动重发。扩展命令会单独排队执行；模板和技能可补充当前任务。「Pi 对话设置」可调整运行中的模型。登录、退出登录和终端专属操作会说明原生终端入口。",
       ja: "Pi のモデルおよび思考レベルコマンドはこの会話にのみ適用され、Bot の既定設定とは別に管理されます。Pi の返信中に通常のテキストを送信すると実行中タスクへの補足となり、「次のターン」を選ぶと Host キューに入ります。タスクが補足を受け付けられず未送信が確定した場合、元のメッセージはそのまま次のターンに回ります（送信成否が不明なものは自動再送しません）。拡張機能コマンドは順番待ちで実行され、テンプレートやスキルは現在のタスクを補足できます。「Pi 会話設定」から稼働中のモデルを調整でき、ログイン・ログアウトや端末専用操作についてはネイティブ端末での手順が案内されます。",
-    }) : engine === "antigravity" ? hostT(locale, "Antigravity Bot 支持在对话中直接使用原生工作流命令（`/swarm`、`/swarm board`、`/grill-me`、`/plan`、`/teamwork`、`/run-workflow`、`/browser`、`/goal`、`/learn`、`/schedule`、`/boost`）以及 Antigravity ACP 动态广播的工作区 Skill。`/btw` 使用独立会话。桌面端专属命令 `/automation` 会指引使用 TaroBird `/cron` 或 `/schedule`。") : pickGatewayText(locale, {
+    }) : engine === "antigravity" ? hostT(locale, "Antigravity Bot 支持在对话中直接使用原生工作流命令（`/swarm`、`/swarm board`、`/grill-me`、`/plan`、`/teamwork`、`/run-workflow`、`/browser`、`/goal`、`/learn`、`/schedule`、`/boost`）以及 Antigravity ACP 动态广播的工作区 Skill。`/btw` 使用独立会话。桌面端专属命令 `/automation` 会指引使用 TaroBird `/cron` 或 `/schedule`。") : engine === "opencode" ? pickGatewayText(locale, {
+      en: "OpenCode supports dynamic provider/model selection, per-model effort levels, /plan and /build mode switching, native /goal, /compact, /context, /resume, /btw side sessions, /restart, and native mid-turn steering via Steer.",
+      zh: "OpenCode 支持动态 provider/model 模型选择、各模型思考强度、/plan 与 /build 模式切换、原生 /goal、/compact、/context、/resume、/btw 旁白会话、/restart，以及通过「引导」在任务执行中原生补充。",
+      ja: "OpenCode は動的な provider/model 選択、モデルごとの思考強度、/plan と /build のモード切替、ネイティブ /goal、/compact、/context、/resume、/btw サイドセッション、/restart、および「誘導」によるターン途中からのネイティブ補足に対応しています。",
+    }) : pickGatewayText(locale, {
       en: "Send queues a separate turn while a task is running. Use Steer for a plain-text instruction to the current task; Codex app-server and DeepSeek Harness integrations support this. The App does not apply the automatic /steer window. Engine-specific unsupported operations explain their limits. Engine changes require an idle restart from Operations.",
       zh: "任务执行中，普通发送会排队另起一轮。点击「引导」将纯文字补充给当前任务；Codex app-server／DeepSeek Harness 接入支持此操作。App 不使用 /steer 自动引导窗口。不支持的引擎能力会明确说明。切换引擎后，在「运行状态」安排空闲后重启。",
       ja: "タスクの実行中に通常の送信を行うと、別のターンとしてキューに入ります。「誘導」を使うと現在のタスクにテキストで指示を追加できます（Codex app-server／DeepSeek Harness 連携で対応）。App では /steer の自動ウィンドウは使用しません。エンジン固有の非対応機能はその制限が説明されます。エンジンを切り替えた後は「稼働状況」からアイドル時再起動を行ってください。",

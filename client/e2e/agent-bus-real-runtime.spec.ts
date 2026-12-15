@@ -30,6 +30,11 @@ async function openLegacyAgentBus(page: Page) {
     await page.getByRole("button", { name: "旧版 Agent Bus", exact: true }).click();
   }
 }
+// #847: saved Buses are listed only above the panel that 旧版 Agent Bus opens.
+async function openBus(page: Page, name: string) {
+  if (!await page.locator(".agent-bus-dock.is-open").count()) await openLegacyAgentBus(page);
+  await page.locator(".agent-bus-dock.is-open > .agent-bus-list").getByRole("button", { name: `打开 Bus：${name}`, exact: true }).click();
+}
 type Turn = Parameters<CoreBridgeLike["handleAuthorizedMessage"]>[0];
 async function setup(page: Page) {
   page.setDefaultTimeout(10_000);
@@ -101,7 +106,7 @@ test("real runtime: create, reopen, chain repeated Bots, fail, stop and return t
     expect(saved!.members.map(member => member.instruction)).toEqual(["FIRST_TASK", "SECOND_TASK"]);
     expect(new Set(saved!.members.map(member => member.conversationId)).size).toBe(2);
     await editor.getByRole("button", { name: "收起 Agent Bus", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Bus：真实链路验收", exact: true }).click();
+    await openBus(page, "真实链路验收");
     const start = async (text: string, status: string) => {
       await editor.getByLabel("Bus 共同目标", { exact: true }).fill(text);
       await editor.getByRole("button", { name: "启动协作", exact: true }).click();
@@ -143,7 +148,7 @@ test("real Hub: choosing a default record repairs an archived binding and preser
     await f.hub.store.updateConversation("owner", saved.members[0]!.conversationId, { archived: true });
     await page.reload(); await waitForClientOnline(page);
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Bus：修复记录对话", exact: true }).click();
+    await openBus(page, "修复记录对话");
     const editor = panel(page);
     await editor.getByRole("tab", { name: "配置", exact: true }).click();
     const member = editor.locator('.agent-bus-slot[data-slot-index="0"]');
@@ -232,7 +237,7 @@ test("real Hub: a default-record draft cannot acknowledge another device's expli
     const ordinary = await f.hub.store.createConversation("owner", ["beta"], "另一设备选择的普通对话", "ordinary-record");
     await page.reload(); await waitForClientOnline(page);
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Bus：绑定冲突验收", exact: true }).click();
+    await openBus(page, "绑定冲突验收");
     const editor = panel(page);
     await editor.getByRole("tab", { name: "配置", exact: true }).click();
     const record = editor.locator('.agent-bus-slot[data-slot-index="0"] .agent-bus-slot-record select');
@@ -373,7 +378,7 @@ for (const [id, role] of [["alpha", "发起者"], ["beta", "成员 1"]] as const
     await f.hub.store.deleteBot("owner", id, id === "alpha" ? "研究助手" : "复核助手");
     await page.reload(); await waitForClientOnline(page);
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Bus：成员变更验收", exact: true }).click();
+    await openBus(page, "成员变更验收");
     const editor = panel(page);
     await expect(editor.getByText(`${role} Bot 已不可用，请在配置中重新选择。`, { exact: true }).first()).toBeVisible();
     await expect(editor.getByRole("button", { name: "检查并准备", exact: true })).toHaveCount(0);
@@ -402,7 +407,7 @@ test("real Hub: unsaved role changes cannot prepare grants and switching back re
     const saved = await f.hub.agentBuses.create("owner", { requestId: "round-trip-role", config: { name: "角色记录切换", mode: "ask", coordinator: { botId: "alpha" }, members: [{ botId: "beta", instruction: "保留角色任务" }] } });
     await page.reload(); await waitForClientOnline(page);
     await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await page.getByRole("button", { name: "打开 Bus：角色记录切换", exact: true }).click();
+    await openBus(page, "角色记录切换");
     const editor = panel(page);
     await editor.getByRole("tab", { name: "配置", exact: true }).click();
     const member = editor.getByLabel("成员 1 Bot", { exact: true });

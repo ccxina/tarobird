@@ -8,10 +8,13 @@ import {
   type TeamworkRun,
   type TeamworkWorkflow,
   type TeamworkWorkflowConfig,
+  TEAMWORK_TEXT_REPLY_CAPABILITY,
+  type TeamworkTextReplyInput,
 } from "../../../src/client-protocol/teamwork.js";
 import type { ConnectedHost } from "../host-connections.js";
 import type { HubConnection } from "../connection.js";
 import { HubHttpError } from "../http-error.js";
+import { forgetSidebarReminders } from "./sidebar-reminders.js";
 import { acknowledgeTeamworkRunWrite, enqueueTeamworkRunWrite, readTeamworkRunWrites,
   type PendingTeamworkRunWrite } from "./run-outbox.js";
 
@@ -51,6 +54,12 @@ function connectionScope(connection: HubConnection): string | undefined {
 function onlineConnection(target: TeamworkStorageTarget): HubConnection | undefined {
   const connection = target.connection;
   if (target.key && connection?.state.status === "online" && connectionScope(connection) === target.key) return connection;
+}
+
+export { onlineConnection as onlineTeamworkConnection };
+
+export function teamworkOriginKey(target: TeamworkStorageTarget): string | undefined {
+  return target.key && target.remote && scopeIsCurrent(target) ? target.connection?.identity.hubPublicKey : undefined;
 }
 
 function writableHub(target: TeamworkStorageTarget): HubConnection | undefined {
@@ -179,6 +188,44 @@ function newLocalId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`;
 }
 
+// Opt in only on capable Hosts. Older Apps continue to receive strict 1.9.0 snapshots.
+function textReplyQuery(connection: HubConnection): string {
+  return connection.state.hostCapabilities?.includes(TEAMWORK_TEXT_REPLY_CAPABILITY) ? "?textReply=1" : "";
+}
+
+// The sidebar and desktop reminder observer may read the same owner-scoped
+// list at once. Share only in-flight requests from the same authenticated session.
+type TeamworkListResponse = { items: unknown[] };
+type ListRequest = { scope: string; epoch: number; result: Promise<TeamworkListResponse> };
+const workflowListRequests = new WeakMap<HubConnection, ListRequest>();
+// Compact rows must never satisfy an editor, cache or notification request.
+const summaryRequests = new WeakMap<HubConnection, ListRequest>();
+
+function requestTeamworkWorkflowList(connection: HubConnection, scope: string, summary = false): Promise<TeamworkListResponse> {
+  const requests = summary ? summaryRequests : workflowListRequests;
+  const epoch = connection.sessionEpoch;
+  const existing = requests.get(connection);
+  if (existing?.scope === scope && existing.epoch === epoch) return existing.result;
+  let query = textReplyQuery(connection);
+  if (summary) query += query ? "&summary=1" : "?summary=1";
+  const result = connection.http<TeamworkListResponse>(
+    `/api/teamworks${query}`, { signal: AbortSignal.timeout(8_000) },
+  ).finally(() => {
+    if (requests.get(connection)?.result === result) requests.delete(connection);
+  });
+  requests.set(connection, { scope, epoch, result });
+  return result;
+}
+
+/** Delivers an owner-authorized snapshot, without falling back to historical cache on read failure. */
+export async function readAuthoritativeTeamworkWorkflows(target: TeamworkStorageTarget, projection: "full" | "summary" = "full"): Promise<TeamworkWorkflow[] | undefined> {
+  const connection = target.remote && onlineConnection(target);
+  if (!connection || !target.key) return;
+  const response = await requestTeamworkWorkflowList(connection, target.key, projection === "summary");
+  if (onlineConnection(target) !== connection) return;
+  return response.items.map(item => teamworkWorkflowSchema.parse(item));
+}
+
 /** Load Team work workflows from Hub if supported, with seamless local fallback for older/offline Hubs. */
 export async function listTeamworkWorkflows(target = teamworkStorageTarget()): Promise<TeamworkWorkflow[]> {
   const scope = target.key;
@@ -186,7 +233,7 @@ export async function listTeamworkWorkflows(target = teamworkStorageTarget()): P
   const connection = onlineConnection(target);
   if (connection && target.remote) {
     try {
-      const response = await connection.http<{ items: unknown[] }>("/api/teamworks");
+      const response = await requestTeamworkWorkflowList(connection, scope);
       const items = (response.items ?? [])
         .map(item => teamworkWorkflowSchema.safeParse(item))
         .filter((r): r is { success: true; data: TeamworkWorkflow } => r.success)
@@ -211,7 +258,7 @@ export async function readTeamworkDetail(workflowId: string, target = teamworkSt
   const connection = onlineConnection(target);
   if (connection && target.remote) {
     try {
-      const raw = await connection.http(`/api/teamworks/${workflowId}`);
+      const raw = await connection.http(`/api/teamworks/${workflowId}${textReplyQuery(connection)}`);
       if (!scopeIsCurrent(target)) return undefined;
       const detail = teamworkDetailSchema.parse(raw);
       if (!detail.runs.some(run => run.status === "running" || run.status === "watching" || run.status === "stopped")) return detail;
@@ -231,6 +278,12 @@ export async function readTeamworkDetail(workflowId: string, target = teamworkSt
       /* Fallback below */
     }
   }
+  return readCachedTeamworkDetail(workflowId, target);
+}
+
+export function readCachedTeamworkDetail(workflowId: string, target: TeamworkStorageTarget): TeamworkDetail | undefined {
+  const scope = target.key;
+  if (!scope || !scopeIsCurrent(target)) return;
   const local = readLocalWorkflows(scope).find(item => item.id === workflowId);
   if (!local) return undefined;
   const runs = readLocalRuns(readLocalRunMap(scope), workflowId);
@@ -271,8 +324,9 @@ export async function createTeamworkWorkflow(
 }
 
 export function workflowConfig(workflow: TeamworkWorkflow): TeamworkWorkflowConfig {
-  const { id: _id, revision: _revision, createdAt: _createdAt, updatedAt: _updatedAt, latestRun: _latestRun, ...config } = workflow;
-  return config;
+  // Sidebar rows also carry the UI identity and the source Host connection.
+  const { name, description, triggerMode, questionPolicy, layoutPreset, nodes, edges, draftGoal } = workflow;
+  return { name, description, triggerMode, questionPolicy, layoutPreset, nodes, edges, draftGoal };
 }
 
 function binding(node: TeamworkNode) {
@@ -330,7 +384,7 @@ export async function updateTeamworkWorkflow(
   const connection = writableHub(target);
   if (connection) {
     const updated = teamworkWorkflowSchema.parse(
-      await connection.http(`/api/teamworks/${id}`, {
+      await connection.http(`/api/teamworks/${id}${textReplyQuery(connection)}`, {
         method: "PUT",
         body: JSON.stringify({ revision, config }),
       }),
@@ -389,6 +443,7 @@ export async function deleteTeamworkWorkflow(
   if (!connection && existing && existing.revision !== revision) throw new HubHttpError(409, "teamwork_revision_conflict");
   writeLocalWorkflows(scope, all.filter(item => item.id !== id), !!connection);
   removeLocalRuns(scope, id);
+  forgetSidebarReminders(scope, id);
   notifyTeamworksChanged();
 }
 
@@ -438,6 +493,19 @@ export async function claimTeamworkRetry(
   return confirmed;
 }
 
+/** Answer a Host-run node paused on a plain-text question. */
+export async function answerRemoteTeamworkTextQuestion(workflowId: string, runId: string, input: TeamworkTextReplyInput, target: TeamworkStorageTarget): Promise<void> {
+  requireScope(target);
+  const connection = writableHub(target);
+  if (!connection) throw new HubHttpError(0, "teamwork_host_offline");
+  if (!connection.state.hostCapabilities?.includes(TEAMWORK_TEXT_REPLY_CAPABILITY)) throw new HubHttpError(409, "teamwork_text_reply_not_waiting");
+  await connection.http<unknown>(`/api/teamworks/${workflowId}/runs/${runId}/reply`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(20_000),
+  });
+}
+
 export async function stopRemoteTeamworkRun(workflowId: string, runId: string, target: TeamworkStorageTarget, attempt?: string): Promise<TeamworkRun> {
   requireScope(target);
   const connection = writableHub(target);
@@ -462,8 +530,27 @@ export async function readRemoteTeamworkRun(
 ): Promise<TeamworkRun | undefined> {
   const connection = writableHub(target);
   if (!connection) return;
-  const raw = await connection.http(`/api/teamworks/${workflowId}`, { signal: AbortSignal.timeout(8_000) });
+  const raw = await connection.http(`/api/teamworks/${workflowId}${textReplyQuery(connection)}`, { signal: AbortSignal.timeout(8_000) });
   return scopeIsCurrent(target) ? teamworkDetailSchema.parse(raw).runs.find(run => run.id === runId) : undefined;
+}
+
+export async function readAuthoritativeTeamworkDetail(workflowId: string, target: TeamworkStorageTarget): Promise<TeamworkDetail | undefined> {
+  const connection = target.remote && onlineConnection(target);
+  if (!connection) return;
+  const raw = await connection.http(`/api/teamworks/${workflowId}${textReplyQuery(connection)}`, { signal: AbortSignal.timeout(8_000) });
+  if (!scopeIsCurrent(target)) return;
+  const detail = teamworkDetailSchema.parse(raw);
+  if (detail.workflow.id !== workflowId) throw new HubHttpError(409, "teamwork_run_mismatch");
+  return detail;
+}
+
+/** Mirrors a coordinator snapshot and returns the origin Host's authoritative receipt. */
+export async function mirrorTeamworkRun(run: TeamworkRun, target: TeamworkStorageTarget): Promise<TeamworkRun | undefined> {
+  const connection = target.remote && onlineConnection(target);
+  if (!connection) return;
+  const { cancellation: _receipt, ...snapshot } = run;
+  const receipt = teamworkRunSchema.parse(await postRun(connection, run.workflowId, JSON.stringify({ run: snapshot })));
+  if (scopeIsCurrent(target) && receipt.workflowId === run.workflowId && receipt.id === run.id) return receipt;
 }
 
 const pendingRunWrites = new Map<string, Promise<void>>();

@@ -115,6 +115,7 @@ test('desktop composer controls stay inside the input and receive separate click
     await input.fill('Run the first check');
     await clickAtCenter(send);
     await expect.poll(() => f.turns.length).toBe(1);
+    await page.locator('.claude-send-choice [data-mode=next]').check();
     for (const text of ['Queued check one', 'Queued check two', 'Queued check three']) {
       await input.fill(text);
       await clickAtCenter(send);
@@ -129,7 +130,7 @@ test('desktop composer controls stay inside the input and receive separate click
     await page.setViewportSize({ width: 1360, height: 900 });
     await sidebarSplitter.dblclick();
 
-    await page.getByRole('button', { name: '工作台', exact: true }).click();
+    await page.getByRole('button', { name: '侧边栏', exact: true }).click();
     const workbench = page.getByRole('complementary', { name: '工作台', exact: true });
     await expect(workbench).toBeVisible();
     const splitter = workbench.getByRole('separator', { name: '调整工作台宽度', exact: true });
@@ -180,7 +181,8 @@ test('desktop Codex queue and mode stay readable and independently operable whil
     const input = page.locator('.composer textarea'), send = page.locator('.send-button');
     const choice = page.locator('.claude-send-choice'), queue = page.locator('.prompt-queue-trigger');
     await input.fill('先检查当前版本'); await send.click(); await expect.poll(() => f.turns.length).toBe(1);
-    await expect(choice.locator('[data-mode=next]')).toBeChecked();
+    await expect(choice.locator('[data-mode=current]')).toBeChecked();
+    await choice.locator('[data-mode=next]').check();
     await input.fill('请检查不同桌面窗口宽度，以及一段很长的中英文队列预览 Windows macOS desktop layout');
     await send.click(); await expect(queue).toBeVisible();
     await input.fill('保留未发送的草稿');
@@ -210,7 +212,7 @@ test('desktop Codex queue and mode stay readable and independently operable whil
     }
     await page.setViewportSize({ width: 1360, height: 900 });
     // A workbench constrains the chat by its container, independently of window width.
-    await page.getByRole('button', { name: 'Workbench', exact: true }).click();
+    await page.getByRole('button', { name: 'Side panel', exact: true }).click();
     const workbench = page.getByRole('complementary', { name: 'Workbench', exact: true });
     await expect(workbench).toBeVisible();
     for (const width of [1360, 1100]) {

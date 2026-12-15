@@ -8,7 +8,7 @@ import { HubHttpError } from "../../src/http-error.js";
 import type { HubConnection } from "../../src/connection.js";
 import { DeviceInviteCode } from "../../src/DeviceInviteCode.js";
 import { setLocale } from "../../src/i18n.js";
-import { HOST_ROUTES_PATH } from "../../../src/client-protocol/host-routes.js";
+import { HOST_ROUTES_PATH, HOST_ROUTE_SELF_CHECK_PATH, type HostRouteSelfCheckEntry } from "../../../src/client-protocol/host-routes.js";
 import "../../src/styles.css";
 import "../../src/brand-theme.css";
 import "../../src/palette-tokens.css";
@@ -27,6 +27,8 @@ export type HostSpec = {
   status?: "online" | "offline" | "connecting";
   role?: "owner" | "member";
   hostRoutesAvailable?: boolean;
+  hostRouteSelfCheckAvailable?: boolean;
+  selfCheck?: { hostPublicKey?: string; results: HostRouteSelfCheckEntry[]; fail?: boolean };
   /** Routes this device itself saved for the host (its own connection). */
   identityRoutes?: Route[];
   activeUrl?: string;
@@ -45,7 +47,8 @@ const log = { http: [] as { host: string; path: string; method: string }[], netw
 const hosts = new Map<string, Fake>();
 const root = createRoot(document.getElementById("root")!);
 let localKey = "", certificateAuthority = "", clipboard = "";
-let preparedAddresses = ["192.168.10.20"], unavailableRouteCount = 0;
+let preparedAddresses = ["192.168.10.20"], preparedTailscaleAddresses = ["100.64.0.1"], unavailableRouteCount = 0;
+let preparedRouteConflicts: HostRouteSelfCheckEntry[] = [], preparedFailError = "";
 
 // `?platform=ios|android` stands in for a phone shell with a mocked Photos
 // plugin. Nothing is written to a real photo library.
@@ -66,18 +69,26 @@ mockIPC(async (command, args) => {
   if (command !== "desktop_host") throw Error("unexpected_command");
   const action = String((args as { action?: unknown } | undefined)?.action); log.ipc.push(action);
   if (action === "status") return { running: true, publicKey: localKey };
-  const addresses = action === "tailscale" ? ["100.101.102.103"] : preparedAddresses;
-  return { running: true, publicKey: localKey, ...(unavailableRouteCount ? { unavailableRouteCount } : {}), routes: addresses.map(address => ({ name: action === "tailscale" ? "Tailscale" : "Direct", url: `https://${address}:8788`, certificateAuthority })) };
+  if (preparedFailError) throw Error(preparedFailError);
+  const addresses = action === "tailscale" ? preparedTailscaleAddresses : preparedAddresses;
+  return {
+    running: true,
+    publicKey: localKey,
+    ...(unavailableRouteCount ? { unavailableRouteCount } : {}),
+    ...(preparedRouteConflicts.length ? { routeConflicts: preparedRouteConflicts } : {}),
+    routes: addresses.map(address => ({ name: action === "tailscale" ? "Tailscale" : "Direct", url: `https://${address.includes(":") ? `[${address}]` : address}:8788`, certificateAuthority })),
+  };
 });
 
 function fake(label: string, spec: HostSpec): Fake {
   const listeners = new Set<() => void>(), waiting: (() => void)[] = [];
   let failures = spec.failures ?? 0, hold = !!spec.hold, holdInvite = !!spec.holdInvite, holdNetwork = !!spec.holdNetwork;
+  let selfCheck = spec.selfCheck;
   const invites = new Map<string, { id: string; invite: string; createdAt: number; expiresAt: number; state: string }>();
   const connection = {
     identity: { deviceId: `device-${label}`, hubPublicKey: spec.key, routes: spec.identityRoutes ?? [{ name: "Direct", url: "https://127.0.0.1:8788" }], deployment: "computer" },
     state: {
-      status: spec.status ?? "online", pairingInvitesAvailable: spec.pairingInvitesAvailable ?? true, user: { id: "owner", name: "我", role: spec.role ?? "owner" }, hostRoutesAvailable: spec.hostRoutesAvailable ?? true, networkAvailable: spec.networkAvailable ?? true,
+      status: spec.status ?? "online", pairingInvitesAvailable: spec.pairingInvitesAvailable ?? true, user: { id: "owner", name: "我", role: spec.role ?? "owner" }, hostRoutesAvailable: spec.hostRoutesAvailable ?? true, hostRouteSelfCheckAvailable: spec.hostRouteSelfCheckAvailable ?? false, networkAvailable: spec.networkAvailable ?? true,
       route: spec.activeUrl ? { name: "Direct", url: spec.activeUrl } : undefined, network: { sync: "standalone", host: { publicKey: spec.key, name: label, routes: [] } }, bots: [], outbox: 0, cacheRevision: 0,
     },
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
@@ -100,6 +111,10 @@ function fake(label: string, spec: HostSpec): Fake {
         const item = invites.get(JSON.parse(String(init.body)).id); if (item) item.state = "closed";
         return item ? { id: item.id, state: item.state, createdAt: item.createdAt, expiresAt: item.expiresAt } : {};
       }
+      if (path === HOST_ROUTE_SELF_CHECK_PATH) {
+        if (selfCheck?.fail) throw new HubHttpError(503, "self_check_failed");
+        return { v: 1, hostPublicKey: selfCheck?.hostPublicKey ?? spec.key, checkedAt: Date.now(), results: selfCheck?.results ?? [] };
+      }
       if (path !== HOST_ROUTES_PATH) throw new HubHttpError(404, "not_found");
       if (hold) await new Promise<void>(resolve => waiting.push(resolve));
       if (failures > 0) { failures--; throw new HubHttpError(503, "host_routes_unavailable"); }
@@ -112,7 +127,17 @@ function fake(label: string, spec: HostSpec): Fake {
   return {
     connection: connection as unknown as HubConnection,
     release() { hold = false; holdInvite = false; holdNetwork = false; waiting.splice(0).forEach(resolve => resolve()); },
-    update(patch) { connection.state = { ...connection.state, ...patch } as typeof connection.state; listeners.forEach(listener => listener()); },
+    update(patch) {
+      if ("selfCheck" in patch) {
+        selfCheck = patch.selfCheck as HostSpec["selfCheck"];
+        const { selfCheck: _ignored, ...rest } = patch;
+        patch = rest;
+      }
+      if (Object.keys(patch).length > 0) {
+        connection.state = { ...connection.state, ...patch } as typeof connection.state;
+        listeners.forEach(listener => listener());
+      }
+    },
   };
 }
 function show(label: string, localHost = false) {
@@ -131,7 +156,13 @@ async function decodeAll(): Promise<string[]> {
 
 Object.assign(window, { inviteFixture: {
   configure(ca: string) { certificateAuthority = ca; },
-  preparation(addresses: string[], omitted = 0) { preparedAddresses = addresses; unavailableRouteCount = omitted; },
+  preparation(addresses: string[], omitted = 0, options?: { routeConflicts?: HostRouteSelfCheckEntry[]; failError?: string; tailscaleAddresses?: string[] }) {
+    preparedAddresses = addresses;
+    unavailableRouteCount = omitted;
+    preparedRouteConflicts = options?.routeConflicts ?? [];
+    preparedFailError = options?.failError ?? "";
+    preparedTailscaleAddresses = options?.tailscaleAddresses ?? ["100.64.0.1"];
+  },
   add(label: string, spec: HostSpec) { hosts.set(label, fake(label, spec)); },
   show, decodeAll, setLocale,
   photos: { mode(mode: typeof photos.mode) { photos.mode = mode; }, calls: () => structuredClone(photos.calls), release() { photos.waiting.splice(0).forEach(resolve => resolve()); } },

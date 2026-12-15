@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TaroBird
+GenericName=AI Agent Workspace
+Comment=Open-source self-hosted AI agent workspace
+Exec=tarocub-client %U
+Icon=tarobird
+Terminal=false
+Categories=Development;Chat;Network;
+StartupNotify=true
+StartupWMClass=TaroBird
+MimeType=x-scheme-handler/tarobird;x-scheme-handler/tarocub;

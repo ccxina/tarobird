@@ -43,7 +43,7 @@ type ExecFileCallback = (error: Error | null, stdout: string | Buffer, stderr: s
 type ExecFileImpl = (
   file: string,
   args: readonly string[],
-  options: { timeout?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv },
+  options: { timeout?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; windowsHide?: boolean },
   callback: ExecFileCallback,
 ) => void;
 
@@ -75,10 +75,10 @@ function execFileText(
   execFileImpl: ExecFileImpl,
   file: string,
   args: readonly string[],
-  options: { timeout?: number; signal?: AbortSignal } = {},
+  options: { timeout?: number; signal?: AbortSignal; windowsHide?: boolean } = {},
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFileImpl(file, args, options, (error, stdout, stderr) => {
+    execFileImpl(file, args, { windowsHide: true, ...options }, (error, stdout, stderr) => {
       const stderrText = Buffer.isBuffer(stderr) ? stderr.toString("utf8") : stderr;
       if (error) {
         reject(new Error(stderrText.trim() || error.message));
@@ -304,6 +304,7 @@ export function createDefaultTranscribeVoice(options: {
       execFileImpl(cliPython, [cliScript, audioPath], {
         timeout: 300_000,
         env,
+        windowsHide: true,
         ...(abortSignal ? { signal: abortSignal } : {}),
       }, (error, stdout, stderr) => {
         if (error) {

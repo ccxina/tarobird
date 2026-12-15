@@ -127,6 +127,9 @@ export type InstalledPluginRecord = {
   sourceKind: "official" | "third-party" | "local-dev";
   grantedCapabilities: PluginCapability[];
   grantedDomains: string[];
+  /** Set on an installation carried over from an earlier per-Host scope: its
+   * saved data (and possibly its bundle) stays under that scope. */
+  dataScope?: string;
 };
 
 function pinnedCanvasManifest(catalog: readonly PluginCatalogEntry[]): PluginManifest | undefined {
@@ -173,6 +176,16 @@ export type PluginStorageAdapter = {
 };
 
 
+/** Installed plugins follow this device: one set for the whole App, whichever Host is selected. */
+export const DEVICE_PLUGIN_SCOPE = "device:v1";
+
+/** Before plugins followed the device, each Host had its own scope (`pluginScopeId`). */
+function isHostPluginScope(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("v2:") && value.length <= 512
+    && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+/** The per-Host scope used before plugins followed the device. Still needed to find earlier installations. */
 export function pluginScopeId(hostPublicKey?: string | null, userId?: string | null, deviceId?: string | null): string {
   const h = (hostPublicKey ?? "").trim();
   const u = (userId ?? "").trim();
@@ -180,17 +193,6 @@ export function pluginScopeId(hostPublicKey?: string | null, userId?: string | n
   if (!h && !u && !d) return "default";
   if (!h || !u || !d) throw new Error("plugin_scope_incomplete");
   return `v2:${JSON.stringify([d, h, u])}`;
-}
-
-/** Returns null when host/device identity is known but `userId` has not hydrated yet,
- * so multi-host startup never reads or writes under a synthetic `"user"` scope. */
-export function resolvePluginScopeId(hostPublicKey?: string | null, userId?: string | null, deviceId?: string | null): string | null {
-  const h = (hostPublicKey ?? "").trim();
-  const u = (userId ?? "").trim();
-  const d = (deviceId ?? "").trim();
-  if (!h && !u && !d) return "default";
-  if (!h || !u || !d) return null;
-  return pluginScopeId(h, u, d);
 }
 
 export function pluginDataPrefix(scopeId: string, pluginId: string): string {
@@ -336,6 +338,8 @@ function createIdbPluginBundleStore(): PluginBundleStore {
 type PersistedInstalledPluginRecord = InstalledPluginRecord & {
   bundleStoredInIdb?: boolean;
 };
+
+type ParsedPluginStore = { state: PluginStoreState; idbIds: Set<string>; pending: Map<string, string> };
 
 function partitionDeclaredDomains(domains: readonly string[]): {
   sanitizedDomains: string[];
@@ -556,6 +560,11 @@ export class PluginRegistry {
     return this.scopeId;
   }
 
+  /** The scope holding this installation's saved data. */
+  dataScopeFor(record: InstalledPluginRecord): string {
+    return record.dataScope ?? this.scopeId;
+  }
+
   setScope(scopeId: string): void {
     const clean = scopeId.trim() || "default";
     if (this.scopeId === clean) return;
@@ -639,16 +648,19 @@ export class PluginRegistry {
     return verifyPluginArtifactHash(html, manifest.artifact.sha256);
   }
 
-  private async readStoredBundle(scope: string, manifest: PluginManifest): Promise<string | null> {
+  private async readStoredBundle(scope: string, manifest: PluginManifest, dataScope?: string): Promise<string | null> {
     if (!this.bundleStore) return null;
     const id = manifest.id;
     const hash = manifest.artifact.sha256;
-    const artifact = await this.bundleStore.getBundle(scope, id, hash).catch(() => null);
-    if (artifact !== null) return artifact;
-    // Older installs used one mutable slot. A failed update may already have
-    // left that slot with bytes from a different manifest, so require exact size + digest.
-    const legacy = await this.bundleStore.getBundle(scope, id).catch(() => null);
-    return legacy !== null && await this.verifyBundleBytes(legacy, manifest) ? legacy : null;
+    for (const where of dataScope && dataScope !== scope ? [scope, dataScope] : [scope]) {
+      const artifact = await this.bundleStore.getBundle(where, id, hash).catch(() => null);
+      if (artifact !== null) return artifact;
+      // Older installs used one mutable slot. A failed update may already have
+      // left that slot with bytes from a different manifest, so require exact size + digest.
+      const legacy = await this.bundleStore.getBundle(where, id).catch(() => null);
+      if (legacy !== null && await this.verifyBundleBytes(legacy, manifest)) return legacy;
+    }
+    return null;
   }
 
   private async hydrateBundles(): Promise<void> {
@@ -685,7 +697,7 @@ export class PluginRegistry {
       }
       if (!current.bundleHtml) {
         const fromInlinePending = this.inlineOfficialPending.has(id);
-        let html = this.inlineOfficialPending.get(id) ?? await this.readStoredBundle(scope, current.manifest);
+        let html = this.inlineOfficialPending.get(id) ?? await this.readStoredBundle(scope, current.manifest, current.dataScope);
         if (!html) {
           const inlineCatalog = this.catalog.find((entry) => entry.manifest.id === id && entry.bundleHtml);
           if (inlineCatalog?.bundleHtml && inlineCatalog.manifest.artifact.sha256 === current.manifest.artifact.sha256) {
@@ -740,7 +752,7 @@ export class PluginRegistry {
     }
   }
 
-  private parseStoreJson(raw: string): { state: PluginStoreState; idbIds: Set<string> } | null {
+  private parseStoreJson(raw: string, fromScope?: string): ParsedPluginStore | null {
     try {
       const parsed = JSON.parse(raw) as {
         allowThirdParty?: unknown;
@@ -749,6 +761,7 @@ export class PluginRegistry {
       };
       const installed: Record<string, InstalledPluginRecord> = {};
       const idbIds = new Set<string>();
+      const pending = new Map<string, string>();
       if (parsed.installed && typeof parsed.installed === "object") {
         for (const [id, item] of Object.entries(parsed.installed)) {
           const stored = item?.manifest;
@@ -784,11 +797,12 @@ export class PluginRegistry {
             if (!exactCompiledOfficialMatch) {
               // Defer all non-compiled-in inline official HTML until hydrateBundles()
               // cryptographically verifies exact sizeBytes + SHA-256.
-              this.inlineOfficialPending.set(id, bundleHtml);
+              pending.set(id, bundleHtml);
               bundleHtml = "";
             }
           }
           if (hasStoredBundle) idbIds.add(id);
+          const dataScope = fromScope ?? (isHostPluginScope(item.dataScope) ? item.dataScope : undefined);
           const record: InstalledPluginRecord = {
             manifest: manifest.data,
             bundleHtml,
@@ -800,6 +814,7 @@ export class PluginRegistry {
             sourceKind,
             grantedCapabilities: intersectReviewedCapabilities(manifest.data.capabilities, item.grantedCapabilities ?? []),
             grantedDomains: intersectReviewedDomains(manifest.data.domains, item.grantedDomains ?? []),
+            ...(dataScope ? { dataScope } : {}),
           };
           if (exactCompiledOfficialMatch) this.verifiedBundleRecords.add(record);
           installed[id] = record;
@@ -812,20 +827,55 @@ export class PluginRegistry {
           installed,
         },
         idbIds,
+        pending,
       };
     } catch {
       return null;
     }
   }
 
+  /** First start after plugins began following the device: combine what each
+   * Host's scope had. For a plugin installed under more than one Host, the most
+   * recent installation wins. Nothing is copied or deleted; each installation's
+   * bundle and saved data stay under the scope where they were written. */
+  private mergeHostScopes(): ParsedPluginStore | null {
+    const prefix = `${PLUGIN_STORE_KEY}.`;
+    const scopes = (this.storage.keys?.() ?? [])
+      .filter(key => key.startsWith(prefix) && isHostPluginScope(key.slice(prefix.length)))
+      .map(key => key.slice(prefix.length))
+      .filter(scope => !scope.endsWith(".officialCatalog"))
+      .sort();
+    let merged: ParsedPluginStore | null = null;
+    for (const scope of scopes) {
+      const raw = this.storage.getItem(`${prefix}${scope}`);
+      const parsed = raw ? this.parseStoreJson(raw, scope) : null;
+      if (!parsed) continue;
+      merged ??= { state: { allowThirdParty: false, developerMode: false, installed: {} }, idbIds: new Set(), pending: new Map() };
+      merged.state.allowThirdParty ||= parsed.state.allowThirdParty;
+      merged.state.developerMode ||= parsed.state.developerMode;
+      for (const [id, record] of Object.entries(parsed.state.installed)) {
+        const kept = merged.state.installed[id];
+        if (kept && kept.installedAt >= record.installedAt) continue;
+        merged.state.installed[id] = record;
+        if (parsed.idbIds.has(id)) merged.idbIds.add(id); else merged.idbIds.delete(id);
+        const html = parsed.pending.get(id);
+        if (html !== undefined) merged.pending.set(id, html); else merged.pending.delete(id);
+      }
+    }
+    return merged;
+  }
+
   private load(): PluginStoreState {
-    // Preview scope identifiers did not identify a unique Host. Only read
-    // metadata and assets from this exact installation scope.
+    // Preview scope identifiers did not identify a unique Host and are never
+    // read. Only this exact scope, or on the device store's first start the
+    // full per-Host scopes, supply metadata and assets.
     const raw = this.storage.getItem(this.storeKey());
     this.idbStoredIds = new Set<string>();
-    const parsed = raw ? this.parseStoreJson(raw) : null;
+    const parsed = raw ? this.parseStoreJson(raw)
+      : this.scopeId === DEVICE_PLUGIN_SCOPE ? this.mergeHostScopes() : null;
     if (!parsed) return { allowThirdParty: false, developerMode: false, installed: {} };
     this.idbStoredIds = parsed.idbIds;
+    for (const [id, html] of parsed.pending) this.inlineOfficialPending.set(id, html);
     return parsed.state;
   }
 
@@ -1109,10 +1159,14 @@ export class PluginRegistry {
     }
     const prevState = this.state;
     const prevIdbStored = this.idbStoredIds.has(id);
+    const previous = prevState.installed[id];
     const record: InstalledPluginRecord = {
       ...next,
-      installedAt: Math.max(Date.now(), (prevState.installed[id]?.installedAt ?? 0) + 1),
+      installedAt: Math.max(Date.now(), (previous?.installedAt ?? 0) + 1),
     };
+    // An update keeps the data the earlier installation saved.
+    if (previous?.dataScope) record.dataScope = previous.dataScope;
+    else delete record.dataScope;
     if (verifiedOfficialBytes && record.sourceKind === "official") {
       this.verifiedBundleRecords.add(record);
     }
@@ -1422,6 +1476,8 @@ export class PluginRegistry {
 
   async uninstall(pluginId: string, options?: { keepData?: boolean }): Promise<void> {
     const scope = this.scopeId;
+    const installed = this.state.installed[pluginId];
+    const dataScope = installed ? this.dataScopeFor(installed) : scope;
     const key = this.storageKey(scope, pluginId);
     this.assertNotClearing(scope, pluginId);
     this.clearingPlugins.add(key);
@@ -1433,22 +1489,23 @@ export class PluginRegistry {
       // reached the trusted host finish before any namespace is erased.
       await Promise.allSettled(this.storageWork.get(key) ?? []);
       const shouldWipe = options?.keepData !== true;
-      if (shouldWipe && pluginId === OFFICIAL_CANVAS_PLUGIN_ID && scope !== "default") {
-        await this.canvasStore?.clear(scope, pluginId);
-        if (typeof indexedDB !== "undefined") await canvasNodeRegistry.clear(scope);
-        if (isElectron() || this.hasInjectedVault) await this.credentialVault.clearPluginSecrets(scope, pluginId);
+      if (shouldWipe && pluginId === OFFICIAL_CANVAS_PLUGIN_ID && dataScope !== "default") {
+        await this.canvasStore?.clear(dataScope, pluginId);
+        if (typeof indexedDB !== "undefined") await canvasNodeRegistry.clear(dataScope);
+        if (isElectron() || this.hasInjectedVault) await this.credentialVault.clearPluginSecrets(dataScope, pluginId);
       }
       if (shouldWipe) {
-        this.storage.removeItem(pluginStorageBucketKey(pluginId, scope));
-        const prefix = pluginDataPrefix(scope, pluginId);
+        this.storage.removeItem(pluginStorageBucketKey(pluginId, dataScope));
+        const prefix = pluginDataPrefix(dataScope, pluginId);
         const data = (this.storage as { data?: Map<string, string> }).data;
         const allKeys = this.storage.keys?.() ?? (data instanceof Map ? [...data.keys()] : []);
         for (const entry of allKeys) {
           if (entry.startsWith(prefix)) this.storage.removeItem(entry);
         }
-        await this.kvStore?.clear(scope, pluginId);
+        await this.kvStore?.clear(dataScope, pluginId);
       }
       await this.bundleStore?.deleteBundle(scope, pluginId);
+      if (dataScope !== scope) await this.bundleStore?.deleteBundle(dataScope, pluginId);
       if (scope !== this.scopeId) throw new Error("plugin_scope_changed");
       this.inlineOfficialPending.delete(pluginId);
       if (this.state.installed[pluginId]) {
@@ -1467,16 +1524,6 @@ export class PluginRegistry {
     return this.state.installed[pluginId];
   }
 }
-
-/** Partial authentication must never fall back to the unscoped registry. */
-export const unavailablePluginRegistry = new PluginRegistry({
-  storage: {
-    getItem: () => null,
-    setItem: () => { throw new Error("plugin_scope_incomplete"); },
-    removeItem: () => { throw new Error("plugin_scope_incomplete"); },
-  },
-  catalog: [],
-});
 
 const scopedRegistries = new Map<string, PluginRegistry>();
 

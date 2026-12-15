@@ -48,7 +48,7 @@ async function setup(page: Page, long = false, count = 2) {
   await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+  await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
   await page.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
   for (const chat of chats) await page.getByRole("checkbox", { name: `加入面板：测试主机 · ${chat.title}`, exact: true }).check();
   return { hub, chats, oldest, received, release, close: async () => { release(); await page.close(); await gateway.disconnect(); await hub.close(); await rm(root, { recursive: true, force: true }); } };

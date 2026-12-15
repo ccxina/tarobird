@@ -2835,7 +2835,8 @@ export class ClaudeStreamAdapter implements CodexAdapter {
                 ? worker.backgroundTasks.get(owner.taskId)?.discussionWork : undefined;
               this.rememberBackgroundTool(worker, item.id, { inputOwnerKey: owner.inputOwnerKey, turnId: owner.turnId,
                 onEngineEvent: owner.onEngineEvent, onApprovalRequest: owner.onApprovalRequest, reviewIdentity: owner.reviewIdentity,
-                discussionOwned: owner.discussionOwned, discussionWork, lastSeenAt: Date.now() });
+                discussionOwned: owner.discussionOwned, discussionWork, lastSeenAt: Date.now(),
+                ...(!parsed.parent_tool_use_id ? this.inheritedArtifactCapability(worker, owner) : {}) });
             }
           }
           const taskId = taskOutputTaskId(item.name, item.input);
@@ -3808,6 +3809,21 @@ export class ClaudeStreamAdapter implements CodexAdapter {
       worker.taskNotificationAssistantText = "";
       worker.taskNotificationDeliveryText = "";
     }
+  }
+
+  /** A background call made while reviewing a task that can queue App files
+   * keeps that task's file capability: same originating signal and session,
+   * so its own review publishes through the same conversation publisher. Only
+   * plain chains inherit; Teamwork, monitor, discussion and subagent reviews,
+   * a stop, an aborted origin or a session change leave the call without it. */
+  private inheritedArtifactCapability(worker: ClaudeWorker, review: ClaudeBackgroundTask): Pick<ClaudeBackgroundTask, "backgroundArtifactSignal" | "artifactSessionId"> {
+    const signal = review.backgroundArtifactSignal;
+    const reviewed = review.taskId ? worker.backgroundTasks.get(review.taskId) : undefined;
+    if (!signal || signal.aborted || !review.artifactSessionId || review.artifactSessionId !== worker.currentSessionId
+      || !review.backgroundArtifactSlots || reviewed?.backgroundArtifactSlots !== review.backgroundArtifactSlots
+      || review.parentToolUseId || review.isMonitorEvent || review.discussionOwned || reviewed?.discussionWork
+      || review.teamworkBackgroundArtifactSignal || worker.stopFence || !REVIEWABLE_ARTIFACT_STATUS.test(review.status ?? "")) return {};
+    return { backgroundArtifactSignal: signal, artifactSessionId: review.artifactSessionId };
   }
 
   private rememberBackgroundTool(worker: ClaudeWorker, id: string, owner: ClaudeBackgroundTask): void {

@@ -19,7 +19,7 @@ import type {
   EngineStreamEvent,
 } from "../codex/adapter.js";
 import type { BridgeAccessDecision, BridgeConversationRestartInput, BridgeConversationRestartOutcome } from "../runtime/bridge.js";
-import type { EngineTaskSnapshot, EngineTaskControlResult } from "../client-protocol/engine-tasks.js";
+import type { EngineTaskDetail, EngineTaskSnapshot, EngineTaskControlResult } from "../client-protocol/engine-tasks.js";
 import type { Locale } from "../runtime/locale.js";
 import type { PiSessionSnapshot, PiSessionResult, PiSessionChange } from "../client-protocol/pi-session.js";
 import type { BridgeTurnLockWaitEvent } from "../runtime/turn-lock.js";
@@ -261,6 +261,7 @@ export interface CoreBridgeLike {
   backgroundInputTarget?(input: { chatId: number; conversationKey: string }): Promise<string | undefined>;
   controlNativeInput?(input: { chatId: number; conversationKey: string; inputId: string; action: NativeInputAction; isCurrentSession?: () => Promise<boolean> }): Promise<NativeInputControlResult>;
   listTasks?(input: { chatId: number; conversationKey: string }): Promise<EngineTaskSnapshot>;
+  getTaskDetail?(input: { chatId: number; conversationKey: string; taskId: string }): Promise<EngineTaskDetail | null>;
   /** The engine's own slash commands for the command menu, when it advertises them. */
   advertisedCommands?(): Array<{ name: string; description: string }>;
   /** Whether the engine has delivered an authoritative advertised-command snapshot yet. */

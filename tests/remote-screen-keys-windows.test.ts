@@ -49,7 +49,7 @@ it("a Mac keyboard keeps its main shortcut modifier on a Windows target, a Windo
   expect([["mac", "macos"], ["windows", "windows"], ["mac", "windows"], ["windows", "macos"]].map(([controller, target]) => screenModifierModeApplies(controller as "mac", target as "macos")))
     .toEqual([false, false, true, true]);
   expect(screenModifierModeApplies("windows")).toBe(true);
-  expect(() => screenModifierModeApplies("mac", "linux" as never)).toThrow("screen_target_platform_unknown");
+  expect(() => screenModifierModeApplies("mac", "freebsd" as never)).toThrow("screen_target_platform_unknown");
 });
 
 it("Windows shortcut buttons use only keys that no keyboard layout moves", () => {

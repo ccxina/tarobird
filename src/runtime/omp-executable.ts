@@ -71,7 +71,7 @@ export function resolveOmpExecutable(env: NodeJS.ProcessEnv, platform = process.
   const dirs = [
     ...(bunInstall ? [p.join(bunInstall, "bin")] : []),
     ...(home ? [p.join(home, ".bun", "bin"), p.join(home, ".local", "bin"), p.join(home, ".omp", "bin")] : []),
-    ...(!windows ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
+    ...(platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : platform === "linux" ? [path.posix.join("/", "home", "linuxbrew", ".linuxbrew", "bin"), "/usr/local/bin", "/snap/bin", "/var/lib/snapd/snap/bin"] : !windows ? ["/usr/local/bin"] : []),
     ...(windows && roaming ? [p.join(roaming, "npm")] : []),
   ];
   for (const dir of dirs) {

@@ -35,14 +35,14 @@ test("revocation while offline is verified on reconnect and survives reload with
     await page.getByRole("textbox", { name: "消息", exact: true }).fill("离线队列不要发送");
     await page.getByRole("button", { name: "发送消息", exact: true }).click(); await expect(page.getByText("等待发送", { exact: true })).toHaveCount(1);
     await hub.auth.revoke(device.id, "local-owner"); offline = false;
-    await expect(page.getByText("此设备已被吊销，请重新配对", { exact: true })).toBeVisible({ timeout: 7000 });
+    await expect(page.getByRole("alert").filter({ hasText: "此设备已被吊销，请重新配对" })).toBeVisible({ timeout: 7000 });
     await expect(page.locator(".message-blocks").getByText("已有记录仍可阅读", { exact: true })).toBeVisible();
     await page.waitForFunction(async (databaseName) => {
       const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open(databaseName); request.onsuccess = () => resolve(request.result); request.onerror = reject; });
       try { return await new Promise<boolean>((resolve, reject) => { const request = db.transaction("settings").objectStore("settings").get("revokedIdentity"); request.onsuccess = () => resolve(typeof request.result === "string"); request.onerror = reject; }); } finally { db.close(); }
     }, await singleHostCacheName(page));
     const before = sockets; await page.reload();
-    await expect(page.getByText("此设备已被吊销，请重新配对", { exact: true })).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: "此设备已被吊销，请重新配对" })).toBeVisible();
     expect(sockets).toBe(before); await expect(page.getByText("等待发送", { exact: true })).toHaveCount(1);
     await waitForClientOnline(trusted);
     await trusted.getByRole("textbox", { name: "消息", exact: true }).fill("可信设备仍然可用");
@@ -77,8 +77,8 @@ for (const failure of ["forged-signature", "wrong-hub", "old-nonce", "other-devi
       });
     });
     await page.reload(); await expect.poll(() => injected).toBe(true);
-    await expect(page.locator(".connection-pill.online")).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByText("此设备已被吊销，请重新配对", { exact: true })).toHaveCount(0);
+    await expect(page.locator(".connection-pill.online")).toBeAttached({ timeout: 10_000 });
+    await expect(page.getByText("此设备已被吊销，请重新配对")).toHaveCount(0);
     await page.reload(); await waitForClientOnline(page);
   } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });
@@ -139,7 +139,7 @@ test("ignores forged revocation and conversation changes before the signed hands
       try { return { revoked: !!await read("settings", "revokedIdentity"), forged: !!await read("conversations", "forged-conversation") }; } finally { db.close(); }
     }, await singleHostCacheName(page));
     expect(stored).toEqual({ revoked: false, forged: false });
-    await expect(page.getByText("此设备已被吊销，请重新配对", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("此设备已被吊销，请重新配对")).toHaveCount(0);
   } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -161,7 +161,7 @@ test("a forged post-ready notice cannot persist revocation of a trusted device",
     await page.reload(); await expect.poll(() => injected).toBe(true);
     await expect.poll(() => attempts).toBeGreaterThanOrEqual(2);
     await waitForClientOnline(page);
-    await expect(page.getByText("此设备已被吊销，请重新配对", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("此设备已被吊销，请重新配对")).toHaveCount(0);
     await page.reload(); await waitForClientOnline(page);
   } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });
@@ -240,14 +240,14 @@ test("verified revocation survives reload without reconnecting or removing cache
     await pair(page, hub);
     const device = ((await hub.store.devices("owner")).filter(device => device.id !== "pairing_fixture_owner"))[0]!;
     await hub.auth.revoke(device.id, "local-owner");
-    await expect(page.getByText("此设备已被吊销，请重新配对", { exact: true })).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: "此设备已被吊销，请重新配对" })).toBeVisible();
     await page.waitForFunction(async (databaseName) => {
       const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open(databaseName); request.onsuccess = () => resolve(request.result); request.onerror = reject; });
       try { return await new Promise<boolean>((resolve, reject) => { const request = db.transaction("settings").objectStore("settings").get("revokedIdentity"); request.onsuccess = () => resolve(typeof request.result === "string"); request.onerror = reject; }); } finally { db.close(); }
     }, await singleHostCacheName(page));
     const before = sockets;
     await page.reload();
-    await expect(page.getByText("此设备已被吊销，请重新配对", { exact: true })).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: "此设备已被吊销，请重新配对" })).toBeVisible();
     await expect(page.locator(".message-blocks").getByText("撤销授权不会删除已有历史", { exact: true })).toBeVisible();
     expect(sockets).toBe(before);
     await expect(page.locator(".connection-pill.online")).toHaveCount(0);

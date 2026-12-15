@@ -175,7 +175,7 @@ export function LoadBalancingSettings({
                 <span><Cpu size={11} aria-hidden="true"/> CPU {res.cpuPercent}%</span>
                 <span><MemoryStick size={11} aria-hidden="true"/> {t("内存")} {res.memoryUsedPercent}%</span>
                 <span><Activity size={11} aria-hidden="true"/> {t("{0} 个进行中", res.activeTurns + res.activeTickets)}</span>
-                {typeof latency === "number" && <span>{Math.round(latency)} ms</span>}
+                {typeof latency === "number" && <span title={t("到主机的往返延迟")}>{Math.round(latency)} ms</span>}
               </> : online && (res === "error" || res === "unsupported") ? (
                 <span className="muted">{t("此主机暂未报告资源状态")}</span>
               ) : online ? (

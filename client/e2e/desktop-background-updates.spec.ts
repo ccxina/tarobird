@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,13 +12,20 @@ import { createServer } from "./fixtures/vite.js";
 
 let server: ViteDevServer;
 
+function updateCommands(page: Page): Promise<string[]> {
+  return page.evaluate(() => (window as any).bgUpdateFixture.calls
+    .map((c: { command: string }) => c.command)
+    .filter((command: string) => command.startsWith("github_update_") || command === "restart_client" || command === "desktop_open_url"));
+}
+
 test.beforeAll(async () => {
-  const html = `<!doctype html><html><head><meta charset="utf-8"/></head><body>
+  const html = `<!doctype html><html data-theme="system"><head><meta charset="utf-8"/></head><body>
     <div class="app-shell">
       <aside class="sidebar"><div id="sidebar-root"></div></aside>
       <main class="conversation-main">
-        <div class="chat-stub">
+        <div class="chat-stub composer-wrap" style="margin-top:auto">
           <textarea aria-label="聊天输入"></textarea>
+          <button id="send-stub" type="button">发送</button>
           <button id="toggle-settings" type="button">切换设置</button>
           <button id="toggle-sidebar" type="button">切换侧栏</button>
         </div>
@@ -34,13 +41,14 @@ test.beforeAll(async () => {
       import { setLocale } from '/src/i18n.ts';
       import '/src/styles.css';
       import '/src/brand-theme.css';
+      import '/src/palette-tokens.css';
       import '/src/hosts.css';
 
       const f = window.bgUpdateFixture;
       f.locale = setLocale;
 
       function Harness() {
-        const [settingsOpen, setSettingsOpen] = useState(true);
+        const [settingsOpen, setSettingsOpen] = useState(!f.startOutsideSettings);
         const [updatesTabVisible, setUpdatesTabVisible] = useState(true);
         const [sidebarOpen, setSidebarOpen] = useState(true);
         const triggerRef = useRef(null);
@@ -112,10 +120,21 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     const browser = window as any;
     const listeners = new Map<string, Set<(payload: unknown) => void>>();
+    const params = new URLSearchParams(location.search);
+    const platform = params.has("windows") ? "win32" : params.has("linux") ? "linux" : "darwin";
+    const noticeOnly = platform === "linux";
+    const releaseUrl = "https://github.com/cloveric/tarobird/releases/latest";
     const f = browser.bgUpdateFixture = {
       calls: [] as { command: string; args: unknown }[],
-      authenticated: !location.search.includes("staged-offline"),
-      staged: location.search.includes("staged-offline"),
+      authenticated: !params.has("staged-offline"),
+      staged: params.has("staged") || params.has("staged-offline"),
+      startOutsideSettings: params.has("outside-settings"),
+      holdCheck: params.has("hold-check"),
+      releaseCheck: undefined as undefined | (() => void),
+      version: "1.2.4",
+      notes: params.has("no-notes") ? " \n " : params.has("long-notes")
+        ? "<img src=x onerror='window.notesExecuted=true'>\n" + "A".repeat(500) + "\nMore notes".repeat(100)
+        : "Background release notes",
       restarts: 0,
       emit(offerId: string, event: unknown) {
         for (const listener of listeners.get("github-update-progress") ?? []) listener({ offerId, event });
@@ -130,7 +149,7 @@ test.beforeEach(async ({ page }) => {
     const desktop = {
       version: 1,
       engine: "electron",
-      platform: "darwin",
+      platform,
       openSocket: async () => undefined,
       on(event: string, receive: (payload: unknown) => void) {
         const set = listeners.get(event) ?? new Set();
@@ -144,14 +163,18 @@ test.beforeEach(async ({ page }) => {
           return {
             configured: true,
             version: "1.2.3",
-            provider: "github",
+            provider: noticeOnly ? "linux-notice" : "github",
             authenticated: f.authenticated,
             login: f.authenticated ? "lab-user" : undefined,
-            ...(f.staged ? { staged: { offerId: "offer-1", version: "1.2.4", body: "Background release notes", staged: true } } : {}),
+            ...(noticeOnly ? { noticeOnly, public: true, releaseUrl } : {}),
+            ...(f.staged ? { staged: { offerId: "offer-1", version: f.version, body: f.notes, staged: true } } : {}),
           };
         }
         if (command === "github_update_check") {
-          return { offerId: "offer-1", version: "1.2.4", body: "Background release notes", ...(f.staged ? { staged: true } : {}) };
+          if (f.holdCheck) {
+            await new Promise<void>(resolve => { f.releaseCheck = () => { f.holdCheck = false; resolve(); }; });
+          }
+          return { offerId: "offer-1", version: f.version, body: f.notes, ...(f.staged ? { staged: true } : {}), ...(noticeOnly ? { noticeOnly, releaseUrl } : {}) };
         }
         if (command === "github_update_download") {
           if (f.failDownloadImmediately) {
@@ -163,7 +186,7 @@ test.beforeEach(async ({ page }) => {
             f.finishDownload = () => {
               f.staged = true;
               f.emit(args.offerId, { event: "Finished" });
-              resolve({ offerId: args.offerId, version: "1.2.4", body: "Background release notes", staged: true });
+              resolve({ offerId: args.offerId, version: f.version, body: f.notes, staged: true });
             };
             f.failDownload = (err: string) => reject(new Error(err));
           });
@@ -190,6 +213,7 @@ test.beforeEach(async ({ page }) => {
           return null;
         }
         if (command === "restart_client") { f.restarts++; return null; }
+        if (command === "desktop_open_url") return null;
         if (command === "net_document") return null;
         if (command === "desktop_host") return { available: false, running: false };
         throw new Error(`Unexpected command: ${command}`);
@@ -202,6 +226,148 @@ test.beforeEach(async ({ page }) => {
   });
   await page.goto(server.resolvedUrls!.local[0] + "__bg-updates");
   await expect(page.getByRole("heading", { name: "应用更新" })).toBeVisible();
+});
+
+test("startup offers a background download without taking focus and safely expands long release notes", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.setViewportSize({ width: 600, height: 480 });
+  await page.goto(`${server.resolvedUrls!.local[0]}__bg-updates?outside-settings&hold-check&long-notes`);
+  await page.waitForFunction(() => typeof (window as any).bgUpdateFixture.releaseCheck === "function");
+  const composer = page.getByLabel("聊天输入");
+  await composer.fill("继续处理这条草稿");
+  await page.evaluate(() => (window as any).bgUpdateFixture.releaseCheck());
+  const card = page.locator(".desktop-update-card.is-available");
+  await expect(card.getByRole("heading", { name: "发现新版本 TaroBird 1.2.4" })).toBeVisible();
+  await expect(card).toHaveCSS("color-scheme", "dark");
+  await expect(card).toContainText("下载在后台进行，你可以继续使用 TaroBird。");
+  await expect(composer).toBeFocused();
+  await expect(composer).toHaveValue("继续处理这条草稿");
+  expect(await updateCommands(page)).toEqual([
+    "github_update_info", "github_update_check",
+  ]);
+
+  const notes = card.locator(".desktop-update-card-notes-text");
+  const summary = card.locator("summary");
+  await expect(notes).toBeHidden();
+  await expect(summary).toHaveText("更新说明");
+  await summary.focus();
+  await summary.press("Enter");
+  await expect(notes).toBeVisible();
+  await expect(notes).toContainText("<img src=x onerror='window.notesExecuted=true'>");
+  await expect(notes.locator("img")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).notesExecuted)).toBeUndefined();
+  expect(await notes.evaluate(node => node.scrollHeight > node.clientHeight && node.scrollWidth <= node.clientWidth)).toBe(true);
+  await summary.press("Enter");
+  await expect(notes).toBeHidden();
+
+  await page.evaluate(() => (window as any).bgUpdateFixture.locale("en"));
+  await expect(card.getByRole("heading", { name: "TaroBird 1.2.4 is available" })).toBeVisible();
+  await expect(summary).toHaveText("Release notes");
+  await page.evaluate(() => {
+    (window as any).bgUpdateFixture.locale("ja");
+    (window as any).bgUpdateFixture.setSidebarOpen(false);
+  });
+  await expect(card.getByRole("heading", { name: "新しいバージョン TaroBird 1.2.4 が公開されました" })).toBeVisible();
+  await expect(summary).toHaveText("リリースノート");
+
+  // A taller composer must move the card above both the input and Send.
+  const bottomBefore = (await card.boundingBox())!;
+  await composer.evaluate(node => { node.style.height = "140px"; });
+  await expect.poll(async () => {
+    const box = (await card.boundingBox())!;
+    const input = (await composer.boundingBox())!;
+    const send = (await page.locator("#send-stub").boundingBox())!;
+    return box.x + box.width <= 600 && box.x + box.width > 570 && box.y >= 0
+      && box.y < bottomBefore.y && box.y + box.height <= Math.min(input.y, send.y);
+  }).toBe(true);
+
+  await card.getByRole("button", { name: "アップデートをダウンロード", exact: true }).click();
+  await expect(card).toHaveCount(0);
+  await expect(page.locator(".desktop-update-toast")).toContainText("TaroBird 1.2.4 をダウンロード中");
+  await composer.focus();
+  await page.evaluate(() => (window as any).bgUpdateFixture.finishDownload());
+  const ready = page.locator(".desktop-update-card.is-ready");
+  await expect(ready.getByRole("heading", { name: "TaroBird 1.2.4 をダウンロード済み" })).toBeVisible();
+  await expect(ready.getByRole("button", { name: "今すぐ再起動して更新", exact: true })).toBeVisible();
+  await expect(ready.getByRole("button", { name: "あとで", exact: true })).toBeVisible();
+  await expect(composer).toBeFocused();
+  expect(await updateCommands(page)).toEqual([
+    "github_update_info", "github_update_check", "github_update_download",
+  ]);
+  await ready.getByRole("button", { name: "閉じる", exact: true }).click();
+  await expect(ready).toHaveCount(0);
+});
+
+test("Windows dismissal survives the daily check and keeps manual Settings available", async ({ page }) => {
+  await page.clock.install();
+  await page.goto(`${server.resolvedUrls!.local[0]}__bg-updates?outside-settings&windows&no-notes`);
+  const card = page.locator(".desktop-update-card.is-available");
+  await expect(card).toContainText("发现新版本 TaroBird 1.2.4");
+  await expect(card.locator("details")).toHaveCount(0);
+  await card.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(card).toHaveCount(0);
+  const checkCount = () => page.evaluate(() => (window as any).bgUpdateFixture.calls.filter((c: any) => c.command === "github_update_check").length);
+  await page.clock.fastForward(43_200_000);
+  expect(await checkCount()).toBe(1);
+  await page.clock.fastForward(43_200_000);
+  await expect.poll(checkCount).toBe(2);
+  await expect(card).toHaveCount(0);
+
+  // General still offers the dismissed release, with no duplicate button or card.
+  const settings = page.locator(".desktop-updates");
+  await page.evaluate(() => (window as any).bgUpdateFixture.setSettingsOpen(true));
+  await expect(settings.getByRole("button", { name: "下载更新", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "下载更新", exact: true })).toHaveCount(1);
+  await expect(card).toHaveCount(0);
+  await page.evaluate(() => (window as any).bgUpdateFixture.setSettingsOpen(false));
+  await expect(card).toHaveCount(0);
+  await page.evaluate(() => { (window as any).bgUpdateFixture.version = "1.2.5"; });
+  await page.clock.fastForward(86_400_000);
+  await expect(card).toContainText("发现新版本 TaroBird 1.2.5");
+  expect(await checkCount()).toBe(3);
+  expect(await page.evaluate(() => (window as any).bgUpdateFixture.calls.some((c: any) =>
+    ["github_update_download", "github_update_install", "restart_client"].includes(c.command)))).toBe(false);
+  await page.evaluate(() => { (window as any).bgUpdateFixture.failDownloadImmediately = "github_update_network"; });
+  await card.getByRole("button", { name: "下载更新", exact: true }).click();
+  await expect(card).toHaveCount(0);
+  await expect(page.locator(".desktop-update-toast.is-error")).toContainText("无法连接 GitHub");
+});
+
+test("a verified staged update at startup skips the download prompt and can be put off for this session", async ({ page }) => {
+  await page.clock.install();
+  await page.goto(`${server.resolvedUrls!.local[0]}__bg-updates?outside-settings&staged-offline`);
+  const ready = page.locator(".desktop-update-card.is-ready");
+  await expect(ready).toContainText("TaroBird 1.2.4 已下载");
+  await expect(page.locator(".desktop-update-card.is-available")).toHaveCount(0);
+  expect(await updateCommands(page)).toEqual(["github_update_info"]);
+  await ready.getByRole("button", { name: "稍后", exact: true }).click();
+  await expect(ready).toHaveCount(0);
+
+  await page.evaluate(() => { (window as any).bgUpdateFixture.authenticated = true; });
+  await page.clock.fastForward(86_400_000);
+  await expect.poll(() => page.evaluate(() => (window as any).bgUpdateFixture.calls.filter((c: any) => c.command === "github_update_check").length)).toBe(1);
+  await expect(ready).toHaveCount(0);
+  await page.evaluate(() => (window as any).bgUpdateFixture.setSettingsOpen(true));
+  const settings = page.locator(".desktop-updates");
+  await expect(settings.getByRole("button", { name: "立即重启更新", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "立即重启更新", exact: true })).toHaveCount(1);
+  await page.evaluate(() => (window as any).bgUpdateFixture.setSettingsOpen(false));
+  await expect(settings).toHaveCount(0);
+  await expect(ready).toHaveCount(0);
+});
+
+test("Linux keeps the release-page notice without in-app download or install actions", async ({ page }) => {
+  await page.goto(`${server.resolvedUrls!.local[0]}__bg-updates?outside-settings&linux`);
+  const notice = page.locator(".desktop-update-toast");
+  await expect(notice).toContainText("发现新版本 TaroBird 1.2.4");
+  await expect(page.locator(".desktop-update-card")).toHaveCount(0);
+  await expect(notice.getByRole("button", { name: "下载更新", exact: true })).toHaveCount(0);
+  await expect(notice.getByRole("button", { name: "立即重启更新", exact: true })).toHaveCount(0);
+  await notice.getByRole("button", { name: "打开发布页", exact: true }).click();
+  await expect(notice).toHaveCount(0);
+  expect(await updateCommands(page)).toEqual([
+    "github_update_info", "github_update_check", "desktop_open_url",
+  ]);
 });
 
 test("downloads in the background while chatting, shows progress outside Settings, prompts Restart/Later, and installs only on confirmation", async ({ page }) => {
@@ -397,7 +563,17 @@ test("HostApp shows one download entry point when the real narrow desktop sideba
     // Visit the second Host through the real shell, including its Workspace.
     await selectConversation(page, target.title);
     await expect(page.locator(".host-workspace")).toHaveCount(2);
+    const offerCard = page.locator(".desktop-update-card.is-available");
+    await expect(offerCard).toBeVisible();
+    const composer = page.locator(".host-workspace:not([hidden]) .conversation-main > .composer-wrap");
+    await expect(composer).toBeVisible();
+    await expect.poll(async () => {
+      const card = (await offerCard.boundingBox())!;
+      const input = (await composer.boundingBox())!;
+      return { rightEdge: Math.round(card.x + card.width), clearsComposer: input.y - card.y - card.height >= 8 };
+    }).toEqual({ rightEdge: 929, clearsComposer: true });
     await openSettings(page);
+    await expect(offerCard).toHaveCount(0);
     await page.getByRole("button", { name: "下载更新", exact: true }).click();
     await page.evaluate(() => {
       const f = (window as any).bgUpdateFixture;

@@ -2,7 +2,8 @@ import * as electron from 'electron';
 import { BrowserWindow, net, session } from 'electron';
 import { DesktopServices } from './desktop-services.mjs';
 import { assetHandler } from './assets.mjs';
-import { secureContents, secureSession, secureWebPreferences } from './security.mjs';
+import { secureContents, secureSession } from './security.mjs';
+import { desktopWindowOptions } from './window-options.mjs';
 import { NativeOwner } from './native-owner.mjs';
 import { installRendererRecovery } from './renderer-recovery.mjs';
 import { APP_ENTRY } from './contract.mjs';
@@ -10,7 +11,7 @@ import { APP_ENTRY } from './contract.mjs';
 /** Main-owned constructor; none of these paths/options come from renderer IPC.
  * Production launch remains gated until data migration and desktop capabilities
  * pass acceptance. This constructor is exercised by the isolated native suite. */
-export async function createDesktopWindow({ assets, preload, nativeConfig, partition, owners, visible = true, addon, screenService, launchLinks, badgeChanged, migration, autostart, setGlobalShortcut, updater, restart, reveal, quitting, production = false, cloudAccountOrigin }) {
+export async function createDesktopWindow({ assets, preload, nativeConfig, partition, owners, visible = true, addon, screenService, launchLinks, badgeChanged, trayActivityChanged, migration, autostart, setGlobalShortcut, updater, restart, reveal, quitting, production = false, cloudAccountOrigin, icon, quitHost }) {
   const desktopSession = session.fromPartition(partition);
   secureSession(desktopSession, { owns: contents => owners.has(contents.id), systemPreferences: electron.systemPreferences });
   if (await desktopSession.protocol.isProtocolHandled('tarobot')) desktopSession.protocol.unhandle('tarobot');
@@ -18,16 +19,10 @@ export async function createDesktopWindow({ assets, preload, nativeConfig, parti
   desktopSession.protocol.handle('tarobot', assetHandler(assets, url => net.fetch(url)));
   desktopSession.protocol.handle('tarobot-widget', assetHandler(assets, url => net.fetch(url), { widget: true }));
   const title = 'TaroBird';
-  // Electron's y is the top of the 14px controls, not the legacy Tauri anchor.
-  // Centre them at y=28, alongside the 56px sidebar brand row.
-  const window = new BrowserWindow({ title, width: 1200, height: 820, minWidth: 600, minHeight: 480,
-    // Keep Windows' native caption controls; reveal the menu only with Alt.
-    autoHideMenuBar: process.platform === 'win32',
-    show: false, backgroundColor: '#f6f6f6', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 21 } } : {}),
-    webPreferences: { ...secureWebPreferences(preload, desktopSession), devTools: !production, backgroundThrottling: false } });
+  const window = new BrowserWindow(desktopWindowOptions({ title, preload, session: desktopSession, production, icon }));
   secureContents(window.webContents);
   window.webContents.on('page-title-updated', event => { event.preventDefault(); window.setTitle(title); });
-  const services = new DesktopServices(window, electron, { addon, screenService, launchLinks, badgeChanged, migration, autostart, setGlobalShortcut, updater, restart, reveal, devTools: !production, cloudAccountOrigin });
+  const services = new DesktopServices(window, electron, { addon, screenService, launchLinks, badgeChanged, trayActivityChanged, migration, autostart, setGlobalShortcut, updater, restart, reveal, devTools: !production, cloudAccountOrigin, icon, quitHost });
   const owner = new NativeOwner(window.webContents, nativeConfig, { controller: true, services, beforeNativeStart: reason => {
     // Focus/online recovery sends Host commands automatically. Refuse those
     // without turning a passive status check into an unsolicited App restart.

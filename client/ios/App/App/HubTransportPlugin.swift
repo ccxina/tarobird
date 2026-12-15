@@ -49,10 +49,12 @@ public final class HubTransportPlugin: CAPPlugin, CAPBridgedPlugin {
                 guard let self = self, let scene = note.object as? UIWindowScene,
                       scene === self.screenScene || scene === self.webView?.window?.windowScene else { return }
                 self.screenSceneBlocked = true; self.transport?.setScreenActive(false)
+                self.flushBackgroundPresence()
             })
         }
         screenObservers.append(center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { [weak self] _ in
             self?.screenProtectedUnavailable = true; self?.transport?.setScreenActive(false)
+            self?.flushBackgroundPresence()
         })
         screenObservers.append(center.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { [weak self] note in
             guard let self = self, let scene = note.object as? UIWindowScene,
@@ -64,6 +66,30 @@ public final class HubTransportPlugin: CAPPlugin, CAPBridgedPlugin {
         })
 #endif
     }
+#if canImport(UIKit)
+    private func flushBackgroundPresence() {
+        guard let transport = transport else { return }
+        final class BackgroundTaskGuard {
+            var id: UIBackgroundTaskIdentifier = .invalid
+            func end() {
+                let complete = {
+                    guard self.id != .invalid else { return }
+                    let current = self.id
+                    self.id = .invalid
+                    UIApplication.shared.endBackgroundTask(current)
+                }
+                if Thread.isMainThread { complete() } else { DispatchQueue.main.async(execute: complete) }
+            }
+        }
+        let backgroundTask = BackgroundTaskGuard()
+        backgroundTask.id = UIApplication.shared.beginBackgroundTask(withName: "tarobird.presence.background") {
+            backgroundTask.end()
+        }
+        transport.flushBackgroundPresence {
+            backgroundTask.end()
+        }
+    }
+#endif
     private func refreshScreenActivity() {
 #if canImport(UIKit)
         let scene = webView?.window?.windowScene

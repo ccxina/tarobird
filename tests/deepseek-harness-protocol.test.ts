@@ -26,6 +26,7 @@ type RemoteOpenMessage = {
 
 class ProtocolServer {
   readonly requests: RecordedRequest[] = [];
+  readonly statusByPath = new Map<string, number>();
   readonly authenticationRequests: string[] = [];
   readonly websocketServer = new WebSocketServer({ noServer: true });
   readonly sockets = new Map<string, WebSocket>();
@@ -173,6 +174,7 @@ class ProtocolServer {
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
     const path = request.url ?? "/";
     this.requests.push({ path, body, cookie: request.headers.cookie });
+    response.statusCode = this.statusByPath.get(path) ?? 200;
     response.setHeader("content-type", "application/json");
     response.end(JSON.stringify(this.responseFor(path, body)));
   }
@@ -281,11 +283,12 @@ describe("DeepSeekHarnessProtocolClient", () => {
     await client.close();
   });
 
-  it("projects the modern model catalog and per-session selection into the legacy adapter contract", async () => {
+  it.each(["models/catalog", "session/modelCatalog"])("uses %s for discovery, session selection and host defaults", async method => {
     const server = new ProtocolServer();
     servers.push(server);
     const baseUrl = await server.listen();
     server.requireAuthentication("launch-token", "dsh_browser_session=model-test");
+    if (method === "session/modelCatalog") server.statusByPath.set("/api/models/catalog", 404);
     server.followSnapshotFor = (sessionId) => ({
       type: "snapshot",
       header: { version: 0, id: sessionId, createdAt: 1 },
@@ -311,7 +314,7 @@ describe("DeepSeekHarnessProtocolClient", () => {
       rpcId: body.rpcId,
       result: {
         ok: true,
-        value: path === "/api/session/modelCatalog"
+        value: path === `/api/${method}`
           ? {
               default: { provider: "deepseek-official", model: "deepseek-v4-flash" },
               routableProviders: ["deepseek-official"],
@@ -324,6 +327,7 @@ describe("DeepSeekHarnessProtocolClient", () => {
     const client = new DeepSeekHarnessProtocolClient(`${baseUrl}/?token=launch-token`);
 
     await client.connect({ onMuxFrame: () => {}, onHostFrame: () => {} });
+    await expect(client.readModelCatalog()).resolves.toMatchObject({ routableProviders: ["deepseek-official"] });
     await expect(client.request("session.models", { sessionId: "session-1" })).resolves.toMatchObject({
       current: {
         provider: "deepseek-official",
@@ -335,10 +339,42 @@ describe("DeepSeekHarnessProtocolClient", () => {
       failures: [],
     });
     expect(server.requests.at(-1)).toMatchObject({
-      path: "/api/session/modelCatalog",
-      body: { method: "session/modelCatalog", payload: { args: {} } },
+      path: `/api/${method}`,
+      body: { method, payload: { args: {} } },
     });
+    await expect(client.request("host.describe", {})).resolves.toEqual({ provider: "deepseek-official", model: "deepseek-v4-flash" });
+    expect(server.requests.map(request => request.body.method)).toEqual([
+      ...(method === "session/modelCatalog" ? ["models/catalog"] : []), method, method, method,
+    ]);
 
+    await client.close();
+  });
+
+  it.each([401, 403, 429, 500])("does not switch catalog methods on HTTP %i", async status => {
+    const server = new ProtocolServer();
+    servers.push(server);
+    const baseUrl = await server.listen();
+    server.requireAuthentication("launch-token", "dsh_browser_session=failure");
+    server.statusByPath.set("/api/models/catalog", status);
+    const client = new DeepSeekHarnessProtocolClient(`${baseUrl}/?token=launch-token`);
+    await expect(client.readModelCatalog()).rejects.toThrow(`HTTP ${status}`);
+    expect(server.requests.map(request => request.path)).toEqual(Array(status === 401 ? 2 : 1).fill("/api/models/catalog"));
+    await client.close();
+  });
+
+  it("preserves provider failures and never treats a not_found RPC result as a missing route", async () => {
+    const server = new ProtocolServer();
+    servers.push(server);
+    const baseUrl = await server.listen();
+    server.requireAuthentication("launch-token", "dsh_browser_session=rpc");
+    const client = new DeepSeekHarnessProtocolClient(`${baseUrl}/?token=launch-token`);
+    const value = { groups: [], routableProviders: [], failures: [{ provider: "example" }] };
+    server.responseFor = (_, body) => ({ type: "server-response", rpcId: body.rpcId, result: { ok: true, value } });
+    await expect(client.readModelCatalog()).resolves.toEqual(value);
+    server.responseFor = (_, body) => ({ type: "server-response", rpcId: body.rpcId, result: { ok: false,
+      error: { code: "not_found", message: "provider unavailable" } } });
+    await expect(client.readModelCatalog()).rejects.toMatchObject({ code: "not_found" });
+    expect(server.requests.map(request => request.path)).toEqual(["/api/models/catalog", "/api/models/catalog"]);
     await client.close();
   });
 

@@ -78,3 +78,16 @@ test("permission failure explains recovery; retry, English, Escape and phone fal
 });
 
 });
+
+test("Linux Electron hides the region screenshot menu and opens the file chooser directly", async ({ page }) => {
+  await page.goto(server.resolvedUrls!.local[0] + "e2e/fixtures/desktop-screenshot.html?engine=electron&platform=linux");
+  await page.waitForFunction(() => !!(window as any).screenshotFixture);
+  const attach = page.getByRole("button", { name: "Attach", exact: true });
+  const chooser = page.waitForEvent("filechooser");
+  await attach.click();
+  await (await chooser).setFiles({ name: "linux-note.txt", mimeType: "text/plain", buffer: Buffer.from("hello") });
+  await expect(page.getByRole("group", { name: "添加附件", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^截屏/ })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "待发送的附件", exact: true }).getByRole("listitem")).toHaveCount(1);
+  expect(await page.evaluate(() => (window as any).screenshotFixture.calls)).toEqual([]);
+});

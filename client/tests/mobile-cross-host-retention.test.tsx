@@ -145,4 +145,55 @@ describe("mobile cross-host retention with 1 temporarily-ready host (#92 / #152)
     expect(listOptsHtml).toContain("列表选项");
     writeCrossHostFolderOrder(emptyCrossHostFolderOrder(), { fromSync: true });
   });
+
+  it("hides the Me tab Usage overview entry when usageOverviewAvailable is false", () => {
+    const conn = makeConn("hubKeyA", [], []);
+    const host = {
+      id: "hostA",
+      name: "macmini",
+      connection: conn,
+      conversations: [chat("c1", "对话 1")],
+      bots: conn.state.bots,
+      activity: {},
+      pins: [],
+      globalPins: [],
+      viewingHistory: true,
+    };
+
+    const hiddenHtml = renderToStaticMarkup(
+      <MobileHome
+        hosts={[host]}
+        activeHostId="hostA"
+        tab="me"
+        setTab={() => {}}
+        select={() => {}}
+        newChat={() => {}}
+        settingsBot={() => {}}
+        create={() => {}}
+        selectHost={() => {}}
+        open={() => {}}
+        usageOverviewAvailable={false}
+        searchHistory={() => {}}
+      />,
+    );
+    expect(hiddenHtml).not.toContain("用量汇总");
+
+    const visibleHtml = renderToStaticMarkup(
+      <MobileHome
+        hosts={[host]}
+        activeHostId="hostA"
+        tab="me"
+        setTab={() => {}}
+        select={() => {}}
+        newChat={() => {}}
+        settingsBot={() => {}}
+        create={() => {}}
+        selectHost={() => {}}
+        open={() => {}}
+        usageOverviewAvailable={true}
+        searchHistory={() => {}}
+      />,
+    );
+    expect(visibleHtml).toContain("用量汇总");
+  });
 });

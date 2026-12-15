@@ -19,7 +19,7 @@ export async function checkNotificationReadiness(connection: HubConnection, _sav
   const platform = nativePlatform();
   let channelAlerts: NotificationReadiness["channelAlerts"];
   const issue = (reason: ReadinessReason, provider?: NotificationReadiness["provider"]): NotificationReadiness => ({ reason, provider, channelAlerts });
-  if (platform === "macos" || platform === "windows") {
+  if (platform === "macos" || platform === "windows" || platform === "linux") {
     if (!await desktopNotificationsSupported()) return issue("unknown");
     let permission: Awaited<ReturnType<typeof desktopNotificationPermission>>;
     try { permission = await desktopNotificationPermission(false); }

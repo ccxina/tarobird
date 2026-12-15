@@ -315,3 +315,23 @@ it("excludes omp Bots from /api/engine-quotas unless includeOmp=1 is requested (
   const cliDir = quotaDirectorySchema.parse(await engineQuotaCommand(cliClient as any, {}));
   expect(cliDir.scopes.map(s => s.id).sort()).toEqual(["omp_bot", "quota_bot"]);
 });
+
+it("excludes opencode Bots from /api/engine-quotas unless includeOpenCode=1 is requested", async () => {
+  const ocSecret = randomBytes(32).toString("base64url");
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('oc_bot','OpenCode Bot',?,'opencode')", [hashSecret(ocSecret)]);
+
+  const legacyDirRes = await request("/api/engine-quotas?includeOmp=1");
+  expect(legacyDirRes.status).toBe(200);
+  const legacyDir = quotaDirectorySchema.parse(await legacyDirRes.json());
+  expect(legacyDir.scopes.every(s => s.engine !== "opencode")).toBe(true);
+  expect((await request("/api/engine-quotas/oc_bot?includeOmp=1")).status).toBe(404);
+
+  const modernDirRes = await request("/api/engine-quotas?includeOmp=1&includeOpenCode=1");
+  expect(modernDirRes.status).toBe(200);
+  const modernDir = quotaDirectorySchema.parse(await modernDirRes.json());
+  expect(modernDir.scopes.some(s => s.id === "oc_bot" && s.engine === "opencode")).toBe(true);
+
+  const modernScopeRes = await request("/api/engine-quotas/oc_bot?includeOpenCode=1");
+  expect(modernScopeRes.status).toBe(200);
+  expect(quotaScopeSchema.parse(await modernScopeRes.json())).toMatchObject({ id: "oc_bot", engine: "opencode", state: "offline" });
+});

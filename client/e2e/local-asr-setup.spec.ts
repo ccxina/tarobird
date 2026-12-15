@@ -124,3 +124,20 @@ test('missing service manager explains the session requirement without claiming 
     await expect(p.getByText('本地语音已启用',{exact:true})).toHaveCount(0);expect(f.runs()).toBe(1);
   }finally{await f.close();}
 });
+
+test('unsupported Windows host loads ASR status once without 5s auto-polling and supports manual refresh',async({page})=>{
+  const urls:string[]=[];
+  page.on('request',request=>{const u=new URL(request.url());if(u.pathname==='/api/integrations/asr')urls.push(u.pathname+u.search);});
+  const f=await fixture(page,false,{platform:'win32',supported:false});
+  const p=page.locator('.local-asr-setup');
+  try{
+    await expect(p).toContainText('Windows 暂不支持一键安装此服务');
+    const afterMount=urls.length;
+    expect(afterMount).toBeGreaterThanOrEqual(1);
+    await page.waitForTimeout(6000);
+    expect(urls.length).toBe(afterMount);
+    await p.getByRole('button',{name:'刷新语音服务状态',exact:true}).click();
+    await expect.poll(()=>urls.length).toBe(afterMount+1);
+    expect(urls.at(-1)).toBe('/api/integrations/asr?refresh=1');
+  }finally{await f.close();}
+});

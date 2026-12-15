@@ -32,7 +32,7 @@ test("actual AskUserQuestion, Kimi and config callbacks traverse client, Hub and
       ] } }); decisions.push(decision); return { text: `表单处理完成 ${decisions.length}` };
     } } });
     await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
-    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner"); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+    await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner"); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
     await clickAppAction(page, "新建对话", page.getByRole("button", { name: "新建对话", exact: true }).last()); await page.getByPlaceholder("为这段对话起个名字").fill("真实表单验收"); await page.getByRole("dialog", { name: "新建对话", exact: true }).getByRole("checkbox", { name: /表单助手/ }).check(); await page.getByRole("button", { name: "创建对话", exact: true }).click();
     const send = async (text: string) => { await page.getByRole("textbox", { name: "消息", exact: true }).fill(text); await page.getByRole("button", { name: "发送消息", exact: true }).click(); };
     await send("请提问"); await page.getByRole("radio", { name: "细致", exact: true }).check(); await page.getByRole("button", { name: "下一题", exact: true }).click(); await page.getByRole("checkbox", { name: "搜索", exact: true }).check(); await page.getByRole("button", { name: "提交", exact: true }).click();
@@ -64,7 +64,7 @@ test("actual AskUserQuestion, Kimi and config callbacks traverse client, Hub and
     await expect(page.getByLabel("图片批次").locator("img")).toHaveCount(2);
     await expect.poll(() => page.getByLabel("图片批次").locator("img").first().evaluate((img) => (img as HTMLImageElement).naturalWidth)).toBe(1);
     hub = await HubServer.start({ stateDir: path.join(root, "hub"), port, clientDir: path.resolve(process.env.TAROBOT_E2E_CLIENT_DIR ?? "dist") });
-    await expect(page.locator(".connection-pill.online")).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".connection-pill.online")).toBeAttached({ timeout: 20_000 });
 
   } finally { await gateway?.disconnect(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });

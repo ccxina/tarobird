@@ -22,6 +22,7 @@ import { RUN_TAIL_CAPABILITY } from "../src/client-protocol/run.js";
 import { PROMPT_QUEUE_CAPABILITY, PROMPT_QUEUE_PULL_CAPABILITY } from "../src/client-protocol/prompt-queue.js";
 import { PAIRING_INVITES_CAPABILITY, PAIRING_INVITES_PATH, PAIRING_INVITE_REVOKE_PATH, pairingInviteIssuedSchema, pairingInviteListSchema } from "../src/client-protocol/pairing-invites.js";
 import { bootstrapTrusted, deviceFields, pairingRequestId, postPairing, testDevice } from "./helpers/pairing-invite.js";
+import { deferred } from "./helpers/deferred.js";
 import { signedDeviceAction } from "./helpers/device-actions.js";
 
 type Frame = Record<string, Json>;
@@ -66,8 +67,12 @@ describe("Hub real transport", () => {
     expect(verify(null, serverProof("device", challenge.nonce as string, clientNonce), parsePublicKey(hub.auth.publicKey), Buffer.from(challenge.signature as string, "base64"))).toBe(true);
     peer.send({ type: "auth", signature: sign(null, deviceProof("device", challenge.nonce as string, clientNonce), keypair.privateKey).toString("base64") });
     const ready = await peer.next("ready"); if (waitForSync) await peer.next("sync.complete");
-    return { peer, token: ready.sessionToken as string, uploadLimits: ready.uploadLimits, avatars: ready.avatars, bots: ready.bots, serverCapabilities: ready.serverCapabilities };
+    return { peer, hostPlatform: ready.hostPlatform, token: ready.sessionToken as string, uploadLimits: ready.uploadLimits, avatars: ready.avatars, bots: ready.bots, serverCapabilities: ready.serverCapabilities };
   }
+  it("reports the Host platform independently of the paired browser", async () => {
+    await paired();
+    expect((await connect()).hostPlatform).toBe(process.platform);
+  });
   it.each([false, true])("limits Teamwork turn metadata to the claimed worker input (pull=%s)", async pull => {
     const secret = "fixture-worker-" + "x".repeat(32);
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('alpha','Alpha',?,'codex'),('beta','Beta','fixture','codex')", [hashSecret(secret)]);
@@ -173,6 +178,58 @@ describe("Hub real transport", () => {
       const final = await hub.store.publishBotMessage("stream", { conversationId: chat.id, id: visible.id, blocks: [{ type: "text", text: "VISIBLE_LATEST " + "readable ".repeat(100) + " FINAL" }], status: "streaming" });
       expect(await late.next("event", frame => frame.seq === (seen.seq as number) + 1)).toMatchObject({ kind: "message.stream", payload: { messageId: visible.id, baseVersion: visible.version, version: final.version } });
     } finally { release(); }
+  });
+
+  it("answers a liveness ping without waiting for the shared database queue", async () => {
+    await paired();
+    const { peer } = await connect();
+    const entered = deferred<void>(), gate = deferred<void>();
+    // Hold a real writer transaction. Even the first probe must see committed
+    // state rather than waiting for this transaction or reading its edits.
+    const writer = hub.store.db.transaction(async () => {
+      await hub.store.db.run("UPDATE devices SET revoked=1 WHERE id='device'");
+      entered.resolve();
+      await gate.promise;
+      await hub.store.db.run("UPDATE devices SET revoked=0 WHERE id='device'");
+    });
+    try {
+      await Promise.race([entered.promise, writer]);
+      peer.send({ type: "ping" });
+      expect(await peer.next("pong")).toEqual({ v: 1, type: "pong" });
+    } finally { gate.resolve(); await writer; }
+    peer.send({ type: "ping" });
+    await peer.next("pong");
+  });
+
+  it("refuses a liveness ping after a separate connection revokes the device while the queue is busy", async () => {
+    await paired();
+    const { peer } = await connect();
+    const other = await HubDatabase.open(directory);
+    const gate = deferred<void>();
+    const busy = hub.store.db.serial(() => gate.promise);
+    try {
+      peer.send({ type: "ping" });
+      await peer.next("pong");
+      await other.run("UPDATE devices SET revoked=1 WHERE id='device'");
+      peer.send({ type: "ping" });
+      await expect.poll(() => peer.frames.find(f => f.type === "notice" || f.type === "pong"))
+        .toMatchObject({ type: "notice", code: "device_revoked" });
+      await expect.poll(() => peer.ws.readyState).toBe(WebSocket.CLOSED);
+      expect(peer.frames.some(f => f.type === "pong")).toBe(false);
+    } finally { gate.resolve(); await busy; await other.close(); }
+  });
+
+  it("refuses a liveness ping when the session has expired", async () => {
+    await paired();
+    const login = vi.spyOn(hub.auth, "authenticate");
+    const { peer } = await connect();
+    const session = await login.mock.results[0]!.value;
+    login.mockRestore();
+    session.expiresAt = 0;
+    peer.send({ type: "ping" });
+    expect(await peer.next("notice")).toMatchObject({ code: "session_expired" });
+    await expect.poll(() => peer.ws.readyState).toBe(WebSocket.CLOSED);
+    expect(peer.frames.some(f => f.type === "pong")).toBe(false);
   });
 
   it.each(["local", "external"] as const)("rechecks %s revocation after a live projection was prepared", async mode => {
@@ -494,7 +551,7 @@ describe("Hub real transport", () => {
     expect((await fetch(`${url}${query ? "&" : "?"}after=-1`, { headers })).status).toBe(400);
     let release!: () => void, read!: () => void; const held = new Promise<void>(resolve => { release = resolve; }); const ready = new Promise<void>(resolve => { read = resolve; });
     const original = RunJournal.prototype.read;
-    const spy = vi.spyOn(RunJournal.prototype, "read").mockImplementationOnce(async function (...args) { const result = await original.apply(this, args); read(); await held; return result; });
+    const spy = vi.spyOn(RunJournal.prototype, "read").mockImplementationOnce(async function (this: RunJournal, ...args) { const result = await original.apply(this, args); read(); await held; return result; });
     const pending = fetch(url, { headers });
     try { await ready; await hub.auth.revoke("device", "local-owner"); } finally { release(); spy.mockRestore(); }
     expect((await pending).status).toBe(401);

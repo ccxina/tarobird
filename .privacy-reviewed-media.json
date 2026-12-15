@@ -563,10 +563,10 @@
     },
     {
       "path": "assets/product/engines.png",
-      "sha256": "1d8aae70c40b35cb3011ae7b7e7da90dcc346f1877ca3368013251ccbba213f4",
+      "sha256": "b36c16103cf5c2646e439acbf3c86ed10767b5c14709322a701716ff294e31e9",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed documentation artwork for the 1.10 README update (zh/en/ja): the engine strip gains an OpenCode card drawn from the App's own opencode mark, and the covers' engine line ends with OpenCode; pixel diff against the previous files is limited to those additions. Visual review and metadata; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/feature-changes-en.png",
@@ -1053,17 +1053,17 @@
     },
     {
       "path": "assets/tarobot-cover-zh.png",
-      "sha256": "605bedef69212626f83df1cf00fac7fb56f2da4825c4e32eec64052ed2070c80",
+      "sha256": "ca0439922989184e567389de99a8f211abbb5250f0266203522238832f932941",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed documentation artwork for the 1.10 README update (zh/en/ja): the engine strip gains an OpenCode card drawn from the App's own opencode mark, and the covers' engine line ends with OpenCode; pixel diff against the previous files is limited to those additions. Visual review and metadata; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/tarobot-cover.png",
-      "sha256": "009347d4a7c8652eedb590a16ecd7ef4f8dd5e9cf6efcc89abff760e61937910",
+      "sha256": "837b44da738925adf5d9a801ee5d84b7ff636e7d6a730f7a3a0017f8c2293a49",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed documentation artwork for the 1.10 README update (zh/en/ja): the engine strip gains an OpenCode card drawn from the App's own opencode mark, and the covers' engine line ends with OpenCode; pixel diff against the previous files is limited to those additions. Visual review and metadata; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "client/android/app/src/main/res/mipmap-hdpi/ic_launcher.png",
@@ -3124,18 +3124,11 @@
       "note": "SVG source and rendered brand/model logo review; local artwork references checked, no private data or external resource references."
     },
     {
-      "path": "client/src/assets/model-brands/gemini.svg",
-      "sha256": "87d5b3c4be75a66f54c1936482a263df68185545b741129badd1b7c2449c18d3",
-      "reviewer": "codex",
-      "method": "visual-review",
-      "note": "SVG source and rendered brand/model logo review; local artwork references checked, no private data or external resource references."
-    },
-    {
       "path": "client/src/assets/model-brands/kimi.svg",
-      "sha256": "ed08131b46acf70e6e2144eceb775e74098b58ea65fa21eaee04be7b05cfe63b",
+      "sha256": "fb386854f341fa4d03ffcc21827eee59ae72ec9bb0542479177ce20ae619ddfb",
       "reviewer": "codex",
       "method": "visual-review",
-      "note": "SVG source and rendered brand/model logo review; local artwork references checked, no private data or external resource references."
+      "note": "Reviewed the rendered brand mark and SVG source. Only local artwork, no private data or external references."
     },
     {
       "path": "client/src/assets/model-brands/openai.svg",
@@ -3150,6 +3143,48 @@
       "reviewer": "codex",
       "method": "visual-review",
       "note": "Original monochrome geometric SVG icon for oh-my-pi (omp); full SVG source reviewed, no private data or external resource references."
+    },
+    {
+      "path": "client/src/assets/model-brands/antigravity.svg",
+      "sha256": "652128cf55a28bb958563ee372d0bd00208d9e6fd446f523f77aafd811eef8ca",
+      "reviewer": "codex",
+      "method": "visual-review",
+      "note": "Reviewed the rendered brand mark and SVG source. Only local artwork, no private data or external references."
+    },
+    {
+      "path": "client/src/assets/model-brands/kimi-dark.svg",
+      "sha256": "74a7292aeb0220445d14c5d397d75760e2e8c6ed6a9e5fe4f3023471bf62a9ff",
+      "reviewer": "codex",
+      "method": "visual-review",
+      "note": "Reviewed the rendered brand mark and SVG source. Only local artwork, no private data or external references."
+    },
+    {
+      "path": "client/src/assets/model-brands/omp-color.svg",
+      "sha256": "d66cd359fe20f0fe8768082dfa741ee85fadd1d28145b5d2cf9d2243625265e9",
+      "reviewer": "codex",
+      "method": "visual-review",
+      "note": "Reviewed the rendered brand mark and SVG source. Only local artwork, no private data or external references."
+    },
+    {
+      "path": "client/src/assets/model-brands/opencode-dark.svg",
+      "sha256": "502ff18efbef0432d8a702481669767c0738d744d18c45d6c3bd3b776d2d6a8e",
+      "reviewer": "codex",
+      "method": "visual-review",
+      "note": "Reviewed the rendered brand mark and SVG source. Only local artwork, no private data or external references."
+    },
+    {
+      "path": "client/src/assets/model-brands/pi.svg",
+      "sha256": "f3d267fcef20d39070cd899a69a3644477fda23bd8ab1dfcdbb052d1578bc998",
+      "reviewer": "antigravity",
+      "method": "visual-review",
+      "note": "Monochrome geometric Pi logo SVG derived from pi.dev / earendil-works/pi; full SVG source and rendered preview inspected, no private data or external resource references."
+    },
+    {
+      "path": "client/src/assets/model-brands/opencode.svg",
+      "sha256": "8fb1cffb7171c85d4c12a8219250f31a397e316b53e94ca14c171452eb3efed7",
+      "reviewer": "codex",
+      "method": "visual-review",
+      "note": "Reviewed the rendered brand mark and SVG source. Only local artwork, no private data or external references."
     },
     {
       "path": "client/src/brand/apple-touch-icon.png",
@@ -3818,10 +3853,10 @@
     },
     {
       "path": "assets/tarobot-cover-ja.png",
-      "sha256": "bff8621830abaf1271a1d5c5c99b5b64f891d08afc69296a021e89bd1512a29e",
+      "sha256": "d33546d164faacd4d1d42bbddb8e17bbbe4c03158649c6625f9bd91b865eeb89",
       "reviewer": "claude",
       "method": "visual-review",
-      "note": "Reviewed synthetic product UI and documentation artwork for the 1.7.0 README refresh (zh/en/ja): visual review of every still and sampled animation frames on contact sheets, OCR of all stills and of six frames per animation, and metadata. Disposable Hubs, fictional hosts, conversations and data; no personal account, device, chat, path, address or credential data."
+      "note": "Reviewed documentation artwork for the 1.10 README update (zh/en/ja): the engine strip gains an OpenCode card drawn from the App's own opencode mark, and the covers' engine line ends with OpenCode; pixel diff against the previous files is limited to those additions. Visual review and metadata; no personal account, device, chat, path, address or credential data."
     },
     {
       "path": "assets/product/plugins-zh.png",
@@ -3934,6 +3969,888 @@
       "reviewer": "claude",
       "method": "visual-review",
       "note": "Reviewed the 1.8.0 plugin demo animations (zh/en/ja): visual review of contact sheets of sampled frames, Vision OCR of every fourth frame with searches for user names, home paths, machine names, network addresses, emails and tokens, and GIF metadata. One disposable loopback Hub; Weather, Calculator and Drawing Board from the official catalog; public Open-Meteo weather for London, Shanghai and Tokyo; no personal account, device, chat, path, address, location or credential data."
+    },
+    {
+      "path": "assets/product/adhd-demo-en.gif",
+      "sha256": "eab98360114c831a4b4d73ef0f7bb47bba8dc2f64b0a17f5e421d7424e747223",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/adhd-demo-ja.gif",
+      "sha256": "a5f7ae30d54d80d2ae877ee97498743a08a53e0c325de91cd6f55532c535f4f6",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/adhd-demo-zh.gif",
+      "sha256": "7f96e61bcf7414208a988aed2d315a4018016bf248c4bfac3ab1bf1f09268eb6",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/adhd-en.png",
+      "sha256": "1f8ad06a8e6ea7bb7ceac813b1d78495f913920a0d9885e9490aeedf64c06446",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/adhd-ja.png",
+      "sha256": "bb53c5263195caa48e38315818b128dea4af5644f4bc3bfe012a14325790006b",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/adhd-zh.png",
+      "sha256": "e6ccaba252f68999b27f01bc5a4411b03f80a66ddb2e36976372302b2f6cde22",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/agent-cross-host-demo-en.gif",
+      "sha256": "3e68b4a51c03c6870019e72e9d72624ac01952144efabc9a3d6b16758d1b7726",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/agent-cross-host-demo-ja.gif",
+      "sha256": "a135663a7b0986e622d5b5d0524a045f1a9685cf91fd98307fb2a431149406a5",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/agent-cross-host-demo-zh.gif",
+      "sha256": "6d4bb9f3bcc12be64ed6c8d441a9c835870cd6b5d0e62b4a3765d9d0e356d77b",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/agent-local-demo-en.gif",
+      "sha256": "5b0c9658ee8e5f943681ab25436f1b6ae62ee24fdb020dbde54f36281de759c1",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/agent-local-demo-ja.gif",
+      "sha256": "2647a7cec70d92cb3db828cc4fa90963dab4219a65500c12e30758bcd71a1294",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/agent-local-demo-zh.gif",
+      "sha256": "210f2fc512fd3d23c1ef7bb998ebdfee625c4b841e4cc6f03c453e0dc0abaa14",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/bot-permissions-en.png",
+      "sha256": "234a0fee7a89f54be48dc08561926a6a1fe1160c4ad833f912eea16ab3127b66",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/bot-permissions-ja.png",
+      "sha256": "011130823e4fb7fa2258d0c15f31bce0af5e0480e7e69303f23f888a21a395a0",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/bot-permissions-zh.png",
+      "sha256": "3490445d0500fa93d652cdc64ed2be7ffa37ef22176f600e4c99cd3f37f1628d",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/browser-demo-en.gif",
+      "sha256": "0bfc47c84d4dae6d26e13e26c3ba194837b6b30ddf3209ab7c60e0dae1347659",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/browser-demo-ja.gif",
+      "sha256": "6952d510db04122c76f1e3592e0f6865a8217f8ef5406eddb814a66dc61974b0",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/browser-demo-zh.gif",
+      "sha256": "7bff84fba53bb42f5d85b7af9f56580712eea4bceedea092fb5170dcacd12797",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/chancellor-demo-en.gif",
+      "sha256": "7a60e5ef8829163f9c6290b4d9e402f442fdaefcb012f718cd81e66b3386b89b",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/chancellor-demo-ja.gif",
+      "sha256": "be9d30fd912047131629c9476f72126d00ea50140a57b98347c54e601924ae0f",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/chancellor-demo-zh.gif",
+      "sha256": "85c26df9c807a142d707d90674c0ee36f33bff0155f1091684ee3b769c488b54",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/chancellor-en.png",
+      "sha256": "21794a5eeecd0e09e5d24c7498fc4a7032b31e182b90d939bc9b675982aeee5a",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/chancellor-ja.png",
+      "sha256": "70c2cd904e172064aa1c5228f41fe243e97e1d60c9614855380d67a4629a6e7c",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/chancellor-zh.png",
+      "sha256": "627da587b6a11ab8f35a86309e551da589a2ce70d95d187772f86b19b03f5caf",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/demo-en.gif",
+      "sha256": "2f076a39ad2181a8dfa9eba2f5be86e723b8d58d0785e3872f002670dfe8022b",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/demo-ja.gif",
+      "sha256": "a0b0b5cbd1997e7f780e8f5c136779539753a84c129a5e70d1773998d68208bb",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/demo-zh.gif",
+      "sha256": "6df3d676ac9622741f09bb433397bbfec6511193d0a8380a0e7e46a3b395f607",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/desktop-en.png",
+      "sha256": "111e258d021f1e947931b43d16b36c3db5c0d2ad0d7e429b027f112bdefb77ef",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/desktop-ja.png",
+      "sha256": "968174bf749ef684831b2fd35f3b660a5137c636682e64e953525c406891bd24",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/desktop-zh.png",
+      "sha256": "4ad1bb7912589e7006750c6a994121715a68009c7c29fccaea73dcb3f6d8a5e5",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/feature-changes-en.png",
+      "sha256": "1fdda5781eff8128e632bc68f2a36d41d06c61c3fc7b3eb4a25021b0b159f68e",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/feature-changes-ja.png",
+      "sha256": "9b1b0596bde144be741307487889cfe390d3d30fe77db93f540cd16494ce8382",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/feature-changes-zh.png",
+      "sha256": "d8dba65b5419fb139d1932226e6040e77b3b849483da850839155c149c26dd1f",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/feature-group-modes-en.png",
+      "sha256": "6aa74c588f39f96b398216cadb701e86c0e1477d1d38f86c80d0149f7b1721cc",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/feature-group-modes-ja.png",
+      "sha256": "81b9a358bfd1c4539c9469c29163a708ffb01710c1764941b64e0c15a220c954",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/feature-group-modes-zh.png",
+      "sha256": "71da8805d2cf8e4c8e8e56567a2569d8ba9d413d2d1c5a0093e0500fe2d6b648",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/feature-groups-en.png",
+      "sha256": "f10968f0099a0a03b2fc47c7745e9827681df085ce2a713098d818e9018e296c",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/feature-groups-ja.png",
+      "sha256": "cf5409d48ddefdc759ba35c1475e33679497cc90ded39b8af9912e88146427fc",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/feature-groups-zh.png",
+      "sha256": "a982988f779c45c867a3b1f27bfbde9b596266c3456422ae19ec153c8fd5c324",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/features-en.png",
+      "sha256": "13f8cc47ceee6421fbdbda02f29414c838fdc8f275f4ec587590874e60167418",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/features-ja.png",
+      "sha256": "0bfbdcdff96bcbfd3bc7660ecb9d0824150c1c19824a97e9f8fef368a2c0dfe6",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/features-zh.png",
+      "sha256": "e126b3710c063462b0536863fae8cd7473e54affded5156658f9c80c9390ae7a",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/folders-en.png",
+      "sha256": "9ad1cbae1dbabe46d57b33a8544af520ec2324c2e2a9ac8321769e51723f0a3e",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/folders-ja.png",
+      "sha256": "1ca09abe9f2fd91ed2a44b742ccbb45ed9d7cdd8d1606706d08a7fa0a74ea659",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/folders-zh.png",
+      "sha256": "ab2e338cc2595070d58ea6f08b39c4a7b975f4643cf41bf3a1cf49029b6f8355",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/inbox-demo-en.gif",
+      "sha256": "d3744d4761ae1bf90f0ef40a355522f88fa857b8173a2fb09b6fe79dcd5c8933",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/inbox-demo-ja.gif",
+      "sha256": "a00cba1e933c48b1e945bbc0e753c9663a7296b66eeadc341d7148bffad2fe07",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/inbox-demo-zh.gif",
+      "sha256": "2bffefc5779add5e30cb3664e6caf9c91271395d37839a7f356929081a3ea1b3",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/list-options-en.png",
+      "sha256": "6827530cc5692ed38557b2e5c060234dbc07ecffc672159e59220e0bdd220c07",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/list-options-ja.png",
+      "sha256": "167cd28d6b464001c763af87707d1fa09df56dc26b34e728a713ad0d9b23b0bc",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/list-options-zh.png",
+      "sha256": "947e2937d434c54a7318ab639c0dbd8b1b7fb178f679f9d6037db7b946c26817",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mobile-chat-en.png",
+      "sha256": "385a49e0adf2e9935e1fe2a6fc8c699bc5cbc703d82f35d6efdc5cfd7eb3c2ac",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mobile-chat-ja.png",
+      "sha256": "8f218bb2536b662eca1787eef19475366506c98625ec85c0cff001658300703b",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mobile-chat-zh.png",
+      "sha256": "8ce6c4f7fabab56357617b023adb8ad0815f34df1acf3d51e8e6ff60da8a3de7",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mobile-en.png",
+      "sha256": "a561b9a11bd683a94d990dbb07f9ca8c9a2ef3befb7ff36f3850bdf1fda6230b",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mobile-ja.png",
+      "sha256": "8f3c5b526c6d6566b32ccc15df1489641a8af217edb8cea5e98584d325f6714b",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mobile-zh.png",
+      "sha256": "f3ee80ef77042548249fa406d45a6098360a76b122f5add77bd8e8901dfe078d",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mono-dark-en.png",
+      "sha256": "470d69905d6fc43aec064bd812e9c0b435d4f8bbd55b0cdbc2b4ce1cbaa3c947",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mono-dark-ja.png",
+      "sha256": "65e88fb3d82d66868f66b5cdb721e9e602f413cd8ccb5e3f85a25f8f71c549ee",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mono-dark-zh.png",
+      "sha256": "0a2fba1c303a3c6270a7ec68f912947f96a50aa5196f529a882990605e3e17ee",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mono-light-en.png",
+      "sha256": "9ad1cbae1dbabe46d57b33a8544af520ec2324c2e2a9ac8321769e51723f0a3e",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mono-light-ja.png",
+      "sha256": "1ca09abe9f2fd91ed2a44b742ccbb45ed9d7cdd8d1606706d08a7fa0a74ea659",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/mono-light-zh.png",
+      "sha256": "ab2e338cc2595070d58ea6f08b39c4a7b975f4643cf41bf3a1cf49029b6f8355",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/overview-demo-en.gif",
+      "sha256": "b7416c9b93b307296fecd08c60181e340890b1fcbfe8210a42875839d86960bc",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/overview-demo-ja.gif",
+      "sha256": "eac85ae8f6720e74a9c13b004aa26be77dfbd817b3d5343903913658aa96a053",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/overview-demo-zh.gif",
+      "sha256": "96f01437f62fbdf8ba59145d72826d8e9c2281ed813b4956c3edf809ffde91b5",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/overview-en.png",
+      "sha256": "16651b5fc0221fb5c66168921ec3ad1b5a3485087f9fe4ce54bab4a42ecbe762",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/overview-ja.png",
+      "sha256": "c74c594250d146b7857b10335a1329879b15884bc4a2fb4e264a0e66e0b77039",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/overview-zh.png",
+      "sha256": "8e66083bc312646595de0c9e9219cc51b0f45dfec91a2733831f2676510f321a",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/phone-pair-en.png",
+      "sha256": "e3169c7f08637ca5baaa5abfecea9157edc821aefb294d7f445b48b0b2e58f2f",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/phone-pair-ja.png",
+      "sha256": "5f68d78b4a34bc06d5652fdf0e89ebd98dff28fa2137d6589f6c75ca0ae8a16b",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/phone-pair-zh.png",
+      "sha256": "3e4f64dbda930fb79fa82ba3fdd2ea7316c671326cc5b158f3328e1e74e989c0",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/plugins-demo-en.gif",
+      "sha256": "b2f28a1a1aab1fb20b0286397ce088986defdd8fa966e2dfa5ecdc9e9a0a45a6",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/plugins-demo-ja.gif",
+      "sha256": "0f2ff57996e7ab7a591a0df08d6e0e38c3764b57823e0c6dfbab757b53339311",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/plugins-demo-zh.gif",
+      "sha256": "6a3b0f24d182ff66d7bfd185a2ab20fe3555d9007113e75c0f38d20a8ec0a555",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/plugins-en.png",
+      "sha256": "f6bc1fc742bb57b1832898059e66fc6973816f436fe4fb66fcb07342c24005da",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/plugins-ja.png",
+      "sha256": "799a05a18988f0a5759cd8f52bd12604fa4aac6ac12751c901ba821725771cd5",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/plugins-zh.png",
+      "sha256": "c8fa215b952d39a42b53255ec65f66a0f040b0b7922864b88dbf5e61a86edcbc",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/remote-screen-en.png",
+      "sha256": "cc48e9e58f7a52982f81c3f3b711f2e85919e15192fda8b6763613fe8bacd1b3",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/remote-screen-ja.png",
+      "sha256": "e5a474951bc4827332ea8d6ac499c9127e036f16dbacf6b866e06e4046a86b06",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/remote-screen-zh.png",
+      "sha256": "1e2078aeed485389094c492d85e5b8bef1d84a128eabb957aac4d90d8dc620e7",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/screen-demo-en.gif",
+      "sha256": "a5ea97697cdc61b02a2670a160b969836369b1d1a8de5881ec2a7e0745cf2be8",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/screen-demo-ja.gif",
+      "sha256": "45a17e63f8806513baab8db5a7aba09aa8e5c98917103919c8eba2ecf42e9c20",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/screen-demo-zh.gif",
+      "sha256": "6d444656ad96ce1bbea3bf07defa7758140b77f0fc5e8c5c9638665c47b0acde",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/screen-upgrade-en.png",
+      "sha256": "6d4a83c11744f7e3331558b04861e2b80331fc62340a5767bb6ff9bbd613fbba",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/screen-upgrade-ja.png",
+      "sha256": "2533a119766758c018e5c466087f0510848a84b0fbca9f537806d5d0a30fc8ba",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/screen-upgrade-zh.png",
+      "sha256": "ebe8f3ca6fc1b7d60642eb6b20c2adc20ecc8d656e61da12bacf4388830f3cfd",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/teamwork-demo-en.gif",
+      "sha256": "0b2fdbbcff366aa0e22f3335c142fcecf00553d54aff176ce7cc29f2fcf07f21",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/teamwork-demo-ja.gif",
+      "sha256": "375f9dabd4905732e6770a59dbc033bbd7b12e04aef3f5a766393271374c3d88",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/teamwork-demo-zh.gif",
+      "sha256": "329146ae9f2db6da44f7b4ad090d0a512395aa419962d5410c8ca3f35b407b75",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/teamwork-en.png",
+      "sha256": "9f387e55e3436ccc87d458faee0308fbc2a2980ce4c2f9dc2dde3988eb7b7575",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/teamwork-ja.png",
+      "sha256": "3d6a499326d2ad8b3bb1f3cdc9578aefabb0d2a88a3d930e3c575d97e5f48bab",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/teamwork-zh.png",
+      "sha256": "aa2f4bc896f41c0e1bde8e3e176e120d7b3b8f0ba0398dbdf90e43543f10c1a3",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/themes-en.png",
+      "sha256": "9693bb39c450821ff6f89cdacea3db04c81eb356ea3f2ab4bdba95ef9b78a890",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/themes-ja.png",
+      "sha256": "22daf29819f3d008483424d8ecf2b0fb98ab3c60eeea956c17eb7b77512b81af",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/themes-zh.png",
+      "sha256": "57ac144fd388d6884088811e3ef660da7e47b775cdb846a20835b98d5e3b86a3",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-browser-en.png",
+      "sha256": "4552eb230bf27e90ada400a561c09d4bf12207ce12ca506b83e103a031ed8fc4",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-browser-ja.png",
+      "sha256": "311dc4a2cc15df4a352c07b592ecd7c4b5b65d98a6eb84edc06732fa45085ce3",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-browser-zh.png",
+      "sha256": "e6ba4ec4a01f330a09440942ec8a70b75f547c312da2d93c80c11bf47ff8b3d1",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-notes-en.png",
+      "sha256": "aa17ca6c3ce76d97807530d89a9e2ffe4f4860350d51aeca9788d72cc93c7321",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-notes-framed-en.png",
+      "sha256": "c614b6fb52552f753ebff3f0e42a265e7f1771478da1b3f3232cab0eba446e14",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-notes-framed-ja.png",
+      "sha256": "16ee3f1d9eca278a0e7999a12c2d541cb72370832c972244b3d64f09a1c3418a",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-notes-framed-zh.png",
+      "sha256": "66a3eedc49f471728083b01c7bf40300b776b7ee4afb0f3a6ba906a5fa6cb126",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-notes-ja.png",
+      "sha256": "fe76ab5976bb2d7c99991aa895cb11155eb9eddd077870772de781509555cd64",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-notes-zh.png",
+      "sha256": "e8cade992f023106330f52ddc35ce80d062c42857911607812e0520c5daa2994",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-side-en.png",
+      "sha256": "8577afafc4d3d0a5a8defb7bacb38aaabaf4d09331a28ca29009225ca78947c5",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-side-framed-en.png",
+      "sha256": "b4b27ebb23f8a5303567f7f22469e42db0a2b4dcd49387ba8c5162759bfe60a5",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-side-framed-ja.png",
+      "sha256": "eefb07de068bdf1585d016b2789d4393da5257b195e332cf75d711be52f04543",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-side-framed-zh.png",
+      "sha256": "e04c41f0c3c064b8c5b55479e6d1813853ebe477ee6d85a3097a0b7310db24e9",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-side-ja.png",
+      "sha256": "66cfa53fb03e840cbb539855ff90e767487dc7d745f1949ae0fc4e35386184a4",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-side-zh.png",
+      "sha256": "14e0f0ebdee8606657ec8e3ada4fd2d09e1ccb9d60ed44ea53a8becad2759f7d",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-tools-demo-en.gif",
+      "sha256": "4f2af660dc3edf04e256988732e6e5381e15c7be44cc8cfd1e6102c4832273ec",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-tools-demo-ja.gif",
+      "sha256": "e6f7ce610a3757b947ada20bd63500a2a147ce6f42e411c773765581aa8608d7",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-tools-demo-zh.gif",
+      "sha256": "ec0dbc4cb715c8cdd4e364ce85feaa2c6289515415742269cecfb67d8e1cfb8e",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-whiteboard-en.png",
+      "sha256": "718c15552c55abe6b0e4c73f1685d8d510545cf32e8fa6d269a105276a07d2a4",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-whiteboard-framed-en.png",
+      "sha256": "19681e714edcf63eefbf33a6d8d72aa83b37babec49b20d0fd54856e14a9d469",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-whiteboard-framed-ja.png",
+      "sha256": "5c426e880297dbcc22e1a0cab9a1b312eca0118ef7d4034031866c823b3752b2",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-whiteboard-framed-zh.png",
+      "sha256": "345a726d60fa63682dffdfec4b0e6c0b88ae40381583790f38421ccfd0c0e6b2",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-whiteboard-ja.png",
+      "sha256": "291e72237cf62bec5917b5f0329bc7a0e9f3e8b1d8c66cd197f9d4fa563efeb9",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workbench-whiteboard-zh.png",
+      "sha256": "84c4130d231098ec9160b88275182983394f657c3226a9fad7b21eee8c972811",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workspace-en.png",
+      "sha256": "bbf352aae23121a6ed6b8e23832f23de7fdf0341de5c41e51e81f2961490563f",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workspace-ja.png",
+      "sha256": "293acd5fa7866ed316002189afc4a6f1abf6b7c7311b7dd96f96b26e529af958",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workspace-rail-en.png",
+      "sha256": "e12dffcf1afba39d046415f7d5ad81c2ef428e490f7467bfd9d51de015ac0694",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workspace-rail-ja.png",
+      "sha256": "af6eab3daa05cd00dbac490c1c527b61d97891fb9db1a46b352fe0c018eb9cb0",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workspace-rail-zh.png",
+      "sha256": "cc786196508204b7f4740fbf19b6740b480c78a30c500ee0d1ef1beb4defa31a",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
+    },
+    {
+      "path": "assets/product/workspace-zh.png",
+      "sha256": "417b98715f96ff09fedfaa856e53a6e4a6acbbda75e082f6af2c9d17bcf14991",
+      "reviewer": "claude",
+      "method": "visual-review",
+      "note": "Reviewed synthetic product UI for the 1.10.0 README re-record (zh/en/ja): visual review of every still and of contact sheets of sampled animation frames, Vision OCR of all stills and of every eighth animation frame with searches for user names, home and temporary paths, machine names, network addresses, email addresses and tokens, and PNG/GIF metadata. Disposable loopback Hubs, fictional hosts, conversations and data, preset avatars (the Overview uses the owner-approved demonstration roster); no personal account, device, chat, path, address or credential data."
     }
   ]
 }

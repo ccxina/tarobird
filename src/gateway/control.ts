@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { idSchema } from "../client-protocol/index.js";
+import { restartBlockerSchema } from "../client-protocol/bot-restart.js";
 import { hostEngineSchema } from "../client-protocol/engine-settings.js";
 
 // Internal parent/worker IPC. The optional request ID keeps existing local
@@ -13,6 +14,23 @@ export type DrainBlocker = z.infer<typeof drainBlockerSchema>;
 export const drainStatusReceiptSchema = z.object({ type: z.literal("drain.status.result"), requestId: idSchema, drainId: idSchema, pid: z.number().int().positive().safe(), idle: z.boolean(), blockers: z.array(drainBlockerSchema).max(128).optional() }).strict();
 export const drainCommitSchema = z.object({ type: z.literal("drain.commit"), drainId: idSchema }).strict();
 export const restartQueuedSchema = z.object({ type: z.literal("restart.queued"), requestId: idSchema, pid: z.number().int().positive().safe() }).strict();
+// Separate opt-in messages keep older supervisors and workers on the legacy restart path.
+export const manualRestartCapabilitySchema = z.object({
+  type: z.literal("restart.manual.capable"), pid: z.number().int().positive().safe(),
+}).strict();
+export const manualRestartRequestSchema = z.object({
+  type: z.enum(["restart.manual.start", "restart.manual.status", "restart.manual.cancel"]),
+  generation: idSchema, requestId: idSchema,
+}).strict();
+export type ManualRestartRequest = z.infer<typeof manualRestartRequestSchema>;
+export const manualRestartReceiptSchema = z.object({
+  type: z.literal("restart.manual.result"), generation: idSchema, requestId: idSchema,
+  pid: z.number().int().positive().safe(),
+  phase: z.enum(["waiting", "retiring", "required", "draining", "cancelled", "absent", "unavailable"]),
+  blockers: z.array(restartBlockerSchema).max(10).optional(),
+}).strict();
+export type ManualRestartReceipt = z.infer<typeof manualRestartReceiptSchema>;
+
 export const workerCliBindingSchema = z.object({
   type: z.literal("worker.cli"),
   pid: z.number().int().positive().safe(),

@@ -73,6 +73,13 @@ public final class NativeTlsAudit {
         okhttp3.HttpUrl create = okhttp3.HttpUrl.get("https://example.invalid/api/bots");
         check(!HubTransport.waitsForDeepSeekCatalog("POST", create), "ordinaryCreateKeepsNormalRead");
         check(HubTransport.waitsForDeepSeekCatalog("POST", create.newBuilder().addQueryParameter("includeCatalogFailureReason", "1").build()), "deepSeekCreateGetsLongRead");
+        okhttp3.HttpUrl model = okhttp3.HttpUrl.get("https://example.invalid/api/bots/bot/model");
+        check(!HubTransport.waitsForDeepSeekCatalog("GET", model), "ordinarySettingsKeepNormalRead");
+        model = model.newBuilder().addQueryParameter("interactiveDeepseek", "1").build();
+        check(HubTransport.waitsForDeepSeekCatalog("GET", model) && HubTransport.waitsForDeepSeekCatalog("PUT", model), "deepSeekModelReadAndSave");
+        check(!HubTransport.waitsForDeepSeekCatalog("POST", model), "unrelatedMethodKeepsNormalRead");
+        check(HubTransport.waitsForDeepSeekCatalog("PUT", model.newBuilder().encodedPath("/api/conversations/chat/effort").build()), "deepSeekConversationEffort");
+        check(!HubTransport.waitsForDeepSeekCatalog("GET", model.newBuilder().encodedPath("/api/bots/bot/permissions").build()), "unrelatedRouteKeepsNormalRead");
         Path repo=Paths.get(args[0]),scratch=Paths.get(args[1]),receipt=Paths.get(args[2]);
         Process fixture=null; ExecutorService worker=Executors.newFixedThreadPool(6); boolean ok=false;
         try {

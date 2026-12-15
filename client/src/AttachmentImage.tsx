@@ -1,5 +1,5 @@
 import { useMessageReader } from "./message-overlay.js";
-import { WorkbenchContext } from "./workbench-context.js";
+import { ImageQuoteContext, WorkbenchContext } from "./workbench-context.js";
 import { ImageGalleryContext, type GalleryImage } from "./image-gallery.js";
 import { ImagePreview } from "./ImagePreview.js";
 import { useCallback, useContext, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
@@ -8,18 +8,20 @@ import { imageExportFilename } from "./image-export.js";
 import { RuntimeHostActiveContext } from "./RuntimeHost.js";
 import { useAttachment } from "./use-attachment.js";
 import { t, useLocale } from "./i18n.js";
-import { Copy, Download, ImageOff, SquarePen } from "lucide-react";
+import { Copy, Download, ImageOff, MessageSquareQuote, SquarePen } from "lucide-react";
 import { canCopyImage, copyImage } from "./image-clipboard.js";
 import type { HubConnection } from "./connection.js";
 import { imageDimensions, imageReservation, rememberImageDimensions, subscribeImageDimensions } from "./image-dimensions.js";
 
 import { DesktopMenu } from "./DesktopMenu.js";
 import { nativePlatform } from "./native.js";
+import { workbenchErrorText } from "./workbench-error.js";
 
 export function AttachmentImage({ connection, id, title }: { connection: HubConnection; id: string; title?: string }) {
-  useLocale();
+  const locale = useLocale();
   const active = useContext(RuntimeHostActiveContext);
   const workbench = useContext(WorkbenchContext);
+  const quoteImage = useContext(ImageQuoteContext);
   const { url, blob, error, deleted, retry } = useAttachment(connection, id);
   const gallery = useContext(ImageGalleryContext);
   const images = gallery.some(image => image.id === id) ? gallery : [{ id, title }];
@@ -27,12 +29,28 @@ export function AttachmentImage({ connection, id, title }: { connection: HubConn
   const [menu, setMenu] = useState<{x:number;y:number}>();
   const desktopAction = () => !["ios", "android"].includes(nativePlatform()) && !/Android|iPhone|iPad|iPod/.test(navigator.userAgent) && !(navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   useLayoutEffect(() => { setMenu(undefined); }, [connection, id, active]);
-  const addToWhiteboard = async () => {
-    if (!workbench || !blob || !active || running.current || !desktopAction()) return;
+  const makeImageFile = (image: GalleryImage, sourceBlob: Blob) =>
+    new File([sourceBlob], imageExportFilename(image.title || `${t("图片")}-${image.id.slice(-8)}`, sourceBlob.type), { type: sourceBlob.type });
+  const quote = (image: GalleryImage, sourceBlob: Blob, fromViewer = false) => {
+    if (!quoteImage || !sourceBlob || !active || running.current) return;
+    setMenu(undefined);
+    const quoteError = quoteImage(makeImageFile(image, sourceBlob));
+    if (quoteError) { setFeedback({ id: image.id, text: quoteError, error: true }); return; }
+    setFeedback(undefined);
+    if (fromViewer) setLarge(false);
+  };
+  const addToWhiteboard = async (image: GalleryImage, sourceBlob: Blob, fromViewer = false) => {
+    if (!workbench || !sourceBlob || !active || running.current) return;
     running.current = true; setSaving(true); setFeedback(undefined); setMenu(undefined);
+    if (fromViewer) setLarge(false);
     const attempt = ++operation.current;
-    try { await workbench.openImage(new File([blob], imageExportFilename(title || id, blob.type), {type:blob.type}), id); }
-    catch (cause) { if (attempt === operation.current) setFeedback({id,text:cause instanceof Error ? cause.message : t("工作台暂不可用"),error:true}); }
+    try { await workbench.openImage(makeImageFile(image, sourceBlob), image.id); }
+    catch (cause) {
+      if (attempt === operation.current) {
+        const code = cause instanceof Error ? cause.message : "workbench_unavailable";
+        setFeedback({ id: fromViewer ? id : image.id, text: workbenchErrorText(code, locale), error: true });
+      }
+    }
     finally { if (attempt === operation.current) { running.current = false; setSaving(false); } }
   };
   const [selected, setSelected] = useState(id);
@@ -106,13 +124,20 @@ export function AttachmentImage({ connection, id, title }: { connection: HubConn
       <span>{error ? t("图片加载失败") : t("加载图片…")}</span>
       {error && <button type="button" aria-label={t("重新加载图片")} onClick={retry}>{t("重试")}</button>}
     </div>}
+    {url && blob && !decodeFailed && active && desktopAction() && (quoteImage || workbench) && <div className="image-quick-actions" role="group" aria-label={t("图片快捷操作")}>
+      {quoteImage && <button type="button" disabled={saving} aria-label={t("引用图片")} title={t("引用图片")} onClick={() => { quote({ id, title }, blob); }}><MessageSquareQuote size={15} aria-hidden="true"/></button>}
+      {workbench && <button type="button" disabled={saving} aria-label={t("白板编辑")} title={t("白板编辑")} onClick={() => { void addToWhiteboard({ id, title }, blob); }}><SquarePen size={15} aria-hidden="true"/></button>}
+    </div>}
     {title && <figcaption title={title}>{title}</figcaption>}
     {menu && active && desktopAction() && <DesktopMenu id={menuId} label={t("图片操作")} open close={() => setMenu(undefined)} trigger={opener} placement="down-start" point={menu} className="image-preview-menu">
       <button type="button" role="menuitem" disabled={!blob || saving || copyBusy || !canCopyImage()} onClick={copy}><Copy size={16}/>{t("复制图片")}</button>
       <button type="button" role="menuitem" disabled={!blob || saving} onClick={() => { setMenu(undefined); if (blob) void save("save", { id, title }, blob); }}><Download size={16}/>{attachmentSaveLabel()}</button>
-      {workbench && <><hr/><button type="button" role="menuitem" disabled={saving || !blob} onClick={() => { void addToWhiteboard(); }}><SquarePen size={16}/>{t("放到白板")}</button></>}
+      {(quoteImage || workbench) && <><hr/>
+        {quoteImage && <button type="button" role="menuitem" disabled={saving || !blob} onClick={() => { if (blob) quote({ id, title }, blob); }}><MessageSquareQuote size={16}/>{t("引用图片")}</button>}
+        {workbench && <button type="button" role="menuitem" disabled={saving || !blob} onClick={() => { if (blob) void addToWhiteboard({ id, title }, blob); }}><SquarePen size={16}/>{t("放到白板")}</button>}
+      </>}
     </DesktopMenu>}
     {!large && feedback?.id === id && <small role={feedback.error ? "alert" : "status"}>{feedback.text}</small>}
-    {large && active && <ImagePreview connection={connection} original={{ id, url, blob, error, deleted, retry }} images={images} selected={selected} select={setSelected} close={close} saving={saving} feedback={feedback} save={(action, image, blob) => { void save(action, image, blob); }}/>}
+    {large && active && <ImagePreview connection={connection} original={{ id, url, blob, error, deleted, retry }} images={images} selected={selected} select={setSelected} close={close} saving={saving} feedback={feedback} save={(action, image, blob) => { void save(action, image, blob); }} quote={quoteImage ? (image, imageBlob) => { quote(image, imageBlob, true); } : undefined} editInWhiteboard={workbench ? (image, imageBlob) => { void addToWhiteboard(image, imageBlob, true); } : undefined}/>}
   </figure>;
 }

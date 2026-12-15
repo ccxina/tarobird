@@ -1,3 +1,4 @@
+import type { ScreenTargetPlatform } from "../../src/client-protocol/screen-keys.js";
 import { t } from "./i18n.js";
 
 /** Chinese source text for each remote screen reason code. Every screen
@@ -41,6 +42,9 @@ export const SCREEN_ERROR_MESSAGES: Readonly<Record<string, string>> = Object.fr
   screen_service_start_failed: "屏幕服务启动失败，请重试；若仍失败，请保存工作后重新打开 TaroBird。",
   screen_desktop_invalid: "无法读取本机显示器信息，请确认当前用户已登录桌面后重试。",
   screen_native_unavailable: "屏幕原生模块不可用，请重新安装完整的 TaroBird 桌面版。",
+  screen_linux_libs_missing: "缺少 Linux X11 远程屏幕所需的系统库（libXtst / libXi）或 XTest/XInput2 扩展，请安装 libXtst 与 libXi 后重启 TaroBird。",
+  screen_platform_unsupported: "此系统或当前桌面会话暂不支持被远程查看或控制（Linux 当前仅支持 X11；后续 Wayland 仅支持查看）。从本机查看其他电脑不受影响。",
+  screen_linux_wayland_unsupported: "Linux Wayland 暂未支持（当前仅支持 X11；后续 Wayland 仅支持查看，不支持远程控制）。从本机查看其他电脑不受影响。",
   screen_permission_settings_failed: "系统设置未能打开，请在系统设置 → 隐私与安全性中打开对应权限页面后重试。",
   screen_permission_request_failed: "系统权限请求未完成，请重试或在系统设置 → 隐私与安全性中添加 TaroBird。",
   host_directory_conflict: "检测到多份主机数据，请先解决主机目录冲突，再重试屏幕服务。",
@@ -68,7 +72,7 @@ export const SCREEN_ERROR_MESSAGES: Readonly<Record<string, string>> = Object.fr
   screen_decode_failed: "画面解码失败，请重新连接。",
   screen_policy_changed: "授权已在其他窗口变更，请刷新后重试。",
   screen_focus_required: "请先点击屏幕区域，再开始控制。",
-  screen_local_takeover: "目标电脑已停止共享，请重新连接。",
+  screen_local_takeover: "目标电脑有人移动了鼠标或按下了键盘，控制已停止。",
   screen_connect_timeout: "屏幕连接超时，请检查目标 Mac 和当前线路。",
   session_expired: "本次屏幕连接的认证已到期，请重新连接；无需重新配对。",
   device_revoked_or_expired: "本次屏幕连接的认证已到期或设备授权已撤销，请检查授权后重新连接。",
@@ -113,6 +117,7 @@ export const SCREEN_ERROR_MESSAGES: Readonly<Record<string, string>> = Object.fr
   screen_input_failed: "目标电脑的远程输入失败，控制已停止。请重新连接。",
   screen_channel_closed: "屏幕连接已关闭。请重新连接，再单独开始控制。",
   screen_input_stale: "控制已暂停，请等待新画面后重新开始控制。",
+  screen_stream_changed: "控制已暂停，请等待新画面后重新开始控制。",
   screen_renew_expired: "控制授权已过期，请重新点击开始控制。",
   screen_packet_invalid: "屏幕服务协议不兼容，请检查 App 与主机版本后重试。",
   screen_attach_invalid: "屏幕服务协议不兼容，请检查 App 与主机版本后重试。",
@@ -159,11 +164,19 @@ export const SCREEN_ERROR_MESSAGES_UNKNOWN_TARGET: Readonly<Record<string, strin
   screen_accessibility_denied: "目标电脑暂时不接受远程输入，请在那台电脑上检查后再开始控制。",
   screen_input_denied: "目标电脑没有接受远程输入，控制已停止。请在那台电脑上检查后重试。",
 });
+/** Overrides for a Linux X11 target where the Windows sentence refers to
+ * elevated windows or Windows security prompts. */
+export const SCREEN_ERROR_MESSAGES_LINUX: Readonly<Record<string, string>> = Object.freeze({
+  screen_capture_denied: "目标电脑已锁定或当前 X11 会话暂时无法采集屏幕，请在那台电脑上检查后重新连接。",
+  screen_locked: "目标电脑已锁定或切换到了其他会话，请在那台电脑上解锁后重新连接。",
+  screen_input_denied: "目标电脑没有接受远程输入，控制已停止。请在那台电脑上检查 X11 会话状态后重试。",
+});
 /** Host/native reasons are snake_case codes. Anything else is client or
  * platform text (e.g. "The request was aborted.") and is never displayed. */
 export const isScreenReasonCode = (reason: string) => /^[a-z][a-z0-9_]*$/.test(reason);
-export function screenError(reason: string, target: "macos" | "windows" | "unknown" = "macos") {
+export function screenError(reason: string, target: ScreenTargetPlatform | "unknown" = "macos") {
   const specific = target === "windows" ? SCREEN_ERROR_MESSAGES_WINDOWS[reason]
+    : target === "linux" ? SCREEN_ERROR_MESSAGES_LINUX[reason] ?? SCREEN_ERROR_MESSAGES_WINDOWS[reason]
     : target === "unknown" ? SCREEN_ERROR_MESSAGES_UNKNOWN_TARGET[reason] ?? SCREEN_ERROR_MESSAGES_WINDOWS[reason] : undefined;
   const message = specific || SCREEN_ERROR_MESSAGES[reason];
   if (message) return t(message);

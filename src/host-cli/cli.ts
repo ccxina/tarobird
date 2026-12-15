@@ -6,6 +6,7 @@ import { runWorkbenchCommand } from "./workbench.js";
 import { runConversationsCommand, runConversationPinsCommand } from './conversations.js';
 import { runBackupsCommand } from "./backups.js";
 import { runFoldersCommand } from './folders.js';
+import { cliUpdatesSchema } from "../client-protocol/cli-updates.js";
 import { engineSettingsCommand } from "./engine-settings.js";
 import { widgetSettingsCommand } from "./widget-settings.js";
 import { runWidgetsCommand, WIDGET_PUBLISH_USAGE } from "./widgets.js";
@@ -23,13 +24,16 @@ import { lstat, open, unlink, writeFile } from "node:fs/promises";
 import { constants, type Stats } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { isIPv4 } from "node:net";
+import { isIP, isIPv4 } from "node:net";
 import { createInterface } from "node:readline/promises";
 import { z } from "zod";
 import { exists, resolveHostDirectory } from "./paths.js";
 import { initializeHost, requireInitialized, readHostProfile } from "./setup.js";
 import { inspectHost, inspectEngines } from "./doctor.js";
 import { desktopHost, type DesktopStartIssue } from "../hub/desktop.js";
+import { selfCheckNetworkRoute } from "../hub/desktop-network.js";
+import { hostRouteSelfCheckCautionMessage, hostRouteSelfCheckConflictMessage } from "../hub/route-self-check-messages.js";
+import { hostRouteSelfCheckEntrySchema, type HostRouteSelfCheckEntry } from "../client-protocol/host-routes.js";
 import { hubServiceCommand, inspectHubService } from "../hub/service.js";
 import { assertHostSupervisor, assertWindowsHostLauncher, enableManagedServiceOnLogin, installManagedService, managedServiceStatus, reassertManagedServiceIntent, refreshManagedServiceRuntime, uninstallManagedService } from "./service-manager.js";
 import { LocalHostClient, resetCliController } from "./client.js";
@@ -95,7 +99,9 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
     [--role dispatcher [--dispatch-mode ask|auto] [--max-concurrent N] [--allow ENGINE,ENGINE|all]]
     --role dispatcher 创建幕僚长（Superagent）：支持多个对话、群组和 Bot 消息，把任务拆成工单交给本机已装的 CLI 执行；只能在创建时选择。
   bots status ID | restart ID | rename ID --name N --expected-name OLD
-  bots catalog --deepseek-source desktop  读取 Desktop 模型目录
+  bots restart-status ID | cancel-restart ID --request-id GENERATION
+    先读取 restart-status 的 generation，再取消本次手动等待。当前任务继续运行。
+  bots catalog --deepseek-source web|desktop  读取指定来源的 DeepSeek 模型目录
   bots deepseek-source ID                 读取 DeepSeek 配置来源和 revision
   bots deepseek-source ID --deepseek-source web|desktop --revision REV
     保存后用 bots restart ID 在空闲时应用。
@@ -159,8 +165,11 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
     默认等待 120 秒；timeout/pending 只结束本次查询，不会中断任务或自动恢复。用同一消息 ID 继续查询，勿重复发送。
     首次立即查询，后续间隔 1.5、3、6 秒，最长 6 秒；完成状态可能有最多一个轮询间隔的延迟。
   messages allow|revoke --from SOURCE_HOST/SOURCE_BOT_ID --bot TARGET_BOT
+  messages pair --host PEER_HOST_ID [--enabled on|off] [--json]
+    在两端分别同意后，双方现有和新建的普通 Bot 可互发消息。只设置本机，省略 --enabled 可查看本机同意状态。
+    Use the peer ID from messages grants --cross-host. Both owners must opt in. This command only controls local consent.
   messages steering --bot BOT [--enabled on|off]
-    主人专用：查看或修改「允许已授权的 Bot 补充当前任务」（默认开启，支持 Codex、Claude Code、OMP 和 Antigravity）；关闭后已授权的 Bot 仍可发消息，消息排到下一轮
+    主人专用：查看或修改「允许已授权的 Bot 补充当前任务」（默认开启，支持 Codex、Claude Code、OMP、OpenCode 和 Antigravity）；关闭后已授权的 Bot 仍可发消息，消息排到下一轮
   attachments list [--conversation ID [--sort size|time] [--offset N]]
     主人专用：不带 --conversation 时按对话汇总附件占用；带上则列出该对话的附件，每页 100 项
   attachments delete (--ids ID,ID | --conversation ID) --yes
@@ -171,7 +180,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   tickets create --title T (--text T | --text-file F) [--conversation CONVERSATION] [--context-message ID]
   tickets plan (--text T | --text-file F) [--engine ENGINE] [--host HOST[,HOST]] [--total N] [--per-node M] [--force] [--create] [--dispatch] [--conversation CONVERSATION] [--context-message ID]
     自动将多任务拆分到多台在线且已授权主机，支持按每台数量上限或负载/配额均衡分配；带 --create 创建整批工单，带 --dispatch 立即并发派工。
-  tickets dispatch TICKET --engine codex|claude|kimi|deepseek|antigravity [--host HOST_ID|auto] [--model M] [--effort E] [--assist 0..2] [--text T | --text-file F] [--force] [--context-message ID]
+  tickets dispatch TICKET --engine codex|claude|kimi|deepseek|antigravity|opencode [--host HOST_ID|auto] [--model M] [--effort E] [--assist 0..2] [--text T | --text-file F] [--force] [--context-message ID]
     --assist 为本次派工链的协助次数；auto 默认 1，ask 默认 0。ask 模式需在计划中取得主人同意；限定单一模型时请设 0。--host 可指定跨主机节点或 auto。
   tickets update TICKET [--status queued|needs_answer|needs_review|blocked|done|cancelled] [--note N] [--context-message ID]
   tickets assist --engine ENGINE [--model M] [--effort E] --text-file FILE --note REASON --request-id ID --context-message MESSAGE
@@ -200,6 +209,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   engines quota [--bot BOT] [--refresh --revision REV] [--json]
     标准输出为 JSON。无当前读数的 Bot 会在标准错误说明状态、原因、刷新命令和官方查看方式；--json 时不输出这些说明。
   engines status [--request-id ID] [--json]
+  engines updates [--refresh] [--json]    检查已安装的内置 CLI 是否有新版本，不执行升级
   engines set --engine ENGINE --path ABSOLUTE_PATH --revision REV [--request-id ID]
   engines reset --engine ENGINE --revision REV [--request-id ID]
     路径属于运行主机；保存前只检查文件。新启动的 Bot 生效，已运行的 Bot 请空闲后重启。
@@ -299,7 +309,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
   devices rename ID --name N           修改此主机上的设备名称
                                       本机桌面端共用主机名称，请用 name <名称>
                                       撤销已入网设备会同步全网，不会让主机退出组网
-  pair [--lan | --tailscale | --cloudflare | --routes FILE] [--address IP] [--v2] [--out FILE] [--wait SECONDS]
+  pair [--lan | --tailscale | --cloudflare | --routes FILE] [--address IP] [--v2] [--new-port] [--out FILE] [--wait SECONDS]
   pair --browser [--url ORIGIN | --cloudflare | --routes FILE] [--out FILE] [--json]
     需运行新版主机并登记 CLI 控制器（tarobot enroll）；生成 5 分钟有效、仅限一台新设备的邀请。
     --browser 输出一次性浏览器配对链接（#pair=...&invite=...）：省略 --url 时使用本机回环地址（仅限当前主机上的浏览器）；
@@ -337,7 +347,7 @@ export const HOST_CLI_HELP = `TaroBird — 同一台主机，桌面与命令行�
 Google 文档工具：tarobot gdocs --help（导入 OAuth 配置、授权、查看状态及创建/更新文档）
 通用选项：--state-dir PATH（显式选择独立主机） --json --help
 默认与桌面版共用数据目录；不会自动合并旧 ~/.cctb/hub。
-引擎：codex、claude、antigravity、kimi、deepseek、pi、omp；须在此主机同一用户下安装并登录。
+引擎：codex、claude、antigravity、kimi、deepseek、pi、omp、opencode；须在此主机同一用户下安装并登录。
 跨网络使用现有 VPS 中转或 Tailscale；pair --routes 只分享已配置线路，不部署中转。
 手机配对不等于主机加入组网；network 命令保留签名审批与独立手机归属。
 多网卡配对需用 --address 选择地址；Tailscale 双栈默认使用唯一 IPv4，可显式选择 IPv6。
@@ -379,7 +389,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
     days: { type: "string" }, mode: { type: "string" }, adapter: { type: "string" }, "threshold-seconds": { type: "string" }, enabled: { type: "string" }, engine: { type: "string" }, model: { type: "string" }, effort: { type: "string" }, workspace: { type: "string" }, permission: { type: "string" },
     action: { type: "string" }, anchor: { type: "string" }, cursor: { type: "string" }, "request-id": { type: "string" }, "expected-name": { type: "string" }, yes: { type: "boolean" }, force: { type: "boolean" }, abandon: { type: "boolean" },
     wait: { type: "string" }, from: { type: "string" }, out: { type: "string" }, routes: { type: "string" },
-    lan: { type: "boolean" }, tailscale: { type: "boolean" }, cloudflare: { type: "boolean" }, browser: { type: "boolean" }, url: { type: "string" }, address: { type: "string" }, v2: { type: "boolean" }, reset: { type: "boolean" },
+    lan: { type: "boolean" }, tailscale: { type: "boolean" }, cloudflare: { type: "boolean" }, browser: { type: "boolean" }, url: { type: "string" }, address: { type: "string" }, v2: { type: "boolean" }, "new-port": { type: "boolean" }, reset: { type: "boolean" },
     protocol: { type: "string" }, origins: { type: "string" }, "clear-origins": { type: "boolean" },
     role: { type: "string" }, "dispatch-mode": { type: "string" }, "max-concurrent": { type: "string" }, allow: { type: "string" }, assist: { type: "string" }, status: { type: "string" }, note: { type: "string" }, open: { type: "boolean" }, match: { type: "string" }, offset: { type: "string" },
     total: { type: "string" }, "per-node": { type: "string" }, create: { type: "boolean" }, dispatch: { type: "boolean" }, batch: { type: "string" }, allowed: { type: "string" },
@@ -416,11 +426,11 @@ export async function runHostCli(argv: string[]): Promise<void> {
     integrations: ["yes", "request-id", "mode", "enabled", "adapter", "threshold-seconds", "revision"], directory: ["from"], init: ["name"], stop: ["wait", "force"], restart: ["wait", "force"], enroll: ["reset", "yes"], name: ["name"], drain: ["wait"],
     service: ["yes"], bots: ["name", "engine", "model", "effort", "deepseek-source", "workspace", "permission", "request-id", "expected-name", "yes", "revision", "enabled", "role", "dispatch-mode", "max-concurrent", "allow", "from"],
     tickets: ["bot", "conversation", "match", "offset", "assist", "engine", "title", "text", "text-file", "model", "effort", "force", "status", "note", "open", "request-id", "context-message", "dispatch-mode", "max-concurrent", "allow", "revision", "host", "total", "per-node", "create", "dispatch", "action", "batch", "from", "allowed"],
-    devices: ["yes", "name"], pair: ["lan", "tailscale", "cloudflare", "browser", "url", "address", "v2", "routes", "out", "wait"], network: ["name", "from", "out", "yes", "tailscale", "recover"], update: ["from", "yes", "wait", "dry-run", "revision", "receipt"],
+    devices: ["yes", "name"], pair: ["lan", "tailscale", "cloudflare", "browser", "url", "address", "v2", "new-port", "routes", "out", "wait"], network: ["name", "from", "out", "yes", "tailscale", "recover"], update: ["from", "yes", "wait", "dry-run", "revision", "receipt"],
     folders: ["enabled", "revision", "unfiled"],
     conversations: ["host", "bot", "source-bot", "ids", "yes", "folder", "new-folder", "unfiled", "revision", "request-id", "model", "thinking", "session", "enabled", "global", "engine", "title", "workspace"],
     widgets: ["html-file", "report-file", "title", "summary", "request-id", "enabled", "revision"],
-    messages: ["ids", "before", "through", "yes", "to", "source-bot", "text-file", "file", "new-conversation", "message", "timeout", "out", "request-id", "from", "bot", "context-message", "cross-host", "delivery", "follow-up-to", "enabled", ...(sub === "send" ? ["host", "engine", "model"] : [])],
+    messages: ["ids", "before", "through", "yes", "to", "source-bot", "text-file", "file", "new-conversation", "message", "timeout", "out", "request-id", "from", "bot", "context-message", "cross-host", "delivery", "follow-up-to", "enabled", ...(sub === "send" ? ["host", "engine", "model"] : sub === "pair" ? ["host"] : [])],
     queue: ["bot", "message", "before", "last", "text", "text-file", "revision", "request-id"],
     tasks: ["bot", "task", "token", "yes", "request-id"],
     attachments: ["conversation", "ids", "sort", "offset", "yes"],
@@ -465,7 +475,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
   if (v["cross-host"] && !(command === "messages" && sub === "grants")) throw new Error("--cross-host 仅支持 messages grants。");
   if (v["follow-up-to"] !== undefined && !(command === "messages" && sub === "send")) throw new Error("--follow-up-to 仅支持 messages send。");
   if (v.delivery !== undefined && !(command === "messages" && sub === "send")) throw new Error("--delivery 仅支持 messages send。");
-  if (command === "messages" && v.enabled !== undefined && sub !== "steering") throw new Error("messages 只有 steering 接受 --enabled。");
+  if (command === "messages" && v.enabled !== undefined && sub !== "steering" && sub !== "pair") throw new Error("messages 只有 steering 和 pair 接受 --enabled。");
   if (command === "network" && v.tailscale && sub !== "local") throw new Error("--tailscale 仅支持 network local。");
   if (command === "network" && v.recover && sub !== "propose") throw new Error("--recover 仅支持 network propose。");
   if (command === "network" && sub === "local" && (v.name || v.from || v.out || v.yes)) throw new Error("network local 只读，不接受 --name/--from/--out/--yes。");
@@ -538,6 +548,15 @@ export async function runHostCli(argv: string[]): Promise<void> {
       if (!v.json) for (const line of engineQuotaNotes(value)) console.error(line);
     }
     finally { client.close(); }
+    return;
+  }
+  if (command === "engines" && sub === "updates") {
+    if (argument || v.bot !== undefined || v.engine !== undefined || v.path !== undefined || v.revision !== undefined || v["request-id"] !== undefined) throw new Error("请使用 engines updates [--refresh] [--json]。");
+    const client = await LocalHostClient.connect(directory);
+    try {
+      if (!client.ready.serverCapabilities.includes("engines.updates.v1")) throw new Error("请更新主机后再检查 CLI 更新。");
+      await output(cliUpdatesSchema.parse(await client.request("/api/settings/engines/updates" + (v.refresh ? "?refresh=1" : ""))));
+    } finally { client.close(); }
     return;
   }
   if (command === "engines") {
@@ -806,11 +825,12 @@ export async function runHostCli(argv: string[]): Promise<void> {
   }
   if (command === "pair") {
     if (v.url && !v.browser) throw new Error("--url 仅支持与 --browser 一起使用。");
-    if (v.browser && (v.lan || v.tailscale || v.address || v.v2)) {
-      throw new Error("浏览器配对不支持 --lan、--tailscale、--address 或 --v2（私有局域网或 Tailscale IP 自签名证书会被浏览器拒绝）。主机本机浏览器请运行 tarobot pair --browser；其他设备浏览器请使用受信任 HTTPS 域名并运行 tarobot pair --browser --url https://<host>[:port] 或 --cloudflare。");
+    if (v.browser && (v.lan || v.tailscale || v.address || v.v2 || v["new-port"])) {
+      throw new Error("浏览器配对不支持 --lan、--tailscale、--address、--v2 或 --new-port（私有局域网或 Tailscale IP 自签名证书会被浏览器拒绝）。主机本机浏览器请运行 tarobot pair --browser；其他设备浏览器请使用受信任 HTTPS 域名并运行 tarobot pair --browser --url https://<host>[:port] 或 --cloudflare。");
     }
     if (Number(!!v.lan) + Number(!!v.tailscale) + Number(!!v.cloudflare) + Number(!!v.routes) + Number(!!v.url) > 1) throw new Error("请选择一种配对线路来源。");
     if (v.address && !v.lan && !v.tailscale) throw new Error("--address 需与 --lan 或 --tailscale 一起使用。");
+    if (v["new-port"] && !v.lan && !v.tailscale) throw new Error("--new-port 需与 --lan 或 --tailscale 一起使用。");
     const outputFile = v.out ? await open(path.resolve(v.out), "wx", 0o600) : undefined;
     let reserved: Stats | undefined, exported = false;
     try {
@@ -900,6 +920,8 @@ export async function runHostCli(argv: string[]): Promise<void> {
     let routes: Route[];
     let candidates: NetworkCandidateMeta[] | undefined;
     let windowsFirewall: WindowsFirewallStatus | undefined;
+    let routeConflicts: HostRouteSelfCheckEntry[] | undefined;
+    const cliLocale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG;
     if (v.lan || v.tailscale) {
       await startCompatible();
       let drainId: string | undefined, lease: ReturnType<typeof keepHostDrainLease> | undefined;
@@ -909,7 +931,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
       const requireSingleAddress = !!v.address || !!v.tailscale || !v.v2;
       try {
         checkCancelled();
-        configured = await desktopHost(v.tailscale ? "tailscale" : "network", directory, entrypoint, undefined, {
+        configured = await desktopHost(v.tailscale ? "tailscale" : "network", directory, entrypoint, v["new-port"] ? { reallocatePort: true } : undefined, {
           ...(requireSingleAddress ? {
             selectAddress: (addresses: readonly string[]) => {
               if (v.address && !addresses.includes(v.address)) throw new Error(`指定地址不在可用线路中：${addresses.join("、")}。请用 --address IP 选择。`);
@@ -928,6 +950,14 @@ export async function runHostCli(argv: string[]): Promise<void> {
             checkCancelled(); return guard;
           },
         });
+      } catch (error: unknown) {
+        if (error && typeof error === "object" && "check" in error) {
+          const parsed = hostRouteSelfCheckEntrySchema.safeParse((error as { check?: unknown }).check);
+          if (parsed.success && parsed.data.conflict) {
+            throw new Error(hostRouteSelfCheckConflictMessage(parsed.data, cliLocale), { cause: error });
+          }
+        }
+        throw error;
       } finally {
         lease?.stop();
         if (drainId) {
@@ -938,6 +968,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
       if (!("routes" in configured)) throw new Error("配对线路尚未准备好。");
       candidates = "candidates" in configured ? configured.candidates : undefined;
       windowsFirewall = "windowsFirewall" in configured ? configured.windowsFirewall : undefined;
+      routeConflicts = "routeConflicts" in configured && Array.isArray(configured.routeConflicts) && configured.routeConflicts.length ? configured.routeConflicts : undefined;
       if (requireSingleAddress) {
         routes = routesSchema.parse([configured.routes[0]]);
       } else {
@@ -963,6 +994,29 @@ export async function runHostCli(argv: string[]): Promise<void> {
     }
     if (!routes.length) throw new Error("尚无可分享线路。局域网用 pair --lan；已有 VPS / HTTPS 线路用 --routes FILE。");
     const service = await inspectHubService(directory); if (!service.running) throw new Error("请先启动主机。");
+    let routeSelfCheckCautions: HostRouteSelfCheckEntry[] = [];
+    if (!v.lan && !v.tailscale && !v.cloudflare) {
+      const checkTargets = routes.filter((route): route is Route & { name: "Direct" | "Tailscale" } => {
+        if (route.name !== "Direct" && route.name !== "Tailscale") return false;
+        try {
+          const parsed = new URL(route.url);
+          if (parsed.protocol !== "https:" || isLoopbackOrUnspecified(parsed.hostname)) return false;
+          const bare = parsed.hostname.replace(/^\[|\]$/g, "");
+          return isIP(bare) !== 0 || !!route.certificateAuthority;
+        } catch { return false; }
+      });
+      if (checkTargets.length) {
+        const results = await Promise.all(checkTargets.map(route => selfCheckNetworkRoute({
+          url: route.url,
+          name: route.name,
+          certificateAuthority: route.certificateAuthority,
+          publicKey: service.publicKey,
+        })));
+        const conflict = results.find(entry => entry.conflict);
+        if (conflict) throw new Error(hostRouteSelfCheckConflictMessage(conflict, cliLocale));
+        routeSelfCheckCautions = results.filter(entry => !entry.ok && !entry.conflict);
+      }
+    }
     const invitation = await withHostManagement(directory, async management => {
       if (v.lan && management.client.supports("host-routes.select-lan.v1")) {
         // Record an additional managed LAN choice, without editing any signed
@@ -983,8 +1037,10 @@ export async function runHostCli(argv: string[]): Promise<void> {
     });
     const link = hostPairingLink(service.publicKey, routes, invitation.invite, v.cloudflare ? { version: 1, cloudflare: true } : { version: v.v2 ? 2 : 1 });
     if (outputFile) { await outputFile.writeFile(link + "\n"); await outputFile.sync(); exported = true; }
-    if (v.json) await output({ host: await readHostProfile(directory), publicKey: service.publicKey, routes, ...(candidates ? { candidates } : {}), ...(windowsFirewall?.supported ? { windowsFirewall } : {}), link, inviteId: invitation.id, expiresAt: invitation.expiresAt, serverTime: invitation.serverTime });
+    if (v.json) await output({ host: await readHostProfile(directory), publicKey: service.publicKey, routes, ...(candidates ? { candidates } : {}), ...(windowsFirewall?.supported ? { windowsFirewall } : {}), ...(routeConflicts ? { routeConflicts } : {}), link, inviteId: invitation.id, expiresAt: invitation.expiresAt, serverTime: invitation.serverTime });
     else {
+      for (const conflict of routeConflicts ?? []) console.error(hostRouteSelfCheckConflictMessage(conflict, cliLocale));
+      for (const caution of routeSelfCheckCautions) console.error(hostRouteSelfCheckCautionMessage(caution, cliLocale));
       if (windowsFirewall?.supported && windowsFirewall.networkCategory !== "domain") {
         if (windowsFirewall.networkCategory === "public") {
           console.error("提示：Windows 当前将此网络标记为「公用网络」，可能阻止手机连接。请在 Windows「网络和 Internet」设置中将此网络改为「专用网络」。");
@@ -1003,8 +1059,8 @@ export async function runHostCli(argv: string[]): Promise<void> {
     }
   }
 
-  if (command === "conversations" && sub === "list" || command === "messages" && ["send", "wait", "allow", "revoke", "grants", "steering"].includes(sub ?? "")) {
-    if (argument || command === "conversations" && sub !== "list") throw new Error("请使用 conversations list 或 messages send|wait|allow|revoke|grants|steering。");
+  if (command === "conversations" && sub === "list" || command === "messages" && ["send", "wait", "allow", "revoke", "grants", "pair", "steering"].includes(sub ?? "")) {
+    if (argument || command === "conversations" && sub !== "list") throw new Error("请使用 conversations list 或 messages send|wait|allow|revoke|grants|pair|steering。");
     if (command === "conversations" && [v.ids, v.yes, v.folder, v["new-folder"], v.unfiled, v.revision, v["request-id"]].some(value => value !== undefined)) throw new Error("conversations list 不接受批量修改参数。");
     await output(await runBotMessagesCommand(directory, sub!, {
       host: v.host, bot: v.bot, engine: v.engine, model: v.model, to: v.to, "source-bot": v["source-bot"], "context-message": v["context-message"], "text-file": v["text-file"], file: v.file,
@@ -1126,6 +1182,8 @@ export async function runHostCli(argv: string[]): Promise<void> {
       else if (sub === "delete") { yes(); await output(await management.deleteBot(required(argument, "缺少 Bot ID。"), { expectedName: required(v["expected-name"], "删除需填写 --expected-name，核对 Bot 名称。"), confirm: true })); }
       else if (sub === "rename") await output(await management.renameBot(required(argument, "缺少 Bot ID。"), { name: required(v.name, "缺少 --name。"), expectedName: required(v["expected-name"], "缺少 --expected-name。") }));
       else if (sub === "restart") await output(await management.restartBot(required(argument, "缺少 Bot ID。"), v["request-id"]));
+      else if (sub === "restart-status") await output(await management.restartStatus(required(argument, "缺少 Bot ID。")));
+      else if (sub === "cancel-restart") await output(await management.cancelRestart(required(argument, "缺少 Bot ID。"), required(v["request-id"], "请先读取 restart-status 的 generation，再填写 --request-id。")));
       else if (sub === "status") await output(await management.botStatus(required(argument, "缺少 Bot ID。")));
       else if (sub === "deepseek-source") {
         const id = required(argument, "缺少 Bot ID。");
@@ -1164,7 +1222,7 @@ export async function runHostCli(argv: string[]): Promise<void> {
             if ((current.engine === "pi" || current.engine === "omp") && !(PI_THINKING_LEVELS as readonly string[]).includes(v.effort)) throw piLevelArgumentError("--effort", v.effort, current.engine === "omp" ? "omp" : "pi");
             if (!effortValueSchema.safeParse(v.effort).success) throw effortArgumentError(v.effort);
           }
-          const clearEffort = v.effort === "default" || v.effort === "off" && !["pi", "omp", "deepseek"].includes(current.engine);
+          const clearEffort = v.effort === "default" || v.effort === "off" && !["pi", "omp", "deepseek", "opencode"].includes(current.engine);
           const model = ["default", "off"].includes(v.model) ? "" : v.model;
           try {
             await output(await management.botModel(id, {

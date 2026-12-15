@@ -20,6 +20,7 @@ const targets: unknown[] = [], errors: string[] = [], commands: unknown[] = [], 
 const hosts = ["a", "b"].map((letter) => ({ id: `hub_${letter.repeat(64)}`, name: `Host ${letter}`, publicKey: "", deviceId: `device_${letter}`, databaseName: `notification-${letter}`, registrationId: letter, state: "ready", createdAt: 1 } as RuntimeHost));
 let result = "idle", lastError = "";
 let currentPreferences = notificationPreferencesSchema.parse({ enabled: true });
+let currentMutedBots: string[] = [];
 let finishPairing: (() => void) | undefined;
 window.addEventListener("unhandledrejection", (event) => { errors.push(String(event.reason)); event.preventDefault(); });
 window.addEventListener("error", (event) => errors.push(event.message));
@@ -94,12 +95,16 @@ const fixture = {
   async notify(host = "a") {
     try { await desktopNotification(pushPayloadSchema.parse({ ...protocolNotice, hostId: `hub_${host.repeat(64)}` })); result = "sent"; } catch { result = "failed"; }
   },
-  setNoticePreferences(value: { enabled?: boolean; showPreview?: boolean; replyCompleted?: boolean }) { currentPreferences = { ...currentPreferences, ...value }; },
+  setNoticePreferences(value: { enabled?: boolean; showPreview?: boolean; replyCompleted?: boolean; mutedBots?: string[] }) {
+    const { mutedBots, ...prefs } = value;
+    currentPreferences = { ...currentPreferences, ...prefs };
+    if (mutedBots !== undefined) currentMutedBots = mutedBots;
+  },
   async notifyCurrent() {
     const message: Message = { id: "private-message", conversationId: "chat", authorId: "bot", authorType: "bot", status: "complete", version: 1, createdAt: 1, blocks: [{ type: "text", text: "Confidential reply" }] };
     const payload = pushPayloadSchema.parse({ ...protocolNotice, hostId: hosts[0]!.id, id: message.id });
     await desktopNotification(payload, () => {
-      const notice = currentPreferences.enabled ? desktopNotice(message, currentPreferences) : undefined;
+      const notice = currentPreferences.enabled ? desktopNotice(message, currentPreferences, currentMutedBots) : undefined;
       return notice ? { ...payload, body: notice.body({ title: "Private plan", botName: "Alpha", locale: "en" }) } : undefined;
     });
     result = "settled";

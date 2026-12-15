@@ -470,3 +470,67 @@ test("sender reconnect identifying an internal worker clears ordinary revoke dra
     await f.close();
   }
 });
+
+test("two owner-managed hosts verify both pair consents, preserve manual grants, and retry only the missing side", async ({ page }) => {
+  const f = await setupCrossHostFixture(page, [["alpha", "接收助手"], ["beta", "复核助手"]]);
+  const receiverId = messageHostId(f.hub.auth.publicKey);
+  try {
+    await f.hub.botMessages.grant({ sourceHost: f.peerHostId, sourceBot: "remote", targetBot: "alpha" }, guard);
+    await f.pairAll();
+    const writes: { origin: string; enabled: boolean }[] = [];
+    let rejectPeer = true;
+    await page.route("**/api/bot-messages/cross-host-grants", async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      const { command } = route.request().postDataJSON();
+      if (command.operation !== "cross-host-pair-grant") return route.continue();
+      const origin = new URL(route.request().url()).origin;
+      writes.push({ origin, enabled: command.enabled });
+      if (origin === f.peer.url && rejectPeer) {
+        rejectPeer = false;
+        return route.abort();
+      }
+      return route.continue();
+    });
+    await openCrossHostGrants(page);
+    const pair = page.getByRole("region", { name: "双方主机 Bot 双向互通" });
+    const checkbox = pair.getByRole("checkbox", { name: "双方主机 Bot 双向互通" });
+    await expect(pair).toContainText("授权接收主机 ↔ 来源电脑");
+    await expect(pair).toContainText("现有和新建的普通 Bot");
+    const manual = page.getByRole("checkbox", { name: "允许 来源电脑 · 来源助手 → 复核助手" });
+    await manual.check();
+    await expect(checkbox).toBeDisabled();
+    await expect(manual).toBeChecked();
+    expect(writes).toHaveLength(0);
+    await page.getByRole("button", { name: "放弃修改", exact: true }).click();
+    await expect(checkbox).toBeEnabled();
+    await checkbox.click();
+    await expect(pair).toContainText("来源电脑 → 授权接收主机 · 已同意");
+    await expect(pair).toContainText("授权接收主机 → 来源电脑 · 未同意");
+    await expect(checkbox).not.toBeChecked();
+    await expect(checkbox).toHaveJSProperty("indeterminate", true);
+    expect(writes).toHaveLength(2);
+
+    await pair.getByRole("button", { name: "重试开启双向互通", exact: true }).click();
+    await expect(checkbox).toBeChecked();
+    expect(writes).toHaveLength(3);
+    expect(writes.at(-1)).toEqual({ origin: f.peer.url, enabled: true });
+    await expect(manual).not.toBeChecked();
+
+    await page.getByRole("button", { name: "本机", exact: true }).click();
+    await page.getByRole("button", { name: "跨主机", exact: true }).click();
+    await expect(checkbox).toBeChecked();
+    await checkbox.click();
+    await expect(pair).toContainText("来源电脑 → 授权接收主机 · 未同意");
+    await expect(pair).toContainText("授权接收主机 → 来源电脑 · 未同意");
+    await expect(checkbox).not.toBeChecked();
+    expect(writes).toHaveLength(5);
+    const [receiver, peer] = await Promise.all([
+      f.hub.botMessages.readCrossHostGrants("owner", guard),
+      f.peer.botMessages.readCrossHostGrants("owner", guard),
+    ]);
+    expect(receiver.mutual?.sources).not.toContain(f.peerHostId);
+    expect(peer.mutual?.sources).not.toContain(receiverId);
+    expect(receiver.grants).toEqual([{ sourceHost: f.peerHostId, sourceBot: "remote", targetBot: "alpha" }]);
+    expect(peer.grants).toEqual([]);
+  } finally { await f.close(); }
+});

@@ -19,12 +19,10 @@ function UsageMetrics({ value }: { value: DashboardUsageBucket | undefined }) {
   ];
   return <div className="dashboard-metrics">{metrics.map(([label, amount]) => <div key={label}><small>{label}</small><strong>{amount}</strong></div>)}</div>;
 }
-const stageNames = () => ({ decomposition: t("任务拆解"), research: t("研究"), analysis: t("分析"), writing: t("撰写"), review: t("审阅"), completed: t("已完成") });
-function recordedStatus(status: string) { return status === "running" ? t("记录为运行中") : status === "completed" ? t("已完成") : status === "failed" ? t("失败") : status; }
 export function BotDashboard({ connection, botId, name, back, records }: { connection: HubConnection; botId: string; name: string; back: () => void; records: () => void }) {
   const locale = useLocale();
   const [data, setData] = useState<Dashboard>(), [error, setError] = useState(""), [busy, setBusy] = useState(false);
-  const [view, setView] = useState<"activity" | "cron" | "crew" | "usage">("activity");
+  const [view, setView] = useState<"activity" | "cron" | "usage">("activity");
   const [period, setPeriod] = useState<"daily" | "monthly" | "total">("daily"), [selected, setSelected] = useState("");
   const sequence = useRef(0);
   const date = useMemo(() => {
@@ -57,7 +55,7 @@ export function BotDashboard({ connection, botId, name, back, records }: { conne
   const periodKeys = [...new Set([currentPeriod, periodKey, ...Object.keys(buckets)])].sort().reverse();
   return <div className="bot-dashboard">
     <div className="dashboard-heading"><button className="file-action" onClick={back}><ArrowLeft size={16}/>{t("返回运行概览")}</button><h3>{name} · {t("详细概览")}</h3><button className="file-action" disabled={busy} onClick={() => { void load(); }}><RefreshCw size={15}/>{t("刷新概览")}</button></div>
-    <nav className="dashboard-nav" aria-label={t("概览分类")}>{([ ["activity", t("当前活动")], ["cron", t("定时任务")], ["crew", t("协作流程")], ["usage", t("日/月用量")] ] as const).map(([key, label]) => <button key={key} aria-pressed={view === key} onClick={() => setView(key)}>{label}</button>)}</nav>
+    <nav className="dashboard-nav" aria-label={t("概览分类")}>{([ ["activity", t("当前活动")], ["cron", t("定时任务")], ["usage", t("日/月用量")] ] as const).map(([key, label]) => <button key={key} aria-pressed={view === key} onClick={() => setView(key)}>{label}</button>)}</nav>
     {error && <p className="error-text" role="alert">{error}</p>}{busy && <p role="status">{t("正在读取概览…")}</p>}
     {data && <>
       <p className="dashboard-caption">{t("读取时间：")}{date(data.generatedAt)} · {t("点击刷新查看最新状态。")}</p>
@@ -74,11 +72,6 @@ export function BotDashboard({ connection, botId, name, back, records }: { conne
         <p className="dashboard-caption">{t("计划时间按任务时区显示；实际执行取决于 Bot 在线及调度器状态。")}</p>
         <p>{data.live?.schedulerAvailable ? t("此进程已接入定时调度器。") : t("此进程的定时调度器状态无法确认。")}</p>
         <DashboardCronList jobs={data.cron} date={date}/>
-      </section>}
-      {view === "crew" && <section aria-label={t("协作流程")}>
-        <p className="dashboard-caption">{t("展示最近保存的协作流程，不代表此刻仍有任务运行。完整事件可在任务时间线中查看。")}</p>
-        {data.crew ? <><article className="dashboard-card"><header><strong>{data.crew.prompt || data.crew.workflow}</strong><span className="dashboard-badge">{recordedStatus(data.crew.status)}</span></header><p>{t("协调者：")}{data.crew.coordinator} · {t("当前阶段：")}{stageNames()[data.crew.currentStage as keyof ReturnType<typeof stageNames>] ?? data.crew.currentStage}</p><p>{t("更新时间：")}{date(data.crew.updatedAt)}</p>{data.crew.lastError && <p className="error-text">{data.crew.lastError}</p>}<small>{data.crew.runId} · {t("会话：")}{data.crew.chatId}</small></article>
-          <ol className="dashboard-stages">{data.crew.stages.map((stage) => <li key={stage.stage}><header><strong>{stageNames()[stage.stage as keyof ReturnType<typeof stageNames>] ?? stage.stage}</strong><span>{recordedStatus(stage.status)}</span></header><p>{date(stage.updatedAt)}{stage.verdict && ` · ${stage.verdict === "pass" ? t("通过") : t("需要修订")}`}{stage.revisionCount !== null && ` · ${t("修订次数：")}${stage.revisionCount}`}</p>{stage.detail && <p>{stage.detail}</p>}</li>)}</ol></> : <p className="dashboard-empty">{t("尚无可读取的协作流程。")}</p>}<button onClick={records}>{t("查看任务时间线")}</button>
       </section>}
       {view === "usage" && <section className="dashboard-usage" aria-label={t("日/月用量")}>
         <p className="dashboard-caption">{t("用量按原账本的 UTC 日期统计，包含此 Bot 曾使用过的引擎。缺失的期间不会补成零。")}</p>

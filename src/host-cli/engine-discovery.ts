@@ -35,7 +35,7 @@ export type ShellProbeResult = {
 export type CommandRunner = (
   file: string,
   args: string[],
-  options: { timeout: number; env?: NodeJS.ProcessEnv; windowsHide?: boolean; signal?: AbortSignal },
+  options: { timeout: number; cwd?: string; env?: NodeJS.ProcessEnv; windowsHide?: boolean; signal?: AbortSignal },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 /** Thrown when an owner's close aborts discovery: the result must not be cached or used. */
@@ -54,6 +54,20 @@ function isTimeoutError(error: unknown): boolean {
   return !!candidate.killed || candidate.signal === "SIGTERM" || candidate.code === "ETIMEDOUT";
 }
 
+// A normal Host exit must not abandon an in-flight detached probe, including
+// one between TERM and KILL. Use one listener across concurrent discoveries.
+const probeGroups = new Set<number>();
+function signalGroup(pid: number, signal: NodeJS.Signals) {
+  try { process.kill(-pid, signal); } catch { /* group already gone */ }
+}
+function killProbesOnExit() {
+  for (const pid of probeGroups) signalGroup(pid, "SIGKILL");
+}
+function forgetProbe(pid: number) {
+  probeGroups.delete(pid);
+  if (!probeGroups.size) process.off("exit", killProbesOnExit);
+}
+
 /** Execute a discovery helper command with stdin closed (`ignore`) and Windows
  * `.cmd`/`.bat` shim support (via `spawnEngine`, avoiding Node 22+ `execFile` EINVAL). */
 export const defaultCommandRunner: CommandRunner = (file, args, options) =>
@@ -67,6 +81,10 @@ export const defaultCommandRunner: CommandRunner = (file, args, options) =>
     try {
       child = spawnEngine(file, args, {
         env: options.env,
+        cwd: options.cwd,
+        // Only disposable probes own a new POSIX process group. Login scripts
+        // may run command substitutions that outlive the shell itself.
+        detached: process.platform !== "win32",
         windowsHide: options.windowsHide ?? true,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -75,11 +93,19 @@ export const defaultCommandRunner: CommandRunner = (file, args, options) =>
       return;
     }
 
-    let hardKillTimer: ReturnType<typeof setTimeout> | undefined;
+    const group = process.platform !== "win32" && child.pid && child.pid > 1 ? child.pid : undefined;
+    if (group) {
+      if (!probeGroups.size) process.once("exit", killProbesOnExit);
+      probeGroups.add(group);
+    }
+    let stopping = false;
+    let escalated = false;
+    let exited = false;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
     let aborted = false;
     const cleanup = () => {
-      // hardKillTimer is left running: a timed-out interactive shell ignores SIGTERM
-      // and must still get its SIGKILL after the promise has settled.
+      if (drainTimer) clearTimeout(drainTimer);
+      if (group && !stopping) forgetProbe(group);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       options.signal?.removeEventListener("abort", onAbort);
     };
@@ -90,34 +116,43 @@ export const defaultCommandRunner: CommandRunner = (file, args, options) =>
       if (err) reject(err);
       else resolve({ stdout, stderr });
     };
-    const killChild = () => {
-      try {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGTERM");
-          if (process.platform !== "win32") {
-            hardKillTimer = setTimeout(() => {
-              try {
-                if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-              } catch { /* ignore */ }
-            }, 250);
-            hardKillTimer.unref();
-          }
-        }
-      } catch { /* ignore */ }
+    const stopProbe = () => {
+      if (stopping || exited) return;
+      stopping = true;
+      if (!group) {
+        try {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+        } catch { /* already gone */ }
+        return;
+      }
+      // The leader may already have exited while a descendant holds a pipe.
+      // Keep escalation armed even if the leader exits or the caller settles.
+      signalGroup(group, "SIGTERM");
+      setTimeout(() => {
+        signalGroup(group, "SIGKILL");
+        forgetProbe(group);
+        // A script that started its own session can keep inherited pipes open.
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        // Sending SIGKILL does not mean Node has reaped the leader yet.
+        escalated = true;
+        if (aborted && exited) finish(new DiscoveryAbortedError());
+        // A stalled filesystem can delay even SIGKILL. Bound shutdown as
+        // well as the normal drain, without cancelling group escalation.
+        else if (aborted && !settled) drainTimer = setTimeout(() => finish(new DiscoveryAbortedError()), 500);
+      }, 250);
     };
-    // The owner is closing: terminate the child and settle only once it has exited,
-    // so nothing it spawned keeps writing into HOME or the state folder.
     function onAbort() {
       aborted = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (child.exitCode !== null || child.signalCode !== null) { finish(new DiscoveryAbortedError()); return; }
-      killChild();
+      if (exited) finish(new DiscoveryAbortedError());
+      else stopProbe();
     }
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
     const timeoutTimer = options.timeout > 0
       ? setTimeout(() => {
-        killChild();
+        stopProbe();
         finish(Object.assign(new Error(`Command timed out after ${options.timeout}ms`), {
           killed: true,
           signal: "SIGTERM",
@@ -128,10 +163,10 @@ export const defaultCommandRunner: CommandRunner = (file, args, options) =>
     timeoutTimer?.unref();
 
     const onData = (target: "stdout" | "stderr", chunk: Buffer) => {
-      if (settled) return;
+      if (settled || aborted) return;
       totalBytes += chunk.length;
       if (totalBytes > MAX_RUNNER_BUFFER) {
-        killChild();
+        stopProbe();
         finish(Object.assign(new Error("Command maxBuffer exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }));
         return;
       }
@@ -142,7 +177,7 @@ export const defaultCommandRunner: CommandRunner = (file, args, options) =>
     child.stdout?.on("data", (chunk: Buffer) => onData("stdout", chunk));
     child.stderr?.on("data", (chunk: Buffer) => onData("stderr", chunk));
     child.once("error", error => finish(aborted ? new DiscoveryAbortedError() : error));
-    child.once("close", (code, signal) => {
+    const complete = (code: number | null, signal: NodeJS.Signals | null) => {
       if (aborted) {
         finish(new DiscoveryAbortedError());
       } else if (code === 0 && !signal) {
@@ -155,6 +190,27 @@ export const defaultCommandRunner: CommandRunner = (file, args, options) =>
           stderr,
         }));
       }
+    };
+    if (group) child.once("exit", (code, signal) => {
+      exited = true;
+      if (stopping || settled) {
+        if (aborted && escalated) finish(new DiscoveryAbortedError());
+        return;
+      }
+      forgetProbe(group);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      // A successful rc may legitimately start a background helper holding
+      // the pipes open. Allow final output to drain, then ignore further data
+      // without killing the helper or closing its pipe under it.
+      drainTimer = setTimeout(() => {
+        for (const stream of [child.stdout, child.stderr]) {
+          if (stream && "unref" in stream && typeof stream.unref === "function") stream.unref();
+        }
+        complete(code, signal);
+      }, 100);
+    });
+    child.once("close", (code, signal) => {
+      if (!group || !aborted) complete(code, signal);
     });
   });
 
@@ -264,6 +320,7 @@ export function discoverWindowsEngineDirectories(
       path.win32.join(validHome, ".claude", "local"),
       path.win32.join(validHome, ".kimi-code", "bin"),
       path.win32.join(validHome, ".kimi", "bin"),
+      path.win32.join(validHome, ".opencode", "bin"),
       path.win32.join(validHome, ".dsh", "bin"),
     ] : []),
     ...(piAgent ? [path.win32.join(piAgent, "bin")] : []),
@@ -290,17 +347,49 @@ export function discoverEngineDirectories(
 ): string[] {
   if (platform === "win32") return discoverWindowsEngineDirectories(home, env, existsCheck);
   const root = (key: string, fallback: string) => env[key] && path.posix.isAbsolute(env[key]!) && !/[\x00-\x1f\x7f:]/.test(env[key]!) ? env[key]! : fallback;
+  const optRoot = (key: string) => env[key] && path.posix.isAbsolute(env[key]!) && !/[\x00-\x1f\x7f:]/.test(env[key]!) ? env[key]! : undefined;
   const data = root("XDG_DATA_HOME", path.join(home, ".local/share"));
   const fnm = root("FNM_DIR", fnmDirectory(home, data, platform));
+  const npmPrefix = optRoot("NPM_CONFIG_PREFIX") ?? optRoot("npm_config_prefix");
+  const pnpmHome = optRoot("PNPM_HOME") ?? path.join(data, "pnpm");
+  const homebrewPrefix = optRoot("HOMEBREW_PREFIX");
   const candidates = [
+    ...(platform === "linux" ? [
+      path.join(home, ".local", "bin"),
+      ...(npmPrefix ? [path.join(npmPrefix, "bin")] : []),
+      path.join(home, ".npm-global", "bin"),
+      path.join(home, ".npm-packages", "bin"),
+      pnpmHome,
+      path.join(home, ".yarn", "bin"),
+      path.join(home, ".claude", "bin"),
+      path.join(home, ".claude", "local"),
+      path.join(home, ".kimi-code", "bin"),
+      path.join(home, ".kimi", "bin"),
+      path.join(home, ".dsh", "bin"),
+      path.join(home, ".omp", "bin"),
+    ] : []),
+    path.join(home, ".opencode", "bin"),
     path.join(root("VOLTA_HOME", path.join(home, ".volta")), "bin"),
     path.join(root("BUN_INSTALL", path.join(home, ".bun")), "bin"),
+    path.join(root("CARGO_HOME", path.join(home, ".cargo")), "bin"),
     path.join(root("ASDF_DATA_DIR", path.join(home, ".asdf")), "shims"),
     path.join(root("MISE_DATA_DIR", path.join(data, "mise")), "shims"),
     path.join(fnm, "aliases/default/bin"),
     nvmDefault(root("NVM_DIR", path.join(home, ".nvm"))),
+    ...(platform === "linux" ? [
+      ...(homebrewPrefix ? [path.join(homebrewPrefix, "bin")] : []),
+      path.posix.join("/", "home", "linuxbrew", ".linuxbrew", "bin"),
+      "/usr/local/bin",
+      "/snap/bin",
+      "/var/lib/snapd/snap/bin",
+    ] : []),
   ];
-  return candidates.filter((directory): directory is string => !!directory && !/[\x00-\x1f\x7f:]/.test(directory) && existsCheck(directory));
+  const seen = new Set<string>();
+  return candidates.filter((directory): directory is string => {
+    if (!directory || /[\x00-\x1f\x7f:]/.test(directory) || seen.has(directory)) return false;
+    seen.add(directory);
+    return existsCheck(directory);
+  });
 }
 
 const SHELL_PATH_BEGIN = "__TAROBIRD_SHELL_PATH_BEGIN__";
@@ -407,8 +496,13 @@ export async function probeLoginShellEnvironment(options: {
   const commands = (options.commands ?? []).filter(cmd => /^[A-Za-z0-9._-]+$/.test(cmd));
 
   const { args } = buildShellProbeInvocation(shell, commands);
+  // Discovery is per user, not per project. A replaced app bundle or an
+  // inaccessible launch directory can leave zsh with PWD=".", where older
+  // profile scripts (including nvm) loop while looking for a parent.
+  const cwd = path.posix.isAbsolute(env.HOME) && directoryExists(env.HOME) ? env.HOME : "/";
   const probeEnv: NodeJS.ProcessEnv = {
     ...env,
+    PWD: cwd,
     [SHELL_ENV_PROBE_FLAG]: "1",
     TERM: "dumb",
     DISABLE_AUTO_UPDATE: "true",
@@ -416,7 +510,7 @@ export async function probeLoginShellEnvironment(options: {
   };
 
   try {
-    const { stdout } = await runner(shell, args, { timeout, env: probeEnv, signal: options.signal });
+    const { stdout } = await runner(shell, args, { timeout, cwd, env: probeEnv, signal: options.signal });
     const startIdx = stdout.indexOf(SHELL_PATH_BEGIN);
     const endIdx = stdout.indexOf(SHELL_PATH_END, startIdx >= 0 ? startIdx + SHELL_PATH_BEGIN.length : 0);
     if (startIdx < 0 || endIdx < 0) {

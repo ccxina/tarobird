@@ -6,8 +6,9 @@
 ; Interactive runs keep MUI's behaviour: a saved language is used, otherwise the
 ; dialog asks. A /P run never asks: it uses the saved language when it is one of
 ; this setup's languages; otherwise Simplified Chinese when the Windows display
-; language is Chinese and English for every other language (not NSIS's own
-; fallback, the first language of the script). A /P run also never saves a
+; language is Chinese, Japanese when it is Japanese and English for every
+; other language (not NSIS's own fallback, the first language of the script).
+; A /P run also never saves a
 ; language nobody chose: the installer puts the saved value back as it found
 ; it (BirdKeepSavedLanguage), so the next interactive run still asks.
 ; /S is unchanged: MUI never shows the dialog there and never saves.
@@ -22,12 +23,16 @@ Var BirdLanguageValue
 !macro BirdPassiveLanguagePick
   ${If} $1 == ${LANG_SIMPCHINESE}
   ${OrIf} $1 == ${LANG_ENGLISH}
+  ${OrIf} $1 == ${LANG_JAPANESE}
     StrCpy $0 $1
   ${Else}
-    ; Primary language: the low 10 bits of a LANGID; LANG_CHINESE is 0x04.
+    ; Primary language: the low 10 bits of a LANGID; LANG_CHINESE is 0x04,
+    ; LANG_JAPANESE is 0x11.
     IntOp $0 $0 & 0x3FF
     ${If} $0 = 4
       StrCpy $0 ${LANG_SIMPCHINESE}
+    ${ElseIf} $0 = 0x11
+      StrCpy $0 ${LANG_JAPANESE}
     ${Else}
       StrCpy $0 ${LANG_ENGLISH}
     ${EndIf}
@@ -88,7 +93,9 @@ Var BirdLanguageValue
 ; already uses, for exactly the time the uninstaller runs:
 ;   BirdLendLanguage, right before ExecWait: when the saved value is not already
 ;     $LANGUAGE, remember what was there (or that nothing was) and save $LANGUAGE.
-;     A matching saved 2052 or 1033 is not touched.
+;     A matching saved 2052, 1033 or 1041 is not touched. The 1.5.0 and 1.5.1
+;     uninstallers have no Japanese; lent 1041, NSIS is expected to use their
+;     first language (not checked on Windows).
 ;   BirdReturnLanguage, right after ExecWait returns, whatever the exit code
 ;     (finished, failed, cancelled, could not start) and before the installer
 ;     judges it: when the value is still the lent one, put back what was found

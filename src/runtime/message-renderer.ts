@@ -4,7 +4,7 @@ import { hostT } from "../locales/index.js";
 
 import type { Locale } from "./locale.js";
 export type { Locale } from "./locale.js";
-export type EngineName = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp";
+export type EngineName = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "opencode";
 
 // Bounded reply chunks preserve the existing shared command contract.
 export function chunkReplyMessage(text: string, limit = 4000): string[] {
@@ -94,7 +94,8 @@ function extractDiagnosticHttpTarget(detail: string): string | undefined {
   }
 }
 
-function renderEngineName(engine: EngineName | undefined): "Codex" | "Claude" | "Kimi" | "DeepSeek" | "Antigravity" | "Pi" | "oh-my-pi" | undefined {
+function renderEngineName(engine: EngineName | undefined): "Codex" | "Claude" | "Kimi" | "DeepSeek" | "Antigravity" | "Pi" | "oh-my-pi" | "OpenCode" | undefined {
+  if (engine === "opencode") return "OpenCode";
   if (engine === "omp") return "oh-my-pi";
   if (engine === "pi") return "Pi";
   if (engine === "codex") {
@@ -115,7 +116,7 @@ function renderEngineName(engine: EngineName | undefined): "Codex" | "Claude" | 
   return undefined;
 }
 
-function inferEngineName(detail: string, target: string | undefined, engine?: EngineName): "Codex" | "Claude" | "Kimi" | "DeepSeek" | "Antigravity" | "Pi" | "oh-my-pi" | "Engine" {
+function inferEngineName(detail: string, target: string | undefined, engine?: EngineName): "Codex" | "Claude" | "Kimi" | "DeepSeek" | "Antigravity" | "Pi" | "oh-my-pi" | "OpenCode" | "Engine" {
   const explicitEngineName = renderEngineName(engine);
   if (explicitEngineName) {
     return explicitEngineName;
@@ -136,6 +137,9 @@ function inferEngineName(detail: string, target: string | undefined, engine?: En
   }
   if (normalized.includes("antigravity") || normalized.includes("agy")) {
     return "Antigravity";
+  }
+  if (normalized.includes("opencode")) {
+    return "OpenCode";
   }
   return "Engine";
 }

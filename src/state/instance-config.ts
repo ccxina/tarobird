@@ -34,7 +34,7 @@ import { isExtendedCodexEffort, knownCodexModelSupportsEffort } from "../codex/m
 import { normalizeCodexServiceTier, normalizeOmpServiceTier } from "../client-protocol/speed.js";
 
 export type { EffortLevel };
-export type InstanceEngine = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "custom-acp";
+export type InstanceEngine = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "opencode" | "custom-acp";
 
 export const CLAUDE_MODEL_CHOICES = [
   "claude-opus-5-5[1m]",
@@ -51,7 +51,8 @@ export const ANTIGRAVITY_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max
 // DSH reasoning levels are model-owned. This is the shared protocol vocabulary,
 // not a model capability list; catalog/settings and the native adapter validate
 // the exact route. Empty means default, while off is an explicit native choice.
-export const DEEPSEEK_EFFORT_LEVELS = EFFORT_LEVELS;
+// `persistent` is Codex-only.
+export const DEEPSEEK_EFFORT_LEVELS: readonly EffortLevel[] = EFFORT_LEVELS.filter(level => level !== "persistent");
 
 export function isEffortLevel(value: unknown): value is EffortLevel {
   return typeof value === "string" && EFFORT_LEVELS.includes(value as EffortLevel);
@@ -64,19 +65,22 @@ export function getEngineEffortValidationError(
 ): string | undefined {
   if (effort === undefined) return undefined;
   if (engine === "deepseek") return DEEPSEEK_EFFORT_LEVELS.includes(effort) ? undefined : "Unknown DeepSeek Harness effort";
-  if (engine === "pi" || engine === "omp") return effort === "ultra" ? `${engine === "omp" ? "omp" : "Pi"} thinking supports off, minimal, low, medium, high, xhigh, or max` : undefined;
+  if (engine === "pi" || engine === "omp") return effort === "ultra" || effort === "persistent" ? `${engine === "omp" ? "omp" : "Pi"} thinking supports off, minimal, low, medium, high, xhigh, or max` : undefined;
+  if (engine === "opencode") return effort === "ultra" || effort === "persistent" ? "OpenCode effort supports off, minimal, low, medium, high, xhigh, or max" : undefined;
   if (effort === "off" || effort === "minimal") return "This engine does not support Pi thinking levels";
   if (engine === "codex" && isExtendedCodexEffort(effort) && knownCodexModelSupportsEffort(model, effort) !== true) {
     return "The selected Codex model does not support this effort";
   }
-  if (engine === "claude" && effort === "ultra") {
+  if (engine === "claude" && (effort === "ultra" || effort === "persistent")) {
     return "Claude effort supports only low, medium, high, xhigh, or max";
   }
-  // Official Claude model capability matrix: older/Haiku models do not all
-  // support the CLI's five accepted level names. Aliases follow the CLI model.
+  // Official Claude model capability matrix: legacy models (3.x, Haiku 4.x,
+  // Sonnet 4.0/4.5, Opus 4.0) do not support the CLI's effort levels. Aliases
+  // (`opus`, `sonnet`, `haiku`) follow the installed CLI model (e.g. Haiku 5.5
+  // in Claude Code 2.1.341+ supports low/medium/high/xhigh/max).
   if (engine === "claude" && model) {
     const name = model.toLowerCase().replace(/\[1m\]$/, "").replaceAll(".", "-");
-    if (/haiku|sonnet-4-[05]|opus-4(?:-0)?(?:-20|$)|sonnet-3|opus-3/.test(name)) return "This Claude model does not support effort";
+    if (/haiku-[34](?:$|[^0-9])|(?:^|[-/])3(?:-\d+)?-haiku|sonnet-4-[05]|opus-4(?:-0)?(?:-20|$)|sonnet-3|opus-3/.test(name)) return "This Claude model does not support effort";
     if (effort === "xhigh" && /(?:opus|sonnet)-4-6/.test(name)) return "This Claude model does not support xhigh";
     if (["xhigh", "max"].includes(effort) && /opus-4-5/.test(name)) return "This Claude model supports only low, medium, or high";
   }
@@ -227,7 +231,7 @@ function sanitizeConfigCompatibility(config: ConfigFile, configPath: string): Co
       ? "DeepSeek Harness effort is not recognized"
       : engine === "kimi"
         ? "Kimi ACP supports only low, high, and max"
-        : engine === "claude" || engine === "pi" || engine === "omp"
+        : engine === "claude" || engine === "pi" || engine === "omp" || engine === "opencode"
           ? reason
           : "the selected Codex model does not advertise that effort";
   console.error(
@@ -249,7 +253,7 @@ export interface GroupModeConfig {
 }
 
 const VALID_EFFORT_LEVELS: EffortLevel[] = [...EFFORT_LEVELS];
-const VALID_CLAUDE_EFFORT_LEVELS: EffortLevel[] = VALID_EFFORT_LEVELS.filter((level) => level !== "ultra");
+const VALID_CLAUDE_EFFORT_LEVELS: EffortLevel[] = VALID_EFFORT_LEVELS.filter((level) => level !== "ultra" && level !== "persistent");
 const VALID_KIMI_EFFORT_LEVELS: EffortLevel[] = [...KIMI_EFFORT_LEVELS];
 const VALID_ANTIGRAVITY_EFFORT_LEVELS: EffortLevel[] = [...ANTIGRAVITY_EFFORT_LEVELS];
 
@@ -433,7 +437,7 @@ export function applyEngineSelection(
 ): { clearedModel: boolean; enabledFullAuto: boolean } {
   if ((engine === "pi" || engine === "omp" || engine === "custom-acp") && config.role === "dispatcher") throw new Error(engine === "omp" ? "omp is available for ordinary Bots, not Superagent Bots." : engine === "custom-acp" ? "Custom ACP agents are available for ordinary Bots, not Superagent Bots." : "Pi is available for ordinary Bots, not Superagent Bots.");
   const previousEngine =
-    config.engine === "claude" || config.engine === "codex" || config.engine === "antigravity" || config.engine === "kimi" || config.engine === "deepseek" || config.engine === "pi" || config.engine === "omp" || config.engine === "custom-acp"
+    config.engine === "claude" || config.engine === "codex" || config.engine === "antigravity" || config.engine === "kimi" || config.engine === "deepseek" || config.engine === "pi" || config.engine === "omp" || config.engine === "opencode" || config.engine === "custom-acp"
       ? config.engine
       : undefined;
   const hadModelOverride = typeof config.model === "string" && config.model.trim().length > 0;
@@ -443,8 +447,8 @@ export function applyEngineSelection(
     delete config.customAgentId;
   }
 
-  if ((engine === "pi" || engine === "omp" || engine === "custom-acp") && previousEngine !== engine) {
-    // Follow Pi/omp/custom-acp's own default, not another engine's reasoning override.
+  if ((engine === "pi" || engine === "omp" || engine === "opencode" || engine === "custom-acp") && previousEngine !== engine) {
+    // Follow Pi/omp/OpenCode/custom-acp's own default, not another engine's reasoning override.
     delete config.effort;
     if (config.approvalMode === "full-auto") config.approvalMode = "normal";
   }
@@ -579,7 +583,7 @@ export async function loadInstanceConfig(stateDir: string): Promise<InstanceConf
 
   const effort = VALID_EFFORT_LEVELS.includes(config.effort as EffortLevel) ? config.effort as EffortLevel : undefined;
   return {
-    engine: config.engine === "claude" || config.engine === "antigravity" || config.engine === "kimi" || config.engine === "deepseek" || config.engine === "pi" || config.engine === "omp" || config.engine === "custom-acp" ? config.engine : "codex",
+    engine: config.engine === "claude" || config.engine === "antigravity" || config.engine === "kimi" || config.engine === "deepseek" || config.engine === "pi" || config.engine === "omp" || config.engine === "opencode" || config.engine === "custom-acp" ? config.engine : "codex",
     ...(config.engine === "custom-acp" && typeof config.customAgentId === "string" && config.customAgentId.trim() ? { customAgentId: config.customAgentId.trim() } : {}),
     ...(config.role === "dispatcher" ? { role: "dispatcher" as const } : {}),
     claudeChrome: config.claudeChrome === true,
@@ -696,7 +700,7 @@ export async function updateInstanceApprovalMode(
     const engine: InstanceEngine = config.engine === "claude"
       || config.engine === "antigravity"
       || config.engine === "kimi"
-      || config.engine === "deepseek" || config.engine === "pi" || config.engine === "omp" || config.engine === "custom-acp"
+      || config.engine === "deepseek" || config.engine === "pi" || config.engine === "omp" || config.engine === "opencode" || config.engine === "custom-acp"
       ? config.engine
       : "codex";
     config.approvalMode = approvalMode;

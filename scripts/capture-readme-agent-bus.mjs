@@ -116,7 +116,7 @@ try {
       await page.getByLabel(anyReadmeLabel('主机名称')).fill(data.host);
       await prepareReadmePairing(page, hub);
       await pairReadmeDevice(page, hub);
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       await readmePreferences(page, locale, 'conversations');
       await page.reload();
       await page.locator('.host-workspace:not([hidden]) .agent-bus-saved').click();

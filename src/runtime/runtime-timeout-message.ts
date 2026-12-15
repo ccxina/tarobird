@@ -1,7 +1,7 @@
 import { hostT } from "../locales/index.js";
 import type { Locale } from "./locale.js";
 
-export type RuntimeTimeoutEngine = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "custom-acp";
+export type RuntimeTimeoutEngine = "codex" | "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "opencode" | "custom-acp";
 export type RuntimeTimeoutAction = "status" | "on" | "off";
 
 export function renderRuntimeTimeoutMessage(
@@ -21,7 +21,7 @@ function renderEngineTimeoutMessage(
   action: RuntimeTimeoutAction,
   locale: Locale,
 ): string {
-  const name = engine === "omp" ? "oh-my-pi (omp)" : engine === "pi" ? "Pi" : engine === "deepseek"
+  const name = engine === "opencode" ? "OpenCode" : engine === "omp" ? "oh-my-pi (omp)" : engine === "pi" ? "Pi" : engine === "deepseek"
     ? "DeepSeek Harness"
     : engine === "claude"
       ? "Claude"

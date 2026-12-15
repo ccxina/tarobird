@@ -13,9 +13,9 @@
       "sha256": "365a70a7eb3956d9b9a96086058ebe04e1dbd8e291a756ad964e8a283fbd6d38"
     },
     {
-      "name": "gemini",
-      "url": "https://raw.githubusercontent.com/lobehub/lobe-icons/bcdb7c82792a854c2967f7328e11a30205ea584d/packages/static-svg/icons/gemini.svg",
-      "sha256": "87d5b3c4be75a66f54c1936482a263df68185545b741129badd1b7c2449c18d3"
+      "name": "antigravity",
+      "url": "https://raw.githubusercontent.com/lobehub/lobe-icons/bcdb7c82792a854c2967f7328e11a30205ea584d/packages/static-svg/icons/antigravity-color.svg",
+      "sha256": "652128cf55a28bb958563ee372d0bd00208d9e6fd446f523f77aafd811eef8ca"
     },
     {
       "name": "deepseek",
@@ -24,8 +24,54 @@
     },
     {
       "name": "kimi",
-      "url": "https://raw.githubusercontent.com/lobehub/lobe-icons/bcdb7c82792a854c2967f7328e11a30205ea584d/packages/static-svg/icons/kimi.svg",
-      "sha256": "ed08131b46acf70e6e2144eceb775e74098b58ea65fa21eaee04be7b05cfe63b"
+      "url": "https://raw.githubusercontent.com/lobehub/lobe-icons/bcdb7c82792a854c2967f7328e11a30205ea584d/packages/static-svg/icons/kimi-color.svg",
+      "sha256": "fb386854f341fa4d03ffcc21827eee59ae72ec9bb0542479177ce20ae619ddfb",
+      "note": "Black letter variant for light surfaces. The blue dot is unchanged."
+    },
+    {
+      "name": "kimi-dark",
+      "url": "https://raw.githubusercontent.com/lobehub/lobe-icons/bcdb7c82792a854c2967f7328e11a30205ea584d/packages/static-svg/icons/kimi-color.svg",
+      "sha256": "74a7292aeb0220445d14c5d397d75760e2e8c6ed6a9e5fe4f3023471bf62a9ff"
+    },
+    {
+      "name": "pi",
+      "repository": "https://github.com/earendil-works/pi",
+      "revision": "8502d13628df8a2899aa74d7bad55bb660e1403e",
+      "url": "https://pi.dev/favicon.svg",
+      "upstreamPath": "apps/p4-mac/App/AppIcon.icon/Assets/pi-logo-on-light.svg",
+      "license": "MIT (Copyright (c) 2026 Earendil Inc.); nominative trademark notice in third-party/licenses/pi-mark.txt",
+      "sha256": "f3d267fcef20d39070cd899a69a3644477fda23bd8ab1dfcdbb052d1578bc998",
+      "note": "Official 4x4 geometric Pi mark normalized to a 24x24 currentColor monochrome SVG mask matching sibling brand icons."
+    },
+    {
+      "name": "omp",
+      "repository": "https://github.com/cloveric/tarobird",
+      "revision": "ffb0b70ded29f0af65ae39ab51634374825c17b8",
+      "license": "AGPL-3.0-only",
+      "sha256": "15487d2733fa772a2c3a9f716dae8e83de560347d876277a9ce0b4dbf2423b28",
+      "note": "Original monochrome geometric SVG icon authored in this repository for the oh-my-pi (omp) engine."
+    },
+    {
+      "name": "omp-color",
+      "repository": "https://github.com/can1357/oh-my-pi",
+      "revision": "0bc4fde72f813bbefc64acde1da22ae4cbc36b25",
+      "license": "MIT",
+      "url": "https://raw.githubusercontent.com/can1357/oh-my-pi/0bc4fde72f813bbefc64acde1da22ae4cbc36b25/site/public/favicon.svg",
+      "sha256": "d66cd359fe20f0fe8768082dfa741ee85fadd1d28145b5d2cf9d2243625265e9"
+    },
+    {
+      "name": "opencode",
+      "repository": "https://github.com/anomalyco/opencode",
+      "license": "MIT",
+      "sha256": "8fb1cffb7171c85d4c12a8219250f31a397e316b53e94ca14c171452eb3efed7",
+      "url": "https://opencode.ai/brand/files/opencode-logo-transparent-light.svg"
+    },
+    {
+      "name": "opencode-dark",
+      "repository": "https://github.com/anomalyco/opencode",
+      "license": "MIT",
+      "sha256": "502ff18efbef0432d8a702481669767c0738d744d18c45d6c3bd3b776d2d6a8e",
+      "url": "https://opencode.ai/brand/files/opencode-logo-transparent-dark.svg"
     }
   ]
 }

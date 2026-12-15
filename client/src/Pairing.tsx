@@ -10,12 +10,13 @@ import type { HubConnection } from "./connection.js";
 import { BrandMark, PairingIntro } from "./BrandScenes.js";
 import { connectionConfiguration, multipathConfiguration } from "./connection-routes.js";
 import { orderedRoutes, type Deployment } from "../../src/client-protocol/routes.js";
+import { wireDevicePlatform } from "../../src/client-protocol/device-platform.js";
 import { createIdentity, randomNonce } from "./identity.js";
 import { cache, type Route, type Identity, type PendingPairing } from "./storage.js";
 import { nativePlatform, deleteNativeIdentity } from "./native.js";
 import { t, useLocale } from "./i18n.js";
 import { hubFetch, usesPinnedTransport } from "./transport.js";
-import { connectionDiagnosticCode, connectionErrorMessage, connectionVerificationFailure, connectionVerificationMessage, nativeLifecycleErrorCode, preferredVerificationDiagnostic, validHubPublicKey } from "./connection-verification.js";
+import { connectionDiagnosticCode, connectionErrorMessage, connectionVerificationFailure, connectionVerificationMessage, linuxSecretServiceMessage, localActionErrorMessage, nativeLifecycleErrorCode, preferredVerificationDiagnostic, validHubPublicKey } from "./connection-verification.js";
 import { classifyRouteKind, diagnoseRouteFailures, routeDiagnosisMessage, type RouteDiagnosis, type RouteFailureAttempt } from "./route-diagnostics.js";
 import { pairingInviteError } from "./pairing-invite-errors.js";
 import { inspectBrowserPairingHash, stripBrowserPairingHash, type ConnectPayload } from "./web-browser.js";
@@ -36,7 +37,7 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
   useLocale();
   const [preparedLocal, setPreparedLocal] = useState<Identity>();
   const saveLocal = async (identity: Identity, name: string) => { if (save) await save(identity, name); else await cache.saveIdentity(identity); setPreparedLocal(identity); setName(name); };
-  const platform = nativePlatform(), desktop = platform === "macos" || platform === "windows", phone = platform === "ios" || platform === "android";
+  const platform = nativePlatform(), desktop = platform === "macos" || platform === "windows" || platform === "linux", phone = platform === "ios" || platform === "android";
   const [remote, setRemote] = useState(!!pendingConnection?.identity.pendingPairing), [manual, setManual] = useState(platform === "web");
   const [hostName, setHostName] = useState(t("我的主机"));
   const [scan, setScan] = useState(false), [inputMode, setInputMode] = useState<"scan" | "text" | "image">("scan"), [optionsOpen, setOptionsOpen] = useState(false), [expectedKey, setExpectedKey] = useState<string>();
@@ -94,7 +95,22 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
     ...relays.map((route) => { try { return new URL(route.url).hostname || route.url; } catch { return route.url; } }).filter(Boolean),
   ].filter((host, index, all) => all.indexOf(host) === index);
   const routeSummary = routeHosts.length ? routeHosts.join(" · ") : t("VPS 中转");
-  const existingStatus = expectedKey && !pending ? existingHostStatus?.(expectedKey) : undefined;
+  const existingStatus = trustedKey && !pending ? existingHostStatus?.(trustedKey) : undefined;
+  const existingHostNotice = existingStatus === "revoked"
+    ? (platform === "web"
+      ? t("此浏览器在该主机上的旧授权已失效。请先在「此设备的连接」中移除旧连接，再点击下方「配对此设备」。")
+      : t("此设备在该主机上的旧授权已失效。请先在「此设备的连接」中移除旧连接，再点击下方「配对此设备」。"))
+    : existingStatus === "pairing-required"
+      ? t("此安装不能使用该主机的旧设备授权。请先在「此设备的连接」中移除旧连接，再点击下方「配对此设备」。")
+      : existingStatus === "mismatch"
+        ? t("此设备保存的该主机连接与本地缓存不一致。请先在「此设备的连接」中移除旧连接，再点击下方「配对此设备」。")
+        : existingStatus === "removing"
+          ? t("这台主机的旧连接尚未清理完成。请先在「此设备的连接」中完成清理，再点击下方「配对此设备」。")
+          : existingStatus === "paired"
+            ? (platform === "web"
+              ? t("此浏览器已配对这台主机。如需重新配对，请先在「此设备的连接」中移除旧连接，或返回会话继续使用。")
+              : t("此设备已配对这台主机。如只需更新地址，请在「此设备的连接」中打开连接设置；如需重新配对，请先移除旧连接，再点击下方「配对此设备」。"))
+            : undefined;
   const tailscaleRoute = matchedLegacyDirect?.name === "Tailscale" || directRouteKind === "tailscale";
   const lanRoute = directRouteKind === "lan";
   const status = useSyncExternalStore(connection ? (notify) => connection.subscribe(notify) : noopSubscribe, () => connection?.state ?? idle);
@@ -128,9 +144,15 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
       .finally(() => { admission.current = false; setBusy(false); });
   };
   const applyBrowserImport = (item: BrowserPairingImport) => {
-    if (item.error) { showError(item.error); return; }
+    if (item.error) {
+      if (desktop) setRemote(true);
+      showError(item.error);
+      return;
+    }
     const payload = item.payload;
     if (!payload) return;
+    const fromBrowser = item.source !== "deep-link";
+    if (desktop) setRemote(true);
     const activePendingConnection = connection?.identity.pendingPairing ? connection : pendingConnection?.identity.pendingPairing ? pendingConnection : undefined;
     if (activePendingConnection?.identity.pendingPairing) {
       if (payload.hubPublicKey === activePendingConnection.identity.hubPublicKey) {
@@ -142,7 +164,7 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
       setAnother(true); setIdentity(undefined); setRequestError(undefined);
     }
     imported.current = true;
-    setFromBrowserLink(true);
+    setFromBrowserLink(fromBrowser);
     setInvite(payload.invite);
     setDeployment(payload.deployment);
     // Same bookkeeping as a scanned code: the candidate list always belongs to
@@ -157,6 +179,7 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
     setManual(false);
     setOptionsOpen(false);
     clearError();
+    setRouteFailure(undefined);
   };
   const applyBrowserImportRef = useRef(applyBrowserImport);
   applyBrowserImportRef.current = applyBrowserImport;
@@ -193,7 +216,7 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
   }, [identity, pending, status.status, connected, desktop, remote]);
 
   const requestPair = async (device: Identity, route: Route, key: string, request: NonNullable<PendingPairing["request"]>): Promise<PendingPairing> => {
-    const response = await hubFetch(route.url, "/api/pair", key, { method: "POST", signal: timeoutSignal(usesPinnedTransport() ? 15_000 : 10_000), body: JSON.stringify({ deviceId: device.deviceId, name: device.name, platform: device.platform ?? "web", publicKey: device.publicKey, ...request }) });
+    const response = await hubFetch(route.url, "/api/pair", key, { method: "POST", signal: timeoutSignal(usesPinnedTransport() ? 15_000 : 10_000), body: JSON.stringify({ deviceId: device.deviceId, name: device.name, platform: wireDevicePlatform(device.platform), publicKey: device.publicKey, ...request }) });
     const result = await response.json() as { code: string; expiresAt: number; hubPublicKey: string; serverTime?: number; error?: string };
     if (!response.ok) {
       const invitationError = pairingInviteError(result.error); if (invitationError) throw new PairingRequestError(result.error!, invitationError);
@@ -282,7 +305,7 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
     } catch (e) {
       if (created && !persisted) { if (discard) await discard(created).catch(() => undefined); else if (created.keyRef) await deleteNativeIdentity(created.keyRef).catch(() => undefined); }
       if (e instanceof PairingDiagnosticError) showError(e.message, e.diagnostic);
-      else showError(connectionVerificationMessage(connectionVerificationFailure(e)) ?? (e instanceof Error ? e.message : t("连接失败")), connectionDiagnosticCode(e));
+      else showError(linuxSecretServiceMessage(e, platform) ?? localActionErrorMessage(e, t("连接失败"), "pairing"), connectionDiagnosticCode(e));
     } finally { admission.current = false; setBusy(false); }
   };
   const submitPending = async () => {
@@ -416,7 +439,7 @@ export function Pairing({ connected, save, beforePair, discard, cancel, pendingC
         <button type="button" className="pairing-scan full" disabled={busy} onClick={(event) => { event.currentTarget.focus(); setInputMode("scan"); setScan(true); }}><QrCode size={20} aria-hidden="true"/>{t("扫描连接二维码")}</button>
         </div>}
         {expectedKey && <div className="pairing-import" role="status"><Monitor size={18}/><div><strong>{fromBrowserLink ? t("已读取浏览器配对链接") : t("已读取主机信息")}</strong><p className="muted">{importedDirects.length > 1 ? t("{0} 等 {1} 个候选地址{2}", directHost || address, importedDirects.length, relays.length ? t(" + 中转") : "") : routeSummary}</p>{(reviewing || fromBrowserLink || (!fromBrowserLink && !!routeFailure)) && <p className="pairing-import-state">{fromBrowserLink ? t("点击下方「配对此设备」，再在已配对设备上确认 8 位配对码。") : routeFailure ? t("主机信息已读取，连接或校验失败；请按下方具体提示处理。") : t("尚未连接，请继续完成下方配对。")}</p>}</div><button type="button" disabled={busy} onClick={() => { setInputMode("text"); setScan(true); }}>{t("更换连接信息")}</button></div>}
-        {existingStatus && <div className="pairing-existing-host" role="status"><p>{existingStatus === "revoked" ? t("此浏览器在该主机上的旧授权已失效。请先在「此设备的连接」中移除旧连接，再点击下方「配对此设备」。") : t("此浏览器已配对这台主机。如需重新配对，请先在「此设备的连接」中移除旧连接，或返回会话继续使用。")}</p>{manageConnections && <button type="button" className="secondary" disabled={busy} onClick={manageConnections}>{t("打开此设备的连接")}</button>}</div>}
+        {existingHostNotice && <div className="pairing-existing-host" role="status"><p>{existingHostNotice}</p>{manageConnections && <button type="button" className="secondary" disabled={busy} onClick={manageConnections}>{t("打开此设备的连接")}</button>}</div>}
         {!reviewing && routeHint}
         {(manual || expectedKey) && <>
           <label>{t("设备名称")}<input value={name} required maxLength={100} disabled={busy} aria-describedby="pairing-device-name-help" onChange={(e) => setName(e.target.value)}/></label><p id="pairing-device-name-help" className="settings-note muted">{t("确认一个其他设备也能认出的名称，例如 MacBook Pro 或 vivo 手机。")}</p>

@@ -306,7 +306,7 @@ describe("per-conversation reasoning effort override (#343)", () => {
     await mkdir(codexDir, { recursive: true });
     await mkdir(claudeDir, { recursive: true });
     const codexConfig = { engine: "codex", model: "gpt-5.4", effort: "medium", locale: "zh" };
-    const claudeConfig = { engine: "claude", model: "haiku", locale: "zh" };
+    const claudeConfig = { engine: "claude", model: "claude-haiku-4-5-20251001", locale: "zh" };
     await writeFile(path.join(codexDir, "config.json"), JSON.stringify(codexConfig));
     await writeFile(path.join(claudeDir, "config.json"), JSON.stringify(claudeConfig));
 
@@ -314,7 +314,7 @@ describe("per-conversation reasoning effort override (#343)", () => {
     const codexSecret = randomBytes(32).toString("base64url");
     const claudeSecret = randomBytes(32).toString("base64url");
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'codex','gpt-5.4','medium')", ["codex_bot", "Codex", hashSecret(codexSecret)]);
-    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'claude','haiku','')", ["claude_haiku", "Claude Haiku", hashSecret(claudeSecret)]);
+    await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine,model,effort) VALUES(?,?,?,'claude','claude-haiku-4-5-20251001','')", ["claude_haiku", "Claude Haiku", hashSecret(claudeSecret)]);
     await hub.store.db.run("INSERT INTO users(id,name,role) VALUES('member','Member','member')");
     await hub.store.db.run("INSERT INTO bot_grants(user_id,bot_id) VALUES('member','codex_bot')");
 
@@ -336,7 +336,7 @@ describe("per-conversation reasoning effort override (#343)", () => {
       secret: claudeSecret,
       botId: "claude_haiku",
       engine: "claude",
-      model: "haiku",
+      model: "claude-haiku-4-5-20251001",
       effort: "",
       runtime: createCoreServiceRuntime(),
       bridge: {

@@ -1,5 +1,5 @@
 import { preparePairing } from "./fixtures/pairing-invite.js";
-import { showDisconnectedBots, openMobileSearch } from "./fixtures/mobile.js";
+import { showDisconnectedBots, openMobileSearch, openWorkspacePage } from "./fixtures/mobile.js";
 import { test, expect, type Page } from "@playwright/test";
 import { mobileHome } from "./fixtures/mobile.js";
 import { openSettings, closeSettings } from "./fixtures/settings.js";
@@ -11,7 +11,7 @@ import { HubServer } from "../../src/hub/server.js";
 async function pair(page: Page, hub: HubServer) {
   await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
-  await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect((page.viewportSize()?.width ?? 1360) <=760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeVisible();
+  await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect((page.viewportSize()?.width ?? 1360) <=760 ? mobileHome(page) : page.locator(".connection-pill.online")).toBeAttached();
 }
 async function search(page: Page, query: string) {
   const menu = page.getByRole("button", { name: "打开会话列表", exact: true });
@@ -325,10 +325,14 @@ test("desktop conversation search scopes every page, supports keyboard navigatio
     await hub.store.publishBotMessage("alpha", { conversationId: other.id, blocks: [{ type: "text", text: "共同记录：其他会话独有内容" }] });
     await pair(page, hub); await showDisconnectedBots(page); await page.locator(".conversation-row").filter({ hasText: "当前项目" }).click();
     await page.getByRole("textbox", { name: "消息", exact: true }).fill("搜索时保留这份草稿");
-    const trigger = page.getByRole("button", { name: "搜索当前对话", exact: true });
-    await expect(trigger).toBeVisible();
+    // Desktop: 搜索当前对话 is the first item of the ⋯ menu (and ⌘F); the header has no separate button.
+    const more = page.getByRole("button", { name: "更多聊天操作", exact: true }), composer = page.getByRole("textbox", { name: "消息", exact: true });
+    const openSearch = async () => { await more.click(); await page.locator(".chat-menu").getByRole("button", { name: /^搜索当前对话/ }).click(); };
+    await expect(page.locator(".conversation-header").getByRole("button", { name: "搜索当前对话", exact: true })).toHaveCount(0);
+    await more.click(); await expect(page.locator(".chat-menu").getByRole("button").first()).toContainText("搜索当前对话");
     await page.screenshot({ path: info.outputPath("conversation-search-entry.png"), animations: "disabled" });
-    await trigger.click();
+    await page.keyboard.press("Escape");
+    await openSearch();
     const results = page.locator(".search-results"), items = results.locator(":scope > button");
     const input = results.getByRole("textbox", { name: "搜索关键词", exact: true });
     await expect(input).toBeFocused();
@@ -346,21 +350,21 @@ test("desktop conversation search scopes every page, supports keyboard navigatio
       await expect(page.getByRole("heading", { name: "搜索当前对话", exact: true })).toBeVisible(); await expect(input).toBeFocused();
       await input.fill("其他会话独有内容"); await input.press("Enter");
       await expect(results).toContainText("没有找到匹配的消息"); await expect(items).toHaveCount(0);
-      await page.keyboard.press("Escape"); await expect(trigger).toBeFocused();
+      await page.keyboard.press("Escape"); await expect(composer).toBeFocused();
       await expect(page.getByRole("textbox", { name: "消息", exact: true })).toHaveValue("搜索时保留这份草稿");
     }
     // The sidebar always searches all chats; Cmd+F switches back to this one.
-    await trigger.click(); await search(page, "其他会话独有内容");
+    await openSearch(); await search(page, "其他会话独有内容");
     await expect(page.locator(".conversation-header")).toContainText("搜索范围：搜索测试主机 · 全部对话");
     await expect(items).toHaveCount(1); await expect(items.first()).toContainText("另一个项目");
     await page.keyboard.press("Meta+f");
     await expect(page.getByRole("heading", { name: "搜索当前对话", exact: true })).toBeVisible(); await expect(input).toBeFocused();
     await page.keyboard.press("Escape");
     await page.locator(".conversation-row").filter({ hasText: "另一个项目" }).click();
-    await trigger.click(); await input.fill("其他会话独有内容"); await input.press("Enter");
+    await openSearch(); await input.fill("其他会话独有内容"); await input.press("Enter");
     await expect(items).toHaveCount(1); await expect(page.locator(".conversation-header")).toContainText("搜索范围：搜索测试主机 · 另一个项目");
-    await results.getByRole("button", { name: "关闭搜索", exact: true }).click(); await expect(trigger).toBeFocused();
-    await page.getByRole("button", { name: "打开连接设置", exact: true }).click();
+    await results.getByRole("button", { name: "关闭搜索", exact: true }).click(); await expect(composer).toBeFocused();
+    await openWorkspacePage(page, "连接状态与线路");
     await expect(page.getByRole("dialog", { name: "连接状态与线路", exact: true })).toBeVisible();
     await page.keyboard.press("Meta+f");
     await expect(page.getByRole("dialog", { name: "连接状态与线路", exact: true })).toBeVisible(); await expect(results).toHaveCount(0);
@@ -382,7 +386,7 @@ test("conversation search refuses unsupported host filters instead of showing ot
       await page.route("**/api/search/page?*", route => route.fulfill(mode === "rejected"
         ? { status: 400, json: { error: "invalid_request" } }
         : { json: { items: [{ id: "other_message", conversationId: "other_chat", createdAt: 1, excerpt: "不应显示的其他对话" }], nextCursor: null } }));
-      await page.getByRole("button", { name: "搜索当前对话", exact: true }).click();
+      await page.keyboard.press("Meta+f");
       await expect(page.locator(".search-results").getByRole("alert")).toHaveText("主机尚不支持当前对话搜索，请更新 TaroBird 主机后重试。");
       await expect(page.locator(".search-results")).not.toContainText("不应显示的其他对话");
       await page.keyboard.press("Escape"); await page.unroute("**/api/search/page?*");

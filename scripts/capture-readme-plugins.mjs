@@ -37,9 +37,9 @@ try {
       await page.getByLabel(anyReadmeLabel('主机名称')).fill(n.host);
       await page.getByLabel(anyReadmeLabel('Hub 地址')).fill(hub.url);
       await prepareReadmePairing(page, hub); await pairReadmeDevice(page, hub);
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       await readmePreferences(page, locale); await page.reload();
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       const market = page.getByRole('button', { name: label('插件市场'), exact: true }).filter({ visible: true });
       const openMarket = async () => {
         if (!await market.count()) await page.getByRole('button', { name: /^(?:工作台：|Workspace:|ワークスペース：)/ }).filter({ visible: true }).click();

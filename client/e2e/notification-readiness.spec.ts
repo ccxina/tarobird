@@ -184,6 +184,23 @@ for (const [topics, detail] of [["none", "请先更新主机"], ["com.tarocub.cl
  expect(await page.evaluate(() => window.readinessFixture.fixture.writes)).toEqual([]);
 });
 
+for (const [topics, detail] of [["none", "请先更新主机"], ["com.tarocub.client", "允许此 App 的标识"]] as const) test(`iOS enable toggle is blocked upfront when the Host cannot route this App's APNs topic (${topics})`, async ({ page }) => {
+ await page.setViewportSize({ width: 390, height: 844 });
+ await open(page, `?platform=ios&permission=granted&enabled=false&apnsTopics=${topics}`);
+ await expect(page.getByText("主机无法向此 App 推送", { exact: true })).toBeVisible();
+ await expect(page.getByRole("switch", { name: "消息提醒", exact: true })).toBeDisabled();
+ await page.getByText("如何开启提醒", { exact: true }).click();
+ await expect(page.getByText(detail, { exact: false })).toBeVisible();
+ expect(await page.evaluate(() => window.readinessFixture.fixture.writes)).toEqual([]);
+ expect(await page.evaluate(() => window.readinessFixture.nativeState.calls)).not.toContain("TOKEN");
+
+ // Updating Host apnsTopics and clicking recheck unblocks enabling.
+ await page.evaluate(() => { window.readinessFixture.connection.state.notifications.apnsTopics = ["com.tarocub.client", "com.tarobot.client"]; });
+ await page.getByRole("button", { name: "重新检查", exact: true }).click();
+ await expect(page.getByText("主机无法向此 App 推送", { exact: true })).toHaveCount(0);
+ await expect(page.getByRole("switch", { name: "消息提醒", exact: true })).toBeEnabled();
+});
+
 for (const mode of ["denied", "channel-disabled"] as const) test(`Android readiness offers direct system settings recovery for ${mode}`, async ({ page }) => {
  await page.setViewportSize({ width: 390, height: 844 });
  await open(page, "?platform=android&permission=granted");

@@ -8,17 +8,25 @@ export const NATIVE_REQUEST = 'tarobot:native-request:v1';
 export const NATIVE_BOOTSTRAP = 'tarobot:native-bootstrap:v1';
 export const NATIVE_EVENT = 'tarobot:native-event:v1';
 export const DESKTOP_EVENT = 'tarobot:desktop-event:v1';
-export const DESKTOP_EVENTS = Object.freeze(['focus', 'window-state', 'deep-link', 'native-state', 'tarocub-notification-action', 'github-update-progress', 'workbench-browser']);
+export const DESKTOP_MEMORY_PRESSURE = 'desktop_memory_pressure';
+export const DESKTOP_EVENTS = Object.freeze(['focus', 'window-state', 'deep-link', 'native-state', 'tarocub-notification-action', 'github-update-progress', 'workbench-browser', 'tray-conversation']);
 export const DESKTOP_COMMANDS = Object.freeze([
   'screen_service_status', 'screen_service_retry', 'screen_service_permission', 'screen_service_stop', 'screen_viewer_open', 'screen_viewer_close', 'screen_viewer_visibility',
+  'screen_viewer_shortcut_status', 'screen_viewer_shortcut_permission',
   'github_update_info', 'github_update_login_start', 'github_update_login_poll', 'github_update_login_cancel',
   'github_update_logout', 'github_update_check', 'github_update_download', 'github_update_install', 'github_update_close', 'restart_client',
   'desktop_migration_inspect', 'desktop_migration_prepare', 'desktop_migration_read', 'desktop_migration_complete',
   'desktop_canvas_network', 'desktop_recover', 'desktop_native_state', 'desktop_window_read', 'desktop_window_size', 'desktop_window_position', 'desktop_window_side_minimum',
+  'desktop_window_caption',
   'desktop_window_fullscreen', 'desktop_window_focus', 'desktop_context_menu', 'desktop_open_url', 'desktop_clipboard_image',
+  DESKTOP_MEMORY_PRESSURE,
   'desktop_cloud_account',
+  'desktop_host_wake',
+  'desktop_tray_activity',
   'desktop_launch_links', 'desktop_autostart_get', 'desktop_autostart_set', 'desktop_set_global_shortcut', 'unread_count', 'desktop_notification_settings', 'desktop_network_settings',
-  'desktop_save_begin', 'desktop_save_write', 'desktop_save_commit', 'desktop_save_cancel', 'open_saved_file', 'reveal_saved_file',
+  // What Quit does with the local Host, and the one-shot start after "Quit and stop Host" (#814).
+  'desktop_quit_host_get', 'desktop_quit_host_set', 'desktop_quit_host_launch',
+  'desktop_pick_workspace', 'desktop_save_begin', 'desktop_save_write', 'desktop_save_commit', 'desktop_save_cancel', 'open_saved_file', 'reveal_saved_file',
   'desktop_notifications_supported', 'desktop_notification_permission', 'desktop_notification_context', 'desktop_notification_show',
   'desktop_notification_clear', 'desktop_notification_peek', 'desktop_notification_ack', 'desktop_notification_diagnostics',
   'desktop_notification_shortcut', 'capture_screenshot',

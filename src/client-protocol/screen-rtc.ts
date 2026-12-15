@@ -13,6 +13,12 @@ export const SCREEN_RTC_INPUT_CONTROL_CAPABILITY = "screen-rtc-input-v1";
 /** Target & Host support non-disruptive direct-path probing while relay is active. */
 export const SCREEN_RTC_PROBE_FEATURE = "screen.rtc-probe-v1";
 export const SCREEN_RTC_PROBE_CONTROL_CAPABILITY = "screen-rtc-probe-v1";
+/** Target & Host support control-safe UDP/TCP handover without dropping the lease. */
+export const SCREEN_RTC_HANDOVER_FEATURE = "screen.rtc-handover-v1";
+export const SCREEN_RTC_HANDOVER_CONTROL_CAPABILITY = "screen-rtc-handover-v1";
+/** Target & Host support optional system-audio sharing over the WebRTC peer connection. */
+export const SCREEN_RTC_AUDIO_FEATURE = "screen.rtc-audio-v1";
+export const SCREEN_RTC_AUDIO_CONTROL_CAPABILITY = "screen-rtc-audio-v1";
 /** DataChannel label for authenticated low-latency remote input. */
 export const SCREEN_RTC_INPUT_CHANNEL = "screen-input";
 /** Legacy software VP8 HD frame-rate cap; hardware H.264 uses SCREEN_RTC_HD_H264_MAX_FPS. */
@@ -36,6 +42,7 @@ export const screenRtcModeSchema = z.enum(["lan", "tailscale", "p2p", "relay"]);
 export type ScreenRtcMode = z.infer<typeof screenRtcModeSchema>;
 
 const VIDEO_MEDIA_LINE = /^m=video [1-9]\d{0,4} UDP\/TLS\/RTP\/SAVPF(?: \d{1,3})+$/i;
+const AUDIO_MEDIA_LINE = /^m=audio [1-9]\d{0,4} UDP\/TLS\/RTP\/SAVPF(?: \d{1,3})+$/i;
 const APP_MEDIA_LINE = /^m=application [1-9]\d{0,4} UDP\/DTLS\/SCTP webrtc-datachannel$/i;
 
 export const screenRtcSdpSchema = z.string().min(100).max(14_000).refine(value => {
@@ -45,7 +52,9 @@ export const screenRtcSdpSchema = z.string().min(100).max(14_000).refine(value =
   const fingerprints = lines.filter(line => line.startsWith("a=fingerprint:"));
   const validMedia = media.length === 1
     ? VIDEO_MEDIA_LINE.test(media[0]!)
-    : media.length === 2 && VIDEO_MEDIA_LINE.test(media[0]!) && APP_MEDIA_LINE.test(media[1]!);
+    : media.length === 2
+      ? VIDEO_MEDIA_LINE.test(media[0]!) && (APP_MEDIA_LINE.test(media[1]!) || AUDIO_MEDIA_LINE.test(media[1]!))
+      : media.length === 3 && VIDEO_MEDIA_LINE.test(media[0]!) && AUDIO_MEDIA_LINE.test(media[1]!) && APP_MEDIA_LINE.test(media[2]!);
   return validMedia
     && fingerprints.length >= 1 && fingerprints.length <= media.length
     && new Set(fingerprints.map(f => f.toLowerCase())).size === 1
@@ -57,11 +66,32 @@ export function screenRtcHasDataChannel(sdp: string): boolean {
   return sdp.split(/\r?\n/).some(line => APP_MEDIA_LINE.test(line));
 }
 
+export function screenRtcHasAudio(sdp: string): boolean {
+  return sdp.split(/\r?\n/).some(line => AUDIO_MEDIA_LINE.test(line));
+}
+
+export const screenRtcAudioReasonSchema = z.enum([
+  "screen_audio_not_allowed",
+  "screen_audio_unsupported",
+  "screen_audio_udp_required",
+  "screen_audio_capture_failed",
+  "screen_audio_capture_ended",
+]);
+export type ScreenRtcAudioReason = z.infer<typeof screenRtcAudioReasonSchema>;
+
+export const screenRtcAudioResultSchema = z.object({
+  allowed: z.boolean(),
+  active: z.boolean(),
+  reason: screenRtcAudioReasonSchema.optional(),
+}).strict();
+export type ScreenRtcAudioResult = z.infer<typeof screenRtcAudioResultSchema>;
+
 const scope = { sessionId: id, generation: id };
 export const screenRtcRequestSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("prepare"), ...scope, mode: screenRtcModeSchema }).strict(),
   z.object({ type: z.literal("offer"), ...scope, nonce, sdp: screenRtcSdpSchema, signature }).strict(),
   z.object({ type: z.literal("close"), ...scope, nonce }).strict(),
+  z.object({ type: z.literal("audio"), ...scope, enabled: z.boolean() }).strict(),
 ]);
 
 export const screenRtcIceSchema = z.object({
@@ -75,9 +105,11 @@ export const screenRtcAnswerSchema = z.object({ sdp: screenRtcSdpSchema, signatu
 export type ScreenRtcAnswer = z.infer<typeof screenRtcAnswerSchema>;
 
 export const screenRtcServiceCommands = [
-  z.object({ type: z.literal("rtc-offer"), sessionId: id, nonce, sdp: screenRtcSdpSchema, mode: screenRtcModeSchema, ice: screenRtcIceSchema.optional() }).strict(),
+  z.object({ type: z.literal("rtc-offer"), sessionId: id, nonce, sdp: screenRtcSdpSchema, mode: screenRtcModeSchema, ice: screenRtcIceSchema.optional(), audioAllowed: z.literal(true).optional() }).strict(),
   z.object({ type: z.literal("rtc-close"), sessionId: id, nonce }).strict(),
   z.object({ type: z.literal("rtc-activate"), sessionId: id, nonce }).strict(),
+  // `muteLocal` is sent only by pre-release Hosts; accepted and ignored.
+  z.object({ type: z.literal("audio"), sessionId: id, enabled: z.boolean(), muteLocal: z.boolean().optional(), seq: z.number().int().positive().safe().optional() }).strict(),
 ] as const;
 export const screenRtcServiceEvents = [
   z.object({ type: z.literal("rtc-answer"), sessionId: id, nonce, sdp: screenRtcSdpSchema }).strict(),
@@ -85,6 +117,7 @@ export const screenRtcServiceEvents = [
   z.object({ type: z.literal("rtc-frame"), sessionId: id, nonce, streamGeneration: revision, frameSequence: z.number().int().min(SCREEN_RTC_SEQUENCE_START).max(0xffffffff),
     rtpTimestamp: z.number().int().min(0).max(0xffffffff), captureMs: timestamp,
     encoder: implName.optional(), powerEfficient: z.boolean().optional() }).strict(),
+  z.object({ type: z.literal("audio-state"), sessionId: id, active: z.boolean(), reason: screenRtcAudioReasonSchema.optional(), seq: z.number().int().positive().safe().optional() }).strict(),
 ] as const;
 export const screenRtcFrameSchema = screenRtcServiceEvents[2];
 export const screenRtcViewerFrameSchema = screenRtcFrameSchema.extend({ generation: id }).strict();
@@ -125,12 +158,22 @@ export function screenRtcHasRoute(sdp: string, mode: ScreenRtcMode, endpoint?: S
 
 export function screenRtcDirection(sdp: string, direction: "recvonly" | "sendonly"): boolean {
   const lines = sdp.split(/\r?\n/);
-  // Inspect only the video m-section (an optional trailing m=application DataChannel
-  // section does not carry video RTP direction).
+  // Inspect only the video m-section (optional m=audio / m=application
+  // sections are validated independently).
   const videoIdx = lines.findIndex(line => line.startsWith("m=video "));
   if (videoIdx < 0) return false;
   const nextMedia = lines.findIndex((line, i) => i > videoIdx && line.startsWith("m="));
   const section = lines.slice(videoIdx + 1, nextMedia < 0 ? undefined : nextMedia);
   const attributes = section.filter(line => /^a=(sendrecv|recvonly|sendonly|inactive)$/.test(line));
   return attributes.length === 1 && attributes[0] === `a=${direction}`;
+}
+
+export function screenRtcAudioDirection(sdp: string, allowed: readonly ("recvonly" | "sendonly" | "inactive")[]): boolean {
+  const lines = sdp.split(/\r?\n/);
+  const audioIdx = lines.findIndex(line => line.startsWith("m=audio "));
+  if (audioIdx < 0) return false;
+  const nextMedia = lines.findIndex((line, i) => i > audioIdx && line.startsWith("m="));
+  const section = lines.slice(audioIdx + 1, nextMedia < 0 ? undefined : nextMedia);
+  const attributes = section.filter(line => /^a=(sendrecv|recvonly|sendonly|inactive)$/.test(line));
+  return attributes.length === 1 && allowed.some(dir => attributes[0] === `a=${dir}`);
 }

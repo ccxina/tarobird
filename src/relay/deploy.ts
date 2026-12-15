@@ -386,7 +386,7 @@ cat "$stage/status.json"
 }
 export type SshRunner = (host: string, command: string, input?: string) => Promise<string>;
 export const runRelaySsh: SshRunner = (host, command, input) => new Promise((resolve, reject) => {
-  const child = spawn("ssh", ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "--", validateSshHost(host), command], { shell: false, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn("ssh", ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "--", validateSshHost(host), command], { shell: false, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   let output = ""; let error = "";
   child.stdout.on("data", (chunk: Buffer) => { output = (output + chunk.toString()).slice(-128_000); }); child.stderr.on("data", (chunk: Buffer) => { error = (error + chunk.toString()).slice(-4000); });
   child.on("error", reject); child.stdin.on("error", () => undefined); child.stdin.end(input);

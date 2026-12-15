@@ -127,6 +127,7 @@ export class HubDatabase {
         if (!messageColumns.some(c => c.name === "auto_sealed_version")) await result.exec("ALTER TABLE messages ADD COLUMN auto_sealed_version INTEGER");
         if (!messageColumns.some(c => c.name === "teamwork_context_json")) await result.exec("ALTER TABLE messages ADD COLUMN teamwork_context_json TEXT");
         if (!messageColumns.some(c => c.name === "teamwork_background")) await result.exec("ALTER TABLE messages ADD COLUMN teamwork_background INTEGER");
+        if (!messageColumns.some(c => c.name === "teamwork_handoff")) await result.exec("ALTER TABLE messages ADD COLUMN teamwork_handoff INTEGER");
         // Unreleased #619 builds stored the App background wait as this exact
         // context value. Move it to its own column once; other values stay.
         if (!await result.get("SELECT 1 FROM meta WHERE key='teamwork_background_v1'")) {
@@ -471,6 +472,21 @@ CREATE TABLE IF NOT EXISTS group_project_task_steps (
   stage TEXT NOT NULL CHECK(stage IN ('work','review','revision'))
 );
 CREATE INDEX IF NOT EXISTS group_project_steps_task ON group_project_task_steps(task_id);
+-- Only explicit room questions have a deadline. A project step can wait
+-- for several answers but gets exactly one continuation in its own session.
+CREATE TABLE IF NOT EXISTS group_question_waits (
+  handoff_id TEXT PRIMARY KEY REFERENCES group_handoffs(id) ON DELETE CASCADE,
+  task_step_id TEXT REFERENCES group_project_task_steps(handoff_id) ON DELETE CASCADE,
+  retried INTEGER NOT NULL DEFAULT 0,
+  undelivered INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL,
+  outcome TEXT CHECK(outcome IN ('answered','failed','timeout','stopped')),
+  result TEXT,
+  continuation_id TEXT REFERENCES group_handoffs(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS group_wait_open ON group_question_waits(expires_at) WHERE outcome IS NULL;
+CREATE INDEX IF NOT EXISTS group_wait_step ON group_question_waits(task_step_id);
+CREATE INDEX IF NOT EXISTS group_wait_continuation ON group_question_waits(continuation_id);
 -- An ordinary quoted reply can continue one existing project review.
 CREATE TABLE IF NOT EXISTS group_project_review_resumes (
   message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -600,6 +616,10 @@ CREATE TABLE IF NOT EXISTS device_preferences (device_id TEXT PRIMARY KEY REFERE
 -- Optional notification customization. Kept apart from device_preferences:
 -- same-schema older Hubs strictly parse that JSON and ignore this table.
 CREATE TABLE IF NOT EXISTS device_notification_options (device_id TEXT PRIMARY KEY REFERENCES devices(id), options_json TEXT NOT NULL);
+-- Per-device Bot notification filter. Kept apart from device_preferences and
+-- device_notification_options so older Hubs strictly parsing those JSON blobs keep working.
+CREATE TABLE IF NOT EXISTS device_muted_bots (device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE, bot_id TEXT NOT NULL, PRIMARY KEY(device_id, bot_id));
+CREATE INDEX IF NOT EXISTS device_muted_bots_bot ON device_muted_bots(bot_id);
 CREATE TABLE IF NOT EXISTS push_bindings (device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, provider TEXT NOT NULL, revision TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pairing_requests (code_hash TEXT PRIMARY KEY, device_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, platform TEXT NOT NULL, public_key TEXT NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending');
 CREATE TABLE IF NOT EXISTS bots (id TEXT PRIMARY KEY, name TEXT NOT NULL, secret_hash TEXT NOT NULL, engine TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '', online INTEGER NOT NULL DEFAULT 0);
@@ -719,6 +739,20 @@ CREATE TABLE IF NOT EXISTS teamwork_workflows (id TEXT PRIMARY KEY, owner_id TEX
 CREATE INDEX IF NOT EXISTS teamwork_workflows_owner ON teamwork_workflows(owner_id,updated_at DESC);
 CREATE TABLE IF NOT EXISTS teamwork_runs (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, owner_id TEXT NOT NULL, status TEXT NOT NULL, run_json TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER, headless INTEGER, retry_claim_id TEXT);
 CREATE INDEX IF NOT EXISTS teamwork_runs_workflow ON teamwork_runs(workflow_id,started_at DESC);
+-- Owner-approved, exact run plans on participating Hosts only. A step receipt
+-- is keyed by logical invocation, never by the transport request/connection.
+CREATE TABLE IF NOT EXISTS teamwork_plans (
+  run_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, device_id TEXT NOT NULL, coordinator TEXT NOT NULL,
+  plan_json TEXT NOT NULL, digest TEXT NOT NULL, checkpoint TEXT, touched INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS teamwork_pending_seals (
+  run_id TEXT NOT NULL REFERENCES teamwork_plans(run_id) ON DELETE CASCADE, target_key TEXT NOT NULL,
+  retry_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,target_key)
+);
+CREATE TABLE IF NOT EXISTS teamwork_steps (
+  run_id TEXT NOT NULL REFERENCES teamwork_plans(run_id) ON DELETE CASCADE, node_id TEXT NOT NULL,
+  round INTEGER NOT NULL, command TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(run_id,node_id,round)
+);
 CREATE TABLE IF NOT EXISTS teamwork_inputs (
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
   bot_id TEXT NOT NULL, source_key TEXT NOT NULL, scope_id TEXT NOT NULL, admitted INTEGER NOT NULL DEFAULT 0,

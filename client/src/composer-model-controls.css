@@ -4,7 +4,8 @@
 .composer-model-controls>button>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .composer-model-controls>button>svg{flex:none}
 .composer-model-controls>.composer-model-trigger{flex:0 1 auto;max-width:170px}
-.composer-model-controls>.composer-effort-trigger{flex:none;max-width:100px;background:var(--accent-soft);color:var(--accent)}
+/* 116px fits Codex's longest level, a bold `persistent`, without an ellipsis. */
+.composer-model-controls>.composer-effort-trigger{flex:none;max-width:116px;background:var(--accent-soft);color:var(--accent)}
 /* A conversation that overrides the Bot default shows its level in bold. No
    ring: after a choice it read as a stuck focus outline that never went away. */
 .composer-model-controls>.composer-effort-trigger[data-conversation-override=true]{font-weight:600}

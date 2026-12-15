@@ -2,6 +2,7 @@ import type { EffortLevel } from "../state/config-file-schema.js";
 
 export const CODEX_MODEL_CHOICES = [
   "gpt-6-astra",
+  "gpt-6.3-astra",
   "gpt-6.2-sol",
   "gpt-6.2-astra",
   "gpt-6.1-terra",
@@ -20,6 +21,9 @@ export const CODEX_EFFORT_COMPATIBILITY_JA = "Astra/Sol/Terra は max と ultra 
 
 const CODEX_MODEL_MAX_EFFORT: Readonly<Record<string, EffortLevel>> = {
   "gpt-6-astra": "ultra",
+  // Verified by Codex CLI 0.177.3's model/list (it also lists "persistent",
+  // which TaroBird does not offer yet).
+  "gpt-6.3-astra": "ultra",
   // Verified by Codex CLI 0.173.0's model/list.
   "gpt-6.2-sol": "ultra",
   "gpt-6.2-astra": "ultra",
@@ -37,6 +41,12 @@ const CODEX_MODEL_MAX_EFFORT: Readonly<Record<string, EffortLevel>> = {
   "gpt-5.3-codex-spark": "xhigh",
 };
 
+// Codex efforts that are modes rather than a rank above ultra; offered only on
+// the models listed here. Verified by Codex CLI 0.177.3's model/list.
+const CODEX_MODEL_MODE_EFFORTS: Readonly<Record<string, readonly EffortLevel[]>> = {
+  "gpt-6.3-astra": ["persistent"],
+};
+
 const EFFORT_RANK: Readonly<Partial<Record<EffortLevel, number>>> = {
   low: 0,
   medium: 1,
@@ -49,7 +59,9 @@ const EFFORT_RANK: Readonly<Partial<Record<EffortLevel, number>>> = {
 export function knownCodexModelSupportsEffort(model: string | undefined, effort: EffortLevel): boolean | undefined {
   if (effort === "off" || effort === "minimal") return false;
   if (!model) return undefined;
-  const maxEffort = CODEX_MODEL_MAX_EFFORT[model.trim().toLowerCase()];
+  const key = model.trim().toLowerCase();
+  const maxEffort = CODEX_MODEL_MAX_EFFORT[key];
+  if (effort === "persistent") return CODEX_MODEL_MODE_EFFORTS[key]?.includes(effort) ? true : maxEffort ? false : undefined;
   if (!maxEffort) return undefined;
   return EFFORT_RANK[effort]! <= EFFORT_RANK[maxEffort]!;
 }
@@ -59,6 +71,7 @@ export function knownCodexModelMaxEffort(model: string | undefined): EffortLevel
   return CODEX_MODEL_MAX_EFFORT[model.trim().toLowerCase()];
 }
 
-export function isExtendedCodexEffort(effort: EffortLevel | undefined): effort is "max" | "ultra" {
-  return effort === "max" || effort === "ultra";
+/** Efforts a Codex model must be verified for before TaroBird offers them. */
+export function isExtendedCodexEffort(effort: EffortLevel | undefined): effort is "max" | "ultra" | "persistent" {
+  return effort === "max" || effort === "ultra" || effort === "persistent";
 }

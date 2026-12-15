@@ -163,7 +163,14 @@ export class DeepSeekHarnessRpcError extends Error {
   }
 }
 
+class DeepSeekHttpError extends Error {
+  constructor(readonly path: string, readonly status: number) {
+    super(`DeepSeek Harness transport failure for ${path}: HTTP ${status}`);
+  }
+}
+
 export class DeepSeekHarnessProtocolClient {
+  private catalogMethod: "models/catalog" | "session/modelCatalog" = "models/catalog";
   private readonly baseUrl: URL;
   private readonly launchUrl: URL | undefined;
   private readonly fetchImpl: typeof fetch;
@@ -209,6 +216,23 @@ export class DeepSeekHarnessProtocolClient {
     this.reconnectDelayMs = this.reconnectInitialDelayMs;
     this.onMalformedFrame = options.onMalformedFrame;
     this.onHandlerError = options.onHandlerError;
+  }
+
+  /** DSH moved the read-only catalog from the session to the settings controller.
+   * Negotiate per server, never retry a failed provider read or a mutating RPC. */
+  async readModelCatalog(signal?: AbortSignal): Promise<unknown> {
+    if (!this.launchUrl) return this.requestRaw("session/modelCatalog", {}, signal);
+    const method = this.catalogMethod;
+    try {
+      return await this.invokeRemote(method, {}, signal);
+    } catch (error) {
+      if (!(error instanceof DeepSeekHttpError) || error.status !== 404 || error.path !== `/api/${method}`) throw error;
+      signal?.throwIfAborted();
+      const alternate = method === "models/catalog" ? "session/modelCatalog" : "models/catalog";
+      const catalog = await this.invokeRemote(alternate, {}, signal);
+      this.catalogMethod = alternate;
+      return catalog;
+    }
   }
 
   async request(method: string, payload: unknown, signal?: AbortSignal): Promise<unknown> {
@@ -352,14 +376,14 @@ export class DeepSeekHarnessProtocolClient {
     if (method === "session.models") {
       const sessionId = requiredString(input.sessionId, "session.models sessionId");
       await this.ensureRemoteFollow(sessionId, signal);
-      const catalog = recordValue(await this.invokeRemote("session/modelCatalog", {}, signal)) ?? {};
+      const catalog = recordValue(await this.readModelCatalog(signal)) ?? {};
       const projections = this.remoteProjections.get(sessionId)?.values ?? {};
       const modelProjection = recordValue(projections.modelSelection);
       const current = recordValue(modelProjection?.next)
         ?? recordValue(modelProjection?.lastUsed)
         ?? recordValue(catalog.default);
       if (!current) {
-        throw new Error("DeepSeek Harness session/modelCatalog returned no default model");
+        throw new Error("DeepSeek Harness model catalog returned no default model");
       }
       const routableProviders = Array.isArray(catalog.routableProviders)
         ? catalog.routableProviders.filter((value): value is string => typeof value === "string")
@@ -389,7 +413,7 @@ export class DeepSeekHarnessProtocolClient {
       return { sessionId: childSessionId, events: follow.records.length };
     }
     if (method === "host.describe") {
-      const catalog = recordValue(await this.invokeRemote("session/modelCatalog", {}, signal));
+      const catalog = recordValue(await this.readModelCatalog(signal));
       return recordValue(catalog?.default) ?? {};
     }
 
@@ -559,7 +583,8 @@ export class DeepSeekHarnessProtocolClient {
         continue;
       }
       if (!response.ok) {
-        throw new Error(`DeepSeek Harness transport failure for ${path}: HTTP ${response.status}`);
+        await response.body?.cancel().catch(() => undefined);
+        throw new DeepSeekHttpError(path, response.status);
       }
       return response;
     }

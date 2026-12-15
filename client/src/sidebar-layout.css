@@ -1,6 +1,6 @@
 .sidebar-layout-switch{display:flex;flex:none;gap:2px;margin:6px 2px 4px;padding:3px;background:var(--surface-alt);border-radius:var(--radius)}
 .sidebar-layout-switch>button{flex:1;min-width:0;min-height:28px;padding:4px 6px;gap:6px;border:0;border-radius:var(--radius-sm);background:transparent;color:var(--muted);font-size:12px;white-space:nowrap}
-/* Four views (with 全览) fit the sidebar as words only; squeezed icons would shrink to dots. */
+/* Four or five views (with ADHD, 全览 and 最近) fit the sidebar as words only; squeezed icons would shrink to dots. */
 .sidebar-layout-switch.has-overview>button{flex:1 1 auto;padding-inline:4px}
 .sidebar-layout-switch.has-overview>button>svg{display:none}
 .sidebar-layout-switch.has-overview{container-type:inline-size}
@@ -14,9 +14,8 @@
 :root:not([data-focus-intent=pointer]) .sidebar-layout-switch>button[aria-pressed=false]:focus-visible{background:var(--canvas-hover)}
 .conversation-inbox{padding-top:4px;container-type:inline-size}
 .conversation-inbox .conversation-row{min-height:64px;padding:9px 8px;gap:9px}
-.inbox-row-title{display:flex;align-items:center;gap:8px;min-width:0}
-/* Match the phone's title → Bot identity flow. The title keeps its full width
-   first; the Bot takes only what is left, losing its name before its icon. */
+.inbox-row-title{display:flex;align-items:center;gap:8px;min-width:0;padding-inline-end:var(--inbox-model-space,0px)}
+/* The Bot name uses only the space left by the full title. */
 .inbox-row-title>strong{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .inbox-row-bot{--inbox-bot-pad:4px;display:flex;flex:1 1 0;min-width:0;max-width:max-content;color:var(--muted);font-size:10px;line-height:1.4;overflow:hidden}
 /* The chip is inside the clipping box so a fully yielded Bot leaves no sliver. */
@@ -26,8 +25,24 @@
 .inbox-row-title>.lucide-pin{flex:none;color:var(--muted)}
 .inbox-row-meta{display:grid;flex:none;align-self:center;align-items:center;justify-items:end;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto 18px;gap:4px 5px;max-width:45px}
 /* Every time stays on the title line; unread sits on the preview line. */
-.inbox-row-meta>time{grid-column:1/-1}
+.inbox-row-meta>:is(time,.inbox-row-clock){grid-column:1/-1}
+/* Long dates need their full width even with model icons switched off. */
+.inbox-row-meta:has(>.inbox-row-clock){max-width:none}
+.inbox-row-clock{display:flex;position:relative;align-items:center}
+.inbox-row-clock>time{text-align:end;min-inline-size:var(--inbox-time-width,0px);min-block-size:var(--inbox-time-height,0px)}
+/* Keep the mark in the title line without reserving its width on the preview line. */
+.inbox-row-model{position:absolute;inset-inline-end:calc(100% + 6px)}
+:root[data-model-icons=hidden] .inbox-row-model{display:none}
+:root:not([data-model-icons=hidden]) .conversation-row:has(.inbox-row-model){
+  --inbox-model-space:15px;
+  --inbox-time-width:min(5.5ch,3.1em);
+  --inbox-time-height:1.5em;
+}
 .inbox-row-meta>.unread-badge{grid-column:2;grid-row:2}
+/* 最近 (#744): the Host name under the time, beside any unread count. */
+.inbox-row-meta.has-host{max-width:68px}
+.inbox-row-host{grid-column:1;grid-row:2;min-width:0;max-width:100%;overflow:hidden;color:var(--muted);font-size:10px;line-height:18px;text-overflow:ellipsis;white-space:nowrap}
+.inbox-row-meta.has-host:not(:has(>.unread-badge))>.inbox-row-host{grid-column:1/-1}
 /* Host labels share the preview line, so they never narrow the title line. */
 .inbox-row-detail{display:flex;align-items:center;gap:6px;min-width:0}
 .inbox-row-detail>small{flex:1 1 auto;min-width:0}
@@ -36,7 +51,12 @@
 :root[data-palette=cli] .conversation-inbox .conversation-row.selected :is(.inbox-row-meta time,.inbox-row-title>.lucide-pin){color:var(--cli-rev-fg)}
 /* Keep chat titles readable when the user narrows the desktop sidebar. */
 @container(max-width:220px){
-  .inbox-row-bot{display:none}
+  :is(.inbox-row-bot,.inbox-row-model){display:none}
+  :root:not([data-model-icons=hidden]) .conversation-row:has(.inbox-row-model){
+    --inbox-model-space:0px;
+    --inbox-time-width:0px;
+    --inbox-time-height:0px;
+  }
   /* At the minimum sidebar width, keep the title readable. The pending state
      remains in the row's accessible name and the marker's tooltip. */
   .adhd-picker-row>.conversation-row:has(.adhd-picker-attention){gap:5px}

@@ -10,6 +10,7 @@ import type { WorkbenchBroker } from "../../src/hub/workbench.js";
 import type { WorkbenchRequest } from "../../src/client-protocol/workbench.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
+import { openStartImport, openStartPage } from "./fixtures/side-panel.js";
 
 // Projects written by the 1.6.0 App and its Baoyu editors, in this build: a deck
 // opens in the presentation editor with nothing lost, a canvas can only be
@@ -49,7 +50,7 @@ async function fixture(page: Page) {
   await hub.auth.approve(await code.innerText(), "local-owner"); await code.waitFor({ state: "hidden" });
   await online(page); await waitForClientOnline(page); await showDisconnectedBots(page); await selectConversation(page, conversation.title);
   const broker = (hub as unknown as { workbench: WorkbenchBroker }).workbench, actor = { userId: "owner", conversationId: conversation.id, validate: async () => undefined };
-  await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(panel(page)).toBeVisible();
+  await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(panel(page)).toBeVisible();
   await expect.poll(async () => (await workbenchContentTargets(broker, actor)).length, { timeout: 60000 }).toBe(1);
   let serial = 0;
   const f = {
@@ -62,7 +63,7 @@ async function fixture(page: Page) {
     /** What the App has stored now, through the Bot read path: file hashes, revision and one file's text. */
     async listing(title: string) { const result = await f.command({ requestId: `legacy-list-${++serial}`, operation: "design.read", target: await f.target(title), payload: {} }); return { revision: result.revision, files: (result.result as { files: Record<string, { sha256: string }> }).files }; },
     async file(title: string, name: string) { return ((await f.command({ requestId: `legacy-read-${++serial}`, operation: "design.read", target: await f.target(title), payload: { path: name } })).result as { content: string }).content; },
-    async reopen() { await page.reload(); await online(page); await waitForClientOnline(page); await selectConversation(page, conversation.title); if (!await panel(page).isVisible()) await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(panel(page)).toBeVisible(); await expect.poll(async () => (await f.targets()).length, { timeout: 60000 }).toBe(1); },
+    async reopen() { await page.reload(); await online(page); await waitForClientOnline(page); await selectConversation(page, conversation.title); if (!await panel(page).isVisible()) await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(panel(page)).toBeVisible(); await expect.poll(async () => (await f.targets()).length, { timeout: 60000 }).toBe(1); },
     close: async () => { await page.close({ runBeforeUnload: false }); await hub.close(); await rm(directory, { recursive: true, force: true }); },
   };
   return f;
@@ -72,11 +73,10 @@ const panel = (page: Page) => page.getByRole("complementary", { name: "工作台
 const editorOf = (page: Page) => page.frameLocator(".workbench-design-frame:visible");
 const guestOf = (page: Page) => page.frames().find(frame => frame.parentFrame() === page.mainFrame())!;
 
-/** The file a 1.6.0 user saved with "Back up PPT project", imported from the + menu. */
+/** The file a 1.6.0 user saved with "Back up PPT project", imported from the start page's 导入 menu. */
 async function importBackup(page: Page, name: string) {
-  await panel(page).getByRole("button", { name: "新建内容", exact: true }).click();
   const chooser = page.waitForEvent("filechooser");
-  await panel(page).getByRole("menu").getByRole("button", { name: "导入项目", exact: true }).click();
+  await openStartImport(page, "导入项目");
   await (await chooser).setFiles(fixtureFile(name));
 }
 /** The records the 1.6.0 App left in IndexedDB for one project, with its Tab, put under this device's own scope. */
@@ -385,9 +385,11 @@ test("a 1.6.0 canvas project is not opened and can be exported from its tab and 
     await expect(page.locator(".workbench-design-frame")).toHaveCount(0);
     // The Bot cannot reach it, and a canvas is not offered for creation.
     expect((await f.targets())[0].tabs.map(item => item.title)).not.toContain(title);
-    await panel(page).getByRole("button", { name: "新建内容", exact: true }).click();
-    await expect(panel(page).getByRole("menu").getByRole("button", { name: "画布", exact: true })).toHaveCount(0);
+    const start = await openStartPage(page);
+    await start.getByRole("button", { name: "导入", exact: true }).click();
+    await expect(start.getByText("画布", { exact: true })).toHaveCount(0);
     await page.keyboard.press("Escape");
+    await panel(page).getByRole("button", { name: "关闭新标签页", exact: true }).click();
 
     // "Export project" on the tab saves the file 1.6.0's own "Export design" button wrote for this project.
     const fromTab = await download(page, () => pane.getByRole("button", { name: "导出项目", exact: true }).click());

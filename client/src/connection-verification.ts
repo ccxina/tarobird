@@ -10,6 +10,14 @@ export function deviceStorageErrorMessage(error: unknown): string | undefined {
   return undefined;
 }
 
+/** Linux keeps the device key in the Secret Service; without a running,
+ * unlocked one, creating the key fails with this code. */
+export function linuxSecretServiceMessage(error: unknown, platform: string): string | undefined {
+  const code = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return platform === "linux" && code === "system_keychain_write_failed"
+    ? t("无法保存此设备的配对密钥：Linux 需要正在运行并已解锁的 Secret Service（例如 GNOME Keyring 或 KWallet）。请安装或解锁后重试。") : undefined;
+}
+
 const NATIVE_LIFECYCLE_ERRORS = new Set([
   "native_document_retired",
   "native_document_unavailable",
@@ -23,14 +31,29 @@ export function nativeLifecycleErrorCode(error: unknown): string | undefined {
   return NATIVE_LIFECYCLE_ERRORS.has(code) ? code : undefined;
 }
 
-/** Native IPC rejects with strings as well as Errors. Never expose a raw
- * implementation code (or validation dump) as the user's recovery guidance. */
-export function connectionErrorMessage(error: unknown): string {
-  if (error instanceof Error && error.name === "QuotaExceededError") return t("本机存储空间不足，已暂停同步。请释放空间后重新打开 TaroBird，配对和草稿仍保留。");
+export function isQuotaExceededError(error: unknown): boolean {
+  return (error instanceof Error || (typeof DOMException !== "undefined" && error instanceof DOMException))
+    && error.name === "QuotaExceededError";
+}
+
+/** Map known storage, registry, auth, verification, and native transport codes
+ * (plus QuotaExceededError) to localized user guidance. Returns undefined for
+ * unmapped errors so callers can choose an appropriate context-specific fallback. */
+export function knownConnectionErrorMessage(
+  error: unknown,
+  context: "pairing" | "paired" = "paired",
+): string | undefined {
+  if (isQuotaExceededError(error)) return t("本机存储空间不足，已暂停同步。请释放空间后重新打开 TaroBird，配对和草稿仍保留。");
   const code = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   if (code === "device_pairing_required") return t("此安装不能使用旧的设备授权。请在「设备与网络」中移除此主机连接，再扫描主机上的二维码重新绑定。主机上的聊天记录不会删除。");
+  if (code === "host_cache_identity_mismatch") return t("此设备保存的主机连接与本地缓存不一致，自动重连已停止。请在「设备与网络 → 此设备的连接」中移除此主机连接后重新配对；无需清除应用数据，其他主机和主机上的聊天记录都会保留。");
+  if (["local_reset_in_progress", "host_removal_in_progress"].includes(code)) return t("此主机连接正在清理移除中，自动重连已停止。请在「设备与网络 → 此设备的连接」中完成清理，无需清除应用数据。");
+  if (code === "device_revoked") return t("此设备已被吊销，请重新配对");
+  if (["untrusted_device", "signature_invalid"].includes(code)) return t("此主机不再信任这台设备的旧授权（可能已在主机端撤销或重置）。请在「设备与网络 → 此设备的连接」中移除此主机连接，再扫描主机上的二维码重新配对；无需清除应用数据，主机上的聊天记录不会删除。");
+  if (code === "host_already_registered") return t("此主机已经添加。请在「设备与网络 → 此设备的连接」中管理或移除旧连接后再试。");
+  if (["host_not_ready", "host_setup_failed", "host_connection_failed", "migration_repair_invalid", "legacy_host_requires_import"].includes(code)) return t("此主机连接尚未就绪。请先重试；若仍无法打开，请在「设备与网络 → 此设备的连接」中移除此主机连接后重新配对，无需清除应用数据。");
   const storage = deviceStorageErrorMessage(error); if (storage) return storage;
-  const verified = connectionVerificationMessage(connectionVerificationFailure(error), "paired");
+  const verified = connectionVerificationMessage(connectionVerificationFailure(error), context);
   if (verified) return verified;
   if (code === "system_keychain_busy") return t("设备安全存储正忙，正在自动重试。配对和草稿仍保留。");
   if (code === "device_signature_pending") return t("正在等待系统确认设备身份。请查看钥匙串授权提示；完成后会自动连接，配对和草稿仍保留。");
@@ -42,8 +65,34 @@ export function connectionErrorMessage(error: unknown): string {
   if (["native_socket_timeout", "native_request_timeout", "connection_handshake_timeout"].includes(code)) return t("主机响应超时，正在自动重试。请确认主机仍在运行。");
   if (code === "local_network_permission_denied") return t("TaroBird 没有获得“本地网络”权限，无法访问局域网主机。请在设备的「设置 → 隐私与安全性 → 本地网络」中允许 TaroBird，然后重试。");
   if (["native_dns_failed", "native_host_unreachable", "native_connection_refused", "native_connection_reset"].includes(code)) return t("暂时无法连接到主机地址，正在自动重试。请检查网络、代理或端口转发状态。");
+  return undefined;
+}
+
+/** Native IPC rejects with strings as well as Errors. Never expose a raw
+ * implementation code (or validation dump) as the user's recovery guidance. */
+export function connectionErrorMessage(error: unknown): string {
+  const known = knownConnectionErrorMessage(error, "paired");
+  if (known) return known;
+  const code = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   if (code && code.length < 240 && !/^[a-z_]+$/.test(code) && !code.startsWith("[")) return code;
   return t("连接中断，正在自动重试。请检查主机和网络状态。");
+}
+
+/** Format an error thrown during a local form action (such as pairing or saving
+ * routes): map known storage/registry/verification errors and QuotaExceededError,
+ * keep localized human-readable messages, and fall back to a context-specific
+ * local failure message instead of the transport auto-retry fallback. */
+export function localActionErrorMessage(
+  error: unknown,
+  fallback: string,
+  context: "pairing" | "paired" = "paired",
+): string {
+  const known = knownConnectionErrorMessage(error, context);
+  if (known) return known;
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const trimmed = raw.trim();
+  if (trimmed && !/^[a-z_]+$/.test(trimmed) && !trimmed.startsWith("[")) return raw;
+  return fallback;
 }
 
 const KNOWN_DIAGNOSTIC_CODES = new Set([

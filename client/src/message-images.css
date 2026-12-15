@@ -1,5 +1,12 @@
 /* User upload thumbnails remain compact; Bot output below preserves the full composition. */
-.attachment-image { min-width:0; max-width:100%; }
+.attachment-image { position:relative; min-width:0; max-width:100%; }
+.image-quick-actions { position:absolute; top:6px; right:6px; z-index:2; display:inline-flex; align-items:center; gap:2px; padding:3px; border:1px solid #ffffff26; border-radius:999px; background:#14161ab8; backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); box-shadow:0 2px 8px #00000038; opacity:0; pointer-events:none; transition:opacity .15s; }
+.attachment-image:hover > .image-quick-actions, .attachment-image:focus-within > .image-quick-actions { opacity:1; pointer-events:auto; }
+.image-quick-actions > button { display:grid; place-items:center; flex:none; width:28px; height:28px; min-width:28px; min-height:28px; padding:0; margin:0; border:0; border-radius:50%; background:transparent; color:#f5f5f7; cursor:pointer; }
+.image-quick-actions > button:hover:not(:disabled) { background:#ffffff30; color:#fff; }
+.image-quick-actions > button:focus-visible { outline:2px solid #fff; outline-offset:1px; }
+.image-quick-actions > button:disabled { opacity:.45; }
+@media(hover:none), (pointer:coarse) { .image-quick-actions { display:none; } }
 .image-load-state { box-sizing:border-box; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; width:180px; max-width:100%; min-height:112px; padding:12px; border:1px solid var(--border); border-radius:12px; background:var(--surface-alt); color:var(--muted); font-size:12px; line-height:1.5; text-align:center; overflow-wrap:anywhere; }
 .image-grid .image-load-state { width:100%; }
 .image-load-state > svg { flex:none; opacity:.65; }
@@ -32,9 +39,12 @@
 
 /* Bot output may mix poster formats in one batch. Bound the size, not the
    aspect ratio; each thumbnail retains its full composition and original bytes. */
-.message.bot .attachment-image > .image-thumbnail { width:min(100%, calc(320px * var(--image-ratio, 1))); }
+.message.bot .attachment-image:has(> .image-thumbnail) { align-self:flex-start; width:min(100%, calc(320px * var(--image-ratio, 1))); }
+.message.bot .attachment-image > .image-thumbnail { width:100%; }
+.message.bot .image-grid > .attachment-image:has(> .image-thumbnail) { align-self:auto; width:100%; }
 .message.bot .attachment-image > .image-thumbnail img { width:100%; height:auto; max-height:none; object-fit:contain; }
-.message.bot .attachment-image[data-long] { width:auto; }
+.message.bot .attachment-image[data-long] > .image-quick-actions { left:6px; right:auto; }
+.message.bot .image-grid > .attachment-image[data-long] > .image-quick-actions { left:auto; right:6px; }
 .message.bot .attachment-image .long-image-label { display:none; }
 .message.bot .image-grid { align-items:start; }
 

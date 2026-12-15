@@ -9,7 +9,7 @@ import { ResourcesTriggerButton } from "../src/ResourcesPanel.js";
 import { setLocale } from "../src/i18n.js";
 import { HubHttpError } from "../src/http-error.js";
 
-vi.mock("@capacitor/core", () => ({ Capacitor: { isNativePlatform: () => false } }));
+vi.mock("@capacitor/core", () => ({ Capacitor: { isNativePlatform: () => false, getPlatform: () => "web" } }));
 vi.mock("../src/workbench-library.js", () => ({ listWorkbenchLibrary: async () => ({ entries: [] }) }));
 
 const baseline = Date.parse("2026-11-28T10:00:00Z");

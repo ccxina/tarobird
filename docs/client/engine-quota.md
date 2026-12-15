@@ -22,7 +22,7 @@ the conversation's context. They use the same Host API as the page and CLI.
 | --- | --- |
 | Codex | Explicit read of native account and rate-limit APIs for a subscription identity. API-key/provider balances are not inferred. A cold reader uses a temporary CLI helper without creating a thread or sending a prompt. When the Host cannot verify the credential source from files (no `auth.json`, a keyring/auto store or an external helper), an explicit refresh still asks Codex's public `account/read`: "not signed in" becomes login required, and an account answer is shown for that one read only after the before/after identity check and only when the replies tie one stable user (`userId`), the workspace (`workspaceRouting.chatgptAccountId`, identical in both `account/read` replies) and the usage snapshot's own `accountId` to the same account, each a bounded whitespace-free token. Codex 0.170.0 documents none of these as guaranteed and does not scope `account/rateLimits/read` to the routed workspace in its protocol, so a missing usage account is never filled in from routing; such a reply, or one with only a type, plan or email, stays unverifiable and shows no values. A JSON-RPC -32603 reply with the CLI's exact unauthorized text from these quota calls (`workspace routing discovery unauthorized (401)`, `failed to fetch codex rate limits: … 401 Unauthorized`) is shown as login required, and the rate-limit call's `failed: 429 Too Many Requests` (status in its own position, not in a response body) as rate limited until a later read succeeds. A 429 during account discovery reaches `account/read` only as `workspace routing discovery failed`, with the status swallowed, so it stays a generic native error rather than a guess. Other native failures stay unavailable. Such a reading is never cached or reused. |
 | Claude | On an explicit refresh, a running Claude Code process of the Bot is asked with the `get_usage` control request (no prompt, no model call). The answer is about the account that process uses, so it is shown wherever the login is stored (credential file or system keychain). An idle process is asked first; when every process is on a turn, the one that worked last is asked, because Claude Code answers this request during a turn and a Bot on a long turn has no other moment. Asking does not count as use of an idle process: its idle clock is put back, so a reading never keeps a process alive. The newest answer stays the Bot's reading after its process has ended: a Bot starts and ends processes with its turns, and its account seldom changes. It goes when a process answers again, when a process answers that the login has no windows, or when the login state the Host can see (credential file, settings, environment, the Bot's configuration) changes; the revision does not name processes. No Claude process is started for a reading, so a Bot that has not worked since the Host started has none. An answer that arrives after the login changed, or from a process started under an earlier login, is not shown. The process states its model when it starts a turn, and the Host uses that to decide whether a model's own pool counts (see below). The shared windows form one pool; a model with its own weekly allowance (`model_scoped`) is a pool of its own that names that model. A process on an API key answers that it has no windows and nothing is shown. A CLI that answers "Unsupported control request subtype" is asked once per process, and the earlier passive rule then applies (any other failure may be asked again): native quota events observed during an ordinary conversation count only for a credential source the Host can verify. |
-| Antigravity | On an explicit refresh, one `agy -p /usage --output-format json` read after an `agy --version` check (1.1.11 or newer), accepted only with zero turns. Never started without local login state, because an unauthenticated `agy` opens a browser sign-in; after `agy` has answered that a sign-in is required, it is not started again for the same login state for thirty minutes. The print runtime and the ACP runtime use the same reader. Each usage group states the models it covers: the names listed in its description ("Models within this group: …"), or the group's own name for a separately metered model. |
+| Antigravity | On refresh, try the current Bot’s verified live worker first. Otherwise check `agy --version` and run one [official quota command](https://antigravity.google/docs/cli/commands/usage/). Use `agy usage --json` from 1.5.22 onward and `agy -p /usage --output-format json` for earlier supported releases (minimum 1.1.11). Both require a successful `usage` response with zero turns. An error does not trigger a second command. The context percentage is separate from account quota. Never started without local login state, because an unauthenticated `agy` opens a browser sign-in; after `agy` has answered that a sign-in is required, it is not started again for the same login state for thirty minutes. The print runtime and the ACP runtime use the same reader. Each usage group states the models it covers: the names listed in its description ("Models within this group: …"), or the group's own name for a separately metered model. |
 | Kimi | The currently integrated ACP contract has no verified quota reader. |
 | DeepSeek / Pi | No generic balance estimate is made across arbitrary providers. |
 
@@ -120,11 +120,12 @@ engine compacts by itself, and each quota window with its reset time.
 
 On a phone nothing sits beside the composer and context is not shown or asked
 for. The chat actions sheet has a "Quota" row with the number, opening the
-same details. The header shows the battery alone, without a number, whenever
-the quota can be read: under the computer's name when several computers are
-paired, alone in that place otherwise. Its charge is what is left, amber and
-red at the same marks as on the desktop; selecting it opens the details. When
-the quota cannot be read there is no battery.
+same details. When a reading is available, the header shows a battery
+without a number. With multiple paired computers, the iOS and Android phone
+apps show the computer name and battery side by side. A long name shortens
+to keep the battery visible. With a single computer the battery appears on
+its own. Its charge shows the remaining quota, with the same amber and red
+thresholds as on desktop. Tapping the indicator opens the details.
 
 **Which quota counts.** A pool that names models counts only for a Bot on one
 of them; a pool that names none counts for every Bot. Antigravity's groups all
@@ -178,7 +179,7 @@ owner.
 
 **What a reading may start.** Nothing for context. For quota, only the readers
 that already existed: Codex's temporary helper when its app-server is not
-running (no thread, no prompt), and Antigravity's one-shot `/usage`. Claude is
+running (no thread, no prompt), and Antigravity's one-shot quota command. Claude is
 asked only through a process that is already running.
 
 **Context usage.** `GET /api/conversations/:id/context-usage?botId=` returns

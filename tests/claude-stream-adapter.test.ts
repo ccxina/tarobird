@@ -4939,17 +4939,22 @@ it("gives a ticket session its own --model/--effort without touching other sessi
     expect(calls).toHaveLength(2);
     await finish(0, "ticket-session", again);
 
-    // A model that lacks the Bot's effort follows its own default.
-    const haiku = adapter.sendUserMessage("tarobot-haiku", { text: "Quick", files: [], engineOverride: { model: "haiku" } });
+    // Haiku 5.5 (`haiku`) accepts --effort; a legacy model without effort follows its own default.
+    const haiku = adapter.sendUserMessage("tarobot-haiku", { text: "Quick", files: [], engineOverride: { model: "haiku", effort: "high" } });
     await waitFor(() => children[2]?.stdin.lines.length === 1);
-    expect(flag(calls[2]?.args, "--model")).toBe("haiku");
-    expect(calls[2]?.args).not.toContain("--effort");
+    expect([flag(calls[2]?.args, "--model"), flag(calls[2]?.args, "--effort")]).toEqual(["haiku", "high"]);
     await finish(2, "haiku-session", haiku);
+
+    const legacyHaiku = adapter.sendUserMessage("tarobot-haiku-legacy", { text: "Quick legacy", files: [], engineOverride: { model: "claude-haiku-4-5-20251001" } });
+    await waitFor(() => children[3]?.stdin.lines.length === 1);
+    expect(flag(calls[3]?.args, "--model")).toBe("claude-haiku-4-5-20251001");
+    expect(calls[3]?.args).not.toContain("--effort");
+    await finish(3, "haiku-legacy-session", legacyHaiku);
 
     const rejected = adapter.sendUserMessage("tarobot-invalid", { text: "Work", files: [], engineOverride: { model: "sonnet", effort: "ultra" } });
     await expect(rejected).rejects.toThrow('Invalid model selection: sonnet has no "ultra" effort');
     await expect(rejected.catch(error => classifyFailure(error))).resolves.toBe("engine-settings");
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(4);
     expect(await readFile(configPath, "utf8")).toBe(config);
   } finally {
     adapter.destroy();

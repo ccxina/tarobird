@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { browserAddress, browserPayload } from "../src/workbench-browser.js";
+import { browserAddress, browserPayload, sidePanelUrl } from "../src/workbench-browser.js";
 
 describe("workbench browser App boundary", () => {
+  it("opens a bare domain directly and never hands a file query to web search", () => {
+    expect(sidePanelUrl(" youtube.com ")).toBe("https://youtube.com/");
+    expect(sidePanelUrl("docs.example.org:8443/files?a=1#toc")).toBe("https://docs.example.org:8443/files?a=1#toc");
+    expect(sidePanelUrl("http://localhost:8080/notes")).toBe("http://localhost:8080/notes");
+    for (const value of ["", "draft", "find my files", "file:///tmp", "javascript:alert(1)", "data:text/html,a", "https://a:b@example.org", "https://"]) {
+      expect(sidePanelUrl(value)).toBeUndefined();
+    }
+  });
   it("never permits model supplied scope, actor, partition, window or filesystem uploads", () => {
     for (const field of ["scope", "source", "window", "windowId", "partition", "tab", "force", "script", "path"]) {
       expect(() => browserPayload({ action: "click", ref: "r1.2.3", [field]: "override" })).toThrow("invalid_browser_args");

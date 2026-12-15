@@ -83,7 +83,7 @@ export function GroupDiscussionBar({ connection, conversation, group, active, se
   const draftWrites = useRef<Promise<void>>(Promise.resolve());
   const draftKey = `discussion-topic:${conversation.id}`;
   const receiptKey = discussionStartReceiptKey(conversation.id);
-  const fileDraft = useConversationDrafts(draftKey, connection.cache, connection.identity);
+  const fileDraft = useConversationDrafts(draftKey, connection.cache, connection.identity, connection.isReadOnly);
   const fileInput = useRef<HTMLInputElement>(null), uploadAbort = useRef<AbortController | undefined>(undefined);
   const uploaded = useRef(new WeakMap<File, string>());
   const [uploadProgress, setUploadProgress] = useState<number>();

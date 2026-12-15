@@ -6,6 +6,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
 import { openSettings, closeSettings } from "./fixtures/settings.js";
+import { createFromStartPage, openWebPageFromStart } from "./fixtures/side-panel.js";
 
 test.use({ serviceWorkers: "block" });
 const panel = (page: Page) => page.getByRole("complementary", { name: "工作台", exact: true });
@@ -44,13 +45,12 @@ async function fixture(page: Page, native = false, english = false) {
       await page.locator(".mh-row").filter({ has: page.getByText(conversation.title, { exact: true }) }).click();
     }
   }
-  await page.getByRole("button", { name: english ? "Workbench" : "工作台", exact: true }).click();
+  await page.getByRole("button", { name: english ? "Side panel" : "侧边栏", exact: true }).click();
   await expect(page.getByRole("complementary",{name:english ? "Workbench" : "工作台",exact:true})).toBeVisible();
   return { close: async () => { await page.close(); await hub.close(); await rm(directory, { recursive: true, force: true }); } };
 }
 async function newNote(page: Page) {
-  await panel(page).getByRole("button", { name: "新建内容", exact: true }).click();
-  await panel(page).getByRole("button", { name: "新建笔记", exact: true }).click();
+  await createFromStartPage(page, "笔记");
 }
 
 test("New content follows tabs and stays reachable when desktop and phone tabs overflow", async ({ page }, info) => {
@@ -198,7 +198,7 @@ test("English recovery actions fit a narrow phone and remain usable", async ({pa
 test("website data clearing failures remain visible inside the active dialog and can be retried", async ({page}, info) => {
   const f=await fixture(page,true);
   try {
-    await panel(page).getByRole("button",{name:"网页",exact:true}).click();
+    await openWebPageFromStart(page);
     await panel(page).getByRole("button",{name:"网页工具与下载",exact:true}).click();
     await page.getByRole("menu",{name:"网页工具",exact:true}).getByRole("button",{name:"清除浏览数据…",exact:true}).click();
     const dialog=panel(page).getByRole("dialog");

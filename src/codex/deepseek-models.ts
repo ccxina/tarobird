@@ -28,7 +28,7 @@ export function decodeDeepSeekModel(value: string): { provider: string; modelId:
   } catch { return; }
 }
 
-/** Public session/modelCatalog projection. Raw failures, credentials, API
+/** Public DSH model catalog projection. Raw failures, credentials, API
  * parameter maps and arbitrary plugin fields never leave this boundary. */
 export function parseDeepSeekModelCatalog(value: unknown): DeepSeekModelCatalog {
   const raw = record(value), models: DeepSeekModelChoice[] = [], seen = new Set<string>();
@@ -47,7 +47,7 @@ export function parseDeepSeekModelCatalog(value: unknown): DeepSeekModelCatalog 
       const reasoning = record(model.reasoning);
       if (model.reasoning !== undefined && (!reasoning || !Array.isArray(reasoning.efforts))) { malformed = true; continue; }
       const levels = reasoning && Array.isArray(reasoning.efforts) ? reasoning.efforts.map(item => record(item)?.id) : [];
-      const efforts: ("" | EffortLevel)[] = ["", ...EFFORT_LEVELS.filter(level => levels.includes(level))];
+      const efforts: ("" | EffortLevel)[] = ["", ...EFFORT_LEVELS.filter(level => level !== "persistent" && levels.includes(level))];
       const name = typeof model.name === "string" && model.name.trim() && !/\p{Cc}/u.test(model.name) ? model.name.trim().slice(0, 160) : model.id;
       seen.add(id); models.push({ id, provider: group.id, modelId: model.id, label: name, efforts });
     }

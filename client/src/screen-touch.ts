@@ -1,6 +1,6 @@
 import type { ScreenInputEvent } from "../../src/client-protocol/remote-screen.js";
 
-export const SCREEN_TOUCH_SLOP = 8, SCREEN_TOUCH_HOLD_MS = 550, SCREEN_TOUCH_MAX_ZOOM = 4;
+export const SCREEN_TOUCH_SLOP = 8, SCREEN_TOUCH_HOLD_MS = 550, SCREEN_TOUCH_DOUBLE_TAP_DRAG_MS = 320, SCREEN_TOUCH_DOUBLE_TAP_DRAG_RADIUS = 24, SCREEN_TOUCH_MAX_ZOOM = 4;
 export type ScreenPoint = { x: number; y: number };
 export type ScreenTransform = { zoom: number; x: number; y: number };
 export type ScreenViewport = { width: number; height: number; imageWidth: number; imageHeight: number };
@@ -15,11 +15,13 @@ const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(ma
 export class ScreenTouch {
   transform: ScreenTransform = { zoom: 1, x: 0, y: 0 };
   private fingers = new Map<number, Finger>();
-  private mode: "idle" | "candidate" | "drag" | "pan" | "pair" | "pinch" | "scroll" | "consumed" = "idle";
+  private mode: "idle" | "candidate" | "move" | "drag" | "pan" | "pair" | "pinch" | "scroll" | "consumed" = "idle";
   private control = false;
+  private _dragMode = false;
+  private dragArmed = false;
   private pair?: { center: ScreenPoint; distance: number; previous: ScreenPoint; transform: ScreenTransform; origin?: ScreenPoint };
   private dragPoint?: ScreenPoint;
-  private lastTap?: { point: ScreenPoint; at: number; clicks: 1 | 2 | 3 };
+  private lastTap?: { point: ScreenPoint; at: number; upAt: number; canDrag: boolean; clicks: 1 | 2 | 3 };
   private initial: ScreenTransform = this.transform;
   constructor(private viewport: ScreenViewport, private emit: (event: ScreenInputEvent) => void, private changed: (transform: ScreenTransform) => void) {}
   get dimensions() {
@@ -27,6 +29,12 @@ export class ScreenTouch {
     return { width: this.viewport.imageWidth * factor, height: this.viewport.imageHeight * factor };
   }
   hasPointer(id: number) { return this.fingers.has(id); }
+  get dragMode() { return this._dragMode; }
+  setDragMode(value: boolean) {
+    if (value === this._dragMode) return;
+    this._dragMode = value;
+    if (!value && this.mode === "drag") { this.releaseDrag(); this.dragArmed = false; this.mode = this.fingers.size ? "consumed" : "idle"; }
+  }
   setControl(value: boolean) { if (value !== this.control) this.cancel(); this.control = value; }
   resize(viewport: ScreenViewport) { this.cancel(); this.viewport = viewport; this.fit(); }
   /** An area of the same width and picture that only gets shorter or taller
@@ -59,11 +67,22 @@ export class ScreenTouch {
   down(id: number, point: ScreenPoint, at: number) {
     if (this.fingers.has(id)) return;
     this.fingers.set(id, { start: point, point, at });
-    if (this.fingers.size === 1) { this.mode = "candidate"; this.initial = this.transform; }
-    else if (this.fingers.size === 2) {
-      this.lastTap = undefined; this.releaseDrag(); const [a, b] = [...this.fingers.values()].map(value => value.point);
+    if (this.fingers.size === 1) {
+      const last = this.lastTap;
+      this.dragArmed = !!(
+        this.control &&
+        last &&
+        last.canDrag &&
+        at >= last.upAt &&
+        at - last.upAt <= SCREEN_TOUCH_DOUBLE_TAP_DRAG_MS &&
+        distance(point, last.point) <= SCREEN_TOUCH_DOUBLE_TAP_DRAG_RADIUS &&
+        this.point(point)
+      );
+      this.mode = "candidate"; this.initial = this.transform;
+    } else if (this.fingers.size === 2) {
+      this.lastTap = undefined; this.dragArmed = false; this.releaseDrag(); const [a, b] = [...this.fingers.values()].map(value => value.point);
       this.pair = { center: middle(a!, b!), previous: middle(a!, b!), distance: Math.max(1, distance(a!, b!)), transform: this.transform }; this.mode = "pair";
-    } else { this.releaseDrag(); this.mode = "consumed"; }
+    } else { this.dragArmed = false; this.releaseDrag(); this.mode = "consumed"; }
   }
   move(id: number, point: ScreenPoint) {
     const finger = this.fingers.get(id); if (!finger) return; finger.point = point;
@@ -71,11 +90,14 @@ export class ScreenTouch {
     if (this.mode === "candidate" && distance(point, finger.start) > SCREEN_TOUCH_SLOP) {
       this.lastTap = undefined;
       if (this.control) {
-        const origin = this.point(finger.start); if (!origin) { this.mode = "consumed"; return; }
-        this.mode = "drag"; this.dragPoint = origin; this.button(origin, 0, true);
-      } else this.mode = "pan";
+        const origin = this.point(finger.start); if (!origin) { this.dragArmed = false; this.mode = "consumed"; return; }
+        if (this._dragMode || this.dragArmed) {
+          this.dragArmed = false; this.mode = "drag"; this.dragPoint = origin; this.button(origin, 0, true);
+        } else this.mode = "move";
+      } else { this.dragArmed = false; this.mode = "pan"; }
     }
     if (this.mode === "drag") { const mapped = this.point(point, true); if (mapped) { this.dragPoint = mapped; this.emit({ kind: "move", ...mapped }); } }
+    if (this.mode === "move") { const mapped = this.point(point, true); if (mapped) this.emit({ kind: "move", ...mapped }); }
     if (this.mode === "pan") this.update({ ...this.initial, x: this.initial.x + point.x - finger.start.x, y: this.initial.y + point.y - finger.start.y });
   }
   flush() {
@@ -106,10 +128,16 @@ export class ScreenTouch {
     const finger = [...this.fingers.values()][0]!;
     if (at - finger.at < SCREEN_TOUCH_HOLD_MS || distance(finger.point, finger.start) > SCREEN_TOUCH_SLOP) return;
     this.lastTap = undefined;
+    if (this.dragArmed) {
+      this.dragArmed = false;
+      const origin = this.point(finger.start); if (!origin) { this.mode = "consumed"; return; }
+      this.mode = "drag"; this.dragPoint = origin; this.button(origin, 0, true);
+      return;
+    }
     const point = this.point(finger.point); if (point) { this.button(point, 2, true); this.button(point, 2, false); }
     this.mode = "consumed";
   }
-  up(id: number) {
+  up(id: number, at?: number) {
     const finger = this.fingers.get(id); if (!finger) return;
     this.flush();
     if (this.fingers.size === 1 && this.mode === "candidate" && this.control) {
@@ -118,11 +146,14 @@ export class ScreenTouch {
         // Like mouse clicks, compare touch-down times and CSS pixel positions.
         // Commit both edges with the same count only after a completed tap.
         const clicks = last && finger.at >= last.at && finger.at - last.at <= 450 && distance(finger.point, last.point) <= 4 && last.clicks < 3 ? (last.clicks + 1) as 2 | 3 : 1;
-        this.lastTap = { point: { ...finger.point }, at: finger.at, clicks };
+        const validUp = at === undefined || at >= finger.at;
+        const upAt = at !== undefined && validUp ? at : finger.at;
+        const canDrag = validUp && upAt - finger.at <= SCREEN_TOUCH_DOUBLE_TAP_DRAG_MS;
+        this.lastTap = { point: { ...finger.point }, at: finger.at, upAt, canDrag, clicks };
         this.button(point, 0, true, clicks); this.button(point, 0, false, clicks);
       } else this.lastTap = undefined;
     }
-    this.releaseDrag(); this.fingers.delete(id); this.mode = this.fingers.size ? "consumed" : "idle"; this.pair = undefined;
+    this.releaseDrag(); this.dragArmed = false; this.fingers.delete(id); this.mode = this.fingers.size ? "consumed" : "idle"; this.pair = undefined;
   }
-  cancel() { this.releaseDrag(); this.fingers.clear(); this.pair = undefined; this.lastTap = undefined; this.mode = "idle"; }
+  cancel() { this.releaseDrag(); this.fingers.clear(); this.pair = undefined; this.lastTap = undefined; this.dragArmed = false; this.mode = "idle"; }
 }

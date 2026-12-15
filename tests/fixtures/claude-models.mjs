@@ -10,6 +10,7 @@ const models = [
   { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus 5.5", description: "Complex work", supportsEffort: true, supportedEffortLevels: levels },
   { value: "fable", resolvedModel: "claude-fable-5-2", displayName: "Fable 5.2", description: "Toughest challenges", supportsEffort: true, supportedEffortLevels: levels },
   { value: "haiku", resolvedModel: "claude-haiku-5-5", displayName: "Haiku 5.5", description: "Fast", supportsEffort: true, supportedEffortLevels: levels },
+  { value: "claude-haiku-4-5-20251001", resolvedModel: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5", description: "Fast", overflow: true, supportsThinkingOff: true },
   { value: "claude-fable-5-1", resolvedModel: "claude-fable-5-1", displayName: "Fable 5.1", description: "", supportsEffort: true, supportedEffortLevels: levels },
   { value: "claude-fable-5-3", resolvedModel: "claude-fable-5-3", displayName: "Fable 5.3", description: "", supportsEffort: true, supportedEffortLevels: ["low", "high"] },
   { value: "bad id", displayName: "Broken" },

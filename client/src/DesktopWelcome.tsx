@@ -9,6 +9,8 @@ import { createIdentity } from "./identity.js";
 import { cache, type Identity } from "./storage.js";
 import { deleteNativeIdentity, nativePlatform } from "./native.js";
 import { t } from "./i18n.js";
+import { linuxSecretServiceMessage } from "./connection-verification.js";
+import { wireDevicePlatform } from "../../src/client-protocol/device-platform.js";
 import { hostNameSchema } from "../../src/client-protocol/host-profile.js";
 import { startupAttempt } from "./startup-diagnostics.js";
 import { localControllerMessage, localHostStartIssueMessage } from "./local-controller-message.js";
@@ -45,14 +47,14 @@ export function DesktopWelcome({ remote, connected, save, beforePair, discard, c
       await beforePair?.(host.publicKey);
       device = await createIdentity(savedName, [{ name: "Direct", url: host.url }]);
       device.hubPublicKey = host.publicKey; device.deployment = "computer";
-      await invoke("desktop_host", { action: "pair", device: { deviceId: device.deviceId, keyRef: device.keyRef, name: device.name, platform: device.platform, publicKey: device.publicKey } });
+      await invoke("desktop_host", { action: "pair", device: { deviceId: device.deviceId, keyRef: device.keyRef, name: device.name, platform: wireDevicePlatform(device.platform), publicKey: device.publicKey } });
       if (save) await save(device, savedName); else await cache.saveIdentity(device);
       if (joinExisting) remote();
       else await connected(device);
     } catch (e) {
       if (device) { if (discard) await discard(device).catch(() => undefined); else if (device.keyRef) await deleteNativeIdentity(device.keyRef).catch(() => undefined); }
       const diagnostic = startupAttempt("start", e), directoryIssue = diagnostic.reason?.startsWith("state_") && diagnostic.reason !== "state_validation_failed" ? diagnostic.reason.slice(6) as LocalControllerIssue : undefined;
-      setError(directoryIssue ? localControllerMessage(directoryIssue) : String(e).includes("runtime_missing") ? t("此安装包缺少主机组件，请下载包含主机的桌面版本。") : e instanceof Error && !e.message.startsWith("desktop_host_") ? e.message : t("主机未能启动，请重试。已有数据不会被覆盖。"));
+      setError(linuxSecretServiceMessage(e, nativePlatform()) ?? (directoryIssue ? localControllerMessage(directoryIssue) : String(e).includes("runtime_missing") ? t("此安装包缺少主机组件，请下载包含主机的桌面版本。") : e instanceof Error && !e.message.startsWith("desktop_host_") ? e.message : t("主机未能启动，请重试。已有数据不会被覆盖。")));
     } finally { setBusy(false); }
   };
   return <main className="pairing-page"><section className="pairing-card desktop-welcome"><BrandMark/>

@@ -81,7 +81,7 @@ test("native PPT skill authors a deck and publishes it to Workbench without a br
     await expect.poll(async () => JSON.stringify(await hub.store.db.all("SELECT blocks_json FROM messages WHERE conversation_id=?", [conversation.id])), { timeout: 20000 }).toMatch(/\.pptx/);
     await page.screenshot({ path: info.outputPath("native-ppt-workbench.png") });
     await page.reload(); await waitForClientOnline(page); await selectConversation(page, conversation.title);
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await expect(page.frameLocator(".workbench-design-frame:visible").getByText("天气演示 Weather Demo", { exact: true }).first()).toBeVisible({ timeout: 30000 });
     console.log("NATIVE_PPT_PASSED", directory);
   } finally {

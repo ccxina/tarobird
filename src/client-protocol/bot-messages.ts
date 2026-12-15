@@ -30,6 +30,11 @@ export const botPassportSchema = z.object({
 export type BotPassport = z.infer<typeof botPassportSchema>;
 export const signedBotPassportSchema = z.object({ passport: botPassportSchema, signature: z.string().max(128) }).strict();
 export type SignedBotPassport = z.infer<typeof signedBotPassportSchema>;
+// Keep the strict v1 envelope for peers that have rolled back. A scoped nonce
+// retains the full random UUID, is signed by the sending Host, and is echoed
+// in the signed reply. A legacy peer treats it as opaque and uses manual grants.
+export const botPairNonce = (scope: string, uuid: string) => `pair1_${scope}_${uuid}`;
+export const botPairScope = (passport: BotPassport) => /^pair1_([0-9a-f]{64})_[0-9a-f-]{36}$/.exec(passport.nonce)?.[1];
 export const botPassportProof = (p: BotPassport) => `tarobot/bot-message/passport/v1\0${networkCanonical(p)}`;
 export const botChallengeProof = (key: string, nonce: string) => `tarobot/bot-message/challenge/v1\0${key}\0${nonce}`;
 export const botReplyProof = (nonce: string, result: unknown) => `tarobot/bot-message/reply/v1\0${nonce}\0${networkCanonical(result)}`;

@@ -184,9 +184,21 @@ it("distinguishes the exact App Teamwork input's execution, queue, cancellation 
     const read = (clientMsgId: string, conversationId = chat.id, token = ownerLogin.token, botId = "alpha") =>
       fetch(`${hub.url}/api/teamworks/input-status?${new URLSearchParams({ clientMsgId, conversationId, botId })}`,
         { headers: { Authorization: `Bearer ${token}` } });
+    const receipt = (clientMsgId: string, token = ownerLogin.token) =>
+      fetch(`${hub.url}/api/teamworks/input-status?${new URLSearchParams({ clientMsgId, conversationId: chat.id, botId: "alpha", receiptOnly: "1" })}`,
+        { headers: { Authorization: `Bearer ${token}` } });
+    const replies = (token: string) =>
+      fetch(`${hub.url}/api/teamworks/reply-status?${new URLSearchParams({
+        conversationId: chat.id, botId: "alpha", parentId: "absent_parent", replyId: "absent_reply", count: "1",
+      })}`, { headers: { Authorization: `Bearer ${token}` } });
+    expect((await replies(memberLogin.token)).status).toBe(403);
+    expect(await (await replies(ownerLogin.token)).json()).toEqual({ complete: false });
+    expect(await (await receipt("render_first")).json()).toEqual({ received: false });
+    expect((await receipt("render_first", memberLogin.token)).status).toBe(403);
     expect((await dispatch("render_first")).status).toBe(200);
     await until(async () => engine.mock.calls.length === 1);
     expect((await dispatch("render_queued")).status).toBe(200);
+    expect(await (await receipt("render_first")).json()).toEqual({ received: true });
     expect(await (await read("render_first")).json()).toEqual({ state: "running" });
     expect(await (await read("render_queued")).json()).toEqual({ state: "queued" });
     expect(await (await read("render_first", otherChat.id)).json()).toEqual({ state: "inactive" });
@@ -285,13 +297,13 @@ it.each([
   "App workflow on older Host fast task without journal", "App workflow on older Host fast task reviewed",
   "App workflow on older Host fast task with empty review", "App workflow on older Host foreground",
   "App workflow on older Host fast task reviewed with stale cache", "App workflow on older Host fast task with previous turn review",
-  "foreground", "foreground sweep", "foreground stale stream", "reviewed", "failed reviewed", "stopped reviewed",
+  "foreground", "foreground sweep", "foreground sweep mid-turn", "foreground sweep mid-turn unanswered", "foreground stale stream", "reviewed", "failed reviewed", "stopped reviewed",
   "late start", "unconfirmed", "review engine error", "unconfirmed with late sibling", "stopped", "restarted", "ordinary chat",
   "App workflow", "App workflow without a confirmed review", "App workflow on older Host",
-  "ordinary native single", "ordinary native gallery", "ordinary native mixed", "ordinary native cancelled", "ordinary native stopped", "ordinary native failed task", "ordinary native missing",
+  "ordinary native single", "ordinary native gallery", "ordinary native mixed", "ordinary native cancelled", "ordinary native stopped", "ordinary native failed task", "ordinary native missing", "ordinary native chain",
   "App workflow native file", "App workflow missing native file", "Host workflow native file", "Host workflow missing native file",
   "App workflow native batch", "Host workflow native batch", "Host workflow native batch missing", "Host workflow native batch failed sibling", "Host workflow native batch aborted review", "Host workflow native batch stopped workflow",
-  "App workflow native batch over signed limit", "Host workflow native batch over handoff limit",
+  "App workflow native batch in two transfers", "Host workflow native batch in two transfers",
 ] as const)("routes the Claude background result to its owner (%s)", async scenario => {
   const author = await hub.store.createConversation("owner", ["alpha"], "Author", "author_fixture");
   const reader = await hub.store.createConversation("owner", ["alpha"], "Reader", "reader_fixture");
@@ -301,8 +313,7 @@ it.each([
   });
   const ordinaryArtifacts = scenario.startsWith("ordinary native");
   const teamworkBatch = scenario.includes("native batch");
-  const overHandoffLimit = scenario.endsWith("over handoff limit");
-  const largeBatch = overHandoffLimit || scenario.endsWith("over signed limit");
+  const largeBatch = scenario.endsWith("in two transfers");
   const nativeFile = ordinaryArtifacts || teamworkBatch || scenario.includes("native file");
   const started = vi.fn();
   const nativeResponses: Array<{ response: { request_id: string; response: { mcp_response: {
@@ -325,7 +336,7 @@ it.each([
     }
   });
   const adapter = new ClaudeStreamAdapter("claude", { spawnFn: () => child, historyHelper: null,
-    ...(scenario === "foreground sweep" ? { taskNotificationStartGraceMs: 5 } : {}),
+    ...(scenario.startsWith("foreground sweep") ? { taskNotificationStartGraceMs: 5 } : {}),
   });
   const interim = "The command is still running. I will reply when it finishes.";
   const deliverable = "Verified deliverable from the background operation.";
@@ -520,6 +531,31 @@ it.each([
       expect(readInputs).toHaveLength(1);
       return;
     }
+    if (scenario === "foreground sweep mid-turn" || scenario === "foreground sweep mid-turn unanswered") {
+      const answers = scenario === "foreground sweep mid-turn";
+      if (!answers) assistantText(interim);
+      finishTask("completed");
+      // The turn keeps working past the grace window, so a Host sweep settles
+      // the system-only notification before this turn's own result.
+      await new Promise(resolve => setTimeout(resolve, 25));
+      await adapter.getHistoryState(fixtureSession);
+      if (answers) {
+        frame({ type: "assistant", message: { content: [{ type: "tool_use", id: "poll", name: "Bash", input: { command: "tail render.log" } }] } });
+        frame({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "poll", content: "render done" }] } });
+        assistantText(deliverable);
+      }
+      frame({ type: "result", subtype: "success", is_error: false, result: answers ? deliverable : interim });
+      if (answers) {
+        await completedOnce();
+        await adapter.destroy();
+        expect((await replies()).filter(message => blocksText(message.blocks).includes(deliverable))).toHaveLength(1);
+        expect(readInputs).toHaveLength(1);
+      } else {
+        await until(async () => (await snapshot()).status === "failed");
+        expect(readInputs).toEqual([]);
+      }
+      return;
+    }
     if (scenario === "foreground stale stream") {
       frame({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: interim } } });
       finishTask("completed");
@@ -618,10 +654,22 @@ it.each([
           await otherEntered.promise;
         }
         const status = scenario.endsWith("stopped") ? "stopped" : scenario.endsWith("failed task") ? "failed" : "completed";
-        finishTask(status);
-        frame({ type: "user", origin: { kind: "task-notification" }, message: { content: [{
-          type: "text", text: `<task-notification><task-id>author-task</task-id><status>${status}</status></task-notification>`,
+        const chained = scenario.endsWith("chain");
+        const reviewTask = chained ? "chain-task" : "author-task";
+        const notify = (taskId: string, taskStatus: string) => frame({ type: "user", origin: { kind: "task-notification" }, message: { content: [{
+          type: "text", text: `<task-notification><task-id>${taskId}</task-id><status>${taskStatus}</status></task-notification>`,
         }] } });
+        if (chained) {
+          // The first review starts another command; that command's own review sends the files.
+          finishTask("completed");
+          notify("author-task", "completed");
+          launch("call-chain");
+          startTask("chain-task", "call-chain");
+          frame({ type: "result", subtype: "success", is_error: false, result: "Started the follow-up.", task_id: "author-task", origin: { kind: "task-notification" } });
+          await until(async () => (await replies()).some(message => JSON.stringify(message.blocks).includes("Started the follow-up.")));
+          finishTask(status, "chain-task", "call-chain");
+        } else finishTask(status);
+        notify(reviewTask, status);
         const tool = { type: "tool_use", id: "review-delivery", name: `mcp__tarocub_app__${name}`, input: args };
         frame({ type: "assistant", parent_tool_use_id: "foreign-child", message: { content: [{ ...tool, id: "child" }] } });
         frame({ type: "assistant", message: { content: [{ ...tool, id: "recipient", input: { ...args, conversationId: unrelated.id } }, tool] } });
@@ -651,7 +699,7 @@ it.each([
           expect(await hub.teamworkRunner.stop("owner", workflow.id, run!.id, { cancellationReceipt: true }))
             .toMatchObject({ status: "stopped", cancellation: { unsupported: 0 } });
         }
-        const terminal = { type: "result", subtype: "success", task_id: "author-task",
+        const terminal = { type: "result", subtype: "success", task_id: reviewTask,
           is_error: scenario.endsWith("cancelled") || scenario.endsWith("aborted review"),
           ...(scenario === "App workflow native batch" ? {} : {
             result: status === "stopped" ? "Review finished" : `Review finished\n[send-file:${workspace}/./${path.basename(artifacts[0]!.path)}]`,
@@ -682,24 +730,17 @@ it.each([
           }
           expect(outcome.nodeStates.author?.status).toBe("completed");
           const readerMessages = (await hub.store.snapshot("owner", reader.id)).messages.filter(message => message.authorType === "user");
-          if (overHandoffLimit) {
-            expect(outcome.status).toBe("failed");
-            expect(outcome.nodeStates.reader).toMatchObject({ status: "failed", error: "teamwork_attachment_limit_exceeded" });
-            expect(readerMessages).toHaveLength(0);
-            expect(readInputs).toEqual([]);
-          } else {
-            expect(outcome.nodeStates.reader, JSON.stringify(outcome.nodeStates.reader)).toMatchObject({ status: "completed" });
-            expect(outcome.status).toBe("completed");
-            expect(readInputs).toHaveLength(1);
-            expect(readInputs[0]).not.toContain(interim);
-            expect(readerMessages).toHaveLength(1);
-            const receivedFiles = await Promise.all([...messageAttachmentIds(readerMessages[0]!.blocks)].map(async id => {
-              const attachment = await hub.attachments.download({ userId: "owner" }, id);
-              return readFile(attachment.path, "utf8");
-            }));
-            expect(receivedFiles).toEqual(artifacts.map(artifact => artifact.caption));
-            expect(consumedFiles.sort()).toEqual([...receivedFiles].sort());
-          }
+          expect(outcome.nodeStates.reader, JSON.stringify(outcome.nodeStates.reader)).toMatchObject({ status: "completed" });
+          expect(outcome.status).toBe("completed");
+          expect(readInputs).toHaveLength(1);
+          expect(readInputs[0]).not.toContain(interim);
+          expect(readerMessages).toHaveLength(1);
+          const receivedFiles = await Promise.all([...messageAttachmentIds(readerMessages[0]!.blocks)].map(async id => {
+            const attachment = await hub.attachments.download({ userId: "owner" }, id);
+            return readFile(attachment.path, "utf8");
+          }));
+          expect(receivedFiles).toEqual(artifacts.map(artifact => artifact.caption));
+          expect(consumedFiles.sort()).toEqual([...receivedFiles].sort());
         }
         if (scenario.endsWith("missing") || scenario.endsWith("cancelled") || scenario.endsWith("stopped")) {
           await until(async () => (await replies()).some(message => JSON.stringify(message.blocks).includes("Review finished")));

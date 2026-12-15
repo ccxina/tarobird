@@ -24,7 +24,7 @@ async function pair(page: Page, hub: HubServer, name: string, add = false) {
   await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect(workspace(page).locator(".connection-pill.online")).toBeVisible();
+  await expect(workspace(page).locator(".connection-pill.online")).toBeAttached();
 }
 
 const question = (title: string) => [{ type: "card", title, elements: [{ type: "form", extra: { tarocub_questions: { version: 1, requestId: title, questions: [{ header: "决定", question: title, multiSelect: false, required: true, allowFreeText: true, options: [{ label: "继续" }] }] } }, children: [{ type: "button", name: "askq_submit", actionId: "askq_submit", text: "提交", extra: { form_action_type: "submit" } }] }] }] as never;
@@ -152,7 +152,7 @@ test("全览 lists every conversation by Host and state, moves tiles live, and o
     // ADHD offers 全览 too: its guarded exit opens 全览, and 按对话 there leaves 全览 (owner, 2026-11-29).
     const adhdShell = page.locator(".adhd-shell"), boardViews = adhdShell.getByRole("group", { name: "列表排列方式", exact: true });
     await views.getByRole("button", { name: "打开 ADHD 模式", exact: true }).click();
-    await expect(boardViews.getByRole("button")).toHaveText(["按 Bot", "按对话", "ADHD", "全览"]);
+    await expect(boardViews.getByRole("button")).toHaveText(["按 Bot", "按对话", "ADHD", "全览", "最近"]);
     await expect(boardViews.getByRole("button", { name: "全览", exact: true })).toHaveAttribute("aria-pressed", "false");
     await boardViews.getByRole("button", { name: "全览", exact: true }).click();
     await expect(adhdShell).toHaveCount(0);

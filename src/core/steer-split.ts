@@ -27,7 +27,7 @@ export function createSteerSplitCoordinator(input: {
   const waitsForAdoption = Boolean(
     input.mode
     || input.bridge.supportsSteerOutcome?.()
-    || (input.bridge.supportsSteerOutcome === undefined && (input.engine === "omp" || input.engine === "claude")),
+    || (input.bridge.supportsSteerOutcome === undefined && (input.engine === "omp" || input.engine === "claude" || input.engine === "opencode")),
   );
   let sawOutcome = false;
   let sawNativeProgress = false;

@@ -39,3 +39,29 @@
   .conversation-header:has(> .header-host-source) .header-activity { position: relative; }
   .conversation-header:has(> .header-host-source) .header-activity > span { position: absolute; inset: 0 auto auto 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
+
+.host-os-icon {
+  flex: none;
+  --host-mac: #596373;
+  --host-windows: #3287d8;
+  --host-screen-top: #e3a340;
+  --host-screen-bottom: #a05218;
+}
+:root:is([data-theme=dark], [data-palette=cli]) .host-os-icon {
+  --host-mac: #ced5e1;
+  --host-windows: #66b2ff;
+  --host-screen-top: #f3b962;
+  --host-screen-bottom: #ba682f;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme=system] .host-os-icon {
+    --host-mac: #ced5e1;
+    --host-windows: #66b2ff;
+    --host-screen-top: #f3b962;
+    --host-screen-bottom: #ba682f;
+  }
+}
+:root[data-palette=cli] .conversation-row.selected .host-os-icon {
+  --host-mac: currentColor;
+  --host-windows: currentColor;
+}

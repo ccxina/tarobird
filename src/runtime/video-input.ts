@@ -11,7 +11,7 @@ const VIDEO_FRAME_TIMEOUT_MS = 30_000;
 export type VideoInputExecFile = (
   file: string,
   args: readonly string[],
-  options: { timeout?: number; signal?: AbortSignal },
+  options: { timeout?: number; signal?: AbortSignal; windowsHide?: boolean },
   callback: (error: Error | null, stdout: string | Buffer, stderr: string | Buffer) => void,
 ) => void;
 
@@ -25,10 +25,10 @@ function execFileText(
   execFileImpl: VideoInputExecFile,
   file: string,
   args: readonly string[],
-  options: { timeout?: number; signal?: AbortSignal } = {},
+  options: { timeout?: number; signal?: AbortSignal; windowsHide?: boolean } = {},
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFileImpl(file, args, options, (error, stdout, stderr) => {
+    execFileImpl(file, args, { windowsHide: true, ...options }, (error, stdout, stderr) => {
       const stdoutText = Buffer.isBuffer(stdout) ? stdout.toString("utf8") : stdout;
       const stderrText = Buffer.isBuffer(stderr) ? stderr.toString("utf8") : stderr;
       if (error) {

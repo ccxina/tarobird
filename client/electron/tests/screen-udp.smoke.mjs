@@ -5,6 +5,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, writeFile, access } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createHash, randomUUID, sign, X509Certificate } from 'node:crypto';
+import { limitBrowserCapture } from './screen-surface-fixture.mjs';
 import { parseArgs } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,8 +25,8 @@ import { isolatedRoot } from '../isolation.mjs';
 import { helperEnvironment } from '../helper-rpc.mjs';
 
 const { values } = parseArgs({ options: { lab: { type: 'string' }, electron: { type: 'string' }, browser: { type: 'string' }, mode: { type: 'string' },
-  'before-confirm': { type: 'string' }, quality: { type: 'string' }, 'legacy-peer': { type: 'string' }, 'no-hd-encoder': { type: 'boolean' }, 'udp-disabled': { type: 'boolean' }, 'deny-all-udp': { type: 'boolean' },
-  'sustain-seconds': { type: 'string' }, 'disable-while-playing': { type: 'boolean' }, 'stall-hd-decoder': { type: 'boolean' }, 'retry-hd-probes': { type: 'boolean' }, 'direct-video': { type: 'boolean' }, 'interaction': { type: 'boolean' } } });
+  'surface-lab': { type: 'string' }, 'before-confirm': { type: 'string' }, quality: { type: 'string' }, 'legacy-peer': { type: 'string' }, 'no-hd-encoder': { type: 'boolean' }, 'udp-disabled': { type: 'boolean' }, 'deny-all-udp': { type: 'boolean' },
+  'sustain-seconds': { type: 'string' }, 'disable-while-playing': { type: 'boolean' }, 'stall-hd-decoder': { type: 'boolean' }, 'retry-hd-probes': { type: 'boolean' }, 'direct-video': { type: 'boolean' }, 'interaction': { type: 'boolean' }, 'delay-stamps': { type: 'boolean' } } });
 if (!values.lab || !values.electron || !['chromium', 'webkit'].includes(values.browser ?? 'chromium') || !['relay', 'lan'].includes(values.mode ?? 'relay')) throw new Error('usage: --lab <private .noindex dir> --electron <executable> [--browser chromium|webkit] [--mode relay|lan]');
 const mode = values.mode ?? 'relay', engine = values.browser ?? 'chromium', directVideo = values['direct-video'] === true;
 const interaction = values.interaction === true;
@@ -70,7 +71,7 @@ const here = path.dirname(fileURLToPath(import.meta.url)), electronDir = path.di
 await mkdir(capture, { recursive: true });
 await Promise.all([
   build({ entryPoints: [path.join(electronDir, 'screen-capture-page.mjs')], outfile: path.join(capture, 'capture.js'), bundle: true, format: 'iife', platform: 'browser', target: 'chrome140',
-    ...(encoderProbeScript ? { banner: { js: encoderProbeScript } } : {}) }),
+    banner: { js: (encoderProbeScript || '') + (values['surface-lab'] ? limitBrowserCapture : '') } }),
   build({ entryPoints: [path.join(electronDir, 'screen-capture-preload.mjs')], outfile: path.join(app, 'capture-preload.cjs'), bundle: true, format: 'cjs', platform: 'node', external: ['electron'] }),
   build({ entryPoints: [path.join(here, 'screen-udp-smoke-main.mjs')], outfile: path.join(app, 'main.mjs'), bundle: true, format: 'esm', platform: 'node',
     external: ['electron'], banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' } }),
@@ -78,6 +79,10 @@ await Promise.all([
   cp(path.join(electronDir, 'screen-capture.html'), path.join(capture, 'capture.html')),
   writeFile(path.join(app, 'package.json'), JSON.stringify({ name: 'tarobird-screen-udp-smoke', main: 'main.mjs', type: 'module' })),
 ]);
+if (values['surface-lab']) {
+  if (!quality) throw new Error('surface lab needs HD quality');
+  await cp(values['surface-lab'], path.join(app, 'surface-lab.node'));
+}
 const scripts = await readFile(path.join(run, 'viewer.js'));
 const openssl = args => execFileSync('openssl', args, { cwd: run, stdio: 'ignore' });
 openssl(['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem', '-days', '1', '-subj', '/CN=Fixture CA', '-addext', 'basicConstraints=critical,CA:TRUE']);
@@ -178,7 +183,8 @@ try {
   }
   stop = await startHubControl(hostDir, () => ({ running: true, pid: process.pid, url: hub.url, instanceUrl: hub.instanceUrl, publicKey: hub.auth.publicKey }),
     () => {}, { screenServiceTicket: id => hub.remoteScreen.serviceTicket(id) });
-  child = spawn(values.electron, [app, hostDir, quality ?? 'balanced', ...(duration ? ['--sample-cpu'] : []),
+  // Match the LAN lab's one device pixel per source pixel at any desktop scale.
+  child = spawn(values.electron, [...(values['surface-lab'] ? ['--force-device-scale-factor=1'] : []), app, hostDir, quality ?? 'balanced', ...(duration ? ['--sample-cpu'] : []), ...(values['surface-lab'] ? ['--surface-lab'] : []),
     ...(process.platform === 'win32' && mode === 'relay' ? ['--fixture-loopback-turn'] : [])], { env: helperEnvironment(), stdio: ['ignore', 'inherit', 'inherit'] });
   let status;
   await wait(async () => {
@@ -380,7 +386,7 @@ try {
     };
     // A controller checking Host-level status may see another viewer playing.
     const hubStatus = await status('includeUdpStatus=1&screenRtc=1', local.token);
-    if (hubStatus?.route !== 'udp_connected' || hubStatus?.state !== 'connected' || hubStatus?.tcpRoute !== 'tcp_lan_direct') throw new Error('Hub overstated or missed media evidence');
+    if (hubStatus?.route !== 'udp_connected' || hubStatus?.state !== 'connected' || hubStatus?.tcpRoute !== 'tcp_lan_direct') throw new Error('Hub overstated or missed media evidence: ' + JSON.stringify({ route: hubStatus?.route, state: hubStatus?.state, tcpRoute: hubStatus?.tcpRoute }));
     const old = await status('includeUdpStatus=1', local.token);
     if (old?.route !== 'tcp_lan_direct' || old?.state !== 'fallback_tcp' || 'tcpRoute' in old) throw new Error('legacy status fields changed');
     if (!interaction) await page.evaluate(() => window.viewer.control());
@@ -410,6 +416,11 @@ try {
       });
       await marker(1);
       gestures = { earlyControl: true, pointer, input: 'udp_datachannel', dragChangedPixels: true, scrollChangedPixels: true };
+    }
+    // Model signalling over a slower path after the first verified picture.
+    if (values['delay-stamps']) {
+      if (duration < 3) throw new Error('--delay-stamps requires --sustain-seconds >= 3');
+      await page.evaluate(() => { window.receipt.delayStamps = true; });
     }
     const continuity = await sustain(true);
     const before = await page.evaluate(() => window.receipt.tcpAcks);
@@ -444,6 +455,7 @@ try {
       clearInterval(window.checkPixels);
       return { ...window.receipt, blackFrames: window.blackFrames, watchedFrames: window.watchedFrames };
     });
+    if (values['surface-lab']) await access(path.join(app, 'surface-active'));
     if (mode === 'relay' && (!(after.watchedFrames >= (disableWhilePlaying ? 1 : 10)) || after.blackFrames !== 0))
       throw new Error(`fallback canvas recorded ${after.blackFrames} black samples out of ${after.watchedFrames}`);
     if (after.closed !== 0) throw new Error('screen sockets closed during fallback');

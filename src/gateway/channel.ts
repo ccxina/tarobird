@@ -3,6 +3,7 @@ import { WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, workbenchReceiptSc
 import { STEERING_WORKBENCH_CAPABILITY } from "../client-protocol/steering.js";
 import { widgetsEnabled } from "../runtime/widget-policy.js";
 import { CANVAS_AGENT_HOST_CAPABILITY } from "../client-protocol/infinite-canvas.js";
+import { PLUGIN_AGENT_HOST_CAPABILITY, pluginAgentTurnSummarySchema, type PluginAgentTurnSummary } from "../client-protocol/plugin-agent.js";
 import { backgroundTaskSchema } from "../client-protocol/background-task.js";
 import { BACKGROUND_TASK_GROUP_CAPABILITY, backgroundTaskGroupSourceSchema } from "../client-protocol/background-task-group.js";
 import { scopedTaskLabelSchema } from "../client-protocol/engine-tasks.js";
@@ -29,9 +30,12 @@ import { z } from "zod";
 import { CHUNK_BYTES, blocksText, conversationSchema, idSchema, messageSchema, type Block, type CardElement, type Conversation, type Json, type Message } from "../client-protocol/index.js";
 import { newId } from "../hub/store.js";
 import { withChannelProfile } from "./platform-profile.js";
+import { recordFinalArtifact } from "../core/channel-profile.js";
+import { messageAttachmentIds } from "../client-protocol/forwarding.js";
 import type { CardUpdateOptions, CoreFetchedMessage, CoreRuntimeChannelLike, CoreSendOptions, CoreStreamControllerLike } from "../core/types.js";
 import { translateCard } from "./card-translator.js";
 import { GatewayTransport, type GatewayCallMeta, type GatewayDeliveryMessage } from "./transport.js";
+import { DEFERRED_DELIVERY_CAPABILITY } from "../client-protocol/instance.js";
 import { GatewayReceipts, ReceiptDeferredError } from "./receipts.js";
 import { GatewayRunWriter } from "./run-writer.js";
 import type { GroupDiscussionDispatch } from "../client-protocol/group-discussion.js";
@@ -44,7 +48,7 @@ import { raceAbort } from "../runtime/abort-race.js";
 import { APP_USER_STOP_REASON } from "../runtime/turn-cancellation.js";
 import { buildCoreGroupTaskKey, type CoreGroupTaskTurn } from "../core/message-normalizer.js";
 
-const context = new AsyncLocalStorage<{ conversationId: string; messageId?: string; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; queueSlot?: boolean; canvasConnected?: boolean; ticket?: Conversation["ticket"]; botSource?: Message["botSource"]; ticketNotice?: boolean; groupDiscussion?: GroupDiscussionDispatch; groupSession?: GroupLocalSessionDispatch; groupTaskBinding?: Conversation; admit?: () => void; turnConfigReady?: () => void; turnOutcome?: DeliveryTurnOutcome }>();
+const context = new AsyncLocalStorage<{ conversationId: string; messageId?: string; workbench?: WorkbenchContext; workbenchContextOmitted?: WorkbenchContextOmitted; queueSlot?: boolean; canvasConnected?: boolean; connectedPlugins?: PluginAgentTurnSummary[]; ticket?: Conversation["ticket"]; botSource?: Message["botSource"]; teamworkHandoff?: boolean; ticketNotice?: boolean; groupDiscussion?: GroupDiscussionDispatch; groupSession?: GroupLocalSessionDispatch; groupTaskBinding?: Conversation; admit?: () => void; turnConfigReady?: () => void; turnOutcome?: DeliveryTurnOutcome }>();
 const MAX_ACTIVE_GROUP_TASK_TURNS = 2;
 const inputSchema = z.object({ widget: z.unknown().optional(), text: z.string().optional(), markdown: z.string().optional(), card: z.unknown().optional(), post: z.unknown().optional(), image: z.unknown().optional(), file: z.unknown().optional(), audio: z.unknown().optional(), video: z.unknown().optional() });
 /** Upload failed before any publish request. Safe to repair with a new call ID. */
@@ -102,7 +106,8 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   private readonly updates = new Map<string, Promise<void>>();
   private segmentCardSeq = 0;
   private readonly tasks = new Set<Promise<void>>();
-  private receiveMessage!: (message: GatewayDeliveryMessage, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, queueSlot?: boolean, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean, groupTaskStopped?: boolean) => Promise<void>;
+  private disconnecting = false;
+  private receiveMessage!: (message: GatewayDeliveryMessage, conversation: Conversation, agentBus?: AgentBusDispatch, groupDiscussion?: GroupDiscussionDispatch, queueSlot?: boolean, workbench?: WorkbenchContext, workbenchContextOmitted?: WorkbenchContextOmitted, ticketNotice?: boolean, groupSession?: GroupLocalSessionDispatch, canvasConnected?: boolean, groupTaskStopped?: boolean, connectedPlugins?: PluginAgentTurnSummary[]) => Promise<void>;
   prepareConversation?: CoreRuntimeChannelLike["prepareConversation"];
   canSteerConversation?: (chatId: string) => Promise<boolean>;
   /** A replayed Agent Bus input can carry a stop issued while it was running. */
@@ -127,10 +132,13 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     this.receipts = new GatewayReceipts(transport.options.stateDir);
     this.runWriter = new GatewayRunWriter(input => transport.request("run.write", input));
     this.scopedRunWriter = new GatewayRunWriter(input => transport.request("run.scope.write", input));
-    this.receiveMessage = async (deliveryMessage, conversation, agentBus, groupDiscussion, queueSlot = false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected, groupTaskStopped) => {
-      const { teamworkTurn, teamworkBackground, teamworkScoped, groupSchedule, ...message } = deliveryMessage;
-      if (this.shouldDeferNewInput?.()) return;
+    this.receiveMessage = async (deliveryMessage, conversation, agentBus, groupDiscussion, queueSlot = false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected, groupTaskStopped, connectedPlugins) => {
+      const { teamworkTurn, teamworkBackground, teamworkHandoff, teamworkScoped, groupSchedule, ...message } = deliveryMessage;
       if (this.processing.has(message.id)) { if (agentBus?.stopRequested) this.onAgentBusStopRequested?.(agentBus.runId); return; }
+      if (this.shouldDeferNewInput?.()) {
+        await this.reportDeferredDelivery(message.id, conversation.id);
+        return;
+      }
       // Only an explicit Host delivery can create one of these scopes. A
       // request ID, system-looking text, or clientMsgId cannot select it.
       const groupTask: CoreGroupTaskTurn | undefined = groupSession?.taskId ? {
@@ -173,8 +181,9 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       // ordinary room post, never a task, discussion, delegated or ticket turn.
       const scheduled = groupSchedule && conversation.type === "group" && !conversation.ticket && message.conversationId === conversation.id
         && message.authorType === "user" && !message.botSource && !agentBus && !groupDiscussion && !groupTask && !teamworkTurn ? groupSchedule : undefined;
-      const turnContext = { conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot: queueSlot && !groupTask, canvasConnected, ticket: conversation.ticket, botSource: message.botSource, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), groupTaskBinding: undefined as Conversation | undefined, admit: groupTask ? undefined : admit, turnConfigReady, turnOutcome: undefined as DeliveryTurnOutcome | undefined };
+      const turnContext = { conversationId: conversation.id, messageId: message.id, workbench: workbenchContextOmitted ? undefined : workbench, workbenchContextOmitted, queueSlot: queueSlot && !groupTask, canvasConnected, ...(connectedPlugins?.length ? { connectedPlugins } : {}), ticket: conversation.ticket, botSource: message.botSource, teamworkHandoff: teamworkHandoff === true, ticketNotice: resolvedTicketNotice, ...(discussion ? { groupDiscussion: discussion } : {}), ...(groupSession ? { groupSession } : {}), groupTaskBinding: undefined as Conversation | undefined, admit: groupTask ? undefined : admit, turnConfigReady, turnOutcome: undefined as DeliveryTurnOutcome | undefined };
       const task = withChannelProfile("gateway", () => context.run(turnContext, async () => {
+        let deferred = false;
         let releaseGroupTaskSlot: (() => void) | undefined;
         try {
           if (groupTask) {
@@ -297,7 +306,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           // turns and autonomous work from this worker remain untouched.
           if (!executed && receipt.ok) await this.onRecoveredDelivery?.();
         } catch (error) {
-          if (error instanceof ReceiptDeferredError) return;
+          if (error instanceof ReceiptDeferredError) { deferred = true; return; }
           // A receipt/outbox write may have failed after execution. Reattach so
           // the durable receipt can settle the fence without repeating work.
           transport.reconnectAfterDeliveryFailure();
@@ -310,14 +319,18 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
           if (groupTask && previous) void previous.then(admit); else admit();
           this.groupTaskTurns.delete(message.id);
           this.teamworkTurns.delete(message.id);
-          turnConfigReady(); this.processing.delete(message.id); this.processingConversations.delete(message.id); this.processingAgentBus.delete(message.id); await transport.refreshStatus();
+          turnConfigReady(); this.processing.delete(message.id); this.processingConversations.delete(message.id); this.processingAgentBus.delete(message.id);
+          // The receipt was rolled back and this attempt no longer owns the
+          // input. A resend can now take admission on this same Gateway.
+          if (deferred) await this.reportDeferredDelivery(message.id, conversation.id);
+          await transport.refreshStatus();
         }
       }));
       this.tasks.add(task);
       void task.finally(() => this.tasks.delete(task)).catch(() => undefined);
       return task;
     };
-    transport.onMessage = async (message, conversation, agentBus, groupDiscussion, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected, groupTaskStopped) => { void this.receiveMessage(message, conversation, agentBus, groupDiscussion, false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected, groupTaskStopped).catch(() => transport.reconnectAfterDeliveryFailure()); };
+    transport.onMessage = async (message, conversation, agentBus, groupDiscussion, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected, groupTaskStopped, connectedPlugins) => { void this.receiveMessage(message, conversation, agentBus, groupDiscussion, false, workbench, workbenchContextOmitted, ticketNotice, groupSession, canvasConnected, groupTaskStopped, connectedPlugins).catch(() => transport.reconnectAfterDeliveryFailure()); };
     transport.onCall = async (method, params, meta) => withChannelProfile("gateway", async () => {
       const p = z.record(z.string(), z.json()).parse(params);
       if (method === "interaction") {
@@ -344,7 +357,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const listener = (...args: unknown[]) => (handler as (...values: unknown[]) => unknown)(...args);
     this.events.on(name, listener); return () => this.events.off(name, listener);
   }
-  connect(): Promise<void> { return this.transport.connect(); }
+  connect(): Promise<void> { this.disconnecting = false; return this.transport.connect(); }
   supportsScopedRunPresentation(): boolean { return !!this.transport.capabilities?.includes(RUN_CAPABILITY) && this.transport.capabilities.includes(RUN_SCOPES_CAPABILITY); }
   inConversation<T>(conversationId: string, operation: () => T): T { return withChannelProfile("gateway", () => context.run({ conversationId }, operation)); }
   currentConversationId(): string | undefined { return context.getStore()?.conversationId; }
@@ -406,6 +419,40 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       ...(projectId ? { projectId } : {}),
     }, signal);
   }
+  supportsPluginAgent(): boolean { return this.transport.capabilities.includes(PLUGIN_AGENT_HOST_CAPABILITY); }
+  connectedPluginsForTurn(): PluginAgentTurnSummary[] {
+    const turn = context.getStore();
+    if (!this.supportsPluginAgent() || !turn?.connectedPlugins?.length || !turn.messageId || turn.botSource || turn.groupDiscussion
+      || turn.workbenchContextOmitted || this.processingAgentBus.has(turn.messageId)) return [];
+    return turn.connectedPlugins;
+  }
+  async pluginAgentSessions(signal?: AbortSignal): Promise<unknown> {
+    const turn = context.getStore();
+    if (!turn?.conversationId || !turn.messageId || turn.botSource || turn.groupDiscussion || turn.workbenchContextOmitted || this.processingAgentBus.has(turn.messageId)) throw new Error("plugin_agent_user_turn_required");
+    return this.transport.requestLive("plugin.agent.sessions", { conversationId: turn.conversationId, contextMessageId: turn.messageId }, signal);
+  }
+  async pluginAgentTools(filter?: { pluginId?: string; tabId?: string }, signal?: AbortSignal): Promise<unknown> {
+    const turn = context.getStore();
+    if (!turn?.conversationId || !turn.messageId || turn.botSource || turn.groupDiscussion || turn.workbenchContextOmitted || this.processingAgentBus.has(turn.messageId)) throw new Error("plugin_agent_user_turn_required");
+    return this.transport.requestLive("plugin.agent.tools", {
+      conversationId: turn.conversationId,
+      contextMessageId: turn.messageId,
+      ...(filter?.pluginId ? { pluginId: filter.pluginId } : {}),
+      ...(filter?.tabId ? { tabId: filter.tabId } : {}),
+    }, signal);
+  }
+  async pluginAgentCall(input: { tool: string; arguments: Record<string, unknown>; pluginId?: string; tabId?: string }, signal?: AbortSignal): Promise<unknown> {
+    const turn = context.getStore();
+    if (!turn?.conversationId || !turn.messageId || turn.botSource || turn.groupDiscussion || turn.workbenchContextOmitted || this.processingAgentBus.has(turn.messageId)) throw new Error("plugin_agent_user_turn_required");
+    return this.transport.requestLive("plugin.agent.call", {
+      conversationId: turn.conversationId,
+      contextMessageId: turn.messageId,
+      tool: input.tool,
+      arguments: input.arguments,
+      ...(input.pluginId ? { pluginId: input.pluginId } : {}),
+      ...(input.tabId ? { tabId: input.tabId } : {}),
+    }, signal);
+  }
   async workbenchImage(image: { bytes: Buffer; mime: string; name: string }, signal?: AbortSignal): Promise<string> {
     const turn = context.getStore(); if (!turn?.messageId || turn.botSource || turn.groupDiscussion) throw new Error("workbench_user_turn_required");
     if (turn.workbenchContextOmitted) throw new Error("workbench_context_unavailable");
@@ -428,6 +475,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
   }
   isProcessingAgentBus(runId: string, messageId: string): boolean { return this.processingAgentBus.get(messageId) === runId; }
   currentBotSource(): Message["botSource"] { return context.getStore()?.botSource; }
+  currentTeamworkHandoff(): boolean { return context.getStore()?.teamworkHandoff === true; }
   currentTicketNotice(): boolean { return context.getStore()?.ticketNotice === true; }
   currentGroupDiscussion(): GroupDiscussionDispatch | undefined { return context.getStore()?.groupDiscussion; }
   currentGroupSession(): GroupLocalSessionDispatch | undefined { return context.getStore()?.groupSession; }
@@ -554,12 +602,12 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const designOpen = this.transport.capabilities.includes(WORKBENCH_DESIGN_OPEN_CAPABILITY), lease = { conversationId: conversation.id, messageId: message.id };
     const begin = async () => {
       if (!designOpen) return undefined;
-      try { return z.object({ workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), canvasConnected: z.literal(true).optional() }).parse(await this.transport.requestLive("workbench.turn.begin", lease, AbortSignal.timeout(5_000))); }
+      try { return z.object({ workbench: workbenchContextSchema.optional(), workbenchContextOmitted: workbenchContextOmittedSchema.optional(), canvasConnected: z.literal(true).optional(), connectedPlugins: z.array(pluginAgentTurnSummarySchema).max(8).optional() }).parse(await this.transport.requestLive("workbench.turn.begin", lease, AbortSignal.timeout(5_000))); }
       catch { return undefined; }
     };
     // Also after an uncertain begin; before the turn releases its slot.
     const end = async () => { if (designOpen) await this.transport.requestLive("workbench.turn.end", lease, AbortSignal.timeout(2_000)).catch(() => undefined); };
-    const task = begin().then(turn => withChannelProfile("gateway", () => context.run({ conversationId: conversation.id, messageId: message.id, admit, canvasConnected: turn?.canvasConnected, ...(turn?.workbenchContextOmitted ? { workbenchContextOmitted: turn.workbenchContextOmitted } : turn?.workbench ? { workbench: turn.workbench } : {}) }, async () => {
+    const task = begin().then(turn => withChannelProfile("gateway", () => context.run({ conversationId: conversation.id, messageId: message.id, admit, canvasConnected: turn?.canvasConnected, ...(turn?.connectedPlugins?.length ? { connectedPlugins: turn.connectedPlugins } : {}), ...(turn?.workbenchContextOmitted ? { workbenchContextOmitted: turn.workbenchContextOmitted } : turn?.workbench ? { workbench: turn.workbench } : {}) }, async () => {
       try {
         await previous;
         await this.receipts.run(`native-turn:${message.id}`, async () => {
@@ -574,22 +622,39 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     void task.finally(() => this.tasks.delete(task)).catch(() => undefined);
     return task;
   }
+  private async reportDeferredDelivery(messageId: string, conversationId: string): Promise<void> {
+    if (this.disconnecting || !this.transport.capabilities.includes(DEFERRED_DELIVERY_CAPABILITY)) return;
+    const admissionPaused = this.shouldDeferNewInput?.() === true;
+    try {
+      // Scope proof to the live worker. A persisted request could arrive after
+      // a replacement has already admitted the same message.
+      await this.transport.requestLive("delivery.defer", { messageId, conversationId, admissionPaused }, AbortSignal.timeout(3_000));
+      // Parent IPC can resume the Hub before this notice reaches it. Wake the
+      // recorded claims without reporting this input a second time.
+      if (admissionPaused && !this.disconnecting && !this.shouldDeferNewInput?.()) {
+        await this.transport.requestLive("delivery.defer", { wake: true }, AbortSignal.timeout(3_000));
+      }
+    } catch {
+      if (!this.disconnecting) this.transport.reconnectAfterDeliveryFailure();
+    }
+  }
   async takeQueued(conversationId: string): Promise<boolean> {
     let task: Promise<void> | undefined;
     const next = await this.transport.takeQueued(conversationId, (payload) => {
       if (payload.conversation.id !== conversationId || payload.message.conversationId !== conversationId) return;
-      task = this.receiveMessage(payload.message, payload.conversation, undefined, undefined, true, payload.workbench, payload.workbenchContextOmitted, payload.ticketNotice, payload.groupSession, payload.canvasConnected);
+      task = this.receiveMessage(payload.message, payload.conversation, undefined, undefined, true, payload.workbench, payload.workbenchContextOmitted, payload.ticketNotice, payload.groupSession, payload.canvasConnected, undefined, payload.connectedPlugins);
     });
     if (!next) return false;
     // An in-flight queue.take response that lands after restart/drain paused
-    // admission must not start on this retiring CLI; Hub replay delivers it once
-    // to the replacement worker (or on drain cancel).
+    // admission must not start on this retiring CLI. receiveMessage reports
+    // this exact unstarted claim for replay after admission resumes.
     if (this.shouldDeferNewInput?.()) return false;
     if (next.conversation.id !== conversationId || next.message.conversationId !== conversationId) throw new Error("gateway_queue_scope_mismatch");
     await task;
     return true;
   }
   async disconnect(): Promise<void> {
+    this.disconnecting = true;
     for (const turn of this.groupTaskTurns.values()) turn.controller.abort();
     await this.beforeDisconnect?.();
     // Both writers register their pending durable batches before transport stop.
@@ -712,6 +777,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
     const runSegment = runSegmentAnchor.extend({
       index: z.number().int().nonnegative(),
       priorAnchors: z.array(runSegmentAnchor).max(64).optional(),
+      fileMessageIds: z.array(idSchema).optional(),
     }).strict().safeParse(appRunSegment);
     let translated = translateCard(fallback, () => this.transport.options.onWarning?.("card_property_preserved"));
     const queue = queueNoticeSchema.safeParse(appQueue);
@@ -845,6 +911,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
         blocks[0] = widgetFallback; published = await publish();
       }
       const message = messageSchema.parse(published);
+      if (messageAttachmentIds(message.blocks).size) recordFinalArtifact(message);
       this.rememberMessage(message); return { messageId: id };
     } finally { prepared?.afterPublish?.(); }
   }
@@ -869,6 +936,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
       : input.kind === "audio" ? { type: "audio", attachmentId, name: input.name }
       : { type: "file", attachmentId, name: input.name, size: input.bytes.length, mime: input.mime });
     const message = messageSchema.parse(await this.transport.request("publish", { id: input.messageId, conversationId: input.conversationId, replyTo: input.replyTo, blocks, version: 1, status: "complete" }));
+    recordFinalArtifact(message);
     this.rememberMessage(message);
     return { messageId: message.id };
   }
@@ -901,6 +969,7 @@ export class GatewayChannel implements CoreRuntimeChannelLike {
         : { type: "file", attachmentId: artifact.attachmentId, name: artifact.name, size: artifact.bytes.length, mime: artifact.mime });
     }
     const message = messageSchema.parse(await this.transport.request("publish", { id: input.messageId, conversationId: input.conversationId, replyTo: input.replyTo, blocks, version: 1, status: "complete" }));
+    recordFinalArtifact(message);
     this.rememberMessage(message);
     return { messageId: message.id };
   }

@@ -47,8 +47,8 @@ describe("remote-screen HTTP calls have their own short bound", () => {
   it("is 15 s, far below the general 5-minute HTTP bound", () => { expect(SCREEN_REQUEST_TIMEOUT_MS).toBe(15_000); });
 
   for (const [name, call, route] of [
-    ["screenStatus", (c: InstanceType<typeof HubConnection>) => c.screenStatus(), "/api/screens/status?includeWindows=1"],
-    ["screenOpen", (c: InstanceType<typeof HubConnection>) => c.screenOpen(open), "/api/screens/sessions?includeWindows=1"],
+    ["screenStatus", (c: InstanceType<typeof HubConnection>) => c.screenStatus(), "/api/screens/status?includeWindows=1&includeLinux=1"],
+    ["screenOpen", (c: InstanceType<typeof HubConnection>) => c.screenOpen(open), "/api/screens/sessions?includeWindows=1&includeLinux=1"],
     ["screenStop", (c: InstanceType<typeof HubConnection>) => c.screenStop("screen_1"), "/api/screens/stop"],
   ] as const) {
     it(`${name}: a stalled Host fails with screen_request_timeout after 15 s, once, and a later call works`, async () => {
@@ -147,10 +147,13 @@ it("opens the HTTP session without waiting for a stalled HD decoding probe", asy
   const decodingInfo = vi.fn(() => new Promise<MediaCapabilitiesDecodingInfo>(() => {}));
   vi.stubGlobal("navigator", { mediaCapabilities: { decodingInfo } });
   const { value } = connection();
-  const result = value.screenOpen(open).catch(error => error);
+  const result = value.screenOpen(open, true).catch(error => error);
   await vi.advanceTimersByTimeAsync(0);
   const call = network.calls.at(0)!;
   const url = new URL(call.route, "https://example.invalid");
+  expect(url.searchParams.get("includeWindows")).toBe("1");
+  expect(url.searchParams.get("includeLinux")).toBe("1");
+  expect(url.searchParams.get("screenCursor")).toBe("1");
   expect(url.searchParams.get("screenRtc")).toBe("1");
   expect(url.searchParams.get("screenRtcHd")).toBe("1");
   expect(JSON.parse(call.init.body as string)).toEqual(open);

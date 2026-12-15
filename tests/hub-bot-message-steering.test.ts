@@ -83,11 +83,14 @@ describe("owner-driven Team work handoff", () => {
     expect(message.botSource).toMatchObject({ botId: "source", requestId: intent.clientMsgId });
     expect(message).not.toHaveProperty("teamworkTurn");
     expect(message).not.toHaveProperty("teamworkBackground");
+    expect(message).not.toHaveProperty("teamworkHandoff");
     await b.store.db.run("UPDATE deliveries SET dispatched=1 WHERE message_id=?", [message.id]);
     const workerMessage = await b.store.workerDeliveryMessage("target", message);
     expect(workerMessage.teamworkBackground).toBe(waitForBackground ? true : undefined);
+    expect(workerMessage.teamworkHandoff).toBe(true);
     expect(workerMessage.teamworkTurn).toBeUndefined();
     expect((await b.store.workerDeliveryMessage("other", message)).teamworkBackground).toBeUndefined();
+    expect((await b.store.workerDeliveryMessage("other", message)).teamworkHandoff).toBeUndefined();
     expect(await b.botMessages.admitTeamworkHandoff("owner", { intent, proofs: [proof] }, guard)).toEqual(first);
     intent.clientMsgId = "twmsg_second";
     const next = await attest();

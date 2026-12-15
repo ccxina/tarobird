@@ -204,6 +204,20 @@ mod tests {
         assert_eq!(headed.body().to_string(), "回复完成：已修复侧栏。");
     }
     #[test]
+    fn teamwork_route_survives_native_content_copy_with_and_without_a_node() {
+        for node in [Some("edit"), None] {
+            let notice: Notice = serde_json::from_value(serde_json::json!({
+                "id":"notice", "hostId":format!("hub_{}", "a".repeat(64)),
+                "teamwork":{"ownerId":"owner", "workflowId":"workflow", "runId":"run", "nodeId":node},
+                "title":"TaroCub", "body":"Team work", "kind":"action", "at":1
+            })).unwrap();
+            notice.validate().unwrap();
+            let copy = content(&notice).unwrap().copy();
+            assert_eq!(target_from_content(&copy), Some(notice.target()));
+            assert_eq!(copy.title().to_string(), "TaroBird");
+        }
+    }
+    #[test]
     fn old_or_missing_native_user_info_does_not_navigate() {
         assert!(target_from_content(&UNMutableNotificationContent::new()).is_none());
     }

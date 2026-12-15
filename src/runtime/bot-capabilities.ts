@@ -11,12 +11,13 @@ import { resolveSearchRouting } from "./search-routing.js";
 import { collectClaudeSearchMcpEntries, collectCodexSearchMcpEntries, createNativeSearchMcpPlanner, searchMcpBlocksManaged } from "./native-search-mcp.js";
 import { piAgentDir } from "../codex/pi-session-store.js";
 import { ompAgentDir } from "./omp-executable.js";
+import { opencodeConfigDir } from "./opencode-executable.js";
 import { collectPiSearchMcpEntries } from "../codex/pi-search-mcp.js";
 import { redactSecrets } from "./secret-redaction.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const clean = (value: unknown, max = 500) => typeof value === "string" ? redactSecrets(value).replace(/https?:\/\/\S+/g, "[URL]").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, max) : "";
-const engineNames = ["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp"] as const;
+const engineNames = ["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp", "opencode"] as const;
 export type CapabilityEngine = typeof engineNames[number];
 type Options = { env?: NodeJS.ProcessEnv; offline?: boolean };
 /** A registered Bot: its own state, workspace and project-scoped settings. */
@@ -48,10 +49,68 @@ function scanner(result: BotCapabilities) {
     } catch (error) { status = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable"; return null; }
     finally { await handle?.close(); if (report && result.sources.length < 200) result.sources.push({ source: clean(source), kind, status }); }
   }
-  async function document(file: string, source: string, format: "json" | "toml" = "json", maxBytes?: number): Promise<Record<string, unknown>> {
+  function stripJsonc(text: string): string {
+    let withoutComments = "";
+    let inString = false;
+    let escape = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      const next = text[i + 1];
+      if (inString) {
+        withoutComments += ch;
+        if (escape) escape = false;
+        else if (ch === "\\") escape = true;
+        else if (ch === "\"") inString = false;
+        continue;
+      }
+      if (ch === "\"") {
+        inString = true;
+        withoutComments += ch;
+      } else if (ch === "/" && next === "/") {
+        i += 2;
+        while (i < text.length && text[i] !== "\n") i++;
+        if (i < text.length) withoutComments += "\n";
+      } else if (ch === "/" && next === "*") {
+        i += 2;
+        while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+        i++;
+      } else {
+        withoutComments += ch;
+      }
+    }
+
+    let cleaned = "";
+    inString = false;
+    escape = false;
+    for (let i = 0; i < withoutComments.length; i++) {
+      const ch = withoutComments[i]!;
+      if (inString) {
+        cleaned += ch;
+        if (escape) escape = false;
+        else if (ch === "\\") escape = true;
+        else if (ch === "\"") inString = false;
+        continue;
+      }
+      if (ch === "\"") {
+        inString = true;
+        cleaned += ch;
+      } else if (ch === ",") {
+        let lookahead = i + 1;
+        while (lookahead < withoutComments.length && /\s/.test(withoutComments[lookahead]!)) lookahead++;
+        const nextToken = withoutComments[lookahead];
+        if (nextToken === "}" || nextToken === "]") continue;
+        cleaned += ch;
+      } else {
+        cleaned += ch;
+      }
+    }
+    return cleaned;
+  }
+
+  async function document(file: string, source: string, format: "json" | "jsonc" | "toml" = "json", maxBytes?: number): Promise<Record<string, unknown>> {
     const text = await raw(file, source, "config", true, maxBytes); if (text === null) return {};
     try {
-      const parsed: unknown = format === "toml" ? parseToml(text) : JSON.parse(text);
+      const parsed: unknown = format === "toml" ? parseToml(text) : JSON.parse(format === "jsonc" ? stripJsonc(text) : text);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("config_requires_object");
       return parsed as Record<string, unknown>;
     }
@@ -127,7 +186,7 @@ function scanner(result: BotCapabilities) {
     for (const [name, value] of Object.entries(object(values))) {
       const row = object(value); if (!Object.keys(row).length) continue;
       const type = row.type ?? row.transport;
-      const transport: BotCapability["transport"] = type === "streamable-http" ? "http" : ["stdio", "http", "sse", "ws", "sdk"].includes(String(type)) ? type as BotCapability["transport"] : typeof row.command === "string" ? "stdio" : row.url || row.serverUrl || row.httpUrl ? "http" : "unknown";
+      const transport: BotCapability["transport"] = type === "streamable-http" || type === "remote" ? "http" : type === "local" ? "stdio" : ["stdio", "http", "sse", "ws", "sdk"].includes(String(type)) ? type as BotCapability["transport"] : typeof row.command === "string" || Array.isArray(row.command) ? "stdio" : row.url || row.serverUrl || row.httpUrl ? "http" : "unknown";
       add({ kind: "mcp", name, description: "", source, scope, transport,
         status: allDisabled || row.enabled === false || row.disabled === true || disabled.includes(name) ? "disabled" : "configured" });
     }
@@ -251,6 +310,27 @@ async function scanEngine(scan: Scanner, engine: CapabilityEngine, env: NodeJS.P
       await piSkills(path.join(workspace, ".omp/skills"), "workspace/.omp/skills", "workspace");
       await piSkills(path.join(workspace, ".agents/skills"), "workspace/.agents/skills", "workspace");
     }
+  } else if (engine === "opencode") {
+    const configDir = opencodeConfigDir(env, home, workspace ?? home);
+    const scanOpenCodeConfig = async (file: string, label: string, scope: BotCapability["scope"]) => {
+      const data = await document(file, label, file.endsWith(".jsonc") ? "jsonc" : "json");
+      mcp(data.mcp ?? data.mcpServers, label, scope);
+    };
+    if (user) {
+      if (env.OPENCODE_CONFIG?.trim()) {
+        await scanOpenCodeConfig(env.OPENCODE_CONFIG.trim(), "$OPENCODE_CONFIG", "user");
+      }
+      await scanOpenCodeConfig(path.join(configDir, "opencode.json"), "~/.config/opencode/opencode.json", "user");
+      await scanOpenCodeConfig(path.join(configDir, "opencode.jsonc"), "~/.config/opencode/opencode.jsonc", "user");
+      await skills(path.join(configDir, "skills"), "~/.config/opencode/skills", "user");
+      await skills(path.join(home, ".agents/skills"), "~/.agents/skills", "user");
+    }
+    if (workspace) {
+      await scanOpenCodeConfig(path.join(workspace, "opencode.json"), "workspace/opencode.json", "workspace");
+      await scanOpenCodeConfig(path.join(workspace, "opencode.jsonc"), "workspace/opencode.jsonc", "workspace");
+      await skills(path.join(workspace, ".opencode/skills"), "workspace/.opencode/skills", "workspace");
+      await skills(path.join(workspace, ".agents/skills"), "workspace/.agents/skills", "workspace");
+    }
   } else {
     // Harness patches can contain executable !!js and profile/plugin indirection.
     // Do not evaluate them or pretend a filesystem scan knows the effective graph.
@@ -274,13 +354,13 @@ export async function readBotCapabilities(stateDir: string, options: Options = {
   const workspace = typeof override === "string" ? override : path.join(stateDir, "workspace");
   result.workspace = clean(workspace, 1000);
   let managedSearch;
-  if (!options.offline && (engine === "kimi" || engine === "deepseek" || engine === "claude" || engine === "codex" || engine === "pi")) {
+  if (!options.offline && (engine === "kimi" || engine === "deepseek" || engine === "claude" || engine === "codex" || engine === "pi" || engine === "opencode")) {
     try { managedSearch = await resolveSearchRouting(await loadGatewayEnvironment(stateDir, "capabilities", env)); }
     catch { scan.warn("config_unreadable"); }
   }
   if (options.offline) scan.warn("offline_workspace_only");
   await scanEngine(scan, engine, env, home, { stateDir, workspace, offline: !!options.offline });
-  if (managedSearch?.enabled && (engine === "kimi" || engine === "deepseek")) scan.add({ kind: "mcp", name: "cctb_search", description: "", scope: "bridge", source: engine === "kimi" ? "TaroBird / Kimi ACP" : "TaroBird / DeepSeek Harness", status: "configured", transport: "stdio" });
+  if (managedSearch?.enabled && (engine === "kimi" || engine === "deepseek" || engine === "opencode")) scan.add({ kind: "mcp", name: "cctb_search", description: "", scope: "bridge", source: engine === "kimi" ? "TaroBird / Kimi ACP" : engine === "opencode" ? "TaroBird / OpenCode ACP" : "TaroBird / DeepSeek Harness", status: "configured", transport: "stdio" });
   if (managedSearch?.enabled && (engine === "claude" || engine === "codex" || engine === "pi")) {
     try {
       const entries = engine === "pi"

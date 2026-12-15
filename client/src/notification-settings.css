@@ -3,9 +3,17 @@
 .notification-settings .notification-option > svg,
 .notification-settings .notification-system-link > svg { flex: none; color: var(--muted); }
 .notification-settings .settings-row-text { display: grid; flex: 1; min-width: 0; gap: 4px; }
-.notification-settings .settings-row-text > span { line-height: 1.45; }
+.notification-settings .settings-row-text > span { line-height: 1.45; overflow-wrap: anywhere; }
 .notification-settings .settings-row-text small { color: var(--muted); font-size: .88rem; line-height: 1.5; overflow-wrap: anywhere; }
 .settings-content .notification-option > button.model-brand-toggle[role=switch] { display: flex; align-items: center; justify-content: center; flex: 0 0 44px; width: 44px; min-height: 44px; padding: 0; border: 0; background: transparent; box-shadow: none; }
+.notification-settings .notification-bots-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.notification-settings .notification-bots-summary { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1.45; }
+.notification-settings .notification-bots-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-inline-start: auto; }
+.settings-content .notification-bots-actions > button { min-height: 30px; padding: 0 10px; font-size: 12.5px; white-space: nowrap; }
+.notification-settings .notification-bots-list { max-height: 384px; overflow-y: auto; scrollbar-width: thin; }
+.notification-settings .notification-bots-list > .notification-bot-option { min-height: 58px; padding: 10px 0; }
+.notification-settings .notification-bots-list > .notification-bot-option:last-child { border-bottom: 0; }
+.settings-content .settings-group .notification-bot-option > span.profile-avatar:first-child { flex: 0 0 auto; min-width: 0; }
 .notification-settings .notification-master .settings-callout { margin: 0 12px 12px; }
 .notification-settings .notification-readiness { margin: 10px 0 20px; padding: 12px; border-radius: 12px; }
 .notification-settings .notification-readiness[data-state=ready] { background: transparent; border: 0; padding: 0 4px; }
@@ -35,7 +43,15 @@
 }
 @media (max-width: 760px) {
   .notification-settings .notification-option { min-height: 76px; }
+  .notification-settings .notification-bots-list > .notification-bot-option { min-height: 60px; }
   .notification-system-value { display: none; }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .settings-content .notification-bots-actions > button { min-height: 44px; padding: 0 12px; font-size: 13px; }
+}
+@media (max-width: 360px) {
+  .notification-settings .notification-bots-actions { width: 100%; margin-inline-start: 0; }
+  .notification-settings .notification-bots-actions > button { flex: 1; }
 }
 
 .notification-readiness-summary { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; list-style: none; }

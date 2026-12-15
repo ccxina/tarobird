@@ -9,7 +9,7 @@
 /** Target (controlled computer) platforms, as `status.desktop.platform` reports
  * them. A new target platform joins this list together with its negotiated
  * protocol value, key mapping and shortcuts. */
-export const SCREEN_TARGET_PLATFORMS = Object.freeze(['macos', 'windows'] as const);
+export const SCREEN_TARGET_PLATFORMS = Object.freeze(['macos', 'windows', 'linux'] as const);
 export type ScreenTargetPlatform = typeof SCREEN_TARGET_PLATFORMS[number];
 /** The controller's own keyboard, which produced the `KeyboardEvent.code`. */
 export type ScreenControllerPlatform = 'mac' | 'windows';
@@ -69,6 +69,29 @@ export const SCREEN_WINDOWS_SCANCODES: Readonly<Record<string, number>> = Object
   NumpadEnter: E0 | 0x1c, NumpadSubtract: 0x4a, NumpadEqual: 0x59, NumLock: 0x45,
 });
 
+/** Linux X11 (evdev XKB) keycodes = Linux evdev code + 8 (`xkb` column of
+ * Chromium's `dom_code_data.inc`). Position-based like `SCREEN_MAC_KEYCODES`
+ * and `SCREEN_WINDOWS_SCANCODES`, so every key the protocol accepts maps 1:1
+ * and the target X11 keyboard layout chooses the character. */
+export const SCREEN_LINUX_KEYCODES: Readonly<Record<string, number>> = Object.freeze({
+  KeyA: 0x26, KeyS: 0x27, KeyD: 0x28, KeyF: 0x29, KeyH: 0x2b, KeyG: 0x2a, KeyZ: 0x34, KeyX: 0x35, KeyC: 0x36, KeyV: 0x37,
+  KeyB: 0x38, KeyQ: 0x18, KeyW: 0x19, KeyE: 0x1a, KeyR: 0x1b, KeyY: 0x1d, KeyT: 0x1c, KeyO: 0x20, KeyU: 0x1e, KeyI: 0x1f,
+  KeyP: 0x21, KeyL: 0x2e, KeyJ: 0x2c, KeyK: 0x2d, KeyN: 0x39, KeyM: 0x3a,
+  Digit1: 0x0a, Digit2: 0x0b, Digit3: 0x0c, Digit4: 0x0d, Digit6: 0x0f, Digit5: 0x0e, Digit9: 0x12, Digit7: 0x10, Digit8: 0x11, Digit0: 0x13,
+  Equal: 0x15, Minus: 0x14, BracketRight: 0x23, BracketLeft: 0x22, Quote: 0x30, Semicolon: 0x2f, Backslash: 0x33,
+  Comma: 0x3b, Slash: 0x3d, Period: 0x3c, Backquote: 0x31, IntlBackslash: 0x5e,
+  Enter: 0x24, Tab: 0x17, Space: 0x41, Backspace: 0x16, Escape: 0x09, Delete: 0x77, Insert: 0x76,
+  Home: 0x6e, End: 0x73, PageUp: 0x70, PageDown: 0x75,
+  ArrowLeft: 0x71, ArrowRight: 0x72, ArrowDown: 0x74, ArrowUp: 0x6f,
+  MetaRight: 0x86, MetaLeft: 0x85, ShiftLeft: 0x32, CapsLock: 0x42, AltLeft: 0x40, ControlLeft: 0x25,
+  ShiftRight: 0x3e, AltRight: 0x6c, ControlRight: 0x69,
+  F1: 0x43, F2: 0x44, F3: 0x45, F4: 0x46, F5: 0x47, F6: 0x48, F7: 0x49, F8: 0x4a, F9: 0x4b, F10: 0x4c, F11: 0x5f, F12: 0x60,
+  F13: 0xbf, F14: 0xc0, F15: 0xc1, F16: 0xc2, F17: 0xc3, F18: 0xc4, F19: 0xc5,
+  Numpad0: 0x5a, Numpad1: 0x57, Numpad2: 0x58, Numpad3: 0x59, Numpad4: 0x53, Numpad5: 0x54, Numpad6: 0x55, Numpad7: 0x4f,
+  Numpad8: 0x50, Numpad9: 0x51, NumpadDecimal: 0x5b, NumpadMultiply: 0x3f, NumpadAdd: 0x56, NumpadDivide: 0x6a,
+  NumpadEnter: 0x68, NumpadSubtract: 0x52, NumpadEqual: 0x7d, NumLock: 0x4d,
+});
+
 /** CGEventFlags. Device bits (low word) let apps tell left from right modifiers. */
 export const SCREEN_FLAG = Object.freeze({
   capsLock: 0x00010000, shift: 0x00020000, control: 0x00040000, option: 0x00080000, command: 0x00100000,
@@ -102,16 +125,18 @@ const COMMAND_MODE: Readonly<Record<string, string>> = Object.freeze({
 });
 type ControllerCode = (code: string, controller: ScreenControllerPlatform, mode: ScreenModifierMode) => string;
 const TARGET_CODES: Readonly<Record<ScreenTargetPlatform, ControllerCode>> = Object.freeze({
-  // A macOS target receives Mac keys; only a Windows keyboard in `command` mode swaps Ctrl and Win.
+  // A macOS target receives Mac keys; only a Windows/Linux keyboard in `command` mode swaps Ctrl and Win/Super.
   macos: (code, controller, mode) => controller === 'windows' && mode === 'command' ? COMMAND_MODE[code] ?? code : code,
   // A Windows target receives Windows keys; only a Mac keyboard in `command` mode swaps ⌘ and ⌃.
   windows: (code, controller, mode) => controller === 'mac' && mode === 'command' ? COMMAND_MODE[code] ?? code : code,
+  // A Linux target uses Ctrl-based shortcuts like Windows; only a Mac keyboard in `command` mode swaps ⌘ and ⌃.
+  linux: (code, controller, mode) => controller === 'mac' && mode === 'command' ? COMMAND_MODE[code] ?? code : code,
 });
 /** Whether `ScreenModifierMode` changes anything: only when the controller's
  * keyboard is not of the target's kind. */
 export function screenModifierModeApplies(controller: ScreenControllerPlatform, target: ScreenTargetPlatform = 'macos'): boolean {
   if (!Object.hasOwn(TARGET_CODES, target)) throw new Error('screen_target_platform_unknown');
-  return (controller === 'windows') !== (target === 'windows');
+  return (controller === 'windows') !== (target !== 'macos');
 }
 /** The code to send for `code` pressed on the controller's keyboard, for the
  * target platform being controlled (macOS unless stated). */
@@ -151,7 +176,17 @@ export const SCREEN_WINDOWS_SHORTCUTS: ReadonlyArray<ScreenShortcut> = Object.fr
   { id: 'close-window', codes: ['AltLeft', 'F4'], label: { zh: '关闭窗口 Alt+F4', en: 'Close window Alt+F4', ja: '閉じる Alt+F4' } },
   { id: 'close-tab', codes: ['ControlLeft', 'F4'], label: { zh: '关闭标签页 Ctrl+F4', en: 'Close tab Ctrl+F4', ja: 'タブを閉じる Ctrl+F4' } },
 ]);
-const TARGET_SHORTCUTS: Readonly<Record<ScreenTargetPlatform, ReadonlyArray<ScreenShortcut>>> = Object.freeze({ macos: SCREEN_SHORTCUTS, windows: SCREEN_WINDOWS_SHORTCUTS });
+/** Linux desktop shortcuts (layout-independent keys only, same discipline as
+ * `SCREEN_WINDOWS_SHORTCUTS`). */
+export const SCREEN_LINUX_SHORTCUTS: ReadonlyArray<ScreenShortcut> = Object.freeze([
+  { id: 'escape', codes: ['Escape'], label: { zh: 'Esc', en: 'Esc', ja: 'Esc' } },
+  { id: 'app-switcher', codes: ['AltLeft', 'Tab'], label: { zh: '切换窗口 Alt+Tab', en: 'Switch window Alt+Tab', ja: 'ウィンドウ切替 Alt+Tab' } },
+  { id: 'activities', codes: ['MetaLeft'], label: { zh: '应用概览 Super', en: 'Activities Super', ja: 'アクティビティ Super' } },
+  { id: 'input-source', codes: ['MetaLeft', 'Space'], label: { zh: '切换输入法 Super+空格', en: 'Input source Super+Space', ja: '入力切替 Super+Space' } },
+  { id: 'close-window', codes: ['AltLeft', 'F4'], label: { zh: '关闭窗口 Alt+F4', en: 'Close window Alt+F4', ja: '閉じる Alt+F4' } },
+  { id: 'close-tab', codes: ['ControlLeft', 'F4'], label: { zh: '关闭标签页 Ctrl+F4', en: 'Close tab Ctrl+F4', ja: 'タブを閉じる Ctrl+F4' } },
+]);
+const TARGET_SHORTCUTS: Readonly<Record<ScreenTargetPlatform, ReadonlyArray<ScreenShortcut>>> = Object.freeze({ macos: SCREEN_SHORTCUTS, windows: SCREEN_WINDOWS_SHORTCUTS, linux: SCREEN_LINUX_SHORTCUTS });
 /** The explicit shortcut list offered when controlling a `target` computer. */
 export function screenShortcuts(target: ScreenTargetPlatform = 'macos'): ReadonlyArray<ScreenShortcut> {
   return forTarget(TARGET_SHORTCUTS, target);
@@ -187,6 +222,26 @@ export function screenWheelToWindows(dx: number, dy: number, carry: { vertical: 
     const exact = exactly(pixels * SCREEN_WINDOWS_WHEEL_PER_PIXEL + (Math.sign(rest) === Math.sign(pixels) ? rest : 0));
     const whole = Math.max(-SCREEN_WINDOWS_WHEEL_MAX, Math.min(SCREEN_WINDOWS_WHEEL_MAX, Math.trunc(exact)));
     return { whole: whole || 0, rest: Math.abs(exact) > SCREEN_WINDOWS_WHEEL_MAX ? 0 : exactly(exact - whole) };
+  };
+  const vertical = step(-dy, carry.vertical), horizontal = step(dx, carry.horizontal);
+  return { vertical: vertical.whole, horizontal: horizontal.whole, carry: { vertical: vertical.rest, horizontal: horizontal.rest } };
+}
+
+/** X11 wheel button clicks per W3C pixel: 1 click per 100 px (matching
+ * Chromium's standard wheel notch). Positive vertical = button 4 (scroll up),
+ * negative = button 5 (scroll down); positive horizontal = button 7 (right),
+ * negative = button 6 (left). Fractional remainder is carried across events so
+ * gentle trackpad scrolling is not dropped. */
+export const SCREEN_LINUX_WHEEL_PIXELS_PER_NOTCH = 100;
+export const SCREEN_LINUX_WHEEL_MAX = 20;
+export function screenWheelToLinux(dx: number, dy: number, carry: { vertical: number; horizontal: number } = { vertical: 0, horizontal: 0 }):
+  { vertical: number; horizontal: number; carry: { vertical: number; horizontal: number } } {
+  const exactly = (value: number) => Math.round(value * 1e6) / 1e6;
+  const step = (pixels: number, rest: number) => {
+    if (!pixels) return { whole: 0, rest };
+    const exact = exactly(pixels / SCREEN_LINUX_WHEEL_PIXELS_PER_NOTCH + (Math.sign(rest) === Math.sign(pixels) ? rest : 0));
+    const whole = Math.max(-SCREEN_LINUX_WHEEL_MAX, Math.min(SCREEN_LINUX_WHEEL_MAX, Math.trunc(exact)));
+    return { whole: whole || 0, rest: Math.abs(exact) > SCREEN_LINUX_WHEEL_MAX ? 0 : exactly(exact - whole) };
   };
   const vertical = step(-dy, carry.vertical), horizontal = step(dx, carry.horizontal);
   return { vertical: vertical.whole, horizontal: horizontal.whole, carry: { vertical: vertical.rest, horizontal: horizontal.rest } };

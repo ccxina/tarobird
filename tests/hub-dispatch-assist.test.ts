@@ -68,6 +68,7 @@ it("accepts a request only from the worker's exact active ticket turn", async ()
   expect(otherReceipt.ticketId).toBe(other.id);
   await expect(ask(parent, { effort: "max" })).rejects.toThrow("dispatch_assist_effort_requires_owner");
   await expect(ask(parent, { effort: "ultra" })).rejects.toThrow("dispatch_assist_effort_requires_owner");
+  await expect(ask(parent, { effort: "persistent" })).rejects.toThrow("dispatch_assist_effort_requires_owner");
   await expect(ask(parent, { engine: "kimi", model: undefined, effort: undefined })).rejects.toThrow("dispatch_engine_not_allowed");
   await hub.store.db.run("INSERT INTO engine_health VALUES('claude','cooldown',?,?,?)", [Date.now() + 60_000, "engine-quota", Date.now()]);
   await expect(ask(parent)).rejects.toThrow("engine_unavailable:claude:cooldown");

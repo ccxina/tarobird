@@ -316,6 +316,32 @@ it("admits only one App or CLI run and releases its slot after stop", async () =
   });
 });
 
+it.each(["before-send", "after-send", "retargeted"] as const)("admits only one safe disconnected continuation (%s)", async phase => {
+  await withWorkflows(async workflows => {
+    const workflow = await workflows.create("owner", { config: {
+      name: "Reconnect",
+      nodes: [{ id: "worker", kind: "bot", hostId: "host", hostPublicKey: "key", hostName: "Host", botId: "bot", botName: "Bot", x: 0, y: 0 }],
+      edges: [],
+    } });
+    const initial = await workflows.admitRun("owner", workflow.id, { requestId: "manual_run" });
+    const previous: TeamworkRun = {
+      ...initial.run,
+      status: "failed", finishedAt: 101, snapshotSequence: 4,
+      nodeStates: { worker: { status: "disconnected", roundsCompleted: 0, startedAt: 99, finishedAt: 101,
+        error: "node_host_disconnected", lastInputClientMsgId: phase === "after-send" ? "sent" : undefined } },
+    };
+    await workflows.saveRun("owner", workflow.id, { run: previous });
+    const current = phase === "retargeted" ? await workflows.update("owner", workflow.id, {
+      revision: workflow.revision, config: { name: workflow.name, edges: [], nodes: [{ ...workflow.nodes[0]!, botId: "other" }] },
+    }) : workflow;
+    const input = { revision: current.revision, nodeId: "worker", expectedSequence: 4 };
+    const attempts = await Promise.allSettled(["claim_a", "claim_b"].map(claimId =>
+      workflows.claimRetry("owner", workflow.id, previous.id, { ...input, claimId })));
+    expect(attempts.filter(item => item.status === "fulfilled")).toHaveLength(phase === "before-send" ? 1 : 0);
+    expect(attempts[1]).toMatchObject({ reason: { message: phase === "retargeted" ? "teamwork_conflict" : "teamwork_retry_conflict" } });
+  });
+});
+
 it("atomically reserves a failed node retry for one device and excludes ordinary launches until it settles", async () => {
   await withWorkflows(async workflows => {
     const workflow = await workflows.create("owner", { config: {
@@ -421,6 +447,44 @@ it("keeps the Team work retry verb out of the legacy Agent Bus stop route", asyn
     });
     expect(stop).not.toHaveBeenCalled();
     expect(res.status).toBe(404);
+  } finally {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("keeps old readers compatible with the list and history of paused text replies", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tarobird-tw-reader-"));
+  const hub = await HubServer.start({ stateDir: dir });
+  try {
+    const device = testDevice("text_reply_reader");
+    await bootstrapTrusted(hub.auth, deviceFields(device));
+    const { token } = await loginFor(hub.auth, device);
+    const workflow = await hub.teamworks.create("owner", { config: {
+      name: "Mixed versions",
+      nodes: [{ id: "worker", kind: "bot", hostId: "host", hostPublicKey: "key", hostName: "Host", botId: "bot", botName: "Bot", x: 0, y: 0 }],
+      edges: [],
+    } });
+    const pendingApproval = { messageId: "question", detail: "Please confirm", kind: "text_reply" as const };
+    const run = runningSnapshot(workflow.id);
+    run.nodeStates.worker = { status: "blocked", roundsCompleted: 0, pendingApproval };
+    await hub.teamworks.saveRun("owner", workflow.id, { run });
+    const base = hub.url + "/api/teamworks";
+    const get = async (url: string) => {
+      const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    for (const query of ["", "?textReply=1", ""]) {
+      const list = await get(base + query);
+      const detail = await get(base + "/" + workflow.id + query);
+      const expected = query ? pendingApproval : { messageId: "question", detail: "Please confirm" };
+      for (const snapshot of [list.items[0].latestRun, detail.workflow.latestRun, detail.runs[0]]) {
+        expect(snapshot.nodeStates.worker.status).toBe("blocked");
+        expect(snapshot.nodeStates.worker.pendingApproval).toEqual(expected);
+      }
+    }
+    expect((await hub.teamworks.detail("owner", workflow.id)).runs[0]?.nodeStates.worker?.pendingApproval).toEqual(pendingApproval);
   } finally {
     await hub.close();
     rmSync(dir, { recursive: true, force: true });

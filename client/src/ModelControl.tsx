@@ -1,6 +1,7 @@
 import { PiModelSelect, PiModelCatalogNotice } from "./PiModelSelect.js";
 import { DeepSeekModelCatalogNotice, deepSeekCatalogBlocked, deepSeekSettingsErrorText } from "./DeepSeekModelCatalog.js";
 import { decodePiModel } from "../../src/codex/pi-models.js";
+import { isValidOpenCodeModelId } from "../../src/codex/opencode-models.js";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { deepSeekDefaultUnavailable, modelSettingsSchema, modelValueSchema, type ModelSettings } from "../../src/client-protocol/model.js";
@@ -18,7 +19,9 @@ export function modelSettingsErrorText(error: unknown, attempt?: { engine?: stri
   const deepSeekError = deepSeekSettingsErrorText(error); if (deepSeekError) return deepSeekError;
   if (error instanceof HubHttpError && error.status === 404) return t("此主机尚不支持在设置中切换模型，请更新主机版本。");
   switch (error instanceof Error ? error.message : "") {
-    case "model_id_invalid": return attempt?.engine === "omp"
+    case "model_id_invalid": return attempt?.engine === "opencode"
+      ? t("OpenCode 模型必须包含提供商，例如 provider/model。请从列表选择，或填写完整 ID。")
+      : attempt?.engine === "omp"
       ? t("omp 模型必须包含提供商，例如 provider/model。请从列表选择，或填写完整 ID。")
       : t("Pi 模型必须包含提供商，例如 provider/model。请从列表选择，或填写完整 ID。");
     case "model_conflict": return t("其他设备或本机已修改设置。请重新读取后再选择，避免覆盖对方的修改。");
@@ -82,32 +85,32 @@ function ModelDialog({ connection, bot, online, focusEffort, close, returnFocus 
   const catalogBlocked = deepSeekCatalogBlocked(data?.engine ?? bot.engine, data?.catalogStatus);
   const defaultUnavailable = deepSeekDefaultUnavailable(data?.engine, data?.catalogStatus, data?.choices);
   const writeBlocked = busy || !online || catalogBlocked || (data?.engine === "deepseek" && error !== undefined);
-  const valid = !(defaultUnavailable && !custom && !draft) && modelValueSchema.safeParse(draft).success && (data?.engine === "pi" || data?.engine === "omp" ? !draft || !!decodePiModel(draft) : draft.length <= (data?.engine === "deepseek" ? 512 : 128))
+  const valid = !(defaultUnavailable && !custom && !draft) && modelValueSchema.safeParse(draft).success && (data?.engine === "pi" || data?.engine === "omp" ? !draft || !!decodePiModel(draft) : data?.engine === "opencode" ? !draft || isValidOpenCodeModelId(draft) : draft.length <= (data?.engine === "deepseek" ? 512 : 128))
     && (!custom || !!draft.trim()) && levels.includes(displayedEffort);
   return <CreationDialog mobilePage title={t("模型设置")} closeLabel={t("关闭模型设置")} close={close} busy={saving} returnFocus={returnFocus}>
     <div className="effort-settings" data-engine={data?.engine}>
       <p className="effort-scope"><strong>{bot.name}</strong><span>{bot.engine === "pi" ? t("修改 Bot 默认会用于后续任务；/model 只调整当前对话") : t("此 Bot 的所有对话、群聊和话题共用")}</span></p>
       {data && <form onSubmit={event => { event.preventDefault(); if (!writeBlocked && valid) { attempt.current = { model: draft, effort }; void save({ revision: data.revision, model: draft, effort }); } }}>
         <p className="muted">{t("引擎")} · {data.engine}</p>
-        {(data.engine === "pi" || data.engine === "omp") && !custom ? <PiModelSelect engine={data.engine} models={models} value={draft} disabled={busy || !online} change={changeModel}/> : <label>{t("选择模型")}<select aria-label={t("选择模型")} disabled={busy || !online} value={custom ? "__custom__" : selectedModel?.id ?? draft} onChange={event => {
+        {(data.engine === "pi" || data.engine === "omp" || data.engine === "opencode") && !custom ? <PiModelSelect engine={data.engine} models={models} value={draft} disabled={busy || !online} change={changeModel}/> : <label>{t("选择模型")}<select aria-label={t("选择模型")} disabled={busy || !online} value={custom ? "__custom__" : selectedModel?.id ?? draft} onChange={event => {
           const value = event.target.value; setCustom(value === "__custom__"); changeModel(value === "__custom__" ? "" : value);
         }}>
           {!custom && !selectedModel && <option value={draft} disabled>{draft || t("引擎默认模型")}</option>}
           {models.map(choice => <option key={choice.id} value={choice.id} disabled={defaultUnavailable && !choice.id}>{defaultUnavailable && !choice.id ? t("引擎默认模型（未设置）") : modelOptionLabel(choice, t("引擎默认模型"))}</option>)}
           <option value="__custom__">{t("自定义模型…")}</option>
         </select></label>}
-        {(data.engine === "pi" || data.engine === "omp") && <><PiModelCatalogNotice engine={data.engine} status={data.catalogStatus}/><button type="button" disabled={busy || !online} onClick={() => { setCustom(!custom); }}>{custom ? t("从列表选择模型") : t("自定义模型…")}</button></>}
+        {(data.engine === "pi" || data.engine === "omp" || data.engine === "opencode") && <><PiModelCatalogNotice engine={data.engine} status={data.catalogStatus}/><button type="button" disabled={busy || !online} onClick={() => { setCustom(!custom); }}>{custom ? t("从列表选择模型") : t("自定义模型…")}</button></>}
         {data.engine === "deepseek" && <DeepSeekModelCatalogNotice status={data.catalogStatus} defaultUnavailable={defaultUnavailable}/>}
-        {custom && <label>{t("模型 ID")}<input aria-label={t("模型 ID")} value={draft} maxLength={data.engine === "pi" || data.engine === "omp" || data.engine === "deepseek" ? 512 : 128} disabled={busy || !online} autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={event => {
+        {custom && <label>{t("模型 ID")}<input aria-label={t("模型 ID")} value={draft} maxLength={data.engine === "pi" || data.engine === "omp" || data.engine === "opencode" || data.engine === "deepseek" ? 512 : 128} disabled={busy || !online} autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={event => {
           const value = event.target.value; setDraft(value);
           const choices = data.choices.find(choice => choice.id === value)?.efforts ?? data.customEfforts;
           if (!choices.includes(effort)) { setEffort(""); setAdjusted(true); }
         }}/></label>}
-        {custom && <p className="muted">{data.engine === "pi" || data.engine === "omp" ? t("填写完整的 provider/model；同名模型在不同提供商下是不同选项。") : t("填写该引擎支持的模型 ID；实际可用性由主机上的账号和引擎确认。")}</p>}
+        {custom && <p className="muted">{data.engine === "pi" || data.engine === "omp" || data.engine === "opencode" ? t("填写完整的 provider/model；同名模型在不同提供商下是不同选项。") : t("填写该引擎支持的模型 ID；实际可用性由主机上的账号和引擎确认。")}</p>}
         <div ref={effortRow} tabIndex={-1}>
           {defaultOnly ? <p>{t("思考强度：{0}", t("由模型决定"))}</p> : <label>{t("思考强度")}<select aria-label={t("模型思考强度")} disabled={busy || !online} value={displayedEffort} onChange={event => { const next = selectModelEffort(selectedModel, draft, event.target.value as ModelSettings["effort"]); if (next) { setDraft(next.model); setEffort(next.effort); setAdjusted(false); } }}>
           {!levels.includes(displayedEffort) && <option value={displayedEffort} disabled>{displayedEffort} · {catalogBlocked ? t("当前值，未确认兼容") : t("当前模型不支持")}</option>}
-          {levels.map(value => <option key={value} value={value}>{data.engine === "deepseek" && value === "off" ? t("关闭推理（off）") : value || t("跟随默认（不强制指定）")}</option>)}
+          {levels.map(value => <option key={value} value={value}>{(data.engine === "deepseek" || data.engine === "opencode") && value === "off" ? t("关闭推理（off）") : value || t("跟随默认（不强制指定）")}</option>)}
           </select></label>}
         </div>
         {adjusted && <p className="dashboard-notice">{selectedModel?.variants ? t("已调整为此模型支持的思考强度，请确认。") : t("新模型不支持原思考强度，已选为跟随默认。你也可以选择其他可用档位。")}</p>}

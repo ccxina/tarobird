@@ -90,7 +90,7 @@ for (const palette of ["white-blue", "cli"]) test(`run card width stays stable t
     await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
     await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-    await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+    await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
     const setPalette = () => page.evaluate(async palette => {
       document.documentElement.dataset.palette = palette;
       document.documentElement.dataset.theme = palette === "cli" ? "dark" : "light";
@@ -170,7 +170,7 @@ test("real Hub sends small nested-card deltas and the browser preserves complete
     const conversation = await hub.store.createConversation("owner", ["alpha"], "增量传输", "stream");
     await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
     await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
-    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+    await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
     let text = "```ts\nconst preserved = 42;\n```\n\n| 项目 | 状态 |\n| --- | --- |\n| 排版 | 保留 |\n\n" + "正文内容".repeat(12_500);
     let revision = 0;
     const blocks = (): Block[] => [{ type: "card", title: "流式协议验收", template: "blue", extra: { progress: { revision } }, elements: [{ type: "collapsible", text: "输出内容", open: true, children: [{ type: "markdown", text }] }] }];
@@ -187,7 +187,7 @@ test("real Hub sends small nested-card deltas and the browser preserves complete
     await expect(card.locator("table")).toHaveCount(1); await expect(card.locator("pre")).toContainText("const preserved = 42;");
     const deltaBytes = deltas.reduce((sum, event) => sum + Buffer.byteLength(JSON.stringify(event)), 0);
     expect(deltaBytes).toBeLessThan(6000);
-    await page.reload(); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+    await page.reload(); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
     await expect(page.getByText("新增段落 12。", { exact: true })).toBeVisible();
     text += "\n\n最终内容保持完整。";
     const final = await hub.store.publishBotMessage("alpha", { id: initial.id, conversationId: conversation.id, blocks: blocks(), status: "complete" });

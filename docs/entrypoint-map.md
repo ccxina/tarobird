@@ -1,5 +1,29 @@
 # Entrypoint Map
 
+OpenCode CLI first-class engine support (#768): `src/codex/opencode-acp-adapter.ts`
+runs persistent `opencode acp` workers via `@agentclientprotocol/sdk/unstable`
+with streaming text/thinking/tool calls/diffs/plan/compaction, dynamic `provider/model`
+and per-model effort switching (`off` ↔ `none`, `""` ↔ `default`), `/plan` and
+`/build` session mode switching, `OPENCODE_CONFIG_CONTENT` permission mapping
+(`bypass` auto-allow vs granular `normal` interactive approvals), `elicitation/create`
+`AskUserQuestion` cards, `_session/steering` mid-turn steering, stdio Search MCP
+injection, `/compact`, `/context`, `/resume`/`/detach`, `/restart`, whole-session
+`session/fork`, and native `/btw` side sessions (`session/fork` + `plan` mode +
+`session/delete` on close). Executable discovery lives in
+`src/runtime/opencode-executable.ts` (`OPENCODE_EXECUTABLE`, PATH, `~/.opencode/bin`,
+Bun/local/Homebrew/Windows); browser-safe model helpers live in
+`src/codex/opencode-models.ts`; dynamic model & per-model effort discovery lives in
+`src/runtime/opencode-model-discovery.ts` (ACP probe + `opencode models` fallback);
+skills/MCP capability discovery is wired in `src/runtime/bot-capabilities.ts`.
+Hub endpoints (`/api/bots/catalog`, `/api/settings/engines`, `/api/engine-quotas`)
+gate `opencode` behind `includeOpenCode=1` for older-client compatibility.
+Client UI supports creation, Superagent/Dispatcher, searchable `provider/model`
+picker, per-conversation overrides, mid-turn steering choice, brand icon
+(`client/src/assets/model-brands/opencode.svg`), and zh/en/ja locales.
+Unsupported CLI features (OS sandbox `full-auto`, speed tiers, unified account quota
+API, per-turn rewind, structured Host `/goal` ledger) are explicitly excluded.
+Regressions: `tests/opencode-acp-adapter.test.ts`, `tests/opencode-executable-and-discovery.test.ts`.
+
 VPS relay stability and throughput (#731): `src/relay/protocol.ts`,
 `src/relay/server.ts`, `src/relay/managed-server.ts` and `src/relay/tunnel.ts`
 add authenticated rate-limited control takeover (`ControlTakeoverLimiter`,
@@ -161,6 +185,24 @@ identity, pinned transport and canonical Host control; `src-desktop-native/`
 retains OS notifications/autostart. `src-desktop-updater/` reuses the update
 policy and transactional install logic from the shared Rust modules.
 
+On Windows, `HostApp.tsx` and `windows-tray-activity.ts` project live sidebar
+activity to the tray through the current Electron document. `lifecycle.mjs`
+keeps sharing controls first, hides idle activity and routes a selection by
+host registration and conversation ID. The tray does not receive titles or
+message text. This desktop-only presentation has no CLI behavior change.
+See the renderer and Electron `windows-tray-activity` tests.
+
+For New Bot and the add-workspace form in New Conversation and Bot settings,
+`WorkspacePicker.tsx` compares the selected Host key with the desktop controller's
+local key. On a match, the Electron command `desktop_pick_workspace` opens a
+single native directory dialog. It accepts no paths or options from the renderer
+and grants no file access. Cancel leaves the draft intact. Changing Hosts or
+losing the original session discards a late selection. Remote Hosts, phones,
+browsers and unavailable native dialogs use the Host folder browser. Saving,
+workspace validation and the headless CLI are unchanged. Regressions cover
+Electron `files` and `contract` and the client `workspace-picker`,
+`new-bot-workspace` and `saved-workspaces` suites.
+
 `electron/lifecycle.mjs` clears global shortcuts on exit only after Electron is
 ready. A rejected second instance can quit before that point; it must exit
 without calling ready-only APIs. Lifecycle regressions cover early exit,
@@ -176,8 +218,10 @@ headless CLI are unaffected. The service/lifecycle regression and Electron
 native-image checks cover routing, image decoding and scale representations;
 native Windows taskbar appearance remains a separate acceptance check.
 
-The Windows main window keeps native caption controls and shows only the
-TaroBird title. Its menu bar is hidden by default and available with Alt;
+The Windows main window uses Electron's title bar overlay with native
+caption controls above the right edge of the app header. `window-options.mjs`
+keeps the Windows frame and `desktop-window-chrome.ts` and its CSS reserve
+the reported caption area and follow app theme and compact layout changes. Its menu bar is hidden by default and available with Alt;
 `electron/lifecycle.mjs` supplies consistently localized Windows menu labels
 while preserving native editing/window roles and accelerators. macOS/Linux
 menu layouts and headless CLI behavior are unchanged. Lifecycle tests cover
@@ -222,8 +266,9 @@ The Electron desktop conversation header has a separate “View screen” shortc
 beside Workbench, with a selected-accent open state. It opens the current
 Workspace's Host viewer without granting access or starting capture; the viewer
 explains missing grants/service/capture permission and links to that Host's
-Connection settings. Native mobile conversations use their actions menu and
-connection settings instead of adding a header button; mobile ADHD panes do not
+Connection settings. On iOS and Android phones, More places “View screen” after
+Workbench and before “Screen control settings”. Archived conversations still
+offer “View screen” when Workbench is unavailable. Mobile ADHD panes do not
 gain screen controls. Browser-only clients do not expose the native viewer.
 This is an App entry/presentation change; the existing `tarobot screens` CLI
 and Host authorization contracts are unchanged. See [shortcut verification](client/remote-screen-entry-2026-11-03.md).
@@ -576,15 +621,21 @@ transport compatibility, and remaining native/security design boundaries.
   delivery and ASR. SDK clients and transport lookup are not defaults.
 - `src/gateway/`: App channel, protocol, tools and explicit platform policy.
 - Retired `src/lark/`, `src/telegram/`, legacy CLI and SDK packages have been removed.
-- ZIP input: `runtime/zip-archive.ts` preserves raw entry names until it can
-  apply UTF-8 flags or CRC-verified Unicode Path metadata. Legacy names use
-  UTF-8, Chinese GB18030, then CP437 fallback. Decoded path collisions, unsafe
-  paths, symlinks, encryption and extraction limits fail with specific bilingual
-  messages. `runtime/file-workflow.ts` removes partial extraction but retains
-  the original upload and failed workflow record. This shared Host preparation
-  applies to App and headless entry points; it does not execute archive files.
-  Regressions: `file-workflow-zip`, `core-service-shared-rules`,
-  `file-workflow-pdf`, `file-workflow-store`.
+- ZIP input: desktop and phone messages reach the same Gateway in the bundled
+  and headless Hosts. `src/core/files.ts` passes the original attachment and
+  caption through the regular turn without opening the ZIP, listing entries,
+  requesting analysis or creating a pending workflow. This also applies to
+  uploads without captions. Previously issued cards and text-only `/continue`
+  can still resume pending archives.
+- The compatibility extractor in `runtime/zip-archive.ts` preserves raw entry
+  names until it can apply UTF-8 flags or CRC-verified Unicode Path metadata.
+  Legacy names use UTF-8, Chinese GB18030, then CP437 fallback. Decoded path
+  collisions, unsafe paths, symlinks, encryption and extraction limits fail
+  with specific bilingual messages. `runtime/file-workflow.ts` removes partial
+  extraction but retains the original upload and failed workflow record.
+  Regressions: `gateway-service`, `naming-compat`, `archive-continue-progress`,
+  `file-workflow-zip`, `core-service-shared-rules`, `file-workflow-pdf`,
+  `file-workflow-store`.
 - Shared reply/attachment types and formatting live in `src/runtime`; injected artifact delivery lives in `src/core/shared/artifact-delivery.ts`.
 - [Retirement scope, test mapping and validation](adapter-retirement-2026-10-21.md) supersede historical adapter references later in this map. Old routing/card/state identifiers are still current schema, not an active transport.
 - `scripts/check-standalone-graph.mjs`: checks all host and dynamically loaded
@@ -622,6 +673,26 @@ before any Hub starts. Hosts run by an OS service manager keep requiring
 `update stage/apply` for an upgrade. Regressions: `desktop-host-reenable`,
 `host-cli-start-migration`, `local-host-start`, browser `local-host-start`,
 `local-host-start-network`.
+
+## Stopping the local Host from the App and at Quit (#814)
+
+Devices & network ▸ this computer's Host ▸ "运行" offers "Stop local host" only
+for a running, App-managed Host (`desktop_host` status without `supervisor`);
+after an in-App confirmation it runs the same `desktop_host` `stop` as
+`tarobot stop`, so the Host stays stopped and the #63 start entry takes over
+(`local-host-run.ts`, `NetworkManager.tsx`; `recoverLocalController` reports
+`stopped` for an explicit stop while connected). At Quit, `electron/lifecycle.mjs`
+asks `electron/quit-host.mjs` once per attempt, before `prepareQuit`, with a
+native dialog (remembered choice in the profile's `quit-host.json`, also set in
+Settings ▸ General). "Quit and stop Host" stops through `NativeOwner.hostCommand`
+after pages agreed; a failed stop keeps the App open. Only that path writes a
+one-shot marker that makes the next launch run the explicit `start`. Restart,
+update handoff, OS shutdown/logoff (`powerMonitor` `shutdown`; Windows
+`query-session-end`/`session-end`) and closing the window never ask. The
+working-Bot count is the Hub's `/api/ops` `activeTurns`, read by the App
+document within a bound; unknown means no count claim. Regressions:
+`electron/tests/quit-host`, `lifecycle`, `native-owner`, `local-host-run`,
+browser `local-host-stop`.
 
 ## Windows physical Host directory admission
 
@@ -729,6 +800,7 @@ and the existing network/run/delete suites listed in that audit.
 - `attachments.ts`: owner `tarobot attachments list [--conversation ID [--sort size|time] [--offset N]]` and `attachments delete (--ids ID,ID | --conversation ID) --yes`, the same Hub API as File Center › 附件管理.
 - `environment.ts` shares engine search paths across detached service startup, foreground Hub workers and installed-service manifests; `host-engine-path` covers minimal GUI PATH and named CLI overrides.
 - `engine-discovery.ts` appends selected version-manager fallbacks; `runtime/host-engine-settings.ts` applies private Host paths at worker launch. Owner `GET/PUT /api/settings/engines`, Settings → Engine programs and `tarobird engines status|set|reset` share revision-checked, idempotent settings. Existing workers keep their environment until an idle restart. See [discovery, path settings and verification boundaries](client/host-engine-paths-2026-11-13.md); regressions: `host-engine-discovery`, `host-engine-settings`, `host-engine-path`, browser `engine-settings`/`new-bot-catalog`.
+- `hub/cli-updates.ts` checks installed CLI versions for the desktop workspace footer and `tarobird engines updates [--refresh]`. Owner-only `GET /api/settings/engines/updates` is advertised via `engines.updates.v1`. See [version checks](client/host-engine-paths-2026-11-13.md#installed-cli-updates) and `tests/cli-updates.test.ts`.- `hub/cli-updates.ts` checks installed CLI versions for the desktop workspace footer and `tarobird engines updates [--refresh]`. Owner-only `GET /api/settings/engines/updates` is advertised via `engines.updates.v1`. With `?actions=1`, `hub/cli-update-installer.ts` offers version-bound actions for recognized installations in `hub/cli-install-plan.ts`. Only an explicit owner request to `POST /api/settings/engines/updates/install` starts an update. See [CLI updates](client/host-engine-paths-2026-11-13.md#installed-cli-updates), `tests/cli-updates.test.ts` and `tests/cli-update-installer.test.ts`.
 - `runtime/deepseek-executable.ts` shares DeepSeek selection across worker config, Bot availability, settings and CLI Doctor/init. Windows checks npm, existing PATH and then the fixed Desktop CLI location; explicit paths remain authoritative. Discovery does not modify PATH or inject an auto-discovered environment override. Regressions: `deepseek-windows-discovery`, `deepseek-windows-installation`, `windows-host`, `gateway-environment`, `host-engine-settings`, `host-cli-doctor-environment`. See the [Windows Desktop boundary](client/host-engine-paths-2026-11-13.md#windows-deepseek-desktop-discovery).
 - `runtime/engine-process.ts` launches the exact official Windows Desktop `dsh.cmd` through its own Electron runtime, preserving App-tool pipes, flags, arguments and environment without an intermediate `cmd.exe`. npm and custom launchers retain their prior routes. Regression: `deepseek-desktop-launcher` (matching on every OS; mocked launch routing on Windows in the manually triggered installer workflow). These fixtures do not prove real Harness pipe inheritance or installed-App acceptance.
 - `paths.ts` and `setup.ts` select the same desktop host identity; a legacy Hub is never silently merged.
@@ -778,6 +850,17 @@ and the existing network/run/delete suites listed in that audit.
   device-action proof covers the complete command. The old loopback CLI write
   endpoint remains restricted. `messages grants --cross-host` reads the same
   snapshot; existing `allow/revoke` records are reused without migration.
+  The two-way switch in `CrossHostPairGrant.tsx` requires matching owner
+  consents tied to the current network and both membership generations. Each
+  host stores its own consent separately from individual grants. The App
+  checks both and reads both back. From a headless owner controller, run
+  `messages grants --cross-host --json` to find the peer ID and
+  `messages pair --host PEER_HOST_ID --enabled on` once on each host.
+  Omit `--enabled` to inspect local consent. Turn it off on either side to
+  stop future pair-only sends, and on both to clear both consents. Only
+  current and future ordinary Bots in direct conversations qualify. The
+  signed v1 nonce attests sender eligibility without changing the envelope.
+  Workers, dispatchers, groups and device permissions receive no new grants.
   Authenticated App connections provide source Bot names through
   `bot-message-hosts.ts`; the UI never publishes a peer Bot directory or grants
   network membership. Without a connected source, the owner can enter an exact
@@ -859,7 +942,7 @@ and the existing network/run/delete suites listed in that audit.
 
 ## Main Entrypoints
 
-- macOS overlay title bar: `client/src/desktop-window-chrome.ts` and its CSS
+- macOS and Windows overlay title bars: `client/src/desktop-window-chrome.ts` and its CSS
   reserve system-button space and mark shell drag regions; `DesktopMenu.tsx`
   opts popovers out. `main.tsx` disposes native listeners on hot reload. Tests:
   `client/tests/desktop-window-chrome.test.ts`, browser `desktop-window-chrome`
@@ -1769,8 +1852,9 @@ and the existing network/run/delete suites listed in that audit.
   conversation title; Bot browsing stays in More and conversation details.
   Desktop/ADHD headers and phone list identities keep their existing display.
   This is presentation-only, with no Host or headless CLI behavior change.
-  Android/browser phone activity sits next to the workbench action with full-size
-  touch targets; iOS keeps its separate adaptive status threshold.
+  On native phones, the multi-host quota button shows the computer name
+  and battery side by side. Long names truncate inside the button. The
+  phone browser keeps its Workbench shortcut.
   See [compact phone header](client/phone-chat-header-2026-10-31.md).
 
 - Antigravity App capabilities: `src/codex/antigravity-models.ts` parses the
@@ -2395,11 +2479,15 @@ and the existing network/run/delete suites listed in that audit.
   input versus durable next-turn delivery beside the composer; `ClaudeSendChoice`
   and `use-claude-send-choice` own only UI intent, with browser `claude-send-choice`
   covering scope, focus, queue controls and uncertain-native-send protection.
-  Codex reuses that selector with **queue as the default**. Its separate
-  `use-codex-send-choice` binds an explicit supplement to the selected task;
-  idle/new targets reset it even with a draft, while unknown status retains
-  intent and requires a fresh target-checked preflight. Rich/workbench input
-  stays queued. `steering-request` persists bound Codex retry identities separately
+  Codex direct chats default to supplementing a confirmed running task. The
+  user can choose Queue for that task. `use-codex-send-choice` scopes the choice
+  to the connection, user, conversation, Bot and task. Idle/new targets reset
+  the choice even with a draft. Inconclusive polling retains the last observed
+  target and a supplement still requires a fresh target-checked preflight.
+  Attachments, quotes, commands and Workbench annotations keep their ordinary
+  delivery paths. An open Workbench tab can accompany a supplement on hosts
+  that support steering context. `steering-request` persists bound Codex retry
+  identities separately
   from native input, so switching to queue or reloading cannot duplicate an
   uncertain supplement. Queue recovery checks an old ID only after authoritative
   status proves its task ended; accepted old receipts never masquerade as a
@@ -3376,8 +3464,10 @@ and the existing network/run/delete suites listed in that audit.
   unchanged. Tests: `gateway-cards`, `core-card-renderer`; browser `run-formatting`,
   `palettes`, `markdown`, `run-presentation`, `message-reading`.
   [Audit and acceptance](client/reply-formatting-2026-10-14.md).
-  `reply-typography.css` opts authored Bot prose into modest heading sizes and
-  semibold emphasis. Native/legacy/plain replies, side answers and reply readers
+  `reply-typography.css` keeps Bot headings at the body size with semibold emphasis.
+  The device-local reply color choice in General → Appearance applies through
+  `reply-colors.css` without changing stored text, links or the headless CLI.
+  Native/legacy/plain replies, side answers and reply readers
   share it; process records, task descriptions and user messages retain their
   own styles. Terminal heading grids and saved body/ADHD sizes remain intact.
   Tests: browser `run-formatting`, `theme-font-size`, `background-run`.
@@ -5281,10 +5371,15 @@ Electron `browser.test.mjs` (URL/header bounds, per-session versions and filter
 restoration) and `browser-extensions.test.mjs`. Source-level Mac playback and
 native browser checks do not certify Windows installed-App acceptance. This is
 desktop page-session behavior; the headless Host/CLI contract is unchanged.
-Google account URLs use a cancel-first system-browser handoff, including direct
-navigation, redirects and popups; no login cookies are imported. Receipts keep
-external handoff distinct from page navigation or successful authorization.
-See [Google sign-in handoff](client/google-browser-handoff-2026-11-14.md).
+User-driven Google account navigations, redirects, and OAuth popups load inside
+the desktop browser using the stripped Chromium User-Agent (`browserUserAgent`);
+`window.open` OAuth popups attach as managed tabs with `outlivesOpener: true`
+and preserved `window.opener`, while `signin/rejected` keeps its explicit
+system-browser fallback banner (`browser-google-signin.ts`). Bot-driven
+requests targeting `https://accounts.google.com` pause with `needs_user`
+(`google_sign_in_requires_user`) and hand control to the user; no login cookies
+are imported and `src/gdocs/` PKCE loopback OAuth is unchanged.
+See [Google sign-in in the desktop browser](client/google-browser-handoff-2026-11-14.md).
 User takeover can only be resumed by trusted UI. `workbench-browser.ts` merges
 native layout across panels and hides pages behind dialogs/menus.
 `BrowserPageTools.tsx` and `workbench-browser-tools.ts` add trusted-user page
@@ -5683,3 +5778,15 @@ Local plugin file installs enter through the desktop plugin marketplace in
   Unlisted previews use the owner-authenticated `/api/plugins/local-file-proof`
   endpoint and the desktop updater public key. See the
   [file installation and packaging guide](client/official-plugin-catalog-publishing.md#install-a-plugin-received-as-a-file).
+
+### Desktop plugin panel sessions
+
+- `client/src/App.tsx` and `HostApp.tsx` own tab identity and visibility.
+  `DesktopPluginPanel.tsx` and `plugin-panel-pool.ts` manage the window
+  budget. The sandbox protocol and limits are in
+  [Sandboxed plugin system](security-boundaries.md#sandboxed-plugin-system).
+- `PluginSandboxFrame.tsx` and `plugin-panel-runtime.ts` handle visibility
+  and checkpoint messages. Electron exposes a local pressure signal through
+  `desktop-services.mjs`. This UI lifecycle adds no Host or CLI operation.
+- Regressions cover the pool in `tests/plugin-panel-pool.test.ts` and the
+  live UI in `client/e2e/plugin-side-panel-session.spec.ts`.

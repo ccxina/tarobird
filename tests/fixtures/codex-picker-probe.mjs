@@ -6,8 +6,8 @@ import path from "node:path";
 
 const home = process.env.CODEX_HOME;
 const account = JSON.parse(readFileSync(path.join(home, "auth.json"), "utf8")).OPENAI_API_KEY;
-const models = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", `fixture-${account}-model`].map(model => ({
-  model, supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", ...model === "gpt-6-luna" ? [] : ["ultra"]],
+const models = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", `fixture-${account}-model`].map(model => ({
+  model, supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", ...model === "gpt-6-luna" ? [] : ["ultra"], ...model === "gpt-6.3-astra" ? ["persistent"] : []],
   serviceTiers: [{ id: "priority", name: "Fast" }],
   defaultServiceTier: null,
 }));

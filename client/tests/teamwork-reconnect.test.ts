@@ -7,19 +7,21 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
-import { blocksText } from "../../src/client-protocol/index.js";
+import { blocksText, type Message } from "../../src/client-protocol/index.js";
+import { teamworkWorkflowConfigSchema } from "../../src/client-protocol/teamwork.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
 import { buildCoreConversationKey } from "../../src/core/message-normalizer.js";
 import type { CoreBridgeLike } from "../../src/core/types.js";
 import { attachGateway } from "../../src/gateway/service.js";
 import { hashSecret } from "../../src/hub/auth.js";
-import { HubServer } from "../../src/hub/server.js";
 import { deferred } from "../../tests/helpers/deferred.js";
 import type { AdhdHost } from "../src/AdhdBoard.js";
 import type { HubConnection } from "../src/connection.js";
 import { createIdentity } from "../src/identity.js";
 import { ClientCache } from "../src/storage.js";
+import { TeamworkOrchestrator } from "../src/teamwork/orchestrator.js";
 
 function browserStorage() {
   vi.stubGlobal("window", new EventTarget());
@@ -62,13 +64,122 @@ async function clientRoute(hubUrl: string) {
   };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
-it.each(["uninterrupted", "short reconnect", "online stop", "explicit stop", "offline stop reconnect", "sustained outage"] as const)(
+function legacyHost(key: string, initialStatus: "online" | "offline") {
+  const listeners = new Set<() => void>();
+  const state = { status: initialStatus, user: { id: "owner", role: "owner" } };
+  const messages: Message[] = [];
+  const notify = () => listeners.forEach(listener => listener());
+  const send = vi.fn(async (input: { clientMsgId: string; conversationId: string }) => {
+    messages.push({ ...input, authorType: "user", authorId: state.user.id, id: `input_${key}`, status: "complete",
+      version: 1, blocks: [], createdAt: Date.now() });
+  });
+  const connection = { state, send, isClosed: false, isReadOnly: false, hasLiveConversation: vi.fn(() => true),
+    cache: { messages: async () => [...messages] },
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
+  };
+  const host = { host: { publicKey: key, id: key }, connection: connection as unknown as HubConnection } as AdhdHost;
+  const node = { id: key, kind: "conversation", hostId: key, hostPublicKey: key, hostName: key,
+    botId: "worker", botName: "Worker", conversationId: `conversation_${key}`, x: 0, y: 0 };
+  return { host, messages, state, connection, node, notify,
+    setOnline: (online: boolean) => { state.status = online ? "online" : "offline"; notify(); },
+    reply: (id: string, inputId: string) => {
+      messages.push({ id, replyTo: inputId, authorType: "bot", authorId: "worker", status: "complete", version: 1,
+        conversationId: node.conversationId, blocks: [{ type: "text", text: id }], createdAt: Date.now() });
+      notify();
+    },
+  };
+}
+
+it("dispatches an offline legacy node on reconnect while an independent branch completes", async () => {
+  vi.useFakeTimers();
+  const pending = legacyHost("pending", "offline");
+  const independent = legacyHost("independent", "online");
+  const orchestrator = new TeamworkOrchestrator();
+  const execution = orchestrator.start({ workflowId: "workflow", goal: "Do both", workflow: teamworkWorkflowConfigSchema.parse({
+    name: "Independent branches", nodes: [pending.node, independent.node], edges: [],
+  }), callbacks: { getHosts: () => [pending.host, independent.host], onNodeConversationBound: vi.fn(), onRunUpdate: vi.fn() } });
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(independent.connection.send).toHaveBeenCalledTimes(1);
+  independent.reply("Independent output", independent.messages[0]!.id);
+  await vi.advanceTimersByTimeAsync(16 * 60_000);
+  expect(pending.connection.send).not.toHaveBeenCalled();
+  expect(orchestrator.currentRun).toMatchObject({ status: "running", nodeStates: {
+    pending: { status: "disconnected" }, independent: { status: "completed", fullOutput: "Independent output" },
+  } });
+
+  pending.setOnline(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(pending.connection.send).toHaveBeenCalledTimes(1);
+  pending.setOnline(false);
+  pending.reply("Unrelated output", "other_input");
+  await vi.advanceTimersByTimeAsync(16 * 60_000);
+  pending.setOnline(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(orchestrator.currentRun?.nodeStates.pending).toMatchObject({ status: "running", roundsCompleted: 0 });
+  pending.reply("Original output", pending.messages[0]!.id);
+  await expect(execution).resolves.toMatchObject({ status: "completed", nodeStates: {
+    pending: { status: "completed", lastMessageId: "Original output", fullOutput: "Original output", roundsCompleted: 1 },
+  } });
+  expect(pending.connection.send).toHaveBeenCalledTimes(1);
+});
+
+it("stops waiting before dispatch and never sends the input after reconnect", async () => {
+  vi.useFakeTimers();
+  const target = legacyHost("target", "offline");
+  const orchestrator = new TeamworkOrchestrator();
+  const execution = orchestrator.start({ workflowId: "workflow", goal: "Do work", workflow: teamworkWorkflowConfigSchema.parse({
+    name: "Await the target", nodes: [target.node], edges: [],
+  }), callbacks: { getHosts: () => [target.host], onNodeConversationBound: vi.fn(), onRunUpdate: vi.fn() } });
+
+  await vi.advanceTimersByTimeAsync(13_000);
+  expect(orchestrator.currentRun?.nodeStates.target?.status).toBe("disconnected");
+  orchestrator.stop();
+  await expect(execution).resolves.toMatchObject({ status: "stopped", nodeStates: {
+    target: { status: "idle", error: "teamwork_stopped" },
+  } });
+  target.setOnline(true);
+  await vi.advanceTimersByTimeAsync(2_400);
+  expect(target.connection.send).not.toHaveBeenCalled();
+});
+
+it.each(["revoked", "replaced", "closed", "membership removed", "different account"] as const)(
+  "fails an accepted input when access is explicitly lost (%s)", async (scenario) => {
+    vi.useFakeTimers();
+    const target = legacyHost("target", "online");
+    const orchestrator = new TeamworkOrchestrator();
+    let host = target.host;
+    const execution = orchestrator.start({ workflowId: "workflow", goal: "Do work", workflow: teamworkWorkflowConfigSchema.parse({
+      name: "Check access", nodes: [target.node], edges: [],
+    }), callbacks: { getHosts: () => [host], onNodeConversationBound: vi.fn(), onRunUpdate: vi.fn() } });
+
+    await vi.advanceTimersByTimeAsync(0);
+    target.setOnline(false);
+    target.reply("Formerly visible result", target.messages[0]!.id);
+    if (scenario === "revoked") target.connection.isReadOnly = true;
+    if (scenario === "closed") target.connection.isClosed = true;
+    if (scenario === "replaced") host = legacyHost("target", "online").host;
+    if (scenario === "membership removed") target.connection.hasLiveConversation.mockReturnValue(false);
+    if (scenario === "different account") target.state.user = { id: "new_owner", role: "owner" };
+    target.setOnline(true);
+    await expect(execution).resolves.toMatchObject({ status: "failed", nodeStates: {
+      target: { status: "disconnected", error: "node_host_disconnected", roundsCompleted: 0, finishedAt: expect.any(Number) },
+    } });
+    expect(target.connection.send).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each(["uninterrupted", "short reconnect", "online stop", "explicit stop", "offline stop reconnect", "sustained outage", "lost dispatch response"] as const)(
   "settles an already accepted Teamwork turn correctly after %s",
   async scenario => {
     browserStorage();
-    const [{ HubConnection }, { teamworkRuntime }, { createTeamworkWorkflow, teamworkStorageTarget, workflowConfig, flushTeamworkRunWrites }] = await Promise.all([
+    const [{ HubServer }, { HubConnection }, { teamworkRuntime }, { createTeamworkWorkflow, teamworkStorageTarget, workflowConfig, flushTeamworkRunWrites }] = await Promise.all([
+      import("../../src/hub/server.js"),
       import("../src/connection.js"),
       import("../src/teamwork/runtime-manager.js"),
       import("../src/teamwork/storage.js"),
@@ -142,6 +253,16 @@ it.each(["uninterrupted", "short reconnect", "online stop", "explicit stop", "of
         edges: [{ id: "handoff", fromNodeId: "author", toNodeId: "reader", relation: "broadcast",
           mergePolicy: "all", maxRounds: 2, payloadMode: "full_reply", taskPrompt: "", curveStyle: "auto" }],
       }, target);
+      const lostResponse = scenario === "lost dispatch response";
+      const http = conn.http.bind(conn);
+      const dispatch = vi.spyOn(conn, "http").mockImplementation(async (path, options) => {
+        const result = await http(path, options);
+        if (lostResponse && path === "/api/teamworks/dispatch" && JSON.parse(String(options?.body)).conversationId === author.id) {
+          route.cut();
+          throw new TypeError("fixture lost the dispatch response");
+        }
+        return result;
+      });
       const execution = teamworkRuntime.start(target, workflow.id, workflowConfig(workflow), "Finish the original turn");
       void execution.catch(() => undefined);
       const authorMessages = async () => (await hub.store.snapshot("owner", author.id)).messages;
@@ -156,16 +277,26 @@ it.each(["uninterrupted", "short reconnect", "online stop", "explicit stop", "of
       const stopping = scenario === "explicit stop" || replayStop;
       const longOutage = scenario === "sustained outage";
       const beforeReconnect = Date.now();
-      let outageTerminalMs: number | undefined;
       if (disconnected) {
         route.cut();
         await vi.waitFor(() => expect(conn.state.status).not.toBe("online"), { timeout: 3_000 });
-        expect(teamworkRuntime.getRun(target, workflow.id)?.status).toBe("running");
+        await vi.waitFor(() => expect(teamworkRuntime.getRun(target, workflow.id)).toMatchObject({
+          status: "running", nodeStates: { author: { status: "disconnected", lastInputClientMsgId: accepted!.clientMsgId } },
+        }));
+      }
+      if (longOutage || replayStop) {
+        await delay(12_500);
+        expect(teamworkRuntime.getRun(target, workflow.id)).toMatchObject({
+          status: "running", nodeStates: { author: { status: "disconnected", lastInputClientMsgId: accepted!.clientMsgId } },
+        });
+        expect(await hub.store.snapshot("owner", reader.id)).toMatchObject({ messages: [] });
       }
       if (stopping) {
         const active = teamworkRuntime.getRun(target, workflow.id)!;
         await expect(teamworkRuntime.stop(target, workflow.id, active)).rejects.toThrow("teamwork_host_offline");
-        await expect(execution).resolves.toMatchObject({ status: "stopped" });
+        await expect(execution).resolves.toMatchObject({ status: "stopped", nodeStates: {
+          author: { status: "idle", error: "teamwork_stopped", lastInputClientMsgId: accepted!.clientMsgId },
+        } });
       }
       if (replayStop) {
         expect(work.mock.calls[0]![0].abortSignal?.aborted).toBe(false);
@@ -210,13 +341,6 @@ it.each(["uninterrupted", "short reconnect", "online stop", "explicit stop", "of
         expect((await hub.store.snapshot("owner", reader.id)).messages).toEqual([]);
         return;
       }
-      if (longOutage) {
-        await vi.waitFor(() => expect(teamworkRuntime.getRun(target, workflow.id)).toMatchObject({
-          status: "failed", nodeStates: { author: { status: "disconnected", error: "node_host_disconnected" } },
-        }), { timeout: 16_000 });
-        outageTerminalMs = Date.now() - beforeReconnect;
-        expect(outageTerminalMs).toBeGreaterThanOrEqual(12_000);
-      }
       finishAuthor.resolve();
       await vi.waitFor(async () => expect((await authorMessages()).some(message =>
         message.authorId === botId && message.replyTo === accepted!.id && message.status === "complete")).toBe(true),
@@ -237,11 +361,11 @@ it.each(["uninterrupted", "short reconnect", "online stop", "explicit stop", "of
         && message.status === "complete").map(message => message.id);
       if (process.env.TEAMWORK_QA_EVIDENCE === "1") console.info(JSON.stringify({
         scenario, accepted: accepted!.id, input: accepted!.clientMsgId, replyIds, authorInputs: authorInputs.length,
-        reconnectMs, outageTerminalMs, App: conn.state.status, route: conn.state.routeSelection?.reason, run: result.status,
+        reconnectMs, App: conn.state.status, route: conn.state.routeSelection?.reason, run: result.status,
         node: result.nodeStates.author?.status, error: result.nodeStates.author?.error, readerInputs: readerInputs.length,
       }));
-      if (stopping || longOutage) {
-        expect(result.status).toBe(stopping ? "stopped" : "failed");
+      if (stopping) {
+        expect(result.status).toBe("stopped");
         expect(teamworkRuntime.getRun(target, workflow.id)?.status).toBe(result.status);
         expect(replyIds).toHaveLength(1);
         expect(readerInputs).toEqual([]);
@@ -252,7 +376,10 @@ it.each(["uninterrupted", "short reconnect", "online stop", "explicit stop", "of
         author: { status: "completed", fullOutput: "Original author result" }, reader: { status: "completed" },
       } });
       expect(replyIds).toContain(result.nodeStates.author?.lastMessageId);
+      expect(replyIds).toHaveLength(1);
       expect(readerInputs).toHaveLength(1);
+      expect(result.edgeStates.handoff?.transfers).toBe(1);
+      expect(dispatch.mock.calls.filter(([path]) => path === "/api/teamworks/dispatch")).toHaveLength(2);
       expect(blocksText(readerInputs[0]!.blocks)).toContain("Original author result");
       expect(work.mock.calls.map(([entry]) => entry.conversationKey)).toEqual([
         buildCoreConversationKey(author.id), buildCoreConversationKey(reader.id),

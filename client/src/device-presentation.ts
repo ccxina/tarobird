@@ -7,6 +7,7 @@ export function defaultDeviceName(platform: string): string {
   switch (platform) {
     case 'macos': return t('Mac 电脑');
     case 'windows': return t('Windows 电脑');
+    case 'linux': return t('Linux 电脑');
     case 'android': return t('Android 手机');
     case 'ios': return t('iPhone / iPad');
     default: return t('浏览器设备');
@@ -20,7 +21,7 @@ export function ambiguousDeviceName(name: string): boolean {
  * network host a remote computer belongs to. Proven host names stay authoritative. */
 export function deviceDisplayName(device: { name: string; platform: string; nameSource?: 'host' }): string {
   if (device.nameSource === 'host' || !ambiguousDeviceName(device.name)) return device.name;
-  return ['macos', 'windows', 'android', 'ios', 'web'].includes(device.platform)
+  return ['macos', 'windows', 'linux', 'android', 'ios', 'web'].includes(device.platform)
     ? defaultDeviceName(device.platform) : t('其他设备');
 }
 export function deviceRevokeScope(network: NetworkView | undefined, hostKey: string | undefined, deviceId: string): string {

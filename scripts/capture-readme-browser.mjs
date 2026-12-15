@@ -45,10 +45,12 @@ for(const locale of locales){
   await readmePreferences(page,locale,'conversations');await page.reload();await page.locator('.app-shell').filter({visible:true}).waitFor();
   await page.evaluate(()=>{window.tarobotDesktop=window.__readmeBrowser;});
   await page.locator(`.conversation-row[data-conversation-id="${chats[0].id}"]`).filter({visible:true}).click();
-  await page.getByRole('button',{name:label('工作台'),exact:true}).click();
+  await page.getByRole('button', { name: label('侧边栏'), exact: true }).filter({ visible: true }).click(); // 1.10: Workbench opens from the unified side panel button.
   const panel=page.getByRole('complementary',{name:label('工作台'),exact:true});
-  await panel.getByRole('button',{name:label('新建内容'),exact:true}).click();
-  await panel.getByRole('button',{name:label('新建网页'),exact:true}).click();
+  // 1.10: the side panel opens on its start page, whose URL field opens the built-in browser.
+  const startUrl=panel.getByRole('textbox',{name:label('输入网址'),exact:true});
+  if(!await startUrl.isVisible())await panel.getByRole('button',{name:label('新标签页'),exact:true}).click();
+  await startUrl.fill(`http://studio.test:${website.address().port}/journal`);await startUrl.press('Enter');
   await panel.getByRole('button',{name:label('展开到主区'),exact:true}).click();
   const address=panel.getByRole('textbox',{name:label('网址或搜索'),exact:true});
   await address.fill(`http://studio.test:${website.address().port}/journal`);await address.press('Enter');

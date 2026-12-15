@@ -101,7 +101,18 @@ export function mobileNetwork(plugin: MobileTransport, pageToken?: string) {
         const id = String(args.id), channel = args.events as NativeEventChannel<unknown>;
         channels.set(id, channel);
         try { return await screenCall(plugin.screenOpen, { id, network: args.network, join: args.join, ...(pageToken ? { pageToken } : {}) }); }
-        catch (error) { if (channels.get(id) === channel) channels.delete(id); throw error; }
+        catch (error) {
+          // Native may reject open before it delivers the terminal reason.
+          // Keep only that close callback until the transport releases its lease.
+          if (channels.get(id) === channel) {
+            const closing: NativeEventChannel<unknown> = { onmessage: event => {
+              if ((event as { kind?: string })?.kind === "close") channel.onmessage(event);
+            } };
+            channels.set(id, closing);
+            setTimeout(() => { if (channels.get(id) === closing) channels.delete(id); }, 1_500);
+          }
+          throw error;
+        }
       }
       case "net_screen_send": return screenCall(plugin.screenSend, args);
       case "net_screen_ack": return screenCall(plugin.screenAck, args);

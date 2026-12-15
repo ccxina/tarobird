@@ -167,12 +167,13 @@ test("status label fades only in a calm view and returns for changes and rail ta
     const editor = page.getByLabel(text("发送到远端的文本")); await editor.fill("候选"); await editor.dispatchEvent("compositionstart");
     await expect(label).toContainText(text("请先在键盘上确认候选词，再发送。")); await persists();
     await editor.dispatchEvent("compositionend"); await page.getByRole("button", { name: text("键盘与快捷键"), exact: true }).click();
-    // A stalled picture stays announced.
+    // A stalled picture while controlling stays announced in auto-resume state until frames return.
     await page.evaluate(() => { (window as any).screenMobileFixture.pauseFrames = true; });
-    await expect(label).toContainText(text("画面暂未更新，控制已停止，请等待新画面。"), { timeout: 5000 }); await persists();
-    // While waiting for a fresh frame after asking for control, the control caption says so.
+    await expect(label).toContainText(text("正在自动恢复控制…"), { timeout: 5000 }); await persists();
+    // Resuming frames while focused automatically reclaims control.
     await page.evaluate(() => { (window as any).screenMobileFixture.pauseFrames = false; });
-    await expect(page.getByRole("button", { name: text("开始控制"), exact: true })).toBeEnabled();
+    await expect(page.getByRole("button", { name: text("停止控制"), exact: true })).toBeVisible({ timeout: 5000 });
+    await expect(label).toContainText(text("正在控制 · 可随时停止控制"), { timeout: 5000 });
     // Closed with a reason: stays, and so does connecting.
     await page.evaluate(() => (window as any).screenMobileHostClose("screen_host_stopped"));
     await expect(page.getByRole("button", { name: text("连接屏幕"), exact: true })).toBeVisible(); await persists();
@@ -386,7 +387,7 @@ for (const scenario of [
       });
       await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
 
-      await page.evaluate(() => (window as any).screenMobileWithdrawLease("screen_lease_expired"));
+      await page.evaluate(() => (window as any).screenMobileWithdrawLease("screen_input_denied"));
       await expect(startBtn).toBeEnabled();
       expect(await page.evaluate(() => !(window as any).__stopNodeRef?.isConnected)).toBe(true);
       expect(await controlCount()).toBe(1);
@@ -409,14 +410,14 @@ for (const scenario of [
       expect(await controlCount()).toBe(2);
 
       // Withdraw again and verify keyboard Enter and Space activation still work cleanly.
-      await page.evaluate(() => (window as any).screenMobileWithdrawLease("screen_lease_expired"));
+      await page.evaluate(() => (window as any).screenMobileWithdrawLease("screen_input_denied"));
       await expect(startBtn).toBeEnabled();
       await startBtn.focus();
       await page.keyboard.press("Enter");
       await expect(stopBtn).toBeVisible();
       expect(await controlCount()).toBe(3);
 
-      await page.evaluate(() => (window as any).screenMobileWithdrawLease("screen_lease_expired"));
+      await page.evaluate(() => (window as any).screenMobileWithdrawLease("screen_input_denied"));
       await expect(startBtn).toBeEnabled();
       await startBtn.focus();
       await page.keyboard.press("Space");
@@ -429,3 +430,121 @@ for (const scenario of [
     }
   });
 }
+
+test("landscape system keyboard keeps an active Drag mode toggle visible and reachable to turn off", async ({ browser }) => {
+  const phone = phones[1]!, keyboard = 180, text = say(false);
+  const { page, errors, close } = await open(browser, phone, "&viewport=native");
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type: string, points: { x: number; y: number; id: number }[]) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points });
+  try {
+    await connect(page, text);
+    await page.getByRole("button", { name: text("开始控制"), exact: true }).click();
+    const stopBtn = page.getByRole("button", { name: text("停止控制"), exact: true });
+    const dragToggle = page.getByRole("button", { name: text("拖拽模式"), exact: true });
+    await expect(stopBtn).toBeVisible();
+    await expect(dragToggle).toHaveAttribute("aria-pressed", "false");
+
+    await page.getByRole("button", { name: text("键盘与快捷键"), exact: true }).click();
+    const editor = page.getByLabel(text("发送到远端的文本"));
+    await editor.tap();
+    await expect(editor).toBeFocused();
+
+    // Turn Drag mode on, then open the system keyboard.
+    await dragToggle.tap();
+    await expect(dragToggle).toHaveAttribute("aria-pressed", "true");
+    await page.evaluate(height => window.dispatchEvent(new CustomEvent("tarobot-keyboard", { detail: { height } })), keyboard);
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.keyboardOpen)).toBe("true");
+
+    // Active Drag mode toggle stays visible in the rail with a full 44px hit target.
+    await expect(dragToggle).toBeVisible();
+    await expect(dragToggle).toHaveAttribute("aria-pressed", "true");
+    const dragBox = await dragToggle.boundingBox();
+    expect(dragBox).not.toBeNull();
+    expect(dragBox!.width).toBeGreaterThanOrEqual(43.99);
+    expect(dragBox!.height).toBeGreaterThanOrEqual(43.99);
+
+    const railShown = () => page.locator(".screen-rail").evaluate(node => ({
+      shown: [...node.querySelectorAll("button")].filter(b => b.getBoundingClientRect().height > 0).map(b => b.getAttribute("aria-label")),
+      overflow: node.scrollHeight > node.clientHeight,
+    }));
+    expect((await railShown()).shown).toEqual([text("键盘与快捷键"), text("拖拽模式"), text("断开"), text("停止控制")]);
+
+    // Sliding on the visible canvas above the keyboard emits left-button drag while active.
+    const viewBox = await page.locator(".screen-viewport").boundingBox();
+    expect(viewBox).not.toBeNull();
+    const sx = Math.round(viewBox!.x + viewBox!.width / 2), sy = Math.round(viewBox!.y + viewBox!.height / 2);
+    await touch("touchStart", [{ x: sx, y: sy, id: 1 }]);
+    await touch("touchMove", [{ x: sx + 30, y: sy + 15, id: 1 }]);
+    await touch("touchEnd", []);
+    await expect.poll(async () => (await log(page)).commands.filter((v: any) => v.type === "input" && v.event.kind === "button").map((v: any) => [v.event.button, v.event.down])).toEqual([[0, true], [0, false]]);
+
+    // Tapping the visible Drag toggle while the keyboard stays open disables Drag mode and collapses back to the 3-button rail.
+    await dragToggle.tap();
+    await expect(dragToggle).toBeHidden();
+    await expect(stopBtn).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.dataset.keyboardOpen)).toBe("true");
+    expect(await railShown()).toEqual({ shown: [text("键盘与快捷键"), text("断开"), text("停止控制")], overflow: false });
+
+    // Sliding on the canvas now moves the pointer without holding left button.
+    const movesBefore = (await log(page)).commands.filter((v: any) => v.type === "input" && v.event.kind === "move").length;
+    await touch("touchStart", [{ x: sx, y: sy, id: 2 }]);
+    await touch("touchMove", [{ x: sx + 30, y: sy + 15, id: 2 }]);
+    await touch("touchEnd", []);
+    await expect.poll(async () => (await log(page)).commands.filter((v: any) => v.type === "input" && v.event.kind === "move").length).toBeGreaterThan(movesBefore);
+    expect((await log(page)).commands.filter((v: any) => v.type === "input" && v.event.kind === "button")).toHaveLength(2);
+
+    // Dismissing the keyboard brings back the inactive Drag toggle.
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("tarobot-keyboard", { detail: { height: 0 } })));
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.keyboardOpen)).toBe("false");
+    await expect(dragToggle).toBeVisible();
+    await expect(dragToggle).toHaveAttribute("aria-pressed", "false");
+    expect(errors).toEqual([]);
+  } finally {
+    await cdp.detach();
+    await close();
+  }
+});
+
+// Landscape squeezes the editor to one line, so a typed line break would scroll the
+// words out of sight while they still go out (with a remote Enter) on Send.
+test("landscape keyboard Enter sends the text instead of hiding it on a second line", async ({ browser }) => {
+  const text = say(false), { page, errors, close } = await open(browser, phones[0]);
+  const sentTexts = async () => (await log(page)).commands.filter((v: any) => v.type === "input" && v.event.kind === "text").map((v: any) => v.event.text);
+  await connect(page, text);
+  await page.getByRole("button", { name: text("开始控制"), exact: true }).click();
+  await expect(page.getByRole("button", { name: text("停止控制"), exact: true })).toBeVisible();
+  await page.getByRole("button", { name: text("键盘与快捷键"), exact: true }).click();
+  const editor = page.getByLabel(text("发送到远端的文本"));
+  await editor.tap();
+  await expect(editor).toHaveAttribute("enterkeyhint", "send");
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.imeSetComposition", { text: "lai", selectionStart: 3, selectionEnd: 3 });
+  await cdp.send("Input.insertText", { text: "来来来" });
+  await expect(editor).toHaveValue("来来来");
+  await page.keyboard.press("Enter");
+  await expect.poll(sentTexts).toEqual(["来来来"]);
+  await expect(editor).toHaveValue("");
+  // A line break committed as text by the keyboard behaves the same.
+  await cdp.send("Input.insertText", { text: "继续" });
+  await cdp.send("Input.insertText", { text: "\n" });
+  await expect.poll(sentTexts).toEqual(["来来来", "继续"]);
+  await expect(editor).toHaveValue("");
+  // Keyboards whose line break lands before it can be cancelled.
+  await editor.fill("再来");
+  await editor.evaluate((node: HTMLTextAreaElement) => {
+    node.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: false, inputType: "insertLineBreak" }));
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(node, "再来\n"); node.setSelectionRange(3, 3);
+    node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertLineBreak" }));
+  });
+  await expect.poll(sentTexts).toEqual(["来来来", "继续", "再来"]);
+  await expect(editor).toHaveValue("");
+  // Nothing to send: Enter still never leaves a hidden line break behind.
+  await page.keyboard.press("Enter");
+  await expect(editor).toHaveValue("");
+  // Pasted multi-line text is kept as typed and sent whole by the Send button.
+  await editor.fill("第一行\n第二行");
+  await page.getByRole("button", { name: text("发送到远端"), exact: true }).click();
+  await expect.poll(sentTexts).toEqual(["来来来", "继续", "再来", "第一行\n第二行"]);
+  expect(errors).toEqual([]);
+  await close();
+});

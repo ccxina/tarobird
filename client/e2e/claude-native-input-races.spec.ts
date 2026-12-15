@@ -19,7 +19,7 @@ async function pair(page: Page, hub: HubServer) {
   await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click();
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
-  await expect(page.locator(".connection-pill.online")).toBeVisible();
+  await expect(page.locator(".connection-pill.online")).toBeAttached();
 }
 const row = (page: Page, title: string) => page.locator(".conversation-row").filter({ hasText: title });
 

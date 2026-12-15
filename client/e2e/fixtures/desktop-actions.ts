@@ -7,7 +7,7 @@ export async function revealDesktopAction(page: Page, name: string) {
   if (await page.getByRole('button', { name, exact: true }).filter({ visible: true }).count()) return;
   if (['新建对话', '新建 Bot', '新建群组', '新建定时任务'].includes(name)) {
     await page.getByRole('button', { name: '新建', exact: true }).filter({ visible: true }).click();
-  } else if (['连接状态与线路', 'Connection status & routes', '定时任务', '文件中心', 'Skills 与 MCP', '运行状态', '设备与网络', '连接另一台主机', '已归档对话', '插件市场', 'Operations', 'File center', 'Skills & MCP', 'Plugins'].includes(name)) {
+  } else if (['定时任务', '文件中心', 'Skills 与 MCP', 'Bot 运行状态', '已归档对话', '跨 Bot 用量汇总', 'Bot status', 'File center', 'Skills & MCP', 'Cross-Bot usage'].includes(name)) {
     await page.getByRole('button', { name: /^(工作台：|Workspace:)/ }).filter({ visible: true }).click();
   } else if (name === '对话设置' || name === '调整 Bot 思考强度') {
     await page.getByRole('button', { name: '查看对话详情', exact: true }).filter({ visible: true }).click();
@@ -38,6 +38,23 @@ export async function clickAppAction(page: Page, name: string, target?: Locator)
     await topicDirectoryButton(page).click();
     await page.getByRole('dialog', { name: '群内话题', exact: true }).getByRole('button', { name, exact: true }).click();
     return;
+  }
+  if ((page.viewportSize()?.width ?? 1360) > 760) {
+    const plugins = name === '插件市场' || name === 'Plugins';
+    if (plugins || ['连接状态与线路', 'Connection status & routes', '设备与网络', '连接另一台主机', '屏幕控制设置'].includes(name)) {
+      const settings = page.locator('.settings-navigation').filter({ visible: true });
+      if (!await settings.count()) await page.locator('.sidebar-footer [data-settings-entry="settings"]').filter({ visible: true }).click();
+      await settings.locator(plugins ? '[data-section="plugins"]' : '[data-section="network"]').click();
+      if (plugins) return;
+      const label = name === '连接另一台主机' ? '此设备的连接' : name;
+      await page.locator('.network-settings-option').filter({ has: page.getByText(label, { exact: true }) }).click();
+      if (name === '连接另一台主机') await page.getByRole('dialog', { name: '此设备的连接', exact: true }).getByRole('button', { name, exact: true }).click();
+      return;
+    }
+    if (name === '运行状态' || name === 'Operations') {
+      name = name === '运行状态' ? 'Bot 运行状态' : 'Bot status';
+      target = undefined;
+    }
   }
   await revealDesktopAction(page, name);
   await (target ?? page.getByRole('button', { name, exact: true }).filter({ visible: true })).click();

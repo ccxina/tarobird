@@ -4,6 +4,21 @@ const measuredStyles = ["fontFamily", "fontSize", "fontStyle", "fontWeight", "fo
 
 type Observed = { node: HTMLTextAreaElement; layout: string; dispose: () => void };
 
+/** Measure the textarea's inner border-box width without rounding up or
+ * subtracting a transient classic vertical scrollbar gutter.
+ * - `clientWidth` rounds fractional CSS widths up to integers (e.g. under
+ *   fractional display scaling or split panes), making the offscreen probe
+ *   wider than the live textarea so lines wrap earlier in the live field.
+ * - `clientWidth` also shrinks when a classic non-overlay scrollbar appears
+ *   and grows back when it disappears, which fed back through ResizeObserver
+ *   into a continuous height and conversation-scroll oscillation loop. */
+function innerBoxWidth(node: HTMLTextAreaElement, style: CSSStyleDeclaration): number {
+  const rectWidth = node.getBoundingClientRect().width;
+  if (!(rectWidth > 0)) return node.clientWidth;
+  const borderX = (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.borderRightWidth) || 0);
+  return Math.max(0, rectWidth - borderX);
+}
+
 /** Resize only for draft/width changes, never for streaming tokens. This also
  * works in WebViews without CSS field-sizing and preserves the list's existing
  * ResizeObserver-based reading anchor. A keystroke measures once, with one
@@ -17,7 +32,8 @@ export function useComposerSize(ref: RefObject<HTMLTextAreaElement | null>, draf
     const node = ref.current; if (!node) return;
     const composer = node.closest<HTMLElement>(".composer");
     const toolbar = composer?.querySelector<HTMLElement>(".composer-toolbar");
-    const nextWidth = node.clientWidth; if (!nextWidth) return;
+    const style = getComputedStyle(node);
+    const nextWidth = innerBoxWidth(node, style); if (!nextWidth) return;
     width.current = nextWidth;
     let measureField = field.current;
     if (!measureField) {
@@ -27,7 +43,6 @@ export function useComposerSize(ref: RefObject<HTMLTextAreaElement | null>, draf
       Object.assign(measureField.style, { position: "fixed", top: "0", left: "0", visibility: "hidden", pointerEvents: "none", height: "0", minHeight: "0", maxHeight: "none", margin: "0", border: "0", boxSizing: "border-box", overflow: "hidden", resize: "none" });
       field.current = measureField;
     }
-    const style = getComputedStyle(node);
     for (const property of measuredStyles) measureField.style[property] = style[property];
     measureField.style.width = `${nextWidth}px`;
     measureField.wrap = node.wrap;
@@ -76,7 +91,7 @@ export function useComposerSize(ref: RefObject<HTMLTextAreaElement | null>, draf
       // A viewport change can resize this field while observers are being
       // delivered. Write its height on the next frame to avoid a WebKit loop.
       const observer = new ResizeObserver(() => {
-        if (node.clientWidth === width.current) return;
+        if (Math.abs(innerBoxWidth(node, getComputedStyle(node)) - width.current) < 0.01) return;
         cancelAnimationFrame(frame); frame = requestAnimationFrame(() => latest.current());
       });
       observer.observe(node);

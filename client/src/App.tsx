@@ -9,15 +9,18 @@ import { WorkbenchLibraryContext, type WorkbenchFileRequest, type WorkbenchFileT
 import { workbenchErrorText } from "./workbench-error.js";
 import { RemoteScreenPanel } from "./RemoteScreenPanel.js";
 import { isMobileScreenApp } from "./mobile-screen-viewer-transport.js";
-import { annotationDraft, resolveWorkbenchDraft, bindWorkbenchDraft, mergeDesignCommentDraft } from "./workbench-draft.js";
+import { annotationDraft, resolveWorkbenchDraft, bindWorkbenchDraft, mergeDesignCommentDraft, workbenchDraftStatus, workbenchDraftTarget, type WorkbenchDraftStatus } from "./workbench-draft.js";
+import { workbenchScope } from "./workbench-model.js";
 import { designCommentVersions } from "./design-comment-delivery.js";
 import { useWorkbench } from "./use-workbench.js";
 import { useWorkbenchDesignOpener } from "./use-workbench-design-opener.js";
 import { openWorkbenchDesign, waitForDesignSurface } from "./workbench-open-design.js";
-import { WorkbenchContext as WorkbenchEntryContext } from "./workbench-context.js";
+import { ImageQuoteContext, WorkbenchContext as WorkbenchEntryContext } from "./workbench-context.js";
 import type { WorkbenchContext, WorkbenchSource } from "../../src/client-protocol/workbench.js";
 import type { BoardAnnotation } from "./workbench-board.js";
 import { ConnectionNotice } from "./ConnectionNotice.js";
+import { RELAY_CERT_ALERT_CONVERSATION_ID } from "../../src/client-protocol/relay-cert-alerts.js";
+import { RelayCertBanner } from "./RelayCertBanner.js";
 import { routeDiagnosisMessage } from "./route-diagnostics.js";
 import { conversationPendingQuestionTotal, conversationUnreadTotal, isUnreadSelectionTarget, sidebarWorkingTotal, type InboxFilter } from './conversation-unread.js';
 import { WidgetComposeProvider, widgetComposeText, appendWidgetDraft } from "./widget-compose.js";
@@ -47,10 +50,9 @@ import { isAgentBusRecord } from "./agent-bus-record.js";
 import { isActiveTranscriptionMessage, isTranscriptionMessage } from "../../src/client-protocol/voice-presentation.js";
 import { Cpu, Hourglass, Layers, ListOrdered, Workflow } from "lucide-react";
 import { TeamworkEntryBadge } from "./teamwork/TeamworkEntryIcon.js";
-import { WorkspaceFilesPanel, WORKSPACE_FILE_DRAG_MIME, formatWorkspaceFileMention } from "./WorkspaceFilesPanel.js";
+import { WorkspaceFilesPanel, type FilesNavigation, WORKSPACE_FILE_DRAG_MIME, formatWorkspaceFileMention } from "./WorkspaceFilesPanel.js";
 import { recordedRunChanges } from "./DiffViewerTrigger.js";
 import { RunChangesEntryContext } from "./run-changes-entry.js";
-import { useFilesChangesSeen } from "./use-files-changes-seen.js";
 import { TurnStopContext, useTurnStop } from "./use-turn-stop.js";
 import { timeoutSignal } from "./abort-signals.js";
 import { DisconnectedBotsSwitch, SidebarLayoutSwitch, SidebarUnreadFilter } from "./SidebarLayoutSwitch.js";
@@ -98,7 +100,7 @@ import { applyAppearance } from "./appearance.js";
 import { isDispatcher, isTicketNotice, listedConversations, setTicketConversationsVisible, useTicketConversationsVisible } from "./dispatcher.js";
 import { routeTitle } from "./RouteFields.js";
 import { Avatar, AvatarProvider, ConversationAvatar } from "./Avatar.js";
-import { DelegationDialog, type DelegationMode } from "./DelegationDialog.js";
+import { AssignDialog } from "./AssignDialog.js";
 import { botLabels, type NamedBot } from "./bot-references.js";
 import { BotReferences, ReferencePreview } from "./BotReferences.js";
 import { SearchExcerpt } from "./SearchExcerpt.js";
@@ -151,17 +153,21 @@ import { lazy, Suspense, useCallback, useContext, useEffect, useId, useLayoutEff
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { createReadingScroll } from "./reading-scroll.js";
 import { useConnectionSelection } from "./connection-selection.js";
-import { CalendarClock, Activity, Archive, ArrowLeft, AtSign, Folder, FolderInput, FolderOpen, ArrowUp, CornerDownLeft, Compass, Bot as BotIcon, Check, ChevronDown, ChevronLeft, ChevronRight, CircleStop, Copy, Forward, Hash, Info, LoaderCircle, MoreHorizontal, MessageSquare, MessageSquarePlus, Monitor, MonitorPlay, PanelLeftClose, PanelLeftOpen, PanelRight, Pencil, Pin, Plug, Plus, Puzzle, Store, RotateCcw, Search, Settings, ShieldCheck, Trash2, Users, Wifi, WifiOff, X, MonitorCog, Zap } from "lucide-react";
-import { getPluginRegistry, resolvePluginScopeId, type PluginStoreState } from "./plugin-registry.js";
+import { CalendarClock, Activity, Archive, ArrowLeft, AtSign, Folder, FolderInput, FolderOpen, ArrowUp, CornerDownLeft, Compass, Bot as BotIcon, Check, ChevronDown, ChevronLeft, ChevronRight, CircleStop, Copy, Forward, Hash, Info, LoaderCircle, MoreHorizontal, MessageSquare, MessageSquarePlus, Monitor, PanelRight, Pencil, Plug, Plus, RotateCcw, Search, Settings, ShieldCheck, Trash2, Users, Wifi, WifiOff, X, MonitorCog, Zap } from "lucide-react";
+import { DEVICE_PLUGIN_SCOPE, getPluginRegistry } from "./plugin-registry.js";
 import { PluginsModal, PluginGlyph, InstalledPluginGlyph } from "./PluginsPanel.js";
-import { PluginSandboxFrame, isPluginSandboxSupported } from "./PluginSandboxFrame.js";
+import { SidePanelTabRow, type SidePanelChrome, type SidePanelExtraTab } from "./SidePanelTabs.js";
+import { DesktopPluginPanel } from "./DesktopPluginPanel.js";
+import { isPluginSandboxSupported } from "./PluginSandboxFrame.js";
 import { MobilePluginSheet } from "./MobilePluginSheet.js";
-import { MAX_PINNED_PLUGINS, pinnedPluginKeys, pluginEntryKey, savedPluginPins, storePluginPins, togglePinnedPlugin } from "./plugin-pins.js";
+import { pluginEntryKey } from "./plugin-pins.js";
 import { SidePanelResize } from "./SidePanelResize.js";
 import { BrandName } from "./BrandScenes.js";
 import { DirectEmpty, WelcomeHome } from "./ChatEmpty.js";
 import { blocksText, messageSchema, type Conversation, type Message } from "../../src/client-protocol/index.js";
-import { isRunActive, runSummarySchema } from "../../src/client-protocol/run.js";
+import { isRunActive, nativeRun, runSummarySchema } from "../../src/client-protocol/run.js";
+import { runPlanPreview } from "../../src/client-protocol/run-plan.js";
+import { RunPlanDock } from "./RunPlanPanel.js";
 import { HubConnection, type Bot } from "./connection.js";
 import { addGlobalListener, subscribeMediaQuery } from "./global-event-hub.js";
 import { WorkspaceMessageRow } from "./WorkspaceMessageRow.js";
@@ -190,14 +196,17 @@ import { userReplyStatuses } from "./user-reply-status.js";
 import { FileCenter } from "./FileCenter.js";
 import { OperationsPanel } from "./OperationsPanel.js";
 import { Terminal as TerminalIcon } from "lucide-react";
+import "./usage-overview.css";
 import { TerminalPanel } from "./TerminalPanel.js";
 import { MobileResourcesDialog, ResourcesManagerDialog, ResourcesTriggerButton, useAnyHostResourcesAvailable } from "./ResourcesPanel.js";
 import { DesktopUpdateNotice, startDesktopUpdateChecks } from "./DesktopUpdates.js";
 import { installPushActions } from "./notifications.js";
 import { runtimeHostId } from "./host-registry.js";
+import { hostWakeInlineStatusMessage, noteHostWakeOnline, retryHostWake, triggerHostWakeOnSend, useHostWakeState } from "./host-wake.js";
 import { ListenerScope } from "./listener-scope.js";
 
 const MobileHome = lazy(() => import("./MobileHome.js").then(({ MobileHome }) => ({ default: MobileHome })));
+const UsageOverviewWorkspace = lazy(() => import("./UsageOverviewWorkspace.js").then(({ UsageOverviewWorkspace }) => ({ default: UsageOverviewWorkspace })));
 /** While typing continues, a draft is written to IndexedDB at most this often. */
 const DRAFT_SAVE_DELAY_MS = 250;
 import { installNativeEvents, nativePlatform, nativeHaptic, nativeHoldHaptic, updateBadge } from "./native.js";
@@ -213,9 +222,14 @@ const copiesReadableMessages = () => ["ios", "android"].includes(nativePlatform(
 const presence = (message: Message) => message.authorType !== "bot" || isAgentBusRecord(message) || isTranscriptionMessage(message) ? "" : message.status === "streaming" ? " is-working" : message.status === "pending" ? " is-pending" : "";
 const Workbench = lazy(() => import("./Workbench.js").then(module => ({default:module.Workbench})));
 
-const EMPTY_PLUGIN_STORE: PluginStoreState = { allowThirdParty: false, developerMode: false, installed: {} };
-const noopPluginSubscribe = () => () => {};
-const emptyPluginSnapshot = () => EMPTY_PLUGIN_STORE;
+function RemoteScreenIcon({ size }: { size: number }) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" fill="none"
+    stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round">
+    <path d="M9 17H4.5A2.5 2.5 0 0 1 2 14.5v-9A2.5 2.5 0 0 1 4.5 3h15A2.5 2.5 0 0 1 22 5.5v6M7 21h5M10 17v4"/>
+    <path d="m13 10 8.7 4.1-3.6 1.5-1.7 3.8z" strokeWidth={1.55} fill="currentColor"/>
+    <path d="m18 16 3.5 4"/>
+  </svg>;
+}
 
 function revealHeaderAction({ currentTarget: strip, target }: FocusEvent<HTMLDivElement>) {
   if (!(target instanceof HTMLButtonElement) || !strip.contains(target)
@@ -228,8 +242,10 @@ function revealHeaderAction({ currentTarget: strip, target }: FocusEvent<HTMLDiv
 }
 
 export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
+  const [localUsageOverview, setLocalUsageOverview] = useState(false);
+  const usageOverviewOpen = !pane && (shell ? !!shell.usageOverviewOpen : localUsageOverview);
   const visible = pane?.visible ?? shell?.active ?? true;
-  const keyboardActive = visible && (!pane || pane.focused);
+  const keyboardActive = visible && (!pane || pane.focused) && !usageOverviewOpen;
   const locale = useLocale();
   const macKeyboard = isMacKeyboard();
   const shortcuts = useKeyboardShortcuts();
@@ -275,7 +291,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const labels = useMemo(() => botLabels(botDirectory), [botDirectory, locale]);
   const [fileCenter, setFileCenter] = useState(false);
   const [conversationFiles, setConversationFiles] = useState<Conversation>();
-  const [delegation, setDelegation] = useState<DelegationMode>();
+  const [delegation, setDelegation] = useState(false);
   const [operationBot, setOperationBot] = useState<{ botId: string; name: string; view?: "dashboard" }>();
   const [conversations, setConversations] = useState<Conversation[]>([]); const [normalSelected, setNormalSelected] = useState("");
   const [localInboxFilter, setLocalInboxFilter] = useState<InboxFilter>();
@@ -316,7 +332,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   if (forwarding) forwardOrigin.current = { conversationId: forwarding.conversationId, messageId: forwarding.id };
   const [copied, setCopied] = useState<string>(); const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(copiedTimer.current), []);
-  const { files, workbench: workbenchDraft, getWorkbenchDraft, addWorkbenchAnnotation, clearWorkbench, setFiles: setRichFiles, reply, setReply: setRichReply, previewChoice, setPreviewChoice, recipients: savedRecipients, setRecipients: saveRecipients, replyRecipient: savedReplyRecipient, setReplyRecipient: saveReplyRecipient, mentionTargets, setMentionTarget, keepMentionTargets, ready: richDraftReady, saving: richDraftSaving, pendingAny: richDraftPendingAny, failedAny: richDraftFailedAny, error: richDraftError, hasContent: richDraftContent, retry: retryRichDraft, clearSent: clearSentRichDraft, flush: flushRichDraft } = useConversationDrafts(selected, cache, connection.identity);
+  const { files, workbench: workbenchDraft, getWorkbenchDraft, addWorkbenchAnnotation, clearWorkbench, setFiles: setRichFiles, reply, setReply: setRichReply, previewChoice, setPreviewChoice, recipients: savedRecipients, setRecipients: saveRecipients, replyRecipient: savedReplyRecipient, setReplyRecipient: saveReplyRecipient, mentionTargets, setMentionTarget, keepMentionTargets, ready: richDraftReady, saving: richDraftSaving, pendingAny: richDraftPendingAny, failedAny: richDraftFailedAny, error: richDraftError, hasContent: richDraftContent, retry: retryRichDraft, clearSent: clearSentRichDraft, flush: flushRichDraft } = useConversationDrafts(selected, cache, connection.identity, connection.isReadOnly);
   const [voiceMode, setVoiceMode] = useState(false);
   const [conversationNoticesOpen, setConversationNoticesOpen] = useState(false);
   const conversationNoticesTrigger = useRef<HTMLButtonElement>(null);
@@ -360,30 +376,51 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     () => matchMedia("(max-height:480px)").matches,
   );
   const wideSidebarCollapsed = !pane && !phone && (shell?.sidebarCollapsed ?? localSidebarCollapsed);
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   const toggleWideSidebar = shell?.toggleSidebar ?? (() => setLocalSidebarCollapsed(old => !old));
   const [localMobileTab, setLocalMobileTab] = useState<MobileTab>("messages");
   const mobileTab = shell?.mobileTab ?? localMobileTab;
   const setMobileTab = shell?.setMobileTab ?? setLocalMobileTab;
+  useLayoutEffect(() => {
+    if (phone && visible && mobileTab === "teamwork") setSidebar(true);
+  }, [phone, visible, mobileTab]);
   const [localMobileInbox, setLocalMobileInbox] = useState<MobileInboxState>({ query: "", filter: "all" });
-  const localMobileScroll = useRef<MobileScrollPositions>({ messages: 0, bots: 0, me: 0, overview: 0 });
+  const localMobileScroll = useRef<MobileScrollPositions>({ messages: 0, bots: 0, teamwork: 0, me: 0, overview: 0, recent: 0 });
   const mobileInbox = shell?.mobileInbox ?? localMobileInbox;
   const updateMobileInbox = shell?.updateMobileInbox ?? setLocalMobileInbox;
   const mobileScroll = shell?.mobileScrollPositions ?? localMobileScroll;
   const chatMoreTrigger = useRef<HTMLButtonElement>(null);
-  const pluginMenuTrigger = useRef<HTMLButtonElement>(null);
   const [settingsFromMenu, setSettingsFromMenu] = useState(false);
   const [chatActions, setChatActions] = useState(false), [archives, setArchives] = useState(false), [conversationModelDialog, setConversationModelDialog] = useState(false), [conversationEffortDialog, setConversationEffortDialog] = useState(false);
   const [movingConversation, setMovingConversation] = useState<string>();
   const chatActionNote = useId();
   // Desktop popovers (create, workspace tools, chat details, group recipients).
   // At most one is open; each is closed when its chat, host or layout changes.
-  const [menu, setMenu] = useState<"create" | "workspace" | "chat" | "recipients" | "plugins">();
+  const [menu, setMenu] = useState<"create" | "workspace" | "chat" | "recipients">();
   const closeMenu = () => setMenu(undefined), toggleMenu = (kind: NonNullable<typeof menu>) => setMenu((open) => open === kind ? undefined : kind);
   const menuId = useId(), createTrigger = useRef<HTMLButtonElement>(null), workspaceTrigger = useRef<HTMLButtonElement>(null), recipientTrigger = useRef<HTMLButtonElement>(null);
-  const chatVisible = visible && (!phone || !sidebar); const [scheduledTasks, setScheduledTasks] = useState<"create" | "list">(); const [newBot, setNewBot] = useState(false); const [newChat, setNewChat] = useState<ConversationCreation>();
+  const chatVisible = visible && (!phone || !sidebar) && !usageOverviewOpen; const [scheduledTasks, setScheduledTasks] = useState<"create" | "list">(); const [newBot, setNewBot] = useState(false); const [newChat, setNewChat] = useState<ConversationCreation>();
   const { messages, deletedClientMsgIds, readRevision: historyRevision, ready: messagesReady, failed: messageReadFailed, retry: retryMessageRead } = useConversationMessages(connection, selected, chatVisible, true);
   const [individualMessageRecords, setIndividualMessageRecords] = useState(false);
   const backgroundGroups = useMemo(() => groupBackgroundTasks(messages, state.runGroupsAvailable !== false && !individualMessageRecords), [messages, state.runGroupsAvailable, individualMessageRecords]);
+  // Live foreground checklist for the currently active turn, pinned above the composer and auto-hidden once settled.
+  const activeRunPlan = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i]!;
+      if (message.conversationId !== selected || message.authorType !== "bot" || message.historyContext || message.status === "error") continue;
+      for (let j = message.blocks.length - 1; j >= 0; j--) {
+        const block = message.blocks[j]!;
+        if (block.type !== "card" || block.extra?.scopedRun !== undefined) continue;
+        const run = nativeRun(block);
+        if (!run || !isRunActive(run.phase)) continue;
+        const preview = runPlanPreview(block, run);
+        if (!preview?.items.length) continue;
+        const botOnline = !!state.bots.find(bot => bot.id === message.authorId)?.online;
+        return { runId: run.id, preview, live: state.status === "online" && botOnline };
+      }
+    }
+    return undefined;
+  }, [messages, selected, state.status, state.bots]);
   // An owner's steer that a running turn took is shown inside that turn's reply card.
   const runSteers = useMemo(() => foldRunSteers(backgroundGroups.messages, !individualMessageRecords), [backgroundGroups.messages, individualMessageRecords]);
   // The row that shows a message: its background group or the reply card holding a steer.
@@ -442,6 +479,14 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     [runSteers.messages, pendingMessages],
   );
   const offlinePending = pane ? queued.filter(item => !item.sent && !item.syncing && !item.error).length : state.outbox;
+  const hostWakeId = useMemo(() => {
+    try { return connection.identity.hubPublicKey ? runtimeHostId(connection.identity.hubPublicKey) : undefined; }
+    catch { return undefined; }
+  }, [connection.identity.hubPublicKey]);
+  const hostWakeState = useHostWakeState(hostWakeId);
+  useEffect(() => { if (state.status === "online") noteHostWakeOnline(hostWakeId); }, [state.status, hostWakeId]);
+  const hasOfflinePendingQueued = state.status !== "online" && attentionQueued.some(item => !item.error && !item.blocked);
+  const hostWakeInlineText = hasOfflinePendingQueued ? hostWakeInlineStatusMessage(hostWakeState) : undefined;
   const [commands, setCommands] = useState<{ command: string; description: { defaultValue?: string; i18n: Record<string, string | undefined> } }[]>([]);
   const [piCommands, setPiCommands] = useState<{ scope: string; values: PiSessionCommand[] }>({ scope: "", values: [] });
   const receivePiCommands = useCallback((conversationId: string, botId: string, values: PiSessionCommand[]) => {
@@ -544,12 +589,16 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const conversationTitles = useMemo(() => new Map(conversations.map(c => [c.id, c.title])), [conversations]);
   // The panel choice belongs to this conversation, just like its workbench
   // contents. Resolve it during render so navigation never opens B using A's mode.
-  const rightModeScope = JSON.stringify([connection.identity.hubPublicKey, state.user?.id, selected]);
+  const panelScope = useCallback((conversationId: string) =>
+    JSON.stringify([connection.identity.hubPublicKey, connection.identity.deviceId, state.user?.id, conversationId]),
+  [connection.identity.hubPublicKey, connection.identity.deviceId, state.user?.id]);
+  const rightModeScope = panelScope(selected);
   // "workspace": the workspace rail is in front. A side conversation or the remote screen underneath stays
   // alive, as under the Workbench, and shows again when the rail closes.
-  const [rightModes, setRightModes] = useState<ReadonlyMap<string, "side" | "workbench" | "files" | "screen" | "workspace" | "terminal" | "plugin">>(() => new Map());
+  // "closed": the desktop side panel was closed with a side conversation still alive in one of its tabs.
+  const [rightModes, setRightModes] = useState<ReadonlyMap<string, "side" | "workbench" | "files" | "screen" | "workspace" | "terminal" | "plugin" | "closed">>(() => new Map());
   const rightMode = rightModes.get(rightModeScope) ?? "side";
-  const setRightMode = useCallback((mode: "side" | "workbench" | "files" | "screen" | "workspace" | "terminal" | "plugin") => {
+  const setRightMode = useCallback((mode: "side" | "workbench" | "files" | "screen" | "workspace" | "terminal" | "plugin" | "closed") => {
     setRightModes(previous => {
       if ((previous.get(rightModeScope) ?? "side") === mode) return previous;
       const next = new Map(previous);
@@ -559,21 +608,51 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   }, [rightModeScope]);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [pluginInstallId, setPluginInstallId] = useState<string>();
-  const [activePluginPanel, setActivePluginPanel] = useState<{ pluginId: string; contributionId: string; title: string }>();
-  const [mobilePluginPanel, setMobilePluginPanel] = useState<{ pluginId: string; contributionId: string; title: string }>();
+  type SidePlugin = { pluginId: string; contributionId: string; title: string };
+  type ConversationPlugin = SidePlugin & { conversationId: string };
+  const [pluginPanels, setPluginPanels] = useState(() => new Map<string, ConversationPlugin>());
+  const activePluginPanel = pluginPanels.get(rightModeScope);
+  const [replacement, setReplacement] = useState<{ previous: ConversationPlugin; next: SidePlugin }>();
+  useEffect(() => { if (replacement && replacement.previous !== activePluginPanel) setReplacement(undefined); }, [activePluginPanel, replacement]);
+  const setActivePluginPanel = (item?: SidePlugin) => setPluginPanels(previous => {
+    const next = new Map(previous);
+    if (item) next.set(rightModeScope, { ...item, conversationId: selected }); else next.delete(rightModeScope);
+    return next;
+  });
+  const closePluginPanel = (scope: string, expected: ConversationPlugin) => {
+    if (pluginPanels.get(scope) !== expected) return;
+    setPluginPanels(previous => {
+      if (previous.get(scope) !== expected) return previous;
+      const next = new Map(previous);
+      next.delete(scope);
+      return next;
+    });
+    if (workspaceCovers.current.get(scope) === "plugin") workspaceCovers.current.delete(scope);
+    setRightModes(previous => {
+      if (previous.get(scope) !== "plugin") return previous;
+      const next = new Map(previous);
+      next.delete(scope);
+      return next;
+    });
+  };
+  const [mobilePluginPanel, setMobilePluginPanel] = useState<SidePlugin>();
   const pluginSidePanelRef = useRef<HTMLElement>(null);
   const pluginSidePanelId = `plugin-side-panel-${useId()}`;
-  const pluginScope = resolvePluginScopeId(connection.identity.hubPublicKey, state.user?.id, connection.identity.deviceId);
-  const activePluginRegistry = useMemo(() => (pluginScope ? getPluginRegistry(pluginScope) : null), [pluginScope]);
-  const pluginStore = useSyncExternalStore(
-    activePluginRegistry ? activePluginRegistry.subscribe : noopPluginSubscribe,
-    activePluginRegistry ? activePluginRegistry.getSnapshot : emptyPluginSnapshot,
-  );
+  // Plugins follow this device, whichever Host the conversation is on.
+  const pluginScope = DEVICE_PLUGIN_SCOPE;
+  const activePluginRegistry = getPluginRegistry(pluginScope);
+  const pluginStore = useSyncExternalStore(activePluginRegistry.subscribe, activePluginRegistry.getSnapshot);
   const pluginRuntimeAvailable = isPluginSandboxSupported();
-  const sidePanelPlugins = pluginRuntimeAvailable && activePluginRegistry ? activePluginRegistry.enabledContributions(phone ? "phone" : "desktop", "side-panel") : [];
-  const activePluginRecord = activePluginPanel ? pluginStore.installed[activePluginPanel.pluginId] : undefined;
+  const sidePanelPlugins = pluginRuntimeAvailable ? activePluginRegistry.enabledContributions(phone ? "phone" : "desktop", "side-panel") : [];
+  const canRetainPanel = !connection.isClosed && !connection.isReadOnly;
+  const panelAvailable = useCallback((scope: string, panel: ConversationPlugin) =>
+    canRetainPanel && scope === panelScope(panel.conversationId) && (!panel.conversationId || conversationIdSet.has(panel.conversationId))
+    && !!pluginStore.installed[panel.pluginId]?.enabled,
+  [canRetainPanel, panelScope, conversationIdSet, pluginStore.installed]);
+  const activePluginRecord = activePluginPanel && panelAvailable(rightModeScope, activePluginPanel)
+    ? pluginStore.installed[activePluginPanel.pluginId] : undefined;
   const mobilePluginRecord = mobilePluginPanel ? pluginStore.installed[mobilePluginPanel.pluginId] : undefined;
-  const pluginSideVisible = pluginRuntimeAvailable && !pane && !phone && rightMode === "plugin" && !!activePluginRecord?.enabled && visible && !details && searchResults === undefined;
+  const pluginSideVisible = !usageOverviewOpen && pluginRuntimeAvailable && !pane && !phone && rightMode === "plugin" && !!activePluginRecord?.enabled && visible && !details && searchResults === undefined;
   const desktopDevice = !["ios", "android"].includes(nativePlatform())
     && !/Android|iPhone|iPad|iPod/.test(navigator.userAgent)
     && !(navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -608,7 +687,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   }, [connection, desktopDevice, phone, pane, state.status, state.hostTerminalAvailable, settings, visible]);
   const terminalAllowed = desktopDevice && !phone && !pane && state.status === "online" && !!state.hostTerminalAvailable && terminalAccess.connection === connection && terminalAccess.allowed;
   const terminalEligible = terminalAllowed && !!selected && !connection.isReadOnly && !current?.archived && !(current?.parentId && conversations.find((c) => c.id === current.parentId)?.archived);
-  const terminalVisible = terminalEligible && rightMode === "terminal" && visible && !details && searchResults === undefined && !settings;
+  const terminalVisible = !usageOverviewOpen && terminalEligible && rightMode === "terminal" && visible && !details && searchResults === undefined && !settings;
   const [screenOpened, setScreenOpened] = useState(false);
   const closeScreen = () => {
     // The remote viewer is shared within this Host workspace. Closing that
@@ -617,13 +696,16 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     setScreenOpened(false);
   };
   const openScreen = () => { pane?.expandForWorkbench(); setSettings(false); setDetails(false); closeSearch(); setScreenOpened(true); setRightMode("screen"); };
+  const screenTrigger = useRef<HTMLButtonElement>(null);
   const workbenchTrigger = useRef<HTMLButtonElement>(null);
   const workbenchId = `conversation-workbench-${useId()}`;
-  const filesTrigger = useRef<HTMLButtonElement>(null);
   const filesId = `conversation-files-panel-${useId()}`;
+  const filesNavigation = useMemo(() => new Map<string, FilesNavigation>(), [connection, state.user?.id]);
+  const [filesFilterRequest, setFilesFilterRequest] = useState<{ scope: string; text: string }>();
+  useEffect(() => { setFilesFilterRequest(undefined); }, [rightModeScope]);
   const [paneWorkbenchCompact, setPaneWorkbenchCompact] = useState(true);
   const workbenchEligible = !!selected && !!state.user && !connection.isReadOnly && !current?.archived;
-  const workbenchVisible = !!workbenchEligible && rightMode === "workbench" && visible && (!pane || pane.expanded) && !details && searchResults === undefined && (!sidebar || !!pane);
+  const workbenchVisible = !usageOverviewOpen && !!workbenchEligible && rightMode === "workbench" && visible && (!pane || pane.expanded) && !details && searchResults === undefined && (!sidebar || !!pane);
   // 「这轮改动」 in the Files panel: the newest reply with recorded run changes, or the one whose 「本轮改动」 opened it.
   const [filesFocus, setFilesFocus] = useState<{ conversationId: string; messageId: string; token: number }>();
   const latestRunChanges = useMemo(() => {
@@ -642,17 +724,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   // The changes and the tree use the same local roster member in a group.
   const filesBotId = filesChangesMessage?.authorId ?? current?.botIds[0];
   const filesEligible = !pane && !!selected && !!filesBotId && !!state.user && state.user.role === "owner" && !connection.isReadOnly && !current?.archived && !!state.workspaceFilesAvailable;
-  const filesVisible = filesEligible && rightMode === "files" && visible && !details && searchResults === undefined && !sidebar;
-  const latestFilesSummary = latestRunChanges && recordedRunChanges(latestRunChanges).summary;
-  const latestChangedFiles = latestFilesSummary?.files ?? 0;
-  const latestFilesRunId = latestFilesSummary?.runId;
-  const latestFilesMark = useMemo(() => filesEligible && latestRunChanges && latestFilesRunId && latestChangedFiles > 0
-    ? { id: latestRunChanges.id, createdAt: latestRunChanges.createdAt, version: latestRunChanges.version, runId: latestFilesRunId, files: latestChangedFiles }
-    : undefined, [filesEligible, latestRunChanges, latestFilesRunId, latestChangedFiles]);
-  const filesSeenScope = latestFilesMark ? JSON.stringify([connection.identity.hubPublicKey, connection.identity.deviceId, state.user?.id, selected]) : undefined;
-  const { seen: latestFilesSeen, markSeen: markLatestFilesSeen } = useFilesChangesSeen(filesSeenScope, selected, latestFilesMark);
-  const unseenChangedFiles = latestFilesSeen ? 0 : latestChangedFiles;
-  const onFilesChangesSeen = latestFilesMark && filesChangesMessage?.id === latestRunChanges?.id ? markLatestFilesSeen : undefined;
+  const filesVisible = !usageOverviewOpen && filesEligible && rightMode === "files" && visible && !details && searchResults === undefined && !sidebar;
   const workbench = useWorkbench(connection, selected, state.user?.id, workbenchVisible);
   const workbenchLibrary = useContext(WorkbenchLibraryContext);
   const [localLibraryRequest, setLocalLibraryRequest] = useState<WorkbenchFileRequest>();
@@ -695,11 +767,11 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   });
   const workbenchExpanded = phone || workbench.expanded || !!pane && paneWorkbenchCompact;
   const historyVisible = chatVisible && !(workbenchVisible && workbenchExpanded);
-  const openWorkbench = useCallback(async () => {
+  const openWorkbench = useCallback(async (home = false) => {
     pane?.expandForWorkbench();
     // A portrait launch can leave the mobile inbox selected behind the wide chat.
     setSidebar(false); setDetails(false); closeSearch(); setRightMode("workbench");
-    return workbench.ensure();
+    return workbench.ensure(home);
   }, [workbench.ensure, closeSearch, pane?.expandForWorkbench, setRightMode]);
   const reportWorkbenchOpenError = useCallback((cause: unknown) => {
     const current = libraryNavigation.current;
@@ -723,13 +795,26 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       return opened;
     });
   const closeWorkbench = () => { designOpener.revoke(); setRightMode("side"); };
+  const returnFromWorkbench = () => {
+    closeWorkbench();
+    (workbenchTrigger.current ?? chatMoreTrigger.current)?.focus({ preventScroll: true });
+  };
   useEffect(() => {
     if (rightMode === "workbench" && workbenchEligible) void workbench.ensure().catch(reportWorkbenchOpenError);
   }, [rightMode, workbenchEligible, workbench.ensure, reportWorkbenchOpenError]);
   const workbenchEntry = useMemo(() => workbenchEligible ? {
     openChart: async (source: WorkbenchSource) => { const controller = await openWorkbench(); await controller.openChart(source); },
     openBrowser: async (url: string) => { const controller = await openWorkbench(); await controller.openBrowser(url); },
-    openImage: async (file: File, attachmentId?: string) => { const controller = await openWorkbench(); await controller.openImage(file, {attachmentId}); },
+    openImage: async (file: File, attachmentId?: string) => {
+      const controller = await openWorkbench();
+      try {
+        await controller.openImage(file, { attachmentId });
+      } catch (cause) {
+        const code = cause instanceof Error ? cause.message : "workbench_unavailable";
+        controller.setError(code);
+        throw cause;
+      }
+    },
   } : undefined, [workbenchEligible, openWorkbench]);
   const sideTrigger = useRef<HTMLButtonElement>(null);
   const sideEligible = visible && !pane && desktopDevice && !!state.sideAvailable && !connection.isReadOnly && current?.type === "direct" && !current.parentId && current.botIds.length === 1 && !current.archived;
@@ -742,12 +827,12 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     previousSideSelection.current = selected;
   }, [selected, side.shown]);
   const sideCanOpen = !!sideEligible && !phone && !!side.capability?.supported;
-  const sideVisible = rightMode === "side" && side.shown && !!sideEligible && !phone && !details && searchResults === undefined;
+  const sideVisible = !usageOverviewOpen && rightMode === "side" && side.shown && !!sideEligible && !phone && !details && searchResults === undefined;
   // Desktop (owner, 2026-11-29): an open remote screen belongs to this Host, not to one conversation. It is the
   // right column of every conversation here until it is closed. A panel chosen in a conversation (a side
   // conversation included) shows instead, and closing that panel shows the screen again.
-  const screenFollowsHost = screenOpened && !pane && !phone && !isMobileScreenApp() && !!current && rightMode === "side" && !sideVisible;
-  const screenVisible = screenOpened && (rightMode === "screen" || screenFollowsHost) && visible && (!phone || isMobileScreenApp()) && (!pane || !isMobileScreenApp() && pane.expanded) && !details && searchResults === undefined && !settings;
+  const screenFollowsHost = screenOpened && !pane && !phone && !isMobileScreenApp() && !!current && (rightMode === "side" || rightMode === "closed") && !sideVisible;
+  const screenVisible = !usageOverviewOpen && screenOpened && (rightMode === "screen" || screenFollowsHost) && visible && (!phone || isMobileScreenApp()) && (!pane || !isMobileScreenApp() && pane.expanded) && !details && searchResults === undefined && !settings;
   const workspaceRailTrigger = useRef<HTMLButtonElement>(null);
   const workspaceTakesFocus = useRef(false);
   const workspaceId = `conversation-workspace-${useId()}`;
@@ -759,31 +844,31 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     try { localStorage.setItem("tarobird.workspaceRailOpen", next ? "1" : "0"); } catch { /* ignore */ }
   }, []);
   const workspaceEligible = !pane && !phone && !!current && visible && searchResults === undefined;
-  const workspaceVisible = workspaceEligible && workspaceOpen && !details && !sideVisible && !workbenchVisible && !filesVisible && !screenVisible && !terminalVisible && !pluginSideVisible;
+  const workspaceVisible = !usageOverviewOpen && workspaceEligible && workspaceOpen && !details && !sideVisible && !workbenchVisible && !filesVisible && !screenVisible && !terminalVisible && !pluginSideVisible;
   const workspaceComms = useConversationBotComms(connection, selected, workspaceEligible, workspaceVisible, messagesReady ? lastBotReply : "");
   const workspaceNeedsApproval = workspaceComms.data?.summary.needsApproval ?? 0;
   const workspaceActiveComms = workspaceComms.data?.summary.active ?? 0;
   // What the rail was put in front of, per conversation, so closing the rail shows that panel again.
   const workspaceCovers = useRef(new Map<string, "side" | "workbench" | "files" | "screen" | "terminal" | "plugin">());
   useEffect(() => {
-    if (activePluginPanel && !pluginStore.installed[activePluginPanel.pluginId]?.enabled) {
-      setActivePluginPanel(undefined);
-      setRightModes(previous => {
-        let changed = false;
-        const next = new Map(previous);
-        for (const [scope, mode] of next) {
-          if (mode === "plugin") { next.delete(scope); changed = true; }
-        }
-        return changed ? next : previous;
-      });
-      for (const [scope, covered] of workspaceCovers.current) {
-        if (covered === "plugin") workspaceCovers.current.delete(scope);
+    const retired = [...pluginPanels].filter(([scope, panel]) => !panelAvailable(scope, panel));
+    if (retired.length) {
+      const next = new Map(pluginPanels);
+      for (const [scope] of retired) {
+        next.delete(scope);
+        if (workspaceCovers.current.get(scope) === "plugin") workspaceCovers.current.delete(scope);
       }
+      setPluginPanels(next);
+      setRightModes(previous => {
+        const modes = new Map(previous);
+        for (const [scope] of retired) if (modes.get(scope) === "plugin") modes.delete(scope);
+        return modes;
+      });
     }
     if (mobilePluginPanel && !pluginStore.installed[mobilePluginPanel.pluginId]?.enabled) {
       setMobilePluginPanel(undefined);
     }
-  }, [activePluginPanel, mobilePluginPanel, pluginStore.installed]);
+  }, [pluginPanels, mobilePluginPanel, pluginStore.installed, panelAvailable]);
   const closeWorkspace = useCallback(() => {
     setDesktopWorkspaceOpen(false);
     // Whatever the rail was in front of shows again.
@@ -809,7 +894,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     setDesktopWorkspaceOpen(true);
   }, [workspaceVisible, workbenchVisible, filesVisible, sideVisible, screenVisible, terminalVisible, pluginSideVisible, details, designOpener, rightModeScope, setRightMode, closeWorkspace, setDesktopWorkspaceOpen]);
   const toggleSide = useCallback(() => {
-    if (sideVisible) { void side.close(); sideTrigger.current?.focus(); }
+    if (sideVisible) { void side.close(); (sideTrigger.current ?? workbenchTrigger.current)?.focus(); }
     else { setRightMode("side"); setDetails(false); closeSearch(); void side.open(); }
   }, [sideVisible, side.shown, side.close, side.open, closeSearch, setRightMode]);
   useEffect(() => {
@@ -1051,6 +1136,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     if (shell || pane) return;
     const navigate = (event: Event) => { const target = (event as CustomEvent<{ conversationId: string; messageId?: string; hostId?: string }>).detail; if (target?.conversationId) {
       if (target.hostId && target.hostId !== runtimeHostId(connection.identity.hubPublicKey!)) { setError(t("无法确定这条通知所属的主机，请从会话列表选择。")); event.preventDefault(); return; }
+      if (target.conversationId === RELAY_CERT_ALERT_CONVERSATION_ID) { setSettingsFromMenu(false); setSettingsSection("connection"); setSettings(true); event.preventDefault(); return; }
       setFocusTarget(target); event.preventDefault();
     } };
     window.addEventListener("tarocub-navigate", navigate);
@@ -1244,7 +1330,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     virtualizer.scrollToOffset(node.scrollTop + readingScroll.shift + delta);
   });
   useLayoutEffect(() => { const conversationId = selected; return () => { void flushDraft.current(conversationId); }; }, [selected]);
-  useLayoutEffect(() => { setDelegation(undefined); uploadController.current?.abort(); let active = true; const revision = ++draftRevision.current; setDraftScope(""); setDraft(""); if (!unsavedDrafts.current.has(selected) && !draftWindows.current.has(selected)) groupDrafts.current.delete(selected); const entry = groupDraft(selected); void entry.loading.then(() => { if (active && draftRevision.current === revision) { setDraft(unsavedDrafts.current.get(selected) ?? entry.text ?? ""); setDraftScope(selected); } }); return () => { active = false; }; }, [selected]);
+  useLayoutEffect(() => { setDelegation(false); uploadController.current?.abort(); let active = true; const revision = ++draftRevision.current; setDraftScope(""); setDraft(""); if (!unsavedDrafts.current.has(selected) && !draftWindows.current.has(selected)) groupDrafts.current.delete(selected); const entry = groupDraft(selected); void entry.loading.then(() => { if (active && draftRevision.current === revision) { setDraft(unsavedDrafts.current.get(selected) ?? entry.text ?? ""); setDraftScope(selected); } }); return () => { active = false; }; }, [selected]);
   useEffect(() => {
     setCommands(previous => previous.length ? [] : previous);
     if (!keyboardActive || !draft.startsWith("/") || draft.includes(" ") || !activeBot || state.status !== "online") return;
@@ -1325,7 +1411,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     editGroupDraft(text, !!files.length || !!reply); groupDraft(selected).text = text;
     queueDraftText(selected, text);
     if (mentionTargets?.length) keepMentionTargets(text);
-    if (current?.type === "direct" && (activeBot?.engine === "codex" || activeBot?.engine === "pi" || activeBot?.engine === "omp")) void retireEditedSteeringDraft(connection, selected, current.botIds[0]!, text).catch(() => undefined);
+    if (current?.type === "direct" && (activeBot?.engine === "codex" || activeBot?.engine === "pi" || activeBot?.engine === "omp" || activeBot?.engine === "opencode")) void retireEditedSteeringDraft(connection, selected, current.botIds[0]!, text).catch(() => undefined);
     if (current?.type === "direct" && activeBot?.engine === "claude") void retireEditedNativeInputDraft(connection, selected, current.botIds[0]!, text).catch(() => undefined);
   };
   const composeWidget = (message: Message, raw: string): boolean => {
@@ -1492,7 +1578,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   );
   useEffect(() => {
     if (visible) return;
-    setDetails(false); setChatActions(false); setConversationModelDialog(false); setConversationEffortDialog(false); setRenameId(undefined); setRemoveTopicId(undefined); setSettingsBotIds(undefined); setArchives(false); setSettings(false); setManage(false); setNewBot(false); setNewChat(undefined); setDelegation(undefined); setFileCenter(false); setConversationFiles(undefined); setOperations(false); setCapabilities(false); setCapabilityHelp(undefined); setForwarding(undefined); setMessageSheet(undefined);
+    setDetails(false); setChatActions(false); setConversationModelDialog(false); setConversationEffortDialog(false); setRenameId(undefined); setRemoveTopicId(undefined); setSettingsBotIds(undefined); setArchives(false); setSettings(false); setManage(false); setNewBot(false); setNewChat(undefined); setDelegation(false); setFileCenter(false); setConversationFiles(undefined); setOperations(false); setCapabilities(false); setCapabilityHelp(undefined); setForwarding(undefined); setMessageSheet(undefined);
     if (voice.phase === "requesting") voice.cancel(); else if (voice.phase === "recording") voice.finish();
   }, [visible, voice.phase, voice.cancel, voice.finish]);
   // A popover never outlives the target it was opened for: another chat or host,
@@ -1507,6 +1593,119 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const [steeringBusy, setSteeringBusy] = useState(false);
   const currentSelection = useRef(selected); currentSelection.current = selected;
   const currentlyVisible = useRef(visible); currentlyVisible.current = visible;
+  const subscribeWorkbenchDraft = useCallback((listener: () => void) => workbench.controller?.subscribe(listener) ?? (() => {}), [workbench.controller]);
+  const readWorkbenchDraftStatus = useCallback((): WorkbenchDraftStatus | undefined => {
+    if (!workbenchDraft) return undefined;
+    const controller = workbench.controller;
+    const snapshot = controller?.getSnapshot();
+    return workbenchDraftStatus(
+      workbenchDraft,
+      connection.identity.deviceId,
+      selected,
+      snapshot ? {
+        visible: workbenchVisible && !!controller?.isVisible,
+        ready: snapshot.ready,
+        conversationId: controller?.conversationId,
+        tabs: snapshot.layout.tabs,
+        closed: snapshot.layout.closed,
+      } : undefined,
+    );
+  }, [workbenchDraft, workbench.controller, connection.identity.deviceId, selected, workbenchVisible]);
+  const draftWorkbenchStatus = useSyncExternalStore(subscribeWorkbenchDraft, readWorkbenchDraftStatus);
+  const staleBoardError = t("请先在工作台打开原白板，再发送改图材料；也可在下方点击“打开原白板”或“取消白板回填”。草稿已保留。");
+  const staleDesignError = t("请先在工作台打开原设计，再发送评论；也可在下方点击“打开原设计”或“取消设计关联”。草稿已保留。");
+  useEffect(() => {
+    if (!workbenchDraft) setError(prev => prev === staleBoardError || prev === staleDesignError ? "" : prev);
+  }, [workbenchDraft, staleBoardError, staleDesignError]);
+  useEffect(() => {
+    if (!workbenchDraft || !richDraftReady || !selected || !state.user?.id || !connection.identity.hubPublicKey || connection.isReadOnly) return;
+    if (draftWorkbenchStatus === "foreign-device") {
+      clearWorkbench();
+      return;
+    }
+    const target = workbenchDraftTarget(workbenchDraft);
+    if (!target) { clearWorkbench(); return; }
+    if (workbench.controller && draftWorkbenchStatus !== "missing") return;
+    const scope = workbenchScope(connection.identity.hubPublicKey, state.user.id, selected);
+    let cancelled = false;
+    const verify = () => {
+      void cache.hasWorkbenchItem(scope, target.kind, target.id).then(exists => {
+        if (cancelled || exists || currentSelection.current !== selected || connection.isReadOnly) return;
+        try { if (getWorkbenchDraft() !== workbenchDraft) return; } catch { return; }
+        clearWorkbench();
+      }).catch(() => undefined);
+    };
+    verify();
+    const unsubscribe = cache.subscribeWorkbenchChanges?.(scope, ids => {
+      if (ids.includes(target.id)) verify();
+    });
+    return () => { cancelled = true; unsubscribe?.(); };
+  }, [workbenchDraft, richDraftReady, selected, state.user?.id, connection.identity.hubPublicKey, connection.isReadOnly, draftWorkbenchStatus, workbench.controller, cache]);
+  const openDraftWorkbenchTarget = async () => {
+    if (!workbenchDraft || !workbenchEligible) return;
+    const originConversation = selected;
+    const originDraft = workbenchDraft;
+    const target = workbenchDraftTarget(originDraft);
+    const clearIfUnchanged = (): boolean => {
+      if (connection.isReadOnly) return false;
+      try { if (getWorkbenchDraft() !== originDraft) return false; } catch { return false; }
+      clearWorkbench();
+      return true;
+    };
+    if (!target || originDraft.context.target.deviceId !== connection.identity.deviceId) {
+      clearIfUnchanged();
+      return;
+    }
+    try {
+      const controller = await openWorkbench();
+      if (currentSelection.current !== originConversation) return;
+      const openTarget = async (): Promise<boolean> => {
+        const layout = controller.getSnapshot().layout;
+        if (layout.tabs.some(tab => tab.id === target.id && tab.kind === target.kind)) {
+          await controller.change({ type: "select", id: target.id });
+          return true;
+        }
+        if (layout.closed.some(tab => tab.id === target.id && tab.kind === target.kind)) {
+          await controller.reopen(target.id);
+          return true;
+        }
+        if (await cache.hasWorkbenchItem(controller.scope, target.kind, target.id)) {
+          await controller.openLibraryFile({ scope: controller.scope, conversationId: originConversation, kind: target.kind, id: target.id });
+          return true;
+        }
+        return false;
+      };
+      let opened: boolean;
+      try {
+        opened = await openTarget();
+      } catch (cause) {
+        if (currentSelection.current !== originConversation) return;
+        const code = cause instanceof Error ? cause.message : "";
+        if (code !== "workbench_revision_conflict") throw cause;
+        opened = await openTarget();
+      }
+      if (currentSelection.current !== originConversation) return;
+      if (opened) {
+        setError(prev => prev === staleBoardError || prev === staleDesignError ? "" : prev);
+      } else if (clearIfUnchanged()) {
+        setError(target.kind === "design"
+          ? t("原设计已不存在，已自动取消设计关联，现在可以直接发送消息。")
+          : t("原白板已不存在，已自动取消白板回填关联，现在可以直接发送消息。"));
+      }
+    } catch (cause) {
+      if (currentSelection.current !== originConversation) return;
+      const code = cause instanceof Error ? cause.message : "";
+      if (code === "whiteboard_not_found" || code === "design_not_found") {
+        if (clearIfUnchanged()) {
+          setError(target.kind === "design"
+            ? t("原设计已不存在，已自动取消设计关联，现在可以直接发送消息。")
+            : t("原白板已不存在，已自动取消白板回填关联，现在可以直接发送消息。"));
+        }
+      } else {
+        setError(workbenchErrorText(code || "workbench_unavailable", locale));
+      }
+    }
+  };
   const copyRequest = useRef<object | undefined>(undefined);
   const copyMessages = useRef(messages); copyMessages.current = messages;
   // Each request owns its feedback. Leaving a scope invalidates it even if the
@@ -1559,9 +1758,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       // snapshot avoids blocking chat sends or steers on background registration.
       const openContext = origin ? origin.context : designOpener.contextSnapshot();
       if (!origin) timing?.mark("workbenchDoneAt");
-      if (currentSelection.current !== conversationId) { timing?.fail("conversation_changed"); return; }
+      const inOrigin = () => currentSelection.current === conversationId && (!codexDirect || connection.state.user?.id === state.user?.id && draftRevision.current === revision);
+      if (!inOrigin()) { timing?.fail("conversation_changed"); return; }
       const boundTarget = expectedTargetId ?? (codexDirect ? steeringCapability.targetId : undefined);
-      const receipt = await sendSteering(connection, conversationId, targets[0]!, text, () => currentSelection.current === conversationId, ordinarySend, immediately, openContext, boundTarget, timing);
+      const receipt = await sendSteering(connection, conversationId, targets[0]!, text, inOrigin, ordinarySend, immediately, openContext, boundTarget, timing);
       if (!receipt) { timing?.fail("conversation_changed"); return; }
       const result = receipt.blocks.find((block) => block.type === "steering");
       if (result?.outcome === "rejected") throw new SteeringNotDeliveredError(result.reason, ordinarySend);
@@ -1581,11 +1781,11 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
           } else timing?.skipComposerClear();
         } else timing?.skipComposerClear();
         if (receipt.clientMsgId) await clearNativeInputDraft(connection, conversationId, targets[0]!, receipt.clientMsgId);
-      } else if (currentSelection.current === conversationId && draftRevision.current === revision) {
+      } else if (inOrigin() && draftRevision.current === revision) {
         if (text) timing?.expectComposerClear();
         setDraft(""); clearSentRichDraft(true); await clearSentDraft(conversationId, text);
         if (receipt.clientMsgId) await clearSteeringDraft(connection, conversationId, targets[0]!, receipt.clientMsgId);
-      } else if (piOrOmpDirect && receipt.clientMsgId && latestEdit && latestEdit.version === draftVersions.current.get(conversationId) && latestEdit.version > textVersion && latestEdit.text !== text) {
+      } else if (retainedSteerDirect && receipt.clientMsgId && latestEdit && latestEdit.version === draftVersions.current.get(conversationId) && latestEdit.version > textVersion && latestEdit.text !== text) {
         timing?.skipComposerClear();
         // Admission is confirmed and the originating draft has been edited.
         // Use its own version/text, even after navigation; never the new chat.
@@ -1648,7 +1848,9 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const recording = voice.busy;
   const backRoot = useRef<HTMLDivElement>(null);
   // ADHD expands only its owning card, never the shared native window.
-  const sideWindowLayout = useSideWindowExpansion(backRoot, !pane && (sideVisible || screenVisible || terminalVisible || (pluginSideVisible || workbenchVisible || filesVisible) && !phone));
+  const sideWindowLayout = useSideWindowExpansion(backRoot,
+    !pane && (sideVisible || screenVisible || terminalVisible || (pluginSideVisible || workbenchVisible || filesVisible) && !phone),
+    JSON.stringify([rightModeScope, rightMode, rightMode === "plugin" && activePluginPanel?.contributionId]));
   // Native expansion can finish before IndexedDB or the lazy Workbench chunk.
   // Reserve the same column in both stages; late loading after Close stays hidden.
   const workbenchLoading = workbenchVisible ? <aside className={`workbench-loading ${!phone && !pane ? "conversation-side-panel" : ""}`} hidden={!phone && sideWindowLayout === "pending"} aria-label={t("工作台")}>
@@ -1661,7 +1863,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     const observer = new ResizeObserver(measure); observer.observe(root); measure();
     return () => observer.disconnect();
   }, [!!pane, pane?.expanded, visible]);
-  useSceneMotion(backRoot, sidebar, phone && visible, sidebar ? -1 : 1, sidebar ? ":scope > .mobile-home" : ":scope > .conversation-main");
+  useSceneMotion(backRoot, sidebar, phone && visible && !usageOverviewOpen, sidebar ? -1 : 1, sidebar ? ":scope > .mobile-home" : ":scope > .conversation-main");
   const openMobileHome = () => {
     if (voice.phase === "requesting") voice.cancel();
     else if (voice.phase === "recording") voice.finish();
@@ -1669,11 +1871,11 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   };
   const exitHistorySearch = () => {
     if (phone) openMobileHome();
-    else { closeSearch(); requestAnimationFrame(() => conversationSearchTrigger.current?.focus({ preventScroll: true })); }
+    else { closeSearch(); requestAnimationFrame(() => (conversationSearchTrigger.current ?? composer.current)?.focus({ preventScroll: true })); }
   };
   const browseBotConversations = (botId: string) => {
     mobileScroll.current.messages = 0;
-    updateMobileInbox({ ...mobileInbox, overview: false, query: "", filter: "all", botScope: { hostId: shell?.host.id ?? "local", botId } });
+    updateMobileInbox({ ...mobileInbox, overview: false, recent: false, query: "", filter: "all", botScope: { hostId: shell?.host.id ?? "local", botId } });
     setChatActions(false); setDetails(false); openMobileHome();
   };
   useBackAction(backRoot, () => {
@@ -1685,6 +1887,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     }
     if (searchResults !== undefined) { exitHistorySearch(); return; }
     if (!phone) return false;
+    if (workbenchVisible) { returnFromWorkbench(); return; }
     if (sidebar) { if (mobileTab !== "messages") { setMobileTab("messages"); return; } return false; }
     openMobileHome();
   }, 0);
@@ -1748,7 +1951,24 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     let imageDraft;
     if (workbenchDraft) {
       try { imageDraft = bindWorkbenchDraft(workbenchDraft, connection.identity.deviceId, selected, workbench.controller?.getRegistration()); }
-      catch { throw new Error(workbenchDraft.context.kind === "design" ? t("请先在工作台打开原设计，再发送评论。草稿已保留。") : t("请先在工作台打开原白板，再发送改图材料。草稿已保留。")); }
+      catch {
+        const target = workbenchDraftTarget(workbenchDraft);
+        const isDesign = workbenchDraft.context.kind === "design";
+        const foreign = workbenchDraft.context.target.deviceId !== connection.identity.deviceId;
+        const missing = !foreign && (!target || !!(connection.identity.hubPublicKey && state.user?.id
+          && !await cache.hasWorkbenchItem(workbenchScope(connection.identity.hubPublicKey, state.user.id, selected), target.kind, target.id).catch(() => true)));
+        if (sendBusy.current || currentSelection.current !== workbenchSendOrigin) { timing?.fail("aborted"); return; }
+        if (foreign || missing) {
+          if (!connection.isReadOnly) {
+            try { if (getWorkbenchDraft() === workbenchDraft) clearWorkbench(); } catch { /* ignore */ }
+          }
+          throw new Error(isDesign
+            ? t("原设计已不存在，已自动取消设计关联，请确认草稿后再次发送。")
+            : t("原白板已不存在，已自动取消白板回填关联，请确认草稿后再次发送。"));
+        }
+        designDraftNotice.current?.focus({ preventScroll: true });
+        throw new Error(isDesign ? staleDesignError : staleBoardError);
+      }
     }
     const activeWorkbenchContext = imageDraft?.context ?? await workbench.context();
     let workbenchContext = designOpener.contextSnapshot(activeWorkbenchContext);
@@ -1757,7 +1977,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     if (draftRevision.current !== workbenchSendRevision) throw new Error(t("发送时内容已修改，未发送。请确认后再次发送。"));
     if (discussionTransitioning) throw new Error(t("请等待本次讨论停止或暂停完成，内容已保留。"));
     if (discussionPaused && !discussionControlAllowed) throw new Error(t("只有讨论发起人或群主可以控制这次讨论。"));
-    if (draft.trim() === "/tasks" && !files.length && !reply && current?.botIds.length === 1 && state.engineTasksAvailable) { timing?.fail("local_command"); setTaskListRequest({ conversationId: selected, id: Date.now() }); changeDraft(""); return; }
+    if ((draft.trim() === "/tasks" || draft.trim() === "/agents") && !files.length && !reply && current?.botIds.length === 1 && state.engineTasksAvailable) { timing?.fail("local_command"); setTaskListRequest({ conversationId: selected, id: Date.now() }); changeDraft(""); return; }
     const sideCommand = /^\/side(?:\s+([\s\S]*))?$/.exec(draft.trim());
     if (sideCommand) {
       if (state.status !== "online" || !activeBot?.online) throw new Error(t("侧边对话需要 Bot 在线连接。"));
@@ -1775,28 +1995,29 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       if (draftRevision.current !== revision) throw new Error(t("发送时内容已修改，未发送。请确认后再次发送。"));
       if (hasAttempt) throw new Error(t("这段文字已有原生发送记录，本次未重复排队。请先查看原消息的状态；如需发送另一条消息，请修改内容。"));
     }
-    // Pi also sends plain text into the current task. Retain its receipt before
-    // that input can become a queued retry, including after an App reload.
-    const retainedSupplement = codexSupplement || piChoice && continueCurrent && !activeWorkbenchContext && !workbenchDraft && !steerExplicit.length;
-    if (codexDirect || piOrOmpDirect) {
+    // Pi/omp/OpenCode also send plain text into the current task. Retain the
+    // receipt before that input can become a queued retry, including after an App reload.
+    const retainedSupplement = codexSupplement || (piChoice || opencodeChoice) && continueCurrent && !activeWorkbenchContext && !workbenchDraft && !steerExplicit.length;
+    if (codexDirect || retainedSteerDirect) {
       const origin = selected, revision = draftRevision.current;
+      const inOrigin = () => currentSelection.current === origin && (!codexDirect || connection.state.user?.id === state.user?.id);
       const hasAttempt = await hasSteeringDraft(connection, origin, current!.botIds[0]!, draft);
-      if (currentSelection.current !== origin || sendBusy.current) { timing?.fail("aborted"); return; }
+      if (!inOrigin() || sendBusy.current) { timing?.fail("aborted"); return; }
       if (draftRevision.current !== revision) throw new Error(t("发送时内容已修改，未发送。请确认后再次发送。"));
       if (hasAttempt && (nextTurn || !retainedSupplement)) {
         sendBusy.current = true; setSteeringBusy(true);
         let recovered;
-        try { recovered = await recoverSteeringDraft(connection, origin, current!.botIds[0]!, draft, () => currentSelection.current === origin && draftRevision.current === revision); }
+        try { recovered = await recoverSteeringDraft(connection, origin, current!.botIds[0]!, draft, () => inOrigin() && draftRevision.current === revision); }
         finally { sendBusy.current = false; setSteeringBusy(false); }
-        if (currentSelection.current !== origin || sendBusy.current) { timing?.fail("aborted"); return; }
+        if (!inOrigin() || sendBusy.current) { timing?.fail("aborted"); return; }
         if (draftRevision.current !== revision) throw new Error(t("发送时内容已修改，未发送。请确认后再次发送。"));
         if (recovered === "accepted") throw new Error(t("这段文字已作为补充发送，本次未重复排队。如需发送新消息，请修改内容。"));
         if (recovered === "pending") throw new Error(t("这段文字已有引导发送记录，本次未重复排队。请先核对回执；如需发送新消息，请修改内容。"));
       }
       if (!nextTurn && retainedSupplement) {
-        // Keep Pi/omp's durable run-bound receipt. Only a definite refusal with
+        // Keep Pi/omp/OpenCode's durable run-bound receipt. Only a definite refusal with
         // an unchanged draft may fall back to the visible Host queue.
-        const outcome = await steer(false, false, { context: workbenchContext }, codexDirect ? codexSendChoice.targetId : steeringCapability.targetId, piOrOmpDirect, timing);
+        const outcome = await steer(false, false, { context: workbenchContext }, codexDirect ? codexChoice?.targetId : steeringCapability.targetId, retainedSteerDirect, timing);
         if (outcome !== "queue") return;
       }
     }
@@ -1807,7 +2028,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       if (currentSelection.current !== origin || sendBusy.current) { timing?.fail("aborted"); return; }
       if (draftRevision.current !== revision) throw new Error(t("发送时内容已修改，未发送。请确认后再次发送。"));
       const ordinaryNative = claude && !!activeBot?.online && state.status === "online" && !files.length && !reply && !draft.trimStart().startsWith("/");
-      if (!activeWorkbenchContext && (retryNative || ordinaryNative || !claude && !piOrOmpDirect && continueCurrent) && await steer(true, false, { context: workbenchContext }, undefined, false, timing) !== "queue") return;
+      if (!activeWorkbenchContext && (retryNative || ordinaryNative || !claude && !retainedSteerDirect && continueCurrent) && await steer(true, false, { context: workbenchContext }, undefined, false, timing) !== "queue") return;
     }
     timing?.mark("steeringStateDoneAt");
     assertMessageTextSize(draft);
@@ -1835,7 +2056,17 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       if (current?.type === "group" && !mentions.length && (state.groupDiscussionAvailable === false || replyMode?.delivery === "legacy")) throw new Error(t("请先选择回复的 Bot。"));
       await checkReplySource();
       if (controller.signal.aborted) throw new Error(t("上传已取消，已完成的分块会保留。"));
-      if (imageDraft) workbenchContext = { ...await resolveWorkbenchDraft(imageDraft, uploads, attachments), ...(workbenchContext?.openTarget ? { openTarget: workbenchContext.openTarget } : {}) };
+      if (imageDraft) {
+        try {
+          workbenchContext = { ...await resolveWorkbenchDraft(imageDraft, uploads, attachments), ...(workbenchContext?.openTarget ? { openTarget: workbenchContext.openTarget } : {}) };
+        } catch (cause) {
+          if (cause instanceof Error && cause.message === "workbench_image_draft_changed") {
+            clearWorkbench();
+            throw new Error(t("原图或标注附件已变更，已自动取消白板回填关联。请确认附件后重新发送，或从白板重新发起标注。"));
+          }
+          throw cause;
+        }
+      }
       // File hashing is asynchronous too: cancellation or navigation during
       // annotation resolution must not dispatch the abandoned conversation.
       if (controller.signal.aborted || currentSelection.current !== selected) throw new Error(t("上传已取消，已完成的分块会保留。"));
@@ -1847,6 +2078,9 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
         timing?.setRoute("queue");
         timing?.setClientMsgId(frame.clientMsgId);
         await connection.send(frame, imageDraft?.context.kind === "design" ? imageDraft : undefined);
+      }
+      if (connection.state.status !== "online" && !finishDiscussionSend && hostWakeId) {
+        void triggerHostWakeOnSend(hostWakeId);
       }
       void nativeHaptic().catch(() => undefined);
       const unchangedText = (draftVersions.current.get(selected) ?? 0) === version && (!intent || groupDraft(selected).intent?.id === intent.id);
@@ -1937,6 +2171,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   }, [query, searchBot, searchConversation, searchFrom, searchTo, searchFiles]);
   const search = (event: FormEvent, allConversations = false, keywords?: string) => {
     event.preventDefault(); setSidebar(false); setFocusTarget(undefined);
+    if (shell?.closeUsageOverview) shell.closeUsageOverview(); else setLocalUsageOverview(false);
     const params = new URLSearchParams(searchParams);
     if (keywords !== undefined) { setQuery(keywords); params.set("q", keywords); }
     if (allConversations) { setSearchConversation(undefined); params.delete("conversationId"); }
@@ -1998,7 +2233,13 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   });
-  const localCommands = state.engineTasksAvailable && current?.botIds.length === 1 ? [{ command: "tasks", description: { defaultValue: "View subagents and background tasks", i18n: { zh_cn: "查看子代理与后台任务", en_us: "View subagents and background tasks", ja_jp: "サブエージェントとバックグラウンドタスクを表示" } } }, ...sideCommands.filter(command => command.command !== "tasks")] : sideCommands;
+  const localCommands = state.engineTasksAvailable && current?.botIds.length === 1
+    ? [
+        { command: "tasks", description: { defaultValue: "View subagents and background tasks", i18n: { zh_cn: "查看子代理与后台任务", en_us: "View subagents and background tasks", ja_jp: "サブエージェントとバックグラウンドタスクを表示" } } },
+        { command: "agents", description: { defaultValue: "View subagents and parallel workflows", i18n: { zh_cn: "查看子代理与并行工作流", en_us: "View subagents and parallel workflows", ja_jp: "サブエージェントと並列ワークフローを表示" } } },
+        ...sideCommands.filter(command => command.command !== "tasks" && command.command !== "agents"),
+      ]
+    : sideCommands;
   const visibleCommands = draft.startsWith("/") && !/\s/.test(draft) ? localCommands.filter((command) => command.command.startsWith(draft.slice(1))) : [];
   const live = state.status === "online";
   const replying = !live ? "" : workingAuthors.length ? " is-working" : pendingReply ? " is-pending" : "";
@@ -2013,18 +2254,21 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const directBotId = !group ? current?.botIds[0] : undefined;
   const steerExplicit = draftMentions.ids;
   const steerTargets = discussionComposer ? [] : steerExplicit.length ? steerExplicit : current?.type === "group" ? recipients : current?.botIds ?? [];
-  // Claude can start reviewing a finished background task long after the
-  // foreground reply ended. Its live report card makes the native status poll
-  // promptly so ordinary input can reach that review's input-only target.
+  // Claude and OpenCode can keep background subagent work or review reporting
+  // active after the foreground reply ended. Their live report card keeps native
+  // status polling prompt.
   const claudeConversation = activeBot?.engine === "claude";
-  const backgroundReporting = useMemo(() => claudeConversation && messages.some(message => message.authorType === "bot" && message.blocks.some(block => {
+  const opencodeConversation = activeBot?.engine === "opencode";
+  const backgroundReporting = useMemo(() => (claudeConversation || opencodeConversation) && messages.some(message => message.authorType === "bot" && message.blocks.some(block => {
     const run = block.type === "card" ? runSummarySchema.safeParse(block.extra?.scopedRun) : undefined;
     return !!run?.success && isRunActive(run.data.phase);
-  })), [claudeConversation, messages]);
-  const steeringCapability = useSteeringCapability(connection, selected, steerTargets.length === 1 && !steerTargets[0]!.includes(":") ? steerTargets[0] : undefined, visible && chatVisible && !archivedHere, replying || (transcribingActive ? " is-transcribing" : "") || (backgroundReporting ? " is-background" : ""), current?.type === "direct" && activeBot?.engine === "omp" && !!replying);
+  })), [claudeConversation, opencodeConversation, messages]);
+  const steeringCapability = useSteeringCapability(connection, selected, steerTargets.length === 1 && !steerTargets[0]!.includes(":") ? steerTargets[0] : undefined, visible && chatVisible && !archivedHere, replying || (transcribingActive ? " is-transcribing" : "") || (backgroundReporting ? " is-background" : ""), current?.type === "direct" && (activeBot?.engine === "omp" || activeBot?.engine === "opencode") && !!replying);
   const steeringAvailable = steeringCapability.supported && (!!replying || !transcribingActive);
   const piDirect = current?.type === "direct" && activeBot?.engine === "pi";
   const piOrOmpDirect = current?.type === "direct" && (activeBot?.engine === "pi" || activeBot?.engine === "omp");
+  const opencodeDirect = current?.type === "direct" && activeBot?.engine === "opencode";
+  const retainedSteerDirect = piOrOmpDirect || opencodeDirect;
   const continueCurrent = (activeBot?.engine !== "claude" || activeBot.online) && (!!replying || !!steeringCapability.nativeInput && steeringAvailable) && steeringCapability.sendBehavior === "steer" && current?.type === "direct" && !recording && !files.length && !reply && (!draft.trimStart().startsWith("/") || piDirect && isPiLiveCommand(draft, nativePiCommands));
   // Native CLI input is a direct-chat contract. Groups keep explicit steering and group delivery.
   const nativeInput = current?.type === "direct" ? steeringCapability.nativeInput : undefined;
@@ -2035,15 +2279,21 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const piChoice = current?.type === "direct" && (activeBot?.engine === "pi" || activeBot?.engine === "omp") && !!activeBot.online && !!replying && steeringAvailable && !!steeringCapability.targetId && steeringCapability.sendBehavior === "steer";
   // Only an Antigravity Bot on the ACP runtime advertises in-flight steering; print mode never shows this choice.
   const agyChoice = current?.type === "direct" && activeBot?.engine === "antigravity" && !!activeBot.online && !!replying && steeringAvailable && !!steeringCapability.targetId && steeringCapability.sendBehavior === "steer";
-  const codexDirect = current?.type === "direct" && activeBot?.engine === "codex";
-  const codexSendChoice = useCodexSendChoice(connection, selected, current?.botIds[0], steerTargets.length === 1 && steerTargets[0] === directBotId && (!transcribingActive || !!replying) ? steeringCapability : { idle: true });
-  const codexChoice = codexDirect && !!activeBot?.online && !!replying && steeringAvailable && !nativeInput && !!steeringCapability.targetId;
+  const opencodeChoice = current?.type === "direct" && activeBot?.engine === "opencode" && !!activeBot.online && !!replying && steeringAvailable && !!steeringCapability.targetId && steeringCapability.sendBehavior === "steer";
+  const codexDirect = current?.type === "direct" && current.botIds.length === 1 && activeBot?.engine === "codex";
+  const codexSteerScope = codexDirect && !!state.user && !archivedHere && steerTargets.length === 1 && steerTargets[0] === directBotId && (!transcribingActive || !!replying);
+  const codexChoiceReady = codexSteerScope && !!activeBot?.online && !!replying && steeringAvailable && !nativeInput;
+  const codexSendChoice = useCodexSendChoice(connection, state.user?.id, selected, directBotId, {
+    targetId: codexChoiceReady ? steeringCapability.targetId : undefined,
+    idle: codexSteerScope && steeringCapability.idle,
+  });
+  const codexChoice = codexSteerScope ? codexSendChoice.choice : undefined;
   const richNextTurn = !!files.length || !!reply;
   const codexLockedToNext = richNextTurn || (workbenchVisible && !state.steeringWorkbenchAvailable) || !!workbenchDraft || !!steerExplicit.length;
-  const codexSupplement = codexDirect && !!codexSendChoice.targetId && !codexLockedToNext && !draft.trimStart().startsWith("/");
-  const queueChosen = !draft.trimStart().startsWith("/") && (current?.type === "direct" && (activeBot?.engine === "claude" || activeBot?.engine === "pi" || activeBot?.engine === "omp" || activeBot?.engine === "antigravity") && sendChoice.next || codexChoice && !codexSupplement);
-  const showSendChoice = (claudeChoice || piChoice || agyChoice || codexChoice || codexSupplement) && !connection.isReadOnly && !recording && !draft.trimStart().startsWith("/");
-  const composerQueues = queueChosen || (claudeChoice || piChoice || agyChoice || codexChoice) && richNextTurn;
+  const codexSupplement = !!codexChoice && !codexChoice.next && !codexLockedToNext && !draft.trimStart().startsWith("/");
+  const queueChosen = !draft.trimStart().startsWith("/") && (current?.type === "direct" && (activeBot?.engine === "claude" || activeBot?.engine === "pi" || activeBot?.engine === "omp" || activeBot?.engine === "antigravity" || activeBot?.engine === "opencode") && sendChoice.next || codexChoice && !codexSupplement);
+  const showSendChoice = (claudeChoice || piChoice || agyChoice || opencodeChoice || codexChoice || codexSupplement) && !connection.isReadOnly && !recording && !draft.trimStart().startsWith("/");
+  const composerQueues = queueChosen || (claudeChoice || piChoice || agyChoice || opencodeChoice || codexChoice) && richNextTurn;
   const sendFromComposer = () => send(queueChosen);
   const deferredNativeRestores = useRef(new Map<string, Message>());
   const nativeRestoreState = useRef({ draft, ready: richDraftReady && draftScope === selected, archived: archivedHere, change: changeDraft });
@@ -2088,7 +2338,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const connectionError = state.routeDiagnosis ? routeDiagnosisText : state.error;
   // A pane or phone already shows the host connection notice. Suppress only
   // the duplicate generic retry error; retain auth, TLS, message and local errors.
-  const duplicatePaneRetry = (!!pane || phone) && !connection.isReadOnly && state.status !== "online"
+  const duplicatePaneRetry = (!!pane || phone) && !connection.isReadOnly && !connection.isAuthRejected && !connection.isClosed && state.status !== "online"
     && (state.error === t("暂时无法连接「{0}」，正在自动重试。", hostName) || !!state.routeDiagnosis && !state.routeDiagnosis.actionRequired && state.error === state.routeDiagnosis.message);
   const advancedSearchFilters = <><label>{t("开始日期")}<input type="date" aria-label={t("搜索开始日期")} value={searchFrom} onChange={(e) => setSearchFrom(e.target.value)}/></label><label>{t("结束日期")}<input type="date" aria-label={t("搜索结束日期")} value={searchTo} onChange={(e) => setSearchTo(e.target.value)}/></label><label><input type="checkbox" checked={searchFiles} onChange={(e) => setSearchFiles(e.target.checked)}/>{t("含附件")}</label></>;
   const searchScope = searchConversation ? t("搜索范围：{0} · {1}", hostName, conversations.find(c => c.id === searchConversation.id)?.title ?? searchConversation.title) : t("搜索范围：{0} · 全部对话", hostName);
@@ -2098,6 +2348,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const selectCreatedConversation = (conversation: Conversation) => {
     if (pane) pane.navigate(conversation.id, undefined, conversation.title);
     else {
+      if (shell?.closeUsageOverview) shell.closeUsageOverview(); else setLocalUsageOverview(false);
       setSelected(conversation.id);
       shell?.conversationOpened();
     }
@@ -2184,8 +2435,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   useEffect(() => { setQuotaDetails(false); }, [current?.id]);
   const openQuotaDetails = () => { setChatActions(false); usage.readForDetails(); setQuotaDetails(true); };
   const usageIndicators = !phone && usageBot && <UsageIndicators key={`usage:${connection.identity.hubPublicKey}:${current?.id}:${usageBot.id}`} context={usage.context} quota={usage.quota} serverTimeOffset={state.serverTimeOffset} onOpen={usage.readForDetails}/>;
-  // Phone: nothing beside the composer. The battery alone, without a number, sits in the header whenever the
-  // quota can be read: under the computer's name when several are paired, by itself otherwise.
+  // On phones the quota battery shares one button with the host name when available.
   const phoneQuota = phone ? usage.quota : undefined;
   const forwardHosts = shell?.forwardHosts
     ? shell.forwardHosts({ conversations, activity, pins, globalPins, bots: navigationBots })
@@ -2301,6 +2551,15 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     if (runSteers.anchors.has(message.id)) setFocusTarget({ conversationId: message.conversationId, messageId: message.id });
     deletion.start(message, trigger);
   };
+  const imageQuoteEnabled = !!selected && !connection.isReadOnly && !current?.archived && !group?.archived && !deletion.active;
+  const quoteImageRef = useRef<(file: File) => string | undefined>(() => undefined);
+  quoteImageRef.current = (file: File) => {
+    if (!selected || connection.isReadOnly || current?.archived || group?.archived || deletion.active) return t("当前对话不可引用图片。");
+    if (uploadController.current) return t("正在发送，请完成后再添加附件。");
+    if (files.length >= 32) return t("附件数量过多，请先移除部分附件。");
+    return addFiles([file]) ? undefined : t("正在发送，请完成后再添加附件。");
+  };
+  const quoteImage = useMemo(() => imageQuoteEnabled ? (file: File) => quoteImageRef.current(file) : undefined, [imageQuoteEnabled]);
   useLayoutEffect(() => setIndividualMessageRecords(deletion.active), [deletion.active]);
   // A different device can remove a quoted source while this composer stays open.
   // Other conversations' events cannot change this answer.
@@ -2409,7 +2668,11 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   useEffect(() => () => releaseMicrophone?.(), [releaseMicrophone]);
   useLayoutEffect(() => { paneBusyChanged?.(paneBusy, anyDraftFailed, pendingSave); return () => paneBusyChanged?.(false, false, false); }, [paneBusyChanged, paneBusy, anyDraftFailed, pendingSave]);
   const shellLifecycle = shell?.lifecycleChanged, registration = shell?.host.registrationId;
-  useLayoutEffect(() => { if (registration) shellLifecycle?.(registration, paneBusy, anyDraftFailed, pendingSave); return () => { if (registration) shellLifecycle?.(registration, false, false, false); }; }, [shellLifecycle, registration, paneBusy, anyDraftFailed, pendingSave]);
+  const hasDesktopPanels = pluginPanels.size > 0;
+  useLayoutEffect(() => {
+    if (registration) shellLifecycle?.(registration, paneBusy, anyDraftFailed, pendingSave, hasDesktopPanels);
+    return () => { if (registration) shellLifecycle?.(registration, false, false, false, false); };
+  }, [shellLifecycle, registration, paneBusy, anyDraftFailed, pendingSave, hasDesktopPanels]);
   const dropDisabledMessage = !selected ? t("请先打开一个对话，再拖入文件。")
     : current?.archived || group?.archived ? t("对话已归档，恢复后可重新发送。")
     : connection.isReadOnly ? t("当前为只读模式，无法添加附件。")
@@ -2422,7 +2685,9 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     visible && chatVisible && !searchResults && !!selected && !current?.archived && !group?.archived && !connection.isReadOnly && uploadProgress === undefined && !sending && !deletion.active,
     addFiles, reason => setAttachmentDropError(reason === "directory" ? t("暂不支持拖入文件夹，请选择其中的文件。") : dropDisabledMessage),
     { windowFallback: !pane, label: current?.title, disabledMessage: dropDisabledMessage });
-  const workbenchButton = !pane && workbenchEligible && <button ref={workbenchTrigger} className="icon-button workbench-trigger" aria-label={t("工作台")} title={t("工作台")} aria-expanded={workbenchVisible} aria-controls={workbenchId} onClick={() => { if (workbenchVisible) closeWorkbench(); else void openWorkbench().catch(reportWorkbenchOpenError); }}><Monitor size={18}/></button>;
+  // A phone sheet can stay open through a resize. Both menus use the same viewer eligibility.
+  const mobileScreenActions = !pane && isMobileScreenApp();
+  const workbenchButton = !pane && !(phone && mobileScreenActions) && workbenchEligible && <button ref={workbenchTrigger} className="icon-button workbench-trigger" aria-label={t("工作台")} title={t("工作台")} aria-expanded={workbenchVisible} aria-controls={workbenchId} onClick={() => { if (workbenchVisible) closeWorkbench(); else void openWorkbench().catch(reportWorkbenchOpenError); }}><Monitor size={18}/></button>;
   const openPluginContribution = (pluginId: string, contributionId: string, kind: "workbench-item" | "side-panel", title: string) => {
     if (!pluginRuntimeAvailable) {
       setError(t("此设备暂不支持插件运行。"));
@@ -2443,75 +2708,15 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     } else if (phone) {
       setDetails(false); closeSearch(); setMobilePluginPanel({ pluginId, contributionId, title });
     } else {
-      setDetails(false); closeSearch(); setActivePluginPanel({ pluginId, contributionId, title }); setRightMode("plugin");
+      const item = { pluginId, contributionId, title };
+      if (activePluginPanel && (activePluginPanel.pluginId !== pluginId || activePluginPanel.contributionId !== contributionId)) {
+        setReplacement({ previous: activePluginPanel, next: item });
+        return;
+      }
+      setDetails(false); closeSearch(); setActivePluginPanel(item); setRightMode("plugin");
     }
   };
-  // Pinned side panels get their own icons. Puzzle opens the enabled contributions or the market.
   const pluginLabel = (contribution: { title: string; titleZh?: string }) => locale === "zh" ? contribution.titleZh ?? contribution.title : contribution.title;
-  const workbenchItemPlugins = pluginRuntimeAvailable && activePluginRegistry && !phone ? activePluginRegistry.enabledContributions("desktop", "workbench-item") : [];
-  const hasPluginMenuItems = sidePanelPlugins.length > 0 || workbenchItemPlugins.length > 0;
-  const pluginMenuOpen = hasPluginMenuItems && menu === "plugins";
-  useLayoutEffect(() => {
-    if (menu === "plugins" && !hasPluginMenuItems) {
-      setMenu(undefined);
-      pluginMenuTrigger.current?.focus({ preventScroll: true });
-    }
-  }, [hasPluginMenuItems, menu]);
-  const pinnedPlugins = pinnedPluginKeys(sidePanelPlugins.map(({ plugin, contribution }) => ({ key: pluginEntryKey(plugin.manifest.id, contribution.id), installedAt: plugin.installedAt })), savedPluginPins(preferences, pluginScope));
-  const toggleSidePanelPlugin = (pluginId: string, contributionId: string, label: string) => {
-    const isOpen = pluginSideVisible && activePluginPanel?.pluginId === pluginId && activePluginPanel?.contributionId === contributionId;
-    if (isOpen) { setRightMode("side"); setActivePluginPanel(undefined); }
-    else { setDetails(false); closeSearch(); setActivePluginPanel({ pluginId, contributionId, title: label }); setRightMode("plugin"); }
-  };
-  const pinnedPluginButtons = !pane && !phone && pinnedPlugins.flatMap(key => {
-    const entry = sidePanelPlugins.find(({ plugin, contribution }) => pluginEntryKey(plugin.manifest.id, contribution.id) === key);
-    if (!entry) return [];
-    const { plugin, contribution } = entry, label = pluginLabel(contribution);
-    const isOpen = pluginSideVisible && activePluginPanel?.pluginId === plugin.manifest.id && activePluginPanel?.contributionId === contribution.id;
-    return [<button key={key} type="button" className={`plugin-panel-trigger is-pinned${isOpen ? " is-active" : ""}`} aria-label={label} title={label} aria-expanded={isOpen}
-      onClick={() => toggleSidePanelPlugin(plugin.manifest.id, contribution.id, label)}><PluginGlyph icon={contribution.icon} fallbackIcon={plugin.manifest.icon} size={16}/></button>];
-  });
-  const pinPlugin = (key: string) => {
-    const next = togglePinnedPlugin(pinnedPlugins, key);
-    if (next && pluginScope) setPreferences(storePluginPins(preferences, pluginScope, next));
-  };
-  const openHeaderPluginMarket = () => {
-    pluginMenuTrigger.current?.focus({ preventScroll: true });
-    closeMenu();
-    setPluginsOpen(true);
-  };
-  const pluginHeaderLabel = hasPluginMenuItems ? t("插件") : t("打开插件市场");
-  const pluginMenu = !pane && !phone && <span className="plugin-menu-anchor">
-    <button ref={pluginMenuTrigger} type="button" className={`icon-button plugin-menu-trigger${pluginMenuOpen ? " is-open" : ""}`} aria-label={pluginHeaderLabel} title={pluginHeaderLabel}
-      aria-haspopup={hasPluginMenuItems ? undefined : "dialog"} aria-expanded={hasPluginMenuItems ? pluginMenuOpen : undefined}
-      aria-controls={pluginMenuOpen ? `${menuId}-plugins` : undefined} onClick={hasPluginMenuItems ? () => toggleMenu("plugins") : openHeaderPluginMarket}>
-      <Puzzle size={16} aria-hidden="true"/>
-    </button>
-    <DesktopMenu id={`${menuId}-plugins`} label={t("插件")} open={pluginMenuOpen} close={closeMenu} trigger={pluginMenuTrigger} placement="down-end" className="plugin-menu">
-      <p className="desktop-menu-heading"><span>{t("已装插件")}</span></p>
-      {sidePanelPlugins.map(({ plugin, contribution }) => {
-        const key = pluginEntryKey(plugin.manifest.id, contribution.id), label = pluginLabel(contribution), pinned = pinnedPlugins.includes(key);
-        const full = !pinned && pinnedPlugins.length >= MAX_PINNED_PLUGINS;
-        return <div className="plugin-menu-row" key={key}>
-          <button type="button" className="plugin-menu-open" onClick={() => { closeMenu(); toggleSidePanelPlugin(plugin.manifest.id, contribution.id, label); }}>
-            <PluginGlyph icon={contribution.icon} fallbackIcon={plugin.manifest.icon} size={16}/><span className="desktop-menu-label">{label}</span>
-          </button>
-          <button type="button" className={`plugin-menu-pin${pinned ? " is-pinned" : ""}`} aria-pressed={pinned} disabled={full}
-            aria-label={pinned ? t("取消固定「{0}」", label) : t("固定「{0}」到顶栏", label)} title={full ? t("最多固定 {0} 个", MAX_PINNED_PLUGINS) : undefined}
-            onClick={() => pinPlugin(key)}><Pin size={12} aria-hidden="true"/>{pinned ? t("已固定") : t("固定")}</button>
-        </div>;
-      })}
-      {workbenchItemPlugins.map(({ plugin, contribution }) => {
-        const label = pluginLabel(contribution);
-        return <button type="button" key={pluginEntryKey(plugin.manifest.id, contribution.id)} disabled={!workbenchEligible}
-          onClick={() => { closeMenu(); openPluginContribution(plugin.manifest.id, contribution.id, "workbench-item", label); }}>
-          <PluginGlyph icon={contribution.icon} fallbackIcon={plugin.manifest.icon} size={16}/><span className="desktop-menu-label">{label}</span><span className="desktop-menu-value">{t("在工作台打开")}</span>
-        </button>;
-      })}
-      <hr/>
-      <button type="button" onClick={openHeaderPluginMarket}><Store size={16} aria-hidden="true"/><span className="desktop-menu-label">{t("插件市场…")}</span></button>
-    </DesktopMenu>
-  </span>;
   const openFiles = () => {
     designOpener.revoke();
     setSettings(false);
@@ -2528,11 +2733,8 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     openFiles();
     return true;
   } : undefined;
-  // Option A (owner, 2026-11-28): a labelled 「文件」 button like 「工作区」, with this turn's changed-file count after it.
-  const filesLabel = unseenChangedFiles > 0 ? t("文件，本轮改动 {0} 个", unseenChangedFiles) : t("文件");
-  const filesButton = filesEligible && <button ref={filesTrigger} className="workspace-rail-trigger files-trigger" aria-label={filesLabel} title={unseenChangedFiles > 0 ? filesLabel : t("工作区文件")} aria-expanded={filesVisible} aria-controls={filesId} onClick={() => { if (filesVisible) setRightMode("side"); else { setFilesFocus(undefined); openFiles(); } }}><Folder size={16}/><span className="workspace-rail-trigger-label">{t("文件")}</span>{unseenChangedFiles > 0 && <span className="workspace-rail-trigger-badge" aria-hidden="true">{unseenChangedFiles}</span>}</button>;
-  // Two ordinary header icons, spaced like the others: no shared frame around them.
-  const rightPanelSwitcher = <>{workbenchButton}{filesButton}</>;
+  // Phone and split-pane headers keep their own Workbench button; desktop uses the side panel's tabs instead.
+  const rightPanelSwitcher = workbenchButton;
   const mentionWorkspaceFile = useCallback((relativePath: string) => {
     const token = formatWorkspaceFileMention(relativePath);
     const next = draft ? `${draft}${/\s$/.test(draft) ? "" : " "}${token} ` : `${token} `;
@@ -2541,10 +2743,74 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
   }, [changeDraft, draft, phone, setRightMode]);
   const terminalButton = terminalEligible && <button className="icon-button terminal-trigger" aria-label={t("终端")} title={`${t("主机终端")} · ${hostName}`} aria-expanded={terminalVisible} onClick={() => { if (terminalVisible) setRightMode("side"); else { setDetails(false); closeSearch(); setRightMode("terminal"); } }}><TerminalIcon size={18}/></button>;
-  const screenButton = !pane && !phone && isElectron() && <button className="icon-button screen-trigger" aria-label={t("查看屏幕")} title={`${t("查看屏幕")} · ${hostName}`} aria-expanded={screenVisible} onClick={() => { if (screenVisible) closeScreen(); else openScreen(); }}><MonitorPlay size={18}/></button>;
+  const screenButton = !pane && !phone && isElectron() && <button ref={screenTrigger} className="icon-button screen-trigger" aria-label={t("查看屏幕")} title={`${t("查看屏幕")} · ${hostName}`} aria-expanded={screenVisible} onClick={() => { if (screenVisible) closeScreen(); else openScreen(); }}><RemoteScreenIcon size={18}/></button>;
   const sideButton = sideCanOpen && <button ref={sideTrigger} className="icon-button side-trigger" aria-label={t("侧边对话")} title={`${t("侧边对话")} (${formatShortcut(shortcuts.toggle_side, macKeyboard)})`} aria-keyshortcuts={shortcutAriaKey(shortcuts.toggle_side, macKeyboard)} aria-expanded={sideVisible} aria-controls="side-conversation" disabled={!side.shown && (state.status !== "online" || !activeBot?.online)} onClick={toggleSide}><PanelRight size={18}/></button>;
   const workspaceBadgeCount = workspaceNeedsApproval > 0 ? workspaceNeedsApproval : workspaceActiveComms;
   const workspaceButton = workspaceEligible && <button ref={workspaceRailTrigger} className="workspace-rail-trigger" aria-label={t("会话工作区")} title={t("会话工作区")} aria-expanded={workspaceVisible} aria-controls={workspaceId} onClick={toggleWorkspace}><Layers size={16}/><span className="workspace-rail-trigger-label">{t("工作区")}</span>{workspaceBadgeCount > 0 && <span className={`workspace-rail-trigger-badge${workspaceNeedsApproval > 0 ? " is-alert" : ""}`}>{workspaceBadgeCount}</span>}</button>;
+  // Desktop side panel (owner-approved mockups, 2026-12-12): one 「侧边栏」 button replaces 工作台 · 文件 and the
+  // side-conversation and plugin buttons. Files is a pinned tab; the Workbench's pages, the side conversation and a
+  // plugin's panel are tabs of the same row; its start page creates content and opens installed plugins.
+  const sidePanelLayout = !phone && !pane;
+  const sidePanelVisible = workbenchVisible || filesVisible || sideVisible || pluginSideVisible;
+  const leaveWorkbench = () => { if (workbenchVisible) designOpener.revoke(); };
+  // Closing the showing tab or the whole panel removes the focused control; the 侧边栏 button takes focus instead.
+  const focusSidePanelToggle = () => requestAnimationFrame(() => (workbenchTrigger.current ?? chatMoreTrigger.current)?.focus({ preventScroll: true }));
+  const closeSidePanel = () => {
+    leaveWorkbench(); setFilesFocus(undefined);
+    // A side conversation keeps its session behind a closed panel, as it does behind the other tabs.
+    setRightMode(side.shown ? "closed" : "side");
+    focusSidePanelToggle();
+  };
+  const openSidePanel = () => {
+    if (workbenchEligible) void openWorkbench(true).catch(reportWorkbenchOpenError);
+    else if (filesEligible) { setFilesFocus(undefined); openFiles(); }
+    else if (side.shown) { setDetails(false); closeSearch(); setRightMode("side"); }
+    else if (activePluginRecord?.enabled) { setDetails(false); closeSearch(); setRightMode("plugin"); }
+  };
+  const sidePanelButton = sidePanelLayout && (workbenchEligible || filesEligible || side.shown || activePluginRecord?.enabled) && <button ref={workbenchTrigger} type="button" className="icon-button side-panel-trigger"
+    aria-label={t("侧边栏")} title={t("侧边栏")} aria-expanded={sidePanelVisible} onClick={() => { if (sidePanelVisible) closeSidePanel(); else openSidePanel(); }}><PanelRight size={18}/></button>;
+  const sideTab: SidePanelExtraTab | undefined = sidePanelLayout && side.shown && sideEligible ? {
+    key: "side", icon: <PanelRight size={14} aria-hidden="true"/>, title: t("侧边对话"), closeLabel: t("关闭侧边对话"), selected: sideVisible,
+    select: () => { leaveWorkbench(); setDetails(false); closeSearch(); setRightMode("side"); },
+    close: () => {
+      const showing = sideVisible; void side.close();
+      if (!showing) return;
+      if (workbenchEligible) void openWorkbench().catch(reportWorkbenchOpenError);
+      focusSidePanelToggle();
+    },
+  } : undefined;
+  const pluginTab: SidePanelExtraTab | undefined = sidePanelLayout && pluginRuntimeAvailable && activePluginPanel && activePluginRecord?.enabled ? {
+    key: `plugin:${activePluginPanel.pluginId}:${activePluginPanel.contributionId}`, title: activePluginPanel.title, closeLabel: t("关闭插件面板"), selected: pluginSideVisible,
+    icon: <InstalledPluginGlyph plugin={activePluginRecord} contributionId={activePluginPanel.contributionId} size={14}/>,
+    select: () => { leaveWorkbench(); setDetails(false); closeSearch(); setRightMode("plugin"); },
+    close: () => {
+      const showing = pluginSideVisible; setActivePluginPanel(undefined);
+      if (!showing) return;
+      if (workbenchEligible) void openWorkbench().catch(reportWorkbenchOpenError); else setRightMode(side.shown ? "closed" : "side");
+      focusSidePanelToggle();
+    },
+  } : undefined;
+  const sidePanelChrome: SidePanelChrome | undefined = sidePanelLayout ? {
+    files: filesEligible ? { selected: filesVisible, select: () => { setFilesFocus(undefined); openFiles(); } } : undefined,
+    extraTabs: [sideTab, pluginTab].filter((tab): tab is SidePanelExtraTab => !!tab),
+    close: closeSidePanel,
+  } : undefined;
+  const sidePanelStartPage = sidePanelChrome && {
+    ...sidePanelChrome,
+    openSide: sideCanOpen ? { open: () => { leaveWorkbench(); setDetails(false); closeSearch(); setRightMode("side"); void side.open(); }, disabled: !side.shown && (state.status !== "online" || !activeBot?.online) } : undefined,
+    sidePlugins: sidePanelPlugins.map(({ plugin, contribution }) => {
+      const label = pluginLabel(contribution);
+      return { key: pluginEntryKey(plugin.manifest.id, contribution.id), icon: contribution.icon, fallbackIcon: plugin.manifest.icon, label, open: () => openPluginContribution(plugin.manifest.id, contribution.id, "side-panel", label) };
+    }),
+    searchFiles: filesEligible ? () => { setFilesFilterRequest({ scope: rightModeScope, text: "" }); setFilesFocus(undefined); openFiles(); } : undefined,
+  };
+  const sidePanelTabRow = (shown: boolean) => sidePanelChrome && <SidePanelTabRow chrome={sidePanelChrome} controller={workbench.controller} visible={shown}
+    openWorkbenchTab={id => { void openWorkbench().then(controller => controller.change({ type: "select", id })).catch(reportWorkbenchOpenError); }}
+    newTab={workbenchEligible ? () => { void openWorkbench(true).catch(reportWorkbenchOpenError); } : undefined}/>;
+  // The other tabs list the Workbench's pages too.
+  useEffect(() => {
+    if (sidePanelLayout && workbenchEligible && (filesVisible || sideVisible || pluginSideVisible)) void workbench.ensure().catch(() => undefined);
+  }, [sidePanelLayout, workbenchEligible, filesVisible, sideVisible, pluginSideVisible, workbench.ensure]);
   const rowActionsRef = useRef({
     copyReadableMessage,
     report,
@@ -2635,14 +2901,16 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   const renderDeletionCheck = useCallback((id: string) => rowActionsRef.current.deletion.check(id), []);
   const selectStandaloneChat = useCallback((id: string) => {
     const actions = rowActionsRef.current;
+    setLocalUsageOverview(false);
     actions.setFocusTarget(undefined);
     actions.setSelected(id);
     actions.setSidebar(false);
     actions.closeSearch();
   }, []);
-  const newStandaloneDirectChat = useCallback((botId: string) => rowActionsRef.current.setNewChat({ kind: "direct", botId }), []);
+  const newStandaloneDirectChat = useCallback((botId: string) => { setLocalUsageOverview(false); rowActionsRef.current.setNewChat({ kind: "direct", botId }); }, []);
   const openStandaloneBot = useCallback((botId: string, destination: "capabilities" | "operations") => {
     const actions = rowActionsRef.current;
+    setLocalUsageOverview(false);
     if (destination === "capabilities") { actions.setDetailBot(botId); actions.setCapabilities(true); return; }
     const bot = actions.bots.find(item => item.id === botId);
     if (bot) { actions.setOperationBot({ botId, name: actions.labels.get(botId) ?? bot.name, view: "dashboard" }); actions.setOperations(true); }
@@ -2656,6 +2924,12 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     actions.setPreferences({ ...actions.preferences, showDisconnectedBots });
   }, []);
   const standaloneSidebarHosts = useMemo(() => [{ id: "local", name: hostName ?? "", connection, conversations }], [hostName, connection, conversations]);
+  const standaloneUsageHosts = useMemo(() => [{ id: "local", name: hostName || t("我的主机"), connection, bots: state.bots }], [hostName, connection, state.bots]);
+  const openUsageOverview = shell ? shell.openUsageOverview : () => setLocalUsageOverview(true);
+  const closeUsageOverview = useCallback(() => {
+    if (shell?.closeUsageOverview) shell.closeUsageOverview();
+    else setLocalUsageOverview(false);
+  }, [shell?.closeUsageOverview]);
   const standaloneSidebarOptions = useMemo(() => <DisconnectedBotsSwitch menu checked={preferences.showDisconnectedBots} change={setStandaloneDisconnectedBots}/>, [preferences.showDisconnectedBots, locale, setStandaloneDisconnectedBots]);
   const phoneTurnActions = chatActions && (
     <div className="mobile-chat-action-list">
@@ -2671,11 +2945,13 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     </div>
   );
   const searchButton = !phone && current && <button ref={conversationSearchTrigger} className="icon-button conversation-search-trigger" aria-label={t("搜索当前对话")} title={`${t("搜索当前对话")} (${formatShortcut(shortcuts.search_conversation, macKeyboard)})`} aria-keyshortcuts={shortcutAriaKey(shortcuts.search_conversation, macKeyboard)} onClick={searchCurrentConversation}><Search size={18}/></button>;
-  const connectionButton = <button className={`connection-pill ${state.status}`} title={state.route?.url} aria-label={t("打开连接设置")} onClick={(event) => { event.currentTarget.focus(); setSettingsFromMenu(false); setSettingsSection("connection"); setSettings(true); }}>{state.status === "online" ? <Wifi size={14}/> : <WifiOff size={14}/>}<span>{connectionSummary}</span></button>;
+  const connectionTitle = state.status === "online" ? [t("到主机的往返延迟"), state.route?.url].filter(Boolean).join(" · ") : state.route?.url;
+  const connectionButton = <button className={`connection-pill ${state.status}`} title={connectionTitle} aria-label={t("打开连接设置")} onClick={(event) => { event.currentTarget.focus(); setSettingsFromMenu(false); setSettingsSection("connection"); setSettings(true); }}>{state.status === "online" ? <Wifi size={14}/> : <WifiOff size={14}/>}<span>{connectionSummary}</span></button>;
   const moreButton = (phone || current) && <button ref={chatMoreTrigger} className="icon-button mobile-chat-more" aria-label={t("更多聊天操作")} aria-expanded={phone ? undefined : menu === "chat"} aria-controls={!phone && menu === "chat" ? `${menuId}-chat` : undefined} onClick={(event) => { event.currentTarget.focus(); history.refresh(); if (phone) setChatActions(true); else toggleMenu("chat"); }}><MoreHorizontal size={phone ? 24 : 18}/></button>;
-  // Desktop header (owner-approved mockups 25a-c): the three right panels share one icon-only slider, then plugins, then tools.
-  // Every icon is 18px with 18px between glyphs; dividers sit 14px from the glyphs (from the slider's edge on its side).
+  // Desktop header (owner-approved mockups, 2026-12-12): 查看屏幕 · 工作区 · 侧边栏 · ⋯. Searching this conversation moved
+  // into ⋯ (and ⌘F); the connection shows only while it is not online.
   const groupedActions = !phone && !pane;
+  const compactDesktopTitle = groupedActions && desktopDevice && !coarseTouch;
   const detailsVisible = Boolean(details && current && chatVisible && !searching);
   const detailsHideSidebar = groupedActions && narrowDesktop && detailsVisible;
   const workspaceHidesSidebar = narrowDesktop && workspaceVisible;
@@ -2692,7 +2968,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     reportUpdateFooterVisibility?.(workspaceHostId, true);
     return () => reportUpdateFooterVisibility?.(workspaceHostId, false);
   }, [reportUpdateFooterVisibility, updateFooterVisible, workspaceHostId]);
-  const handleWideSidebarToggle = () => {
+  const handleWideSidebarToggle = (event: React.MouseEvent<HTMLButtonElement>) => {
     if (workspaceHidesSidebar) {
       const covered = workspaceCovers.current.get(rightModeScope);
       closeWorkspace();
@@ -2705,21 +2981,39 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     }
     // Automatic collapse and the user's own collapse are independent.
     if (!panelHidesSidebar || wideSidebarCollapsed) toggleWideSidebar();
+    // The control moves between the sidebar and the active header.
+    if (event.detail === 0) requestAnimationFrame(() => sidebarToggleRef.current?.focus({ preventScroll: true }));
   };
   const sidebarToggleLabel = sidebarEffectivelyCollapsed ? t("展开侧栏") : t("收起侧栏");
-  const sidebarToggleButton = groupedActions && !detailsHideSidebar ? <button type="button" className="icon-button sidebar-toggle" aria-expanded={!sidebarEffectivelyCollapsed} aria-label={sidebarToggleLabel} title={sidebarToggleLabel} onClick={handleWideSidebarToggle}>{sidebarEffectivelyCollapsed ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}</button> : null;
-  const panelSlider = groupedActions && (workbenchButton || filesButton || workspaceButton) ? <span className="header-panel-slider" role="group" aria-label={t("右侧面板")}>{workbenchButton}{filesButton}{workspaceButton}</span> : null;
-  const pluginGroup = groupedActions && ((pinnedPluginButtons && pinnedPluginButtons.length > 0) || pluginMenu) ? <span className="header-action-group header-plugin-group">{pinnedPluginButtons}{pluginMenu}</span> : null;
+  const sidebarToggleButton = groupedActions && !detailsHideSidebar ? (
+    <button ref={sidebarToggleRef} type="button" className="icon-button sidebar-toggle"
+      aria-expanded={!sidebarEffectivelyCollapsed} aria-label={sidebarToggleLabel} title={sidebarToggleLabel}
+      onClick={handleWideSidebarToggle}>
+      <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth={1.85}>
+        {!sidebarEffectivelyCollapsed && <path d="M9 4H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h3z" stroke="none" fill="currentColor" fillOpacity={0.78}/>}
+        <rect x="2.5" y="3.5" width="19" height="17" rx="3.25"/>
+        <path d="M9.35 3.75v16.5"/>
+      </svg>
+    </button>
+  ) : null;
+  const collapseSidebarButton = !sidebarEffectivelyCollapsed && sidebarToggleButton;
+  const expandSidebarButton = sidebarEffectivelyCollapsed && !usageOverviewOpen && sidebarToggleButton;
   const showConnectionNotice = !connection.isReadOnly && state.status !== "online";
   const showSyncNotice = state.status === "online" && !!state.syncProgress;
   const showNoticeError = Boolean(error || !connection.isNetworkBlocked && !duplicatePaneRetry && connectionError);
-  const hasConversationNotices = showConnectionNotice || showSyncNotice || showNoticeError
+  const relayCertAlerts = state.relayCertAlerts ?? [];
+  const hasConversationNotices = showConnectionNotice || showSyncNotice || showNoticeError || relayCertAlerts.length > 0
     || messageReadFailed && searchResults === undefined || !!attachmentDropError;
   const noticeSummary = showConnectionNotice || showSyncNotice ? `${t("会话提示")} · ${connectionSummary}` : t("会话提示");
   const conversationNotices = <>
     {showConnectionNotice && (phone ? <ConnectionNotice key={connection.identity.hubPublicKey} host={hostName} pending={offlinePending} retrying={!connection.isNetworkBlocked && (state.status === "connecting" || duplicatePaneRetry)} reason={!connection.isNetworkBlocked ? routeDiagnosisText : undefined}/> : <div className="offline-banner"><WifiOff size={15}/>{t("与「{0}」的连接已断开，已缓存的消息仍可阅读。", hostName)}{offlinePending > 0 && t("{0} 条消息将在重连后发送。", offlinePending)}{!!pane && !connection.isNetworkBlocked && duplicatePaneRetry && routeDiagnosisText ? ` ${routeDiagnosisText}` : ""}</div>)}
+    {relayCertAlerts.map((alert) => (
+      <RelayCertBanner key={alert.id} alert={alert}
+        onCheck={() => { setConversationNoticesOpen(false); setSettingsFromMenu(false); setSettingsSection("connection"); setSettings(true); }}
+        onDismiss={() => { connection.dismissRelayCertAlert(alert.id); if (relayCertAlerts.length === 1) setConversationNoticesOpen(false); }}/>
+    ))}
     {showSyncNotice && state.syncProgress && <div className="history-sync-status" role="status"><span>{syncLabel}</span><progress aria-label={syncLabel} value={state.syncProgress.indeterminate ? undefined : state.syncProgress.completed} max={state.syncProgress.total}/></div>}
-    {showNoticeError && <div role="alert" className="error-banner">{mentionProblem && error === mentionProblem ? <div className="mention-send-recovery"><span>{error}</span>{!ambiguousMentions && <button type="button" className="text-button" disabled={sending || connection.isReadOnly} onClick={() => report(send(false, true))}>{t("将未识别的 @ 作为正文发送")}</button>}</div> : error || connectionError}{!error && !connection.isReadOnly && state.status !== "online" && state.error && <button type="button" className="text-button" onClick={() => { setConversationNoticesOpen(false); setSettingsFromMenu(true); setSettingsSection("connection"); setSettings(true); }}>{t("检查连接状态与线路")}</button>}{!error && connection.isRevoked && shell?.manageConnections &&<button type="button" className="text-button" onClick={() => { setConversationNoticesOpen(false); shell.manageConnections(); }}>{t("此设备的连接")}</button>}<button className="icon-button" aria-label={t("关闭提示")} onClick={() => { setError(""); connection.clearError(); }}><X size={14}/></button></div>}
+    {showNoticeError && <div role="alert" className="error-banner">{mentionProblem && error === mentionProblem ? <div className="mention-send-recovery"><span>{error}</span>{!ambiguousMentions && <button type="button" className="text-button" disabled={sending || connection.isReadOnly} onClick={() => report(send(false, true))}>{t("将未识别的 @ 作为正文发送")}</button>}</div> : error || connectionError}{!error && !connection.isReadOnly && !connection.isClosed && state.status !== "online" && state.error && <button type="button" className="text-button" onClick={() => { setConversationNoticesOpen(false); setSettingsFromMenu(true); setSettingsSection("connection"); setSettings(true); }}>{t("检查连接状态与线路")}</button>}{!error && !connection.isNetworkBlocked && (connection.isRevoked || connection.isPairingRequired || connection.isAuthRejected || connection.isClosed || state.routeDiagnosis?.code === "identity-mismatch") && shell?.manageConnections && <button type="button" className="text-button" onClick={() => { setConversationNoticesOpen(false); shell.manageConnections(); }}>{t("此设备的连接")}</button>}<button className="icon-button" aria-label={t("关闭提示")} onClick={() => { setError(""); connection.clearError(); }}><X size={14}/></button></div>}
     {messageReadFailed && searchResults === undefined && <div role="alert" className="error-banner">{messages.length ? t("消息暂时无法刷新，已显示的内容仍可阅读。请重试。") : t("暂时无法读取消息，请重试。")}<button onClick={retryMessageRead}>{t("重试")}</button></div>}
     {attachmentDropError && <div role="alert" className="error-banner">{attachmentDropError}<button className="icon-button" aria-label={t("关闭提示")} onClick={() => setAttachmentDropError("")}><X size={14}/></button></div>}
   </>;
@@ -2740,37 +3034,46 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     openWorkMessage={(conversationId, messageId) => setFocusTarget({ conversationId, messageId })}
     openWorkQueue={(id, botId) => { setTicketQueueRequest({ conversationId: id, botId, id: Date.now() }); selectChat(id); }}/>
     : null;
-  return <GroupSessionNavigationContext.Provider value={groupSessionNavigation}><GroupMentionLabelsContext.Provider value={groupMentionLabels}><RunChangesEntryContext.Provider value={openRunChangesInFiles}><WorkbenchEntryContext.Provider value={workbenchEntry}><NativeInputContext.Provider value={nativeContext}><DesktopMenuPortalContext.Provider value={!!pane}><RuntimeHostActiveContext.Provider value={visible}><RuntimeHostContext.Provider value={shell?.host.name ?? pane?.host.name}><AvatarProvider connection={connection} conversations={conversations} directory={botDirectory}><BotReferences bots={botDirectory}><div ref={backRoot} data-side-window={sideWindowLayout} data-widget-owner={widgetOwner} className={`app-shell ${sideVisible || screenVisible || pluginSideVisible || terminalVisible || (workbenchVisible || filesVisible) && !phone ? "has-side-panel" : ""} ${workbenchVisible && workbenchExpanded ? "workbench-expanded" : ""} ${workbenchVisible && phone ? "workbench-phone" : ""} ${pane ? "conversation-pane" : ""} ${sidebarEffectivelyCollapsed ? "is-sidebar-collapsed" : ""} ${sidebar ? "mobile-home-open" : "mobile-chat-open"}`}>{!pane && !phone && <><Sidebar shown={sidebar} active={visible && !phone && !sidebarEffectivelyCollapsed} collapsed={sidebarEffectivelyCollapsed}><div className="brand"><BrandName/>{shell?.openAgentBus && <button className="agent-bus-entry" aria-label={t("打开 Team work")} title="Team work" disabled={paneBusy || shell.adhdBlocked} onClick={shell.openAgentBus}><TeamworkEntryBadge/></button>}<button ref={createTrigger} className="icon-button sidebar-create-trigger" aria-label={t("新建")} title={t("新建")} aria-expanded={menu === "create"} aria-controls={menu === "create" ? `${menuId}-create` : undefined} onClick={() => toggleMenu("create")}><Plus size={20}/></button><DesktopMenu id={`${menuId}-create`} label={t("新建")} open={menu === "create"} close={closeMenu} trigger={createTrigger} placement="down-end" className="create-menu">{([
+  return <GroupSessionNavigationContext.Provider value={groupSessionNavigation}><GroupMentionLabelsContext.Provider value={groupMentionLabels}><RunChangesEntryContext.Provider value={openRunChangesInFiles}><WorkbenchEntryContext.Provider value={workbenchEntry}><NativeInputContext.Provider value={nativeContext}><DesktopMenuPortalContext.Provider value={!!pane}><RuntimeHostActiveContext.Provider value={visible}><RuntimeHostContext.Provider value={shell?.host.name ?? pane?.host.name}><AvatarProvider connection={connection} conversations={conversations} directory={botDirectory}><BotReferences bots={botDirectory}><div ref={backRoot} data-side-window={sideWindowLayout} data-widget-owner={widgetOwner} className={`app-shell ${sideVisible || screenVisible || pluginSideVisible || terminalVisible || (workbenchVisible || filesVisible) && !phone ? "has-side-panel" : ""} ${workbenchVisible && workbenchExpanded ? "workbench-expanded" : ""} ${workbenchVisible && phone ? "workbench-phone" : ""} ${pane ? "conversation-pane" : ""} ${sidebarEffectivelyCollapsed ? "is-sidebar-collapsed" : ""} ${sidebar ? "mobile-home-open" : "mobile-chat-open"}`}>{!pane && !phone && <><Sidebar shown={sidebar} active={visible && !phone && !sidebarEffectivelyCollapsed} collapsed={sidebarEffectivelyCollapsed}><div className={compactDesktopTitle ? "brand desktop-chat-brand" : "brand"}>
+    <BrandName/>
+    {compactDesktopTitle && collapseSidebarButton}
+    {shell?.openMobileTeamworkList && <button type="button" className="icon-button mobile-teamwork-entry" aria-label={t("工作流")} title={t("工作流")} onClick={shell.openMobileTeamworkList}><Workflow size={18}/></button>}
+    {shell?.openAgentBus && <button className="agent-bus-entry" aria-label={t("打开 Team work")} title="Team work" disabled={paneBusy || shell.adhdBlocked} onClick={shell.openAgentBus}><TeamworkEntryBadge/></button>}
+    <button ref={createTrigger} className="icon-button sidebar-create-trigger" aria-label={t("新建")} title={t("新建")} aria-expanded={menu === "create"} aria-controls={menu === "create" ? `${menuId}-create` : undefined} onClick={() => toggleMenu("create")}><Plus size={20}/></button>
+    {!compactDesktopTitle && collapseSidebarButton}
+    <DesktopMenu id={`${menuId}-create`} label={t("新建")} open={menu === "create"} close={closeMenu} trigger={createTrigger} placement="down-end" className="create-menu">{([
     ["direct", MessageSquarePlus, t("新建对话"), t("为已有 Bot 开一个独立对话"), () => shell ? shell.create("direct") : setNewChat({ kind: "direct", ...(choosableBot ? { botId: choosableBot.id } : {}) })],
     ["bot", BotIcon, t("新建 Bot"), t("独立的工作区、人设与记忆"), () => shell ? shell.create("bot") : setNewBot(true)],
     ["group", Users, t("新建群组"), t("多个 Bot 同群，按话题分开讨论"), () => shell ? shell.create("group") : setNewChat({ kind: "group", ...(activeBot ? { botId: activeBot.id } : {}) })],
     ...(shell?.createTeamwork ? [["teamwork", Workflow, t("新建 Team work"), t("多个 Bot 按流程接力完成任务"), shell.createTeamwork] as const] : []),
     ["schedule", CalendarClock, t("新建定时任务"), t("让 Bot 按计划自动完成工作"), () => shell ? shell.create("schedule") : setScheduledTasks("create")],
-  ] as const).map(([kind, Icon, label, detail, run]) => <button key={kind} aria-labelledby={`${menuId}-create-${kind}`} aria-describedby={`${menuId}-create-${kind}-detail`} disabled={kind === "teamwork" && (paneBusy || shell?.adhdBlocked)} onClick={run}><Icon size={16}/><span className="desktop-menu-text"><span id={`${menuId}-create-${kind}`}>{label}</span><small id={`${menuId}-create-${kind}-detail`}>{detail}</small></span></button>)}</DesktopMenu></div>{shell?.controls}<form className="search-box sidebar-find" onSubmit={(event) => search(event, true, findText)}><Search size={16}/><input ref={findInput} aria-label={t("查找会话或搜索消息")} placeholder={t("查找会话或搜索消息…")} maxLength={256} value={findText} onChange={(e) => { setFindText(e.target.value); if (!(e.nativeEvent as InputEvent).isComposing) setFindQuery(e.target.value); }} onCompositionEnd={(e) => setFindQuery(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === "Escape" && findText && !e.nativeEvent.isComposing) { e.preventDefault(); e.stopPropagation(); setFindText(""); setFindQuery(""); } }}/>{findText ? <button type="button" className="icon-button" aria-label={t("清除查找")} title={t("清除查找")} onClick={() => { setFindText(""); setFindQuery(""); findInput.current?.focus(); }}><X size={14}/></button> : <kbd>↵</kbd>}</form>{findText.trim() && <button type="button" className="sidebar-message-search" aria-label={t("搜索历史消息")} onClick={(event) => search(event, true, findText)}><Search size={16} aria-hidden="true"/><span><b>{t("搜索历史消息")}</b>{shell && <small>{t("仅当前主机：{0}", shell.host.name)}</small>}</span><kbd aria-hidden="true">↵</kbd></button>}<SidebarLayoutSwitch value={preferences.sidebarLayout} change={sidebarLayout => setPreferences({ ...preferences, sidebarLayout })} adhd={shell?.openAdhd ? { open: shell.openAdhd, disabled: paneBusy || shell.adhdBlocked, reason: paneBusy || shell.adhdBlocked ? t("请先完成各对话的发送、上传或录音。") : undefined } : undefined}/><SidebarUnreadFilter filter={shell ? shell.inboxFilter : localInboxFilter} unreadCount={shell ? shell.unreadCount : localUnreadCount} pendingCount={shell ? shell.pendingCount : localPendingCount} workingCount={shell ? shell.workingCount : localWorkingCount} change={shell ? shell.changeInboxFilter : changeLocalInboxFilter}/>{shell ? shell.navigation({ conversations, bots: navigationBots, selected, pins, globalPins, activity }, findQuery) : <FolderListOptions hosts={standaloneSidebarHosts} defaultConnection={connection} visible={visible} scope={preferences.sidebarLayout} options={standaloneSidebarOptions}><ConversationList showDisconnectedBots={preferences.showDisconnectedBots} layout={preferences.sidebarLayout} inboxFilter={localInboxFilter} retainedConversationId={localInboxFilter ? localRetainedOpen : undefined} openBot={openStandaloneBot} connection={connection} newChat={newStandaloneDirectChat} filtered={!!findQuery.trim()} conversations={findQuery.trim() ? conversationsMatching(conversations, navigationBots, findQuery, hostName) : conversations} bots={navigationBots} selected={selected} pins={pins} globalPins={globalPins} activity={activity} select={selectStandaloneChat}/></FolderListOptions>}<WorkspaceFooter hostName={hostName} status={state.status} userId={state.user?.id} archivedCount={archivedChats.length} menuId={`${menuId}-workspace`} menuOpen={menu === "workspace"} trigger={workspaceTrigger} toggleMenu={() => toggleMenu("workspace")} closeMenu={closeMenu} openAdhd={shell?.openAdhd} adhdBlocked={paneBusy || shell?.adhdBlocked} manageHosts={shell?.manageHosts} addHost={shell?.addHost} hosts={shell?.hostSwitch?.hosts.map(host => ({ id: host.id, name: host.name, status: host.connection?.state.status ?? "offline", current: host.id === shell.host.id }))} selectHost={shell?.hostSwitch ? id => { closeMenu(); if (id !== shell.host.id) shell.hostSwitch!.select(id); } : undefined} resourcesAvailable={desktopResourcesAvailable} open={tool => {
-      if (tool === "profile" || tool === "settings" || tool === "connection" || tool === "screen") { setSettingsFromMenu(false); setSettingsSection(tool === "connection" || tool === "screen" ? tool : "general"); setSettings(true); }
+  ] as const).map(([kind, Icon, label, detail, run]) => <button key={kind} aria-labelledby={`${menuId}-create-${kind}`} aria-describedby={`${menuId}-create-${kind}-detail`} disabled={kind === "teamwork" && (paneBusy || shell?.adhdBlocked)} onClick={run}><Icon size={16}/><span className="desktop-menu-text"><span id={`${menuId}-create-${kind}`}>{label}</span><small id={`${menuId}-create-${kind}-detail`}>{detail}</small></span></button>)}</DesktopMenu></div>{shell?.controls}<form className="search-box sidebar-find" onSubmit={(event) => search(event, true, findText)}><Search size={16}/><input ref={findInput} aria-label={t("查找会话或搜索消息")} placeholder={t("查找会话或搜索消息…")} maxLength={256} value={findText} onChange={(e) => { setFindText(e.target.value); if (!(e.nativeEvent as InputEvent).isComposing) setFindQuery(e.target.value); }} onCompositionEnd={(e) => setFindQuery(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === "Escape" && findText && !e.nativeEvent.isComposing) { e.preventDefault(); e.stopPropagation(); setFindText(""); setFindQuery(""); } }}/>{findText ? <button type="button" className="icon-button" aria-label={t("清除查找")} title={t("清除查找")} onClick={() => { setFindText(""); setFindQuery(""); findInput.current?.focus(); }}><X size={14}/></button> : <kbd>↵</kbd>}</form>{findText.trim() && <button type="button" className="sidebar-message-search" aria-label={t("搜索历史消息")} onClick={(event) => search(event, true, findText)}><Search size={16} aria-hidden="true"/><span><b>{t("搜索历史消息")}</b>{shell && <small>{t("仅当前主机：{0}", shell.host.name)}</small>}</span><kbd aria-hidden="true">↵</kbd></button>}<SidebarLayoutSwitch value={preferences.sidebarLayout} change={sidebarLayout => setPreferences({ ...preferences, sidebarLayout })} adhd={shell?.openAdhd ? { open: shell.openAdhd, disabled: paneBusy || shell.adhdBlocked, reason: paneBusy || shell.adhdBlocked ? t("请先完成各对话的发送、上传或录音。") : undefined } : undefined}/><SidebarUnreadFilter filter={shell ? shell.inboxFilter : localInboxFilter} unreadCount={shell ? shell.unreadCount : localUnreadCount} pendingCount={shell ? shell.pendingCount : localPendingCount} workingCount={shell ? shell.workingCount : localWorkingCount} change={shell ? shell.changeInboxFilter : changeLocalInboxFilter}/>{shell ? shell.navigation({ conversations, bots: navigationBots, selected, pins, globalPins, activity }, findQuery) : <FolderListOptions hosts={standaloneSidebarHosts} defaultConnection={connection} visible={visible} scope={preferences.sidebarLayout} conversationDrag={preferences.sidebarLayout === "conversations"} options={standaloneSidebarOptions}><ConversationList showDisconnectedBots={preferences.showDisconnectedBots} layout={preferences.sidebarLayout} inboxFilter={localInboxFilter} retainedConversationId={localInboxFilter ? localRetainedOpen : undefined} openBot={openStandaloneBot} connection={connection} hostId="local" newChat={newStandaloneDirectChat} filtered={!!findQuery.trim()} conversations={findQuery.trim() ? conversationsMatching(conversations, navigationBots, findQuery, hostName) : conversations} bots={navigationBots} selected={usageOverviewOpen ? "" : selected} pins={pins} globalPins={globalPins} activity={activity} select={selectStandaloneChat}/></FolderListOptions>}<WorkspaceFooter hostName={hostName} status={state.status} userId={state.user?.id} archivedCount={archivedChats.length} menuId={`${menuId}-workspace`} menuOpen={menu === "workspace"} trigger={workspaceTrigger} toggleMenu={() => toggleMenu("workspace")} closeMenu={closeMenu} hosts={shell?.hostSwitch?.hosts.map(host => ({ id: host.id, name: host.name, status: host.connection?.state.status ?? "offline", current: host.id === shell.host.id }))} selectHost={shell?.hostSwitch ? id => { closeMenu(); if (id !== shell.host.id) shell.hostSwitch!.select(id); } : undefined} resourcesAvailable={desktopResourcesAvailable} usageAvailable={!!openUsageOverview} open={tool => {
+      if (tool === "profile" || tool === "settings") { setSettingsFromMenu(false); setSettingsSection("general"); setSettings(true); }
       else if (tool === "files") setFileCenter(true);
       else if (tool === "capabilities") { setDetailBot(undefined); setCapabilities(true); }
-      else if (tool === "plugins") setPluginsOpen(true);
       else if (tool === "schedules") setScheduledTasks("list");
       else if (tool === "operations") setOperations(true);
       else if (tool === "resources") { resourcesReturnFocus.current = workspaceTrigger.current; setResourcesOpen(true); }
       else if (tool === "archives") setArchives(true);
+      else if (tool === "usage") openUsageOverview?.();
     }} updateStatusVisible={updateFooterVisible}/></Sidebar>{sidebar && <button className="sidebar-backdrop" aria-label={t("关闭会话列表")} onClick={() => setSidebar(false)}/>}</>}
-  {phone && <Suspense fallback={<div className="mobile-home loading-screen" role="status">{t("正在打开 TaroBird…")}</div>}><MobileHome showDisconnectedBots={preferences.showDisconnectedBots} changeShowDisconnectedBots={showDisconnectedBots => setPreferences({ ...preferences, showDisconnectedBots })} density={preferences.layoutDensity} groupByHost={preferences.sidebarGroupByHost} changeGroupByHost={sidebarGroupByHost => setPreferences({ ...preferences, sidebarGroupByHost })} notice={visible && sidebar && (shell?.networkNotice || share.entry) ? <>{shell?.networkNotice}{share.entry}</> : undefined} hosts={shell?.mobileHosts({ conversations, bots: navigationBots, activity, pins, globalPins }) ?? [{ id: "local", name: t("我的主机"), connection, conversations, bots: navigationBots, activity, pins, globalPins }]} registeredHostCount={shell?.registeredHostCount} hostFilter={shell?.hostFilter} hostFilterOptions={shell?.hostFilterOptions} changeHostFilter={shell?.changeMobileHostFilter} activeHostId={shell?.host.id ?? "local"} activeConversation={shell?.activeConversation ?? { hostId: "local", conversationId: selected }} visible={visible && sidebar} scrollPositions={mobileScroll} inbox={mobileInbox} updateInbox={updateMobileInbox} tab={mobileTab} setTab={setMobileTab}
+  {phone && <Suspense fallback={<div className="mobile-home loading-screen" role="status">{t("正在打开 TaroBird…")}</div>}><MobileHome showDisconnectedBots={preferences.showDisconnectedBots} changeShowDisconnectedBots={showDisconnectedBots => setPreferences({ ...preferences, showDisconnectedBots })} density={preferences.layoutDensity} groupByHost={preferences.sidebarGroupByHost} changeGroupByHost={sidebarGroupByHost => setPreferences({ ...preferences, sidebarGroupByHost })} notice={visible && sidebar && (shell?.networkNotice || share.entry) ? <>{shell?.networkNotice}{share.entry}</> : undefined} hosts={shell?.mobileHosts({ conversations, bots: navigationBots, activity, pins, globalPins }) ?? [{ id: "local", name: t("我的主机"), connection, conversations, bots: navigationBots, activity, pins, globalPins }]} registeredHostCount={shell?.registeredHostCount} hostFilter={shell?.hostFilter} hostFilterOptions={shell?.hostFilterOptions} changeHostFilter={shell?.changeMobileHostFilter} activeHostId={shell?.host.id ?? "local"} activeConversation={shell?.activeConversation ?? { hostId: "local", conversationId: selected }} visible={visible && sidebar} scrollPositions={mobileScroll} inbox={mobileInbox} updateInbox={updateMobileInbox} tab={mobileTab} setTab={setMobileTab} teamwork={shell?.mobileTeamwork}
     archived={(hostId, ids) => { if (shell) shell.conversationsArchived(hostId, ids); else { const next = selectionAfterArchive(selected, ids, conversations, navigationItems({ connection, bots: state.bots, conversations }, preferences.showDisconnectedBots).conversations, activity); if (next !== undefined) { setSelected(next); setFocusTarget(undefined); closeSearch(); } } }}
     select={(hostId, id, messageId) => { if (shell) shell.mobileSelect(hostId, { kind: "select", conversationId: id, messageId }); else { setFocusTarget(messageId ? { conversationId: id, messageId } : undefined); setSelected(id); closeSearch(); setSidebar(false); } }}
     newChat={(hostId, botId) => { if (shell) shell.mobileSelect(hostId, { kind: "direct", botId }); else setNewChat({ kind: "direct", botId }); }}
     settingsBot={(hostId, botId) => { if (shell && hostId !== shell.host.id) shell.mobileSelect(hostId, { kind: "bot-settings", botId }); else showBotSettings([botId], document.activeElement as HTMLElement | null); }}
     create={(kind, options) => { if (shell) shell.create(kind, options); else if (kind === "bot") setNewBot(true); else if (kind === "schedule") setScheduledTasks("create"); else setNewChat({ kind }); }}
     selectHost={(hostId) => shell?.mobileSelect(hostId, { kind: "home" })}
-    open={(kind) => { if (kind === "plugins") setPluginsOpen(true); else if (kind === "settings" || kind === "notifications" || kind === "devices" || kind === "connection" || kind === "screen") { setSettingsFromMenu(false); setSettingsSection(kind === "notifications" ? "notifications" : kind === "devices" ? "devices" : kind === "connection" ? "connection" : kind === "screen" ? "screen" : "general"); setSettings(true); } else if (kind === "files") setFileCenter(true); else if (kind === "capabilities") { setDetailBot(undefined); setCapabilities(true); } else if (kind === "schedules") setScheduledTasks("list"); else if (kind === "operations") setOperations(true); else if (kind === "resources") setResourcesOpen(true); else if (kind === "archives") setArchives(true); else if (kind === "hosts") shell?.manageHosts(); }}
+    open={(kind) => { if (kind === "plugins") setPluginsOpen(true); else if (kind === "usage") openUsageOverview?.(); else if (kind === "settings" || kind === "notifications" || kind === "devices" || kind === "connection" || kind === "screen") { setSettingsFromMenu(false); setSettingsSection(kind === "notifications" ? "notifications" : kind === "devices" ? "devices" : kind === "connection" ? "connection" : kind === "screen" ? "screen" : "general"); setSettings(true); } else if (kind === "files") setFileCenter(true); else if (kind === "capabilities") { setDetailBot(undefined); setCapabilities(true); } else if (kind === "schedules") setScheduledTasks("list"); else if (kind === "operations") setOperations(true); else if (kind === "resources") setResourcesOpen(true); else if (kind === "archives") setArchives(true); else if (kind === "hosts") shell?.manageHosts(); }}
+    usageOverviewAvailable={!!openUsageOverview}
     openPluginContribution={pluginRuntimeAvailable ? openPluginContribution : undefined}
     searchHistory={(text, hostId) => { if (shell && hostId && hostId !== shell.host.id) { shell.mobileSelect(hostId, { kind: "search-history", query: text }); return; } setSearchConversation(undefined); setQuery(text); setSearchBot(""); setSearchFrom(""); setSearchTo(""); setSearchFiles(false); setSidebar(false); setFocusTarget(undefined); historySearch.start(new URLSearchParams({ q: text }).toString(), ""); }}/></Suspense>}
-  <main ref={attachmentDrop.ref} className={`conversation-main${attachmentDrop.hover ? " is-file-drop-target" : ""}`} {...attachmentDrop.events}>{searching ? <header className="conversation-header history-search-header">
-    {phone ? <button className="icon-button" aria-label={t("打开会话列表")} onClick={exitHistorySearch}><ChevronLeft size={24}/></button> : <>{sidebarToggleButton}<Search className="history-search-symbol" size={20} aria-hidden="true"/></>}
+  {usageOverviewOpen && !pane && (!phone || visible) && <Suspense fallback={<div className="usage-overview-loading loading-screen">{t("正在读取用量汇总…")}</div>}><UsageOverviewWorkspace hosts={shell?.usageOverviewHosts ?? standaloneUsageHosts} close={closeUsageOverview} sidebarToggle={!phone && sidebarEffectivelyCollapsed ? sidebarToggleButton : undefined}/></Suspense>}
+  <main ref={attachmentDrop.ref} hidden={usageOverviewOpen && !phone} className={`conversation-main${attachmentDrop.hover ? " is-file-drop-target" : ""}`} {...attachmentDrop.events}>{searching ? <header className="conversation-header history-search-header">
+    {phone ? <button className="icon-button" aria-label={t("打开会话列表")} onClick={exitHistorySearch}><ChevronLeft size={24}/></button> : <>{expandSidebarButton}<Search className="history-search-symbol" size={20} aria-hidden="true"/></>}
     {pane?.headerLeading}<div className="header-title"><h1>{searchConversation ? t("搜索当前对话") : t("搜索历史消息")}</h1><span title={searchScope}>{searchScope}</span></div>{side.shown && sideButton}{pane?.headerTrailing}
-  </header> : <header className="conversation-header"><button className="icon-button mobile-menu" aria-label={t("打开会话列表")} onClick={openMobileHome}><ChevronLeft size={24}/></button>{sidebarToggleButton}{!phone && group && current?.parentId && <button className="icon-button header-group-back" aria-label={t("返回群组「{0}」", group.title)} title={t("返回群组「{0}」", group.title)} onClick={() => selectChat(group.id)}><ArrowLeft size={18}/></button>}{pane?.headerLeading}<div className="header-title">
-    <div className="header-heading-row"><h1 aria-label={current?.title}>{current ? <button ref={detailTrigger} className="chat-identity" aria-label={t("查看对话详情")} aria-expanded={details} onClick={() => setDetails(value => !value)}><ConversationAvatar conversation={current} size={30}/><span title={current.title}>{current.title}</span><ChevronDown size={14}/></button> : t("欢迎回来")}</h1>
+  </header> : <header className="conversation-header"><button className="icon-button mobile-menu" aria-label={t("打开会话列表")} onClick={openMobileHome}><ChevronLeft size={24}/></button>{expandSidebarButton}{!phone && group && current?.parentId && <button className="icon-button header-group-back" aria-label={t("返回群组「{0}」", group.title)} title={t("返回群组「{0}」", group.title)} onClick={() => selectChat(group.id)}><ArrowLeft size={18}/></button>}{pane?.headerLeading}<div className="header-title">
+    <div className="header-heading-row"><h1 className={compactDesktopTitle ? "desktop-chat-title" : undefined} aria-label={current?.title}>{current ? <button ref={detailTrigger} className="chat-identity" aria-label={t("查看对话详情")} aria-expanded={details} onClick={() => setDetails(value => !value)}><ConversationAvatar conversation={current} size={compactDesktopTitle ? 24 : 30}/><span title={current.title}>{current.title}</span><ChevronDown size={14}/></button> : t("欢迎回来")}</h1>
       {pane?.headerMeta}
       {!phone && directBotName && <span className="header-bot-name" title={directBotName}><BotName id={directBotId!} name={directBotName} compact/></span>}
       {phone && groupActivity}
@@ -2778,11 +3081,12 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     </div>
   </div>{!phone && groupActivity && <div className="desktop-group-activity">{groupActivity}</div>}{hasConversationNotices && <button ref={conversationNoticesTrigger} type="button" className="icon-button ime-notices-trigger" aria-label={noticeSummary} title={noticeSummary} aria-haspopup="dialog" onClick={() => setConversationNoticesOpen(true)}>
     {showConnectionNotice ? <WifiOff size={17}/> : showSyncNotice ? <Hourglass size={17}/> : <Info size={17}/>}
-  </button>}{shell?.multiHost && phoneQuota ? <button type="button" className="header-host-source header-host-usage" aria-label={`${t("运行于 {0}", shell.host.name)}${t("，")}${quotaMarkLabel(phoneQuota.left, phoneQuota.stale, phoneQuota.observedAt, locale)}`} onClick={openQuotaDetails}><HostSourceBadge name={shell.host.name} header/><QuotaBattery left={phoneQuota.left} stale={phoneQuota.stale} height={11}/></button>
-    : shell?.multiHost ? <HostSourceBadge name={shell.host.name} header/> : phoneQuota ? <QuotaMark left={phoneQuota.left} stale={phoneQuota.stale} observedAt={phoneQuota.observedAt} onOpen={openQuotaDetails}/> : null}{!phone && visible && searchResults === undefined && group && current && <TopicSwitcher compact={!!pane} connection={connection} key={`topic:${current.id}`} group={group} current={current} conversations={conversations} activity={activity} select={selectChat} create={() => setNewChat({ kind: "topic", group })}/>}{groupedActions ? <div className="header-actions" onFocus={revealHeaderAction}>{panelSlider}{panelSlider && <span className="header-divider" aria-hidden="true"/>}{pluginGroup}{pluginGroup && <span className="header-divider" aria-hidden="true"/>}<span className="header-action-group">{terminalButton}{screenButton}{sideButton}{searchButton}{connectionButton}{moreButton}</span></div> : <>{sideButton}{rightPanelSwitcher}{terminalButton}{pinnedPluginButtons}{pluginMenu}{screenButton}{workspaceButton}{searchButton}{connectionButton}{mobileSpeedControl}{moreButton}</>}
+  </button>}{shell?.multiHost && phoneQuota ? <button type="button" className="header-host-source header-host-usage" aria-label={`${t("运行于 {0}", shell.host.name)}${t("，")}${quotaMarkLabel(phoneQuota.left, phoneQuota.stale, phoneQuota.observedAt, locale)}`} onClick={openQuotaDetails}><HostSourceBadge name={shell.host.name} platform={state.hostPlatform} header/><QuotaBattery left={phoneQuota.left} stale={phoneQuota.stale} height={11}/></button>
+    : shell?.multiHost ? <HostSourceBadge name={shell.host.name} platform={state.hostPlatform} header/> : phoneQuota ? <QuotaMark left={phoneQuota.left} stale={phoneQuota.stale} observedAt={phoneQuota.observedAt} onOpen={openQuotaDetails}/> : null}{!phone && visible && searchResults === undefined && group && current && <TopicSwitcher compact={!!pane} connection={connection} key={`topic:${current.id}`} group={group} current={current} conversations={conversations} activity={activity} select={selectChat} create={() => setNewChat({ kind: "topic", group })}/>}{groupedActions ? <div className="header-actions" onFocus={revealHeaderAction}><span className="header-action-group">{terminalButton}{screenButton}{workspaceButton}{sidePanelButton}{connectionButton}{moreButton}</span></div> : <>{sideButton}{rightPanelSwitcher}{terminalButton}{screenButton}{workspaceButton}{searchButton}{connectionButton}{mobileSpeedControl}{moreButton}</>}
       {pane?.headerTrailing}{!phone && current && <DesktopMenu id={`${menuId}-chat`} label={t("聊天操作")} open={menu === "chat"} close={closeMenu} trigger={chatMoreTrigger} placement="down-end" className="chat-menu">
-        {!pane&&isMobileScreenApp()&&<button className="screen-mobile-entry" onClick={()=>{closeMenu();openScreen();}}><MonitorPlay size={16}/><span className="desktop-menu-label">{t("查看屏幕")}</span></button>}
-        {!pane&&isMobileScreenApp()&&<button className="screen-mobile-entry" onClick={()=>{closeMenu();setSettingsFromMenu(true);setSettingsSection("screen");setSettings(true);}}><MonitorCog size={16}/><span className="desktop-menu-label">{t("屏幕控制设置")}</span></button>}
+        {groupedActions && <><button onClick={searchCurrentConversation}><Search size={16}/><span className="desktop-menu-label">{t("搜索当前对话")}</span><span className="desktop-menu-value">{formatShortcut(shortcuts.search_conversation, macKeyboard)}</span></button><hr/></>}
+        {mobileScreenActions && <button className="screen-mobile-entry" onClick={()=>{closeMenu();openScreen();}}><RemoteScreenIcon size={16}/><span className="desktop-menu-label">{t("查看屏幕")}</span></button>}
+        {mobileScreenActions && <button className="screen-mobile-entry" onClick={()=>{closeMenu();setSettingsFromMenu(true);setSettingsSection("screen");setSettings(true);}}><MonitorCog size={16}/><span className="desktop-menu-label">{t("屏幕控制设置")}</span></button>}
         {current.botIds.length === 1 && !current.archived && !group?.archived && searchResults === undefined && state.engineTasksAvailable && <button onClick={() => { closeMenu(); setTaskListRequest({ conversationId: selected, id: Date.now() }); }}><ListOrdered size={16}/><span className="desktop-menu-label">{t("子代理与后台任务")}</span></button>}
         {immediateAvailable && <button aria-label={t("立即发送")} disabled={!draft.trim() || steeringBusy || sending} onClick={() => report(sendImmediately())}><ArrowUp size={16}/><span className="desktop-menu-text"><span>{t("立即发送")}</span><small>{t("由 CLI 后台继续工具或中断当前输出，再读入消息")}</small></span></button>}
         {continueCurrent && <button aria-label={t("作为下一轮发送")} disabled={!draft.trim() || steeringBusy || sending} onClick={() => report(send(true))}><ListOrdered size={16}/><span className="desktop-menu-text"><span>{t("作为下一轮发送")}</span><small>{t("等待当前任务结束后再处理")}</small></span></button>}
@@ -2806,7 +3110,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     {searchResults === undefined && group && current && <GroupDiscussionBar key={`${connection.identity.hubPublicKey}:${current.id}`} connection={connection} conversation={current} group={group} active={visible && chatVisible} select={selectChat} modeChanged={setGroupReplyMode} activityChanged={setGroupActivityRun} participants={discussionParticipants} participantNames={labels} discussionBindings={sharedRoomActivity?.data?.discussionBindings}
       phoneTopics={phone && visible ? <GroupTopics connection={connection} key={group.id} group={group} current={current} conversations={conversations} activity={activity} select={selectChat} create={() => setNewChat({ kind: "topic", group })}/> : undefined}/>}
     {searchResults === undefined && group && current && visible && chatVisible && live && !archivedHere && !connection.isReadOnly && <GroupApprovalDock key={`${connection.identity.hubPublicKey}:${state.user?.id}:${current.id}`} connection={connection} groupId={group.id} conversationId={current.id} topicTitle={current.title} messages={messages} labels={labels} conversations={conversations} activity={activity} locate={locateMessage}/>}
-    <div className="conversation-notices"><div className="conversation-notices-content">{!conversationNoticesOpen && conversationNotices}</div></div>
+    <div className={`conversation-notices${relayCertAlerts.length && !conversationNoticesOpen ? " has-relay-alert" : ""}`}><div className="conversation-notices-content">{!conversationNoticesOpen && conversationNotices}</div></div>
     {conversationNoticesOpen && <CreationDialog title={t("会话提示")} showHost={false} closeLabel={t("关闭会话提示")} returnFocus={conversationNoticesTrigger} close={() => setConversationNoticesOpen(false)}>
       {hasConversationNotices ? conversationNotices : <p>{t("暂无会话提示")}</p>}
     </CreationDialog>}
@@ -2838,7 +3142,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
         // of a pull are still near it. Rejoin only on an intentional return.
         if ((scrollingTowardLatest.current || scrollbarOrigin.current !== undefined && node.scrollTop > scrollbarOrigin.current) && node.scrollHeight - node.scrollTop - node.clientHeight <= 2) { followLatest.current = true; setShowLatest(false); setFocusTarget(undefined); }
         syncRailPosition();
-      }}>{phone && <div className="conversation-intro"><ShieldCheck size={14}/>{t("仅已授权设备可访问")}</div>}{messagesReady && group && current && !messages.length && !pendingMessages.length && !attentionQueued.length && <div className="conversation-empty"><MessageSquare size={28}/><h2>{current.parentId ? t("从这个话题开始") : t("默认讨论")}</h2><p>{current.parentId ? t("这里的消息只属于「{0}」。", current.title) : t("日常交流留在这里，不同事项可以新建话题。")}</p>{!group.archived && !current.parentId && !conversations.some((c) => c.parentId === group.id) && <button onClick={() => setNewChat({ kind: "topic", group })}><Plus size={16}/>{t("创建第一个话题")}</button>}</div>}{messagesReady && current?.historyOrigin && <ConversationHistoryOrigin conversation={current} source={conversations.find(value => value.id === current.historyOrigin?.sourceConversationId)} open={selectChat}/>}{messagesReady && !group && current && !current.historyOrigin && !messages.length && !pendingMessages.length && !attentionQueued.length && <DirectEmpty botId={current.botIds[0] ?? "unknown"} name={labels.get(current.botIds[0] ?? "") ?? activeBot?.name ?? current.title} archived={!!current.archived} online={state.status === "online"} draftEmpty={!draft} commands={() => { if (draft) return; changeDraft("/"); composer.current?.focus(); }} attach={attachments.show} dispatcher={isDispatcher(activeBot)}/>}<div ref={historyRows} className="virtual-messages" style={{ height: Math.max(0, virtualizer.getTotalSize() - readingScroll.shift), transform: readingScroll.shift ? `translateY(${-readingScroll.shift}px)` : undefined }}><TurnStopContext.Provider value={turnStop.request}><MessageOverlayContext.Provider value={retainMessageOverlay}><ReplyWidthContext.Provider value={replyWidth}>{virtualizer.getVirtualItems().map((item) => {
+      }}>{phone && <div className="conversation-intro"><ShieldCheck size={14}/>{t("仅已授权设备可访问")}</div>}{messagesReady && group && current && !messages.length && !pendingMessages.length && !attentionQueued.length && <div className="conversation-empty"><MessageSquare size={28}/><h2>{current.parentId ? t("从这个话题开始") : t("默认讨论")}</h2><p>{current.parentId ? t("这里的消息只属于「{0}」。", current.title) : t("日常交流留在这里，不同事项可以新建话题。")}</p>{!group.archived && !current.parentId && !conversations.some((c) => c.parentId === group.id) && <button onClick={() => setNewChat({ kind: "topic", group })}><Plus size={16}/>{t("创建第一个话题")}</button>}</div>}{messagesReady && current?.historyOrigin && <ConversationHistoryOrigin conversation={current} source={conversations.find(value => value.id === current.historyOrigin?.sourceConversationId)} open={selectChat}/>}{messagesReady && !group && current && !current.historyOrigin && !messages.length && !pendingMessages.length && !attentionQueued.length && <DirectEmpty botId={current.botIds[0] ?? "unknown"} name={labels.get(current.botIds[0] ?? "") ?? activeBot?.name ?? current.title} archived={!!current.archived} online={state.status === "online"} draftEmpty={!draft} commands={() => { if (draft) return; changeDraft("/"); composer.current?.focus(); }} attach={attachments.show} dispatcher={isDispatcher(activeBot)}/>}<div ref={historyRows} className="virtual-messages" style={{ height: Math.max(0, virtualizer.getTotalSize() - readingScroll.shift), transform: readingScroll.shift ? `translateY(${-readingScroll.shift}px)` : undefined }}><TurnStopContext.Provider value={turnStop.request}><ImageQuoteContext.Provider value={quoteImage}><MessageOverlayContext.Provider value={retainMessageOverlay}><ReplyWidthContext.Provider value={replyWidth}>{virtualizer.getVirtualItems().map((item) => {
   const message = displayedMessages[item.index]!;
   const bot = botsById.get(message.authorId);
   const original = message.replyTo ? messagesById.get(message.replyTo) : undefined;
@@ -2920,12 +3224,25 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     onDeletionToggle={onDeletionToggle}
     onDeletionClose={onDeletionClose}
   />;
-})}</ReplyWidthContext.Provider></MessageOverlayContext.Provider></TurnStopContext.Provider></div><div ref={queuedRows} style={{ display: "flow-root" }}>{attentionQueued.map((q) => <div className="queued-message" key={q.id}><span><ReferencePreview text={q.text}/></span><small>{q.error ? q.expired ? q.error : t("发送失败：{0}", q.error) : q.blocked ? t("等待前一条消息处理") : t("等待发送")}</small>{q.error && <>{current?.type === "group" && q.copyable && <button onClick={() => { clearTimeout(copiedTimer.current); setCopied(undefined); let write: Promise<void>; try { write = writeClipboardText(q.text); } catch (error) { write = Promise.reject(error); } write.then(() => { setCopied(q.id); copiedTimer.current = setTimeout(() => setCopied(undefined), 3000); }, () => setError(t("无法写入剪贴板，请检查权限后重试。"))); }}>{copied === q.id ? t("已复制") : t("复制文字")}</button>}{!q.expired && <button disabled={retryBlocked} title={retryBlocked ? t("对话已归档，恢复后可重新发送。") : undefined} onClick={() => { if (retryBlocked) return; report(connection.retryFailed(q.id)); }}>{t("重试")}</button>}<button onClick={() => report(connection.discardFailed(q.id))}>{t("移除待发送项")}</button></>}</div>)}</div>{pane && <span ref={readTail} aria-hidden="true" style={{ display: "block", height: 1 }}/>}</div>
-    : <WelcomeHome pairDevice={["macos", "windows"].includes(nativePlatform()) && state.status === "online" && state.user?.role === "owner" ? () => { setSettingsSection("pairing"); setSettings(true); } : undefined} hasBots={state.status !== "online" || state.bots.length > 0} newChat={() => shell ? shell.create("direct") : setNewChat({ kind: "direct", ...(choosableBot ? { botId: choosableBot.id } : {}) })} newBot={() => shell ? shell.create("bot") : setNewBot(true)} newGroup={() => shell ? shell.create("group") : setNewChat({ kind: "group", ...(choosableBot ? { botId: choosableBot.id } : {}) })}/>}
+})}</ReplyWidthContext.Provider></MessageOverlayContext.Provider></ImageQuoteContext.Provider></TurnStopContext.Provider></div><div ref={queuedRows} style={{ display: "flow-root" }}>{attentionQueued.map((q) => <div className="queued-message" key={q.id}><span><ReferencePreview text={q.text}/></span><small>{q.error ? q.expired ? q.error : t("发送失败：{0}", q.error) : q.blocked ? t("等待前一条消息处理") : t("等待发送")}</small>{q.error && <>{current?.type === "group" && q.copyable && <button onClick={() => { clearTimeout(copiedTimer.current); setCopied(undefined); let write: Promise<void>; try { write = writeClipboardText(q.text); } catch (error) { write = Promise.reject(error); } write.then(() => { setCopied(q.id); copiedTimer.current = setTimeout(() => setCopied(undefined), 3000); }, () => setError(t("无法写入剪贴板，请检查权限后重试。"))); }}>{copied === q.id ? t("已复制") : t("复制文字")}</button>}{!q.expired && <button disabled={retryBlocked} title={retryBlocked ? t("对话已归档，恢复后可重新发送。") : undefined} onClick={() => { if (retryBlocked) return; report(connection.retryFailed(q.id)); }}>{t("重试")}</button>}<button onClick={() => report(connection.discardFailed(q.id))}>{t("移除待发送项")}</button></>}</div>)}{hostWakeInlineText && <div className="host-wake-inline" role={hostWakeState.status === "failed" ? "alert" : "status"} data-host-wake-status={hostWakeState.status}><span>{hostWakeInlineText}</span>{hostWakeState.status === "failed" && hostWakeId && <button type="button" onClick={() => { void retryHostWake(hostWakeId); }}>{t("重新唤醒")}</button>}</div>}</div>{pane && <span ref={readTail} aria-hidden="true" style={{ display: "block", height: 1 }}/>}</div>
+    : <WelcomeHome pairDevice={["macos", "windows", "linux"].includes(nativePlatform()) && state.status === "online" && state.user?.role === "owner" ? () => { setSettingsSection("pairing"); setSettings(true); } : undefined} hasBots={state.status !== "online" || state.bots.length > 0} newChat={() => shell ? shell.create("direct") : setNewChat({ kind: "direct", ...(choosableBot ? { botId: choosableBot.id } : {}) })} newBot={() => shell ? shell.create("bot") : setNewBot(true)} newGroup={() => shell ? shell.create("group") : setNewChat({ kind: "group", ...(choosableBot ? { botId: choosableBot.id } : {}) })}/>}
     {railEnabled && !searchResults && selected && railItems.length >= 2 && <MessageRail items={railItems} scrollRef={scroll} anchorIndex={railPosition.index} atBottom={railPosition.atBottom} onJump={jumpToRailItem} onWheelDirection={(deltaY) => { if (deltaY < 0) readHistory(); else if (deltaY > 0) readTowardLatest(); }}/>}
     {deletion.toolbar}
     {!searchResults && selected && (current?.archived || group?.archived) && <div className="archived-notice"><span>{!current?.botIds.length || current.botIds.some(id => state.deletedBots?.some(bot => bot.id === id)) ? t("Bot 已删除，此对话仅保留历史记录。") : t("已归档，历史记录仍可查看。恢复后可继续讨论。")}</span><button onClick={() => { if (group?.archived) setSelected(group.id); setManage(true); }}>{current?.parentId && !group?.archived ? t("管理话题") : t("管理对话")}</button></div>}
-    {!searchResults && selected && !current?.archived && !group?.archived && <div className="composer-wrap" hidden={deletion.active}><ConversationHistoryStatus history={history}/>{workbenchDraft && <div ref={designDraftNotice} className="workbench-draft-notice" role="status" tabIndex={-1}><span>{workbenchDraft.context.kind === "design" ? t("设计请求已加入草稿；修改回到原设计项目。") : t("已附原图、标注预览与参考图；修改结果回到原白板。") }</span><button className="icon-button" aria-label={workbenchDraft.context.kind === "design" ? t("取消设计关联") : t("取消白板回填")} title={workbenchDraft.context.kind === "design" ? t("取消设计关联") : t("取消白板回填")} onClick={clearWorkbench}><X size={14}/></button></div>}{current && state.dispatchAvailable && state.user?.role === "owner" && conversationDispatchers.map(dispatcher => <DispatchTickets key={`tickets:${connection.identity.hubPublicKey}:${current.id}:${dispatcher.id}`} connection={connection} botId={dispatcher.id} conversationId={current.id} botLabel={conversationDispatchers.length > 1 ? (labels.get(dispatcher.id) ?? dispatcher.name) : undefined} conversationTitles={conversationTitles} openRequest={ticketQueueRequest?.conversationId === current.id && ticketQueueRequest.botId === dispatcher.id ? ticketQueueRequest.id : undefined} consumeOpenRequest={consumeTicketQueueRequest} active={visible && chatVisible} online={state.status === "online" && !connection.isReadOnly} open={selectChat}/>)}<div className={`composer-accessories${compactComposerTools ? " is-compact" : ""}${phone ? " is-phone" : ""}${codexDirect ? " is-codex-direct" : ""}`}><BackgroundTaskDock groups={backgroundGroups.groups} connection={connection} viewport={scroll} active={visible && chatVisible && !deletion.active} locate={locateMessage}>{(dock, hasActiveGroups) => current?.botIds.length === 1 ? <EngineTasks dock={dock} hasActiveGroups={hasActiveGroups} compactLabel={compactComposerTools && !!showSendChoice} key={`tasks:${connection.identity.hubPublicKey}:${selected}:${current.botIds[0]}`} connection={connection} conversationId={selected} botId={current.botIds[0]!} available={!!state.engineTasksAvailable} active={visible && chatVisible && !archivedHere} online={state.status === "online" && !!state.bots.find(bot => bot.id === current.botIds[0])?.online && !connection.isReadOnly} activity={replying} openRequest={taskListRequest?.conversationId === selected ? taskListRequest.id : 0} openTab={taskListRequest?.conversationId === selected ? taskListRequest.tab : undefined} onOpenRequestConsumed={consumeTaskListRequest} onSwarmMembersChange={setSwarmMembers} onMentionWorker={current?.type === "direct" && activeBot?.engine === "antigravity" ? (name) => { changeDraft(`@${name} ${draft.replace(/^@[A-Za-z0-9._-]+\s*/, "")}`); composer.current?.focus({ preventScroll: true }); requestAnimationFrame(() => { const input = composer.current; if (!input) return; input.focus({ preventScroll: true }); input.setSelectionRange(input.value.length, input.value.length); }); } : undefined}/> : dock}</BackgroundTaskDock>{(phone || pane) && piSessionControls}{current?.type === "direct" && current.botIds.length === 1 && <PromptQueue key={`${connection.identity.hubPublicKey}:${current.id}:${current.botIds[0]}`} connection={connection} conversationId={current.id} botId={current.botIds[0]!} phone={phone} active={visible && chatVisible} available={!!state.promptQueueAvailable} online={state.status === "online" && !connection.isReadOnly} cacheRevision={connection.conversationRevision(current.id)} messageCount={messages.length} locate={locateMessage}/>} {showSendChoice && <ClaudeSendChoice explicitSteering={codexDirect} compact={compactComposerTools} key={sendChoiceScope} next={queueChosen || richNextTurn} lockedToNext={(codexDirect ? codexLockedToNext : richNextTurn) || !(claudeChoice || piChoice || agyChoice || codexChoice || codexSupplement)} disabled={connection.isReadOnly || !richDraftReady || sending || steeringBusy || uploadProgress !== undefined} change={codexDirect ? codexSendChoice.choose : sendChoice.choose}/>}</div>{showLatest && <button className="jump-latest" onClick={() => { setFocusTarget(undefined); finishTouch(); followLatest.current = true; setShowLatest(false); if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }}>{t("回到最新消息")}</button>}{phone && current?.type === "group" && discussionComposer && <DiscussionParticipants phone key={`${connection.identity.hubPublicKey}:${selected}`} members={discussionMemberOptions} selected={discussionMentionIds} change={ids => { discussionParticipants.change(ids); changeDraft(draft); }} locked={!!replyMode?.activeRun && !discussionNewTopic} disabled={!discussionParticipants.ready || sending || uploadProgress !== undefined}/>}{phone && current?.type === "group" && !discussionComposer && <button ref={recipientTrigger} className={`phone-recipient-trigger${recipientNames.length || defaultAllReplies ? "" : " is-empty"}${mentionNeedsCorrection ? " has-invalid-mention" : ""}`} aria-label={t("让谁回复：{0}", recipientSummary)} aria-haspopup="dialog" onClick={() => toggleMenu("recipients")}><AtSign size={14}/><span>{recipientSummary}</span><ChevronDown size={14}/></button>}{current?.type === "group" && mentionQuery && mentionSuggestions.length > 0 && <ComposerSuggestions label={t("选择 Bot")}>{mentionSuggestions.map(member => <button type="button" key={member.id} aria-label={member.label} disabled={groupSending} onClick={() => { if (groupRoster?.length) { changeDraft(insertScopedGroupMention(draft, member)); setMentionTarget(pickedMentionLabel(member), member.id); } else if (discussionComposer) changeDraft(draft.replace(/[@＠][^\s@＠]*$/, `@${member.name} `)); else { setRecipients(old => [...new Set([...old, member.id])]); changeDraft(draft.replace(/[@＠][^\s@＠]*$/, "")); } composer.current?.focus(); }}><strong>{member.name}</strong><span>{member.source ?? (member.bot?.model || member.bot?.engine)}</span></button>)}</ComposerSuggestions>}{swarmMentionSuggestions.length > 0 && <ComposerSuggestions label={t("选择 Swarm 成员")}>{swarmMentionSuggestions.map((member) => <button type="button" key={member.name} onClick={() => { changeDraft(draft.replace(/[@＠][^\s@＠]*$/, `@${member.name} `)); composer.current?.focus(); }}><strong>@{member.name}</strong><span>{member.model || member.role || swarmMemberStateLabel(member.state)}</span></button>)}</ComposerSuggestions>}{visibleCommands.length > 0 && <ComposerSuggestions label={t("查看命令")} piCommands={activeBot?.engine === "pi"}>{visibleCommands.map((c) => <button key={c.command} title={activeBot?.engine === "pi" ? `/${c.command}` : undefined} disabled={groupSending} onClick={() => { if (c.command === "tasks") { changeDraft(""); setTaskListRequest({ conversationId: selected, id: Date.now() }); return; } if (c.command === "side") { changeDraft(""); setDetails(false); void side.open(); return; } if (richDraftReady && ["ask", "fan", "chain", "verify"].includes(c.command) && !files.length && !reply && !recording) { changeDraft(""); setDelegation(c.command as DelegationMode); } else { changeDraft(`/${c.command} `); composer.current?.focus(); } }}><strong>/{c.command}</strong><span>{commandDescription(c.description, locale)}</span></button>)}</ComposerSuggestions>}{reply && <div className="reply-preview"><div className="reply-preview-heading"><strong>{t("回复 {0}", messageAuthor(reply, botDirectory))}</strong><button type="button" className="icon-button" aria-label={t("取消引用")} disabled={groupSending} onClick={() => setReply(undefined)}><X size={14}/></button></div>{!messagesReady ? <p role="status">{t("正在加载…")}</p> : replySource ? <RichMessagePreview key={replySource.id} message={replySource} connection={connection}/> : <p role="alert">{t("原消息已删除或当前不可访问")}</p>}</div>}{discussionPaused && <div className="discussion-composer-choice" role="group" aria-label={t("暂停后如何发送")}><span>{t("原讨论已暂停")}</span><div role="radiogroup" aria-label={t("这条消息如何处理")}><button type="button" role="radio" disabled={groupSending || !composerDiscussionRun?.actions?.some(action => action === "resume" || action === "retry")} aria-checked={discussionMessageAction !== "new"} onClick={() => chooseDiscussionAction(replyMode?.activeRun?.actions?.includes("retry") ? "retry" : "resume")}>{replyMode?.activeRun?.actions?.includes("retry") ? t("补充并重试") : t("补充并继续")}</button><button type="button" role="radio" disabled={groupSending || !discussionControlAllowed} aria-checked={discussionMessageAction === "new"} onClick={() => chooseDiscussionAction("new")}>{t("作为新课题")}</button></div></div>}{discussionPaused && !discussionControlAllowed && <p className="discussion-composer-wait" role="status">{t("请讨论发起人或群主继续讨论后，再发送补充。")}</p>}{discussionTransitioning && <p className="discussion-composer-wait" role="status">{!composerDiscussionRun ? t("群内另一个话题正在停止或暂停，请稍候；草稿会保留。") : composerDiscussionRun.status === "ending" ? t("正在停止本次讨论，草稿会保留。") : t("等待当前发言结束后暂停，草稿会保留。")}</p>}<div className="composer-input-row">{phone && voiceMode ? <HoldToTalk voice={voice} disabled={connection.isReadOnly || history.sendBlocked || groupSending || !richDraftReady || steeringBusy} progress={uploadProgress} recovering={uploadRecovering} cancelUpload={() => uploadController.current?.abort()} hasDraft={!!draft || !!files.length || !!reply} close={() => { voice.cancel(); setVoiceMode(false); requestAnimationFrame(() => composer.current?.focus()); }} start={startHeldVoice} stop={canStopActive ? <button type="button" className="icon-button composer-stop is-live" title={composerStopLabel} aria-label={composerStopLabel} disabled={discussionStopping} onClick={() => report(requestComposerStop())}><CircleStop size={19}/></button> : undefined}/> : <div className={`composer${canStopActive ? " is-live" : ""}${expandedComposer ? " is-expanded" : ""}`} onPaste={pasteFiles} onDragOver={event => { if (event.dataTransfer.types.includes(WORKSPACE_FILE_DRAG_MIME)) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; } }} onDrop={event => { const filePath = event.dataTransfer.getData(WORKSPACE_FILE_DRAG_MIME); if (filePath) { event.preventDefault(); event.stopPropagation(); mentionWorkspaceFile(filePath); } }} onPointerDown={event => focusComposerBackground(event, composer)}>{files.length > 0 && <AttachmentDraft key={`${selected}:${visible}`} maxFileBytes={state.maxFileBytes} files={files} returnFocus={phone ? undefined : composer} busy={connection.isReadOnly || groupSending || uploadProgress !== undefined} add={attachments.show} remove={removeFile}/>}{recording && !phone && <ComposerVoiceRecording voice={voice} shortcutHint={t("按 {0} 完成 · Esc 取消", formatShortcut(shortcuts.voice_message, macKeyboard))}/>}<DraftLinkPreview text={draft} choice={previewChoice} choose={setPreviewChoice} style={previewStyle} conversationId={selected} connection={connection} busy={groupSending || uploadProgress !== undefined}/><textarea ref={composer} readOnly={connection.isReadOnly || groupSending} aria-busy={groupSending || undefined} disabled={uploadProgress !== undefined} aria-label={pane ? t("发给 {0} · {1} 的消息", pane.host.name, current?.title ?? selected) : t("消息")} placeholder={discussionPaused && discussionMessageAction === "new" ? t("输入新问题…") : discussionComposer ? discussionSingleRecipient ? t("发给 {0}…", discussionSingleRecipient) : (groupDrafts.current.get(selected)?.intent?.target?.activeRun || replyMode?.activeRun) ? t("补充本次讨论…") : t("输入问题，开始讨论…") : files.length ? t("添加说明…") : queueChosen ? phone ? t("排到下一轮…") : t("排到下一轮，当前任务结束后处理") : phone ? t("发消息…") : t("发消息，/ 查看命令{0}", current?.type === "group" ? t("，@bot 指定实例") : "")} value={draft} rows={1} onChange={(e) => { if (blocksModalHistory((e.nativeEvent as InputEvent).inputType, e.currentTarget)) { e.currentTarget.value = draft; return; } changeDraft(e.target.value); }} onKeyDown={(e) => {
+    {!searchResults && selected && !current?.archived && !group?.archived && <div className="composer-wrap" hidden={deletion.active}><ConversationHistoryStatus history={history}/>{workbenchDraft && (() => {
+      const isDesign = workbenchDraft.context.kind === "design";
+      const needsOpen = draftWorkbenchStatus !== "ready";
+      const actionDisabled = connection.isReadOnly || sending || uploadProgress !== undefined;
+      return <div ref={designDraftNotice} className={`workbench-draft-notice${needsOpen ? " is-attention" : ""}`} role="status" tabIndex={-1}>
+        <span>{needsOpen
+          ? (isDesign ? t("原设计当前未打开；请先打开原设计，或取消设计关联后直接发送。") : t("原白板当前未打开；请先打开原白板，或取消白板回填后直接发送。"))
+          : (isDesign ? t("设计请求已加入草稿；修改回到原设计项目。") : t("已附原图、标注预览与参考图；修改结果回到原白板。"))}</span>
+        <div className="workbench-draft-actions">
+          {needsOpen && workbenchEligible && <button type="button" className="workbench-draft-action is-primary" disabled={actionDisabled} onClick={() => { if (!actionDisabled) void openDraftWorkbenchTarget(); }}>{isDesign ? t("打开原设计") : t("打开原白板")}</button>}
+          <button type="button" className="workbench-draft-action" disabled={actionDisabled} onClick={() => { if (!actionDisabled) clearWorkbench(); }}><X size={13} aria-hidden="true"/><span>{isDesign ? t("取消设计关联") : t("取消白板回填")}</span></button>
+        </div>
+      </div>;
+    })()}{current && state.dispatchAvailable && state.user?.role === "owner" && conversationDispatchers.map(dispatcher => <DispatchTickets key={`tickets:${connection.identity.hubPublicKey}:${current.id}:${dispatcher.id}`} connection={connection} botId={dispatcher.id} conversationId={current.id} botLabel={conversationDispatchers.length > 1 ? (labels.get(dispatcher.id) ?? dispatcher.name) : undefined} conversationTitles={conversationTitles} openRequest={ticketQueueRequest?.conversationId === current.id && ticketQueueRequest.botId === dispatcher.id ? ticketQueueRequest.id : undefined} consumeOpenRequest={consumeTicketQueueRequest} active={visible && chatVisible} online={state.status === "online" && !connection.isReadOnly} open={selectChat}/>)}{activeRunPlan && <RunPlanDock runId={activeRunPlan.runId} items={activeRunPlan.preview.items} total={activeRunPlan.preview.total} completed={activeRunPlan.preview.completed} truncated={activeRunPlan.preview.truncated} live={activeRunPlan.live}/>}<div className={`composer-accessories${compactComposerTools ? " is-compact" : ""}${phone ? " is-phone" : ""}${codexDirect ? " is-codex-direct" : ""}`}><BackgroundTaskDock groups={backgroundGroups.groups} connection={connection} viewport={scroll} active={visible && chatVisible && !deletion.active} locate={locateMessage}>{(dock, hasActiveGroups) => current?.botIds.length === 1 ? <EngineTasks dock={dock} hasActiveGroups={hasActiveGroups} compactLabel={compactComposerTools && !!showSendChoice} key={`tasks:${connection.identity.hubPublicKey}:${selected}:${current.botIds[0]}`} connection={connection} conversationId={selected} botId={current.botIds[0]!} available={!!state.engineTasksAvailable} active={visible && chatVisible && !archivedHere} online={state.status === "online" && !!state.bots.find(bot => bot.id === current.botIds[0])?.online && !connection.isReadOnly} activity={replying} openRequest={taskListRequest?.conversationId === selected ? taskListRequest.id : 0} openTab={taskListRequest?.conversationId === selected ? taskListRequest.tab : undefined} onOpenRequestConsumed={consumeTaskListRequest} onSwarmMembersChange={setSwarmMembers} onMentionWorker={current?.type === "direct" && activeBot?.engine === "antigravity" ? (name) => { changeDraft(`@${name} ${draft.replace(/^@[A-Za-z0-9._-]+\s*/, "")}`); composer.current?.focus({ preventScroll: true }); requestAnimationFrame(() => { const input = composer.current; if (!input) return; input.focus({ preventScroll: true }); input.setSelectionRange(input.value.length, input.value.length); }); } : undefined}/> : dock}</BackgroundTaskDock>{(phone || pane) && piSessionControls}{current?.type === "direct" && current.botIds.length === 1 && <PromptQueue steerTargetId={activeBot?.engine === "deepseek" && steeringAvailable ? steeringCapability.targetId : undefined} key={`${connection.identity.hubPublicKey}:${current.id}:${current.botIds[0]}`} connection={connection} conversationId={current.id} botId={current.botIds[0]!} phone={phone} active={visible && chatVisible} available={!!state.promptQueueAvailable} online={state.status === "online" && !connection.isReadOnly} cacheRevision={connection.conversationRevision(current.id)} messageCount={messages.length} locate={locateMessage}/>} {showSendChoice && <ClaudeSendChoice explicitSteering={codexDirect} compact={compactComposerTools} key={sendChoiceScope} next={queueChosen || richNextTurn} lockedToNext={(codexDirect ? codexLockedToNext : richNextTurn) || !(claudeChoice || piChoice || agyChoice || opencodeChoice || codexChoice || codexSupplement)} disabled={connection.isReadOnly || !richDraftReady || sending || steeringBusy || uploadProgress !== undefined} change={codexDirect ? codexSendChoice.choose : sendChoice.choose}/>}</div>{showLatest && <button className="jump-latest" onClick={() => { setFocusTarget(undefined); finishTouch(); followLatest.current = true; setShowLatest(false); if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }}>{t("回到最新消息")}</button>}{phone && current?.type === "group" && discussionComposer && <DiscussionParticipants phone key={`${connection.identity.hubPublicKey}:${selected}`} members={discussionMemberOptions} selected={discussionMentionIds} change={ids => { discussionParticipants.change(ids); changeDraft(draft); }} locked={!!replyMode?.activeRun && !discussionNewTopic} disabled={!discussionParticipants.ready || sending || uploadProgress !== undefined}/>}{phone && current?.type === "group" && !discussionComposer && <button ref={recipientTrigger} className={`phone-recipient-trigger${recipientNames.length || defaultAllReplies ? "" : " is-empty"}${mentionNeedsCorrection ? " has-invalid-mention" : ""}`} aria-label={t("让谁回复：{0}", recipientSummary)} aria-haspopup="dialog" onClick={() => toggleMenu("recipients")}><AtSign size={14}/><span>{recipientSummary}</span><ChevronDown size={14}/></button>}{current?.type === "group" && mentionQuery && mentionSuggestions.length > 0 && <ComposerSuggestions label={t("选择 Bot")}>{mentionSuggestions.map(member => <button type="button" key={member.id} aria-label={member.label} disabled={groupSending} onClick={() => { if (groupRoster?.length) { changeDraft(insertScopedGroupMention(draft, member)); setMentionTarget(pickedMentionLabel(member), member.id); } else if (discussionComposer) changeDraft(draft.replace(/[@＠][^\s@＠]*$/, `@${member.name} `)); else { setRecipients(old => [...new Set([...old, member.id])]); changeDraft(draft.replace(/[@＠][^\s@＠]*$/, "")); } composer.current?.focus(); }}><strong>{member.name}</strong><span>{member.source ?? (member.bot?.model || member.bot?.engine)}</span></button>)}</ComposerSuggestions>}{swarmMentionSuggestions.length > 0 && <ComposerSuggestions label={t("选择 Swarm 成员")}>{swarmMentionSuggestions.map((member) => <button type="button" key={member.name} onClick={() => { changeDraft(draft.replace(/[@＠][^\s@＠]*$/, `@${member.name} `)); composer.current?.focus(); }}><strong>@{member.name}</strong><span>{member.model || member.role || swarmMemberStateLabel(member.state)}</span></button>)}</ComposerSuggestions>}{visibleCommands.length > 0 && <ComposerSuggestions label={t("查看命令")} piCommands={activeBot?.engine === "pi"}>{visibleCommands.map((c) => <button key={c.command} title={activeBot?.engine === "pi" ? `/${c.command}` : undefined} disabled={groupSending} onClick={() => { if (c.command === "tasks" || c.command === "agents") { changeDraft(""); setTaskListRequest({ conversationId: selected, id: Date.now() }); return; } if (c.command === "side") { changeDraft(""); setDetails(false); void side.open(); return; } changeDraft(`/${c.command} `); composer.current?.focus(); }}><strong>/{c.command}</strong><span>{commandDescription(c.description, locale)}</span></button>)}</ComposerSuggestions>}{reply && <div className="reply-preview"><div className="reply-preview-heading"><strong>{t("回复 {0}", messageAuthor(reply, botDirectory))}</strong><button type="button" className="icon-button" aria-label={t("取消引用")} disabled={groupSending} onClick={() => setReply(undefined)}><X size={14}/></button></div>{!messagesReady ? <p role="status">{t("正在加载…")}</p> : replySource ? <RichMessagePreview key={replySource.id} message={replySource} connection={connection}/> : <p role="alert">{t("原消息已删除或当前不可访问")}</p>}</div>}{discussionPaused && <div className="discussion-composer-choice" role="group" aria-label={t("暂停后如何发送")}><span>{t("原讨论已暂停")}</span><div role="radiogroup" aria-label={t("这条消息如何处理")}><button type="button" role="radio" disabled={groupSending || !composerDiscussionRun?.actions?.some(action => action === "resume" || action === "retry")} aria-checked={discussionMessageAction !== "new"} onClick={() => chooseDiscussionAction(replyMode?.activeRun?.actions?.includes("retry") ? "retry" : "resume")}>{replyMode?.activeRun?.actions?.includes("retry") ? t("补充并重试") : t("补充并继续")}</button><button type="button" role="radio" disabled={groupSending || !discussionControlAllowed} aria-checked={discussionMessageAction === "new"} onClick={() => chooseDiscussionAction("new")}>{t("作为新课题")}</button></div></div>}{discussionPaused && !discussionControlAllowed && <p className="discussion-composer-wait" role="status">{t("请讨论发起人或群主继续讨论后，再发送补充。")}</p>}{discussionTransitioning && <p className="discussion-composer-wait" role="status">{!composerDiscussionRun ? t("群内另一个话题正在停止或暂停，请稍候；草稿会保留。") : composerDiscussionRun.status === "ending" ? t("正在停止本次讨论，草稿会保留。") : t("等待当前发言结束后暂停，草稿会保留。")}</p>}<div className="composer-input-row">{phone && voiceMode ? <HoldToTalk voice={voice} disabled={connection.isReadOnly || history.sendBlocked || groupSending || !richDraftReady || steeringBusy} progress={uploadProgress} recovering={uploadRecovering} cancelUpload={() => uploadController.current?.abort()} hasDraft={!!draft || !!files.length || !!reply} close={() => { voice.cancel(); setVoiceMode(false); requestAnimationFrame(() => composer.current?.focus()); }} start={startHeldVoice} stop={canStopActive ? <button type="button" className="icon-button composer-stop is-live" title={composerStopLabel} aria-label={composerStopLabel} disabled={discussionStopping} onClick={() => report(requestComposerStop())}><CircleStop size={19}/></button> : undefined}/> : <div className={`composer${canStopActive ? " is-live" : ""}${expandedComposer ? " is-expanded" : ""}`} onPaste={pasteFiles} onDragOver={event => { if (event.dataTransfer.types.includes(WORKSPACE_FILE_DRAG_MIME)) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; } }} onDrop={event => { const filePath = event.dataTransfer.getData(WORKSPACE_FILE_DRAG_MIME); if (filePath) { event.preventDefault(); event.stopPropagation(); mentionWorkspaceFile(filePath); } }} onPointerDown={event => focusComposerBackground(event, composer)}>{files.length > 0 && <AttachmentDraft key={`${selected}:${visible}`} maxFileBytes={state.maxFileBytes} files={files} returnFocus={phone ? undefined : composer} busy={connection.isReadOnly || groupSending || uploadProgress !== undefined} add={attachments.show} remove={removeFile}/>}{recording && !phone && <ComposerVoiceRecording voice={voice} shortcutHint={t("按 {0} 完成 · Esc 取消", formatShortcut(shortcuts.voice_message, macKeyboard))}/>}<DraftLinkPreview text={draft} choice={previewChoice} choose={setPreviewChoice} style={previewStyle} conversationId={selected} connection={connection} busy={groupSending || uploadProgress !== undefined}/><textarea ref={composer} readOnly={connection.isReadOnly || groupSending} aria-busy={groupSending || undefined} disabled={uploadProgress !== undefined} aria-label={pane ? t("发给 {0} · {1} 的消息", pane.host.name, current?.title ?? selected) : t("消息")} placeholder={discussionPaused && discussionMessageAction === "new" ? t("输入新问题…") : discussionComposer ? discussionSingleRecipient ? t("发给 {0}…", discussionSingleRecipient) : (groupDrafts.current.get(selected)?.intent?.target?.activeRun || replyMode?.activeRun) ? t("补充本次讨论…") : t("输入问题，开始讨论…") : files.length ? t("添加说明…") : queueChosen ? phone ? t("排到下一轮…") : t("排到下一轮，当前任务结束后处理") : phone ? t("发消息…") : t("发消息，/ 查看命令{0}", current?.type === "group" ? t("，@bot 指定实例") : "")} value={draft} rows={1} onChange={(e) => { if (blocksModalHistory((e.nativeEvent as InputEvent).inputType, e.currentTarget)) { e.currentTarget.value = draft; return; } changeDraft(e.target.value); }} onKeyDown={(e) => {
         if (connection.isReadOnly) return;
         if (current?.type === "direct" && activeBot?.engine === "claude" && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
           e.preventDefault();
@@ -2947,17 +3264,45 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
             }
           } else if (!e.shiftKey) { e.preventDefault(); report(sendFromComposer()); }
         }
-      }}/>{current?.type === "group" && draftSaveFailed && <button type="button" className="text-button" onClick={() => queueDraftText(selected, draft)}>{t("重试保存")}</button>}{current?.type === "group" && (error.includes(t("群聊回复方式已变化，草稿已保留。请确认后按当前群聊方式发送。")) || error.includes(t("原讨论已结束，补充内容已保留。请确认后按当前群聊方式发送。")) || error.includes(t("群内已有进行中的讨论，原问题已保留。请明确选择作为补充发送。")) || error.includes(t("上次发送结果无法确认，草稿已保留。请先核对聊天记录，避免重复发送。"))) && <button type="button" className="text-button" onClick={() => report(rebindGroupDraft(error.includes(t("上次发送结果无法确认，草稿已保留。请先核对聊天记录，避免重复发送。"))))}>{error.includes(t("上次发送结果无法确认，草稿已保留。请先核对聊天记录，避免重复发送。")) ? t("核对后重新发送") : replyMode?.activeRun ? t("作为补充") : automaticComposer(replyMode) ? t("作为新讨论") : t("按当前方式")}</button>}{richDraftError && <div className="error draft-save-error" role="alert">{richDraftError === "draft_capacity_exceeded" ? <><p>{t("草稿未自动保存，仍可直接发送。请保持此页打开，或移除附件后重试。")}</p><details className="draft-save-limits"><summary>{t("本地草稿保存上限")}</summary><p>{t("每个对话最多 32 个附件、64 MB；本机每个主机共 128 MB。此限制不影响直接发送。")}</p></details></> : richDraftError === "draft_metadata_too_large" ? t("引用或附件信息过大，完整草稿尚未自动保存。仍可直接发送，或取消引用、减少附件后重试。") : richDraftError === "draft_record_limit" ? t("本机已达到 1,000 个活跃对话草稿上限。当前内容仍可直接发送，但尚未保存。") : richDraftError === "draft_identity_revoked" ? t("设备授权已失效，新的草稿修改无法保存。请先备份当前内容，再重新配对。") : richDraftError === "draft_changed_elsewhere" ? t("另一窗口已更新此草稿。当前内容仍在此页，请备份后重新打开客户端。") : t("完整草稿未保存，请保持此页打开并重试。") }<button onClick={retryRichDraft}>{t("重试")}</button></div>}<div className="composer-toolbar">{phone && !voiceMode && <button ref={attachments.trigger} className="composer-add" aria-label={t("添加附件")} aria-haspopup="dialog" aria-expanded={attachments.expanded} disabled={connection.isReadOnly || groupSending || uploadProgress !== undefined} onClick={attachments.show}><Plus size={20}/></button>}{!phone && <ComposerAttachmentButton picker={attachments} disabled={connection.isReadOnly || groupSending || uploadProgress !== undefined}/>}{phone ? <VoiceMicButton key={`${voiceKey}:${visible}`} voice={voice} disabled={connection.isReadOnly || !richDraftReady || steeringBusy || uploadProgress !== undefined} start={startHeldVoice} open={() => { setError(""); composer.current?.blur(); setVoiceMode(true); }}/> : <ComposerVoiceButton busy={recording} title={`${t("录制语音")} (${formatShortcut(shortcuts.voice_message, macKeyboard)})`} shortcutKey={shortcutAriaKey(shortcuts.voice_message, macKeyboard)} disabled={connection.isReadOnly || groupSending || uploadProgress !== undefined || !!pane?.microphoneBusy || sideRecording} start={() => { if (pane && !pane.claimMicrophone()) return; setError(""); void voice.start(); }}/>}<>{uploadProgress !== undefined && <button className="composer-cancel-upload" onClick={() => uploadController.current?.abort()} aria-label={t("取消上传")}>{t("取消上传")}</button>}</>{!phone && <button className="icon-button composer-collaborate" title={t("发起 Bot 协作")} aria-label={t("发起 Bot 协作")} disabled={connection.isReadOnly || !richDraftReady || uploadProgress !== undefined || recording || !!files.length || !!reply || state.status !== "online"} onClick={() => setDelegation("ask")}><BotIcon size={18}/><span>{t("协作")}</span></button>}{!phone && current?.type === "group" && discussionComposer && <DiscussionParticipants key={`${connection.identity.hubPublicKey}:${selected}`} members={discussionMemberOptions} selected={discussionMentionIds} change={ids => { discussionParticipants.change(ids); changeDraft(draft); }} locked={!!replyMode?.activeRun && !discussionNewTopic} disabled={!discussionParticipants.ready || sending || uploadProgress !== undefined}/>}{!phone && current?.type === "group" && !discussionComposer && <><button ref={recipientTrigger} type="button" className={`composer-recipients${recipients.length || defaultAllReplies || defaultDesignatedReply ? "" : " is-empty"}`} aria-label={t("让谁回复：{0}", recipientSummary)} title={t("回复的 Bot")} aria-expanded={menu === "recipients"} aria-controls={menu === "recipients" ? `${menuId}-recipients` : undefined} onClick={() => toggleMenu("recipients")}><AtSign size={14}/><span>{recipientSummary}</span><ChevronDown size={12}/></button>
-        <DesktopMenu id={`${menuId}-recipients`} label={t("回复的 Bot")} open={menu === "recipients"} close={closeMenu} trigger={recipientTrigger} placement="up-start" className="recipient-menu"><p className="desktop-menu-heading"><span>{t("让谁回复")}</span></p>{recipientOptions.map(member => <button key={member.id} role="checkbox" aria-checked={recipients.includes(member.id)} aria-label={member.label} data-menu-keep="" onClick={() => setRecipients(old => old.includes(member.id) ? old.filter(id => id !== member.id) : [...old, member.id])}><span className="recipient-check" aria-hidden="true">{recipients.includes(member.id) && <Check size={13}/>}</span>{<GroupMemberAvatar memberKey={member.id} portrait={current?.remoteAvatarMembers?.find(p => p.memberKey === member.id)} name={member.name} size={20}/>}<span className="desktop-menu-label" title={member.label}>{member.label}</span></button>)}{unavailableRecipients && <button type="button" onClick={() => setRecipients([])}>{t("清除回复选择")}</button>}</DesktopMenu></>}<span className="draft-save-status" hidden={recording || uploadProgress !== undefined || canStopActive} role={draft || draftSaving || draftSaveFailed || richDraftSaving || richDraftError || richDraftContent ? "status" : undefined} aria-label={t("草稿状态")} aria-live={draftSaveNeedsAttention ? "polite" : "off"}>{draftStatusText && <span className={!draftSaveNeedsAttention ? "screen-reader-only" : undefined}>{draftStatusText}</span>}</span><span className={`composer-hint${uploadProgress === undefined && !recording ? canStopActive ? " is-queue" : " is-tip" : ""}`}>{uploadProgress !== undefined ? uploadRecovering ? t("连接中断，等待恢复…") : t("上传 {0}%", Math.round(uploadProgress * 100)) : recording ? t("正在录音…") : current?.type === "group" && sending ? t("正在发送…") : discussionComposer ? discussionSendHint : (piOrOmpDirect || agyChoice) && composerQueues ? t("等待当前任务结束后再处理") : codexSupplement ? t("发送可补充当前任务") : continueCurrent ? nativeInput ? queueChosen ? t("等待当前任务结束后再处理") : t("发送后由 CLI 适时读入") : t("发送可补充当前任务") : nativeInput && (files.length || reply) ? t("附件和引用将在当前任务结束后处理") : canStopActive ? t("普通发送将排队") : macKeyboard ? t("Shift / ⌘ + Enter 换行") : t("Shift / Alt + Enter 换行")}</span>{!phone && canStopRoom && <>{!!replying && steeringAvailable && !nativeInput && !continueCurrent && !showSendChoice && !(piOrOmpDirect && draft.trimStart().startsWith("/") && !(piDirect && isPiLiveCommand(draft, nativePiCommands))) && <button className="composer-steer" aria-label={t("引导当前任务")} title={t("补充到当前任务，不改变待执行顺序")} disabled={connection.isReadOnly || !richDraftReady || steeringBusy || uploadProgress !== undefined || recording} onClick={() => report(steer())}>{steeringBusy ? <LoaderCircle size={16} className="spin"/> : <Compass size={16}/>}<span>{t("引导")}</span></button>}<button className={`icon-button composer-stop${canStopRoom ? " is-live" : ""}`} title={composerStopLabel} aria-label={composerStopLabel} disabled={discussionStopping} onClick={() => report(requestComposerStop())}><CircleStop size={19}/></button></>}{usageIndicators}{composerModelControls}{phoneStop ? <button key="stop" className="icon-button composer-stop is-live" title={composerStopLabel} aria-label={composerStopLabel} disabled={discussionStopping} onClick={() => report(requestComposerStop())}><CircleStop size={19}/></button> : <button aria-busy={groupSending || undefined} key="send" className={`send-button${discussionPaused ? " has-discussion-action" : ""}`} aria-label={pane ? t("发送到 {0} · {1}", pane.host.name, current?.title ?? selected) : t("发送消息")} title={groupSending ? t("正在发送…") : composerQueues || nativeWorkOnline && state.promptQueueAvailable ? t("等待当前任务结束后再处理") : discussionComposer ? discussionSendHint : codexSupplement ? t("补充到当前任务，不改变待执行顺序") : continueCurrent ? nativeInput ? nativeInput.sendNow ? t("普通发送，不打断当前任务；Ctrl+Enter 立即发送") : t("普通发送，不打断当前任务") : t("补充当前任务，不停止子代理") : canStopActive ? t("发送消息，任务执行中会排队") : t("发送消息")} disabled={connection.isReadOnly || history.sendBlocked || !richDraftReady || !replyReady || sending || steeringBusy || recording || discussionTransitioning || !discussionSendActionAllowed || (!draft.trim() && !files.length) || uploadProgress !== undefined} onClick={() => report(sendFromComposer())}>{discussionPaused && <span>{discussionSendHint}</span>}{groupSending ? <Hourglass size={18} aria-hidden="true"/> : composerQueues ? <ListOrdered size={18} aria-hidden="true"/> : preferences.palette === "cli" ? <CornerDownLeft size={18} aria-hidden="true"/> : <ArrowUp size={18} aria-hidden="true"/>}</button>}</div></div>}</div></div>}
+      }}/>{current?.type === "group" && draftSaveFailed && <button type="button" className="text-button" onClick={() => queueDraftText(selected, draft)}>{t("重试保存")}</button>}{current?.type === "group" && (error.includes(t("群聊回复方式已变化，草稿已保留。请确认后按当前群聊方式发送。")) || error.includes(t("原讨论已结束，补充内容已保留。请确认后按当前群聊方式发送。")) || error.includes(t("群内已有进行中的讨论，原问题已保留。请明确选择作为补充发送。")) || error.includes(t("上次发送结果无法确认，草稿已保留。请先核对聊天记录，避免重复发送。"))) && <button type="button" className="text-button" onClick={() => report(rebindGroupDraft(error.includes(t("上次发送结果无法确认，草稿已保留。请先核对聊天记录，避免重复发送。"))))}>{error.includes(t("上次发送结果无法确认，草稿已保留。请先核对聊天记录，避免重复发送。")) ? t("核对后重新发送") : replyMode?.activeRun ? t("作为补充") : automaticComposer(replyMode) ? t("作为新讨论") : t("按当前方式")}</button>}{richDraftError && <div className="error draft-save-error" role="alert">{richDraftError === "draft_capacity_exceeded" ? <><p>{t("草稿未自动保存，仍可直接发送。请保持此页打开，或移除附件后重试。")}</p><details className="draft-save-limits"><summary>{t("本地草稿保存上限")}</summary><p>{t("每个对话最多 32 个附件、64 MB；本机每个主机共 128 MB。此限制不影响直接发送。")}</p></details></> : richDraftError === "draft_metadata_too_large" ? t("引用或附件信息过大，完整草稿尚未自动保存。仍可直接发送，或取消引用、减少附件后重试。") : richDraftError === "draft_record_limit" ? t("本机已达到 1,000 个活跃对话草稿上限。当前内容仍可直接发送，但尚未保存。") : richDraftError === "draft_identity_revoked" ? t("设备授权已失效，新的草稿修改无法保存。请先备份当前内容，再重新配对。") : richDraftError === "draft_changed_elsewhere" ? t("另一窗口已更新此草稿。当前内容仍在此页，请备份后重新打开客户端。") : t("完整草稿未保存，请保持此页打开并重试。") }<button onClick={retryRichDraft}>{t("重试")}</button></div>}<div className="composer-toolbar">{phone && !voiceMode && <button ref={attachments.trigger} className="composer-add" aria-label={t("添加附件")} aria-haspopup="dialog" aria-expanded={attachments.expanded} disabled={connection.isReadOnly || groupSending || uploadProgress !== undefined} onClick={attachments.show}><Plus size={20}/></button>}{!phone && <ComposerAttachmentButton picker={attachments} disabled={connection.isReadOnly || groupSending || uploadProgress !== undefined}/>}{phone ? <VoiceMicButton key={`${voiceKey}:${visible}`} voice={voice} disabled={connection.isReadOnly || !richDraftReady || steeringBusy || uploadProgress !== undefined} start={startHeldVoice} open={() => { setError(""); composer.current?.blur(); setVoiceMode(true); }}/> : <ComposerVoiceButton busy={recording} title={`${t("录制语音")} (${formatShortcut(shortcuts.voice_message, macKeyboard)})`} shortcutKey={shortcutAriaKey(shortcuts.voice_message, macKeyboard)} disabled={connection.isReadOnly || groupSending || uploadProgress !== undefined || !!pane?.microphoneBusy || sideRecording} start={() => { if (pane && !pane.claimMicrophone()) return; setError(""); void voice.start(); }}/>}<>{uploadProgress !== undefined && <button className="composer-cancel-upload" onClick={() => uploadController.current?.abort()} aria-label={t("取消上传")}>{t("取消上传")}</button>}</>{!phone && <button className="icon-button composer-collaborate" title={t("指派给 Bot")} aria-label={t("指派给 Bot")} disabled={connection.isReadOnly || !richDraftReady || uploadProgress !== undefined || recording || !!files.length || !!reply || state.status !== "online"} onClick={() => setDelegation(true)}><BotIcon size={18}/><span>{t("指派")}</span></button>}{!phone && current?.type === "group" && discussionComposer && <DiscussionParticipants key={`${connection.identity.hubPublicKey}:${selected}`} members={discussionMemberOptions} selected={discussionMentionIds} change={ids => { discussionParticipants.change(ids); changeDraft(draft); }} locked={!!replyMode?.activeRun && !discussionNewTopic} disabled={!discussionParticipants.ready || sending || uploadProgress !== undefined}/>}{!phone && current?.type === "group" && !discussionComposer && <><button ref={recipientTrigger} type="button" className={`composer-recipients${recipients.length || defaultAllReplies || defaultDesignatedReply ? "" : " is-empty"}`} aria-label={t("让谁回复：{0}", recipientSummary)} title={t("回复的 Bot")} aria-expanded={menu === "recipients"} aria-controls={menu === "recipients" ? `${menuId}-recipients` : undefined} onClick={() => toggleMenu("recipients")}><AtSign size={14}/><span>{recipientSummary}</span><ChevronDown size={12}/></button>
+        <DesktopMenu id={`${menuId}-recipients`} label={t("回复的 Bot")} open={menu === "recipients"} close={closeMenu} trigger={recipientTrigger} placement="up-start" className="recipient-menu"><p className="desktop-menu-heading"><span>{t("让谁回复")}</span></p>{recipientOptions.map(member => <button key={member.id} role="checkbox" aria-checked={recipients.includes(member.id)} aria-label={member.label} data-menu-keep="" onClick={() => setRecipients(old => old.includes(member.id) ? old.filter(id => id !== member.id) : [...old, member.id])}><span className="recipient-check" aria-hidden="true">{recipients.includes(member.id) && <Check size={13}/>}</span>{<GroupMemberAvatar memberKey={member.id} portrait={current?.remoteAvatarMembers?.find(p => p.memberKey === member.id)} name={member.name} size={20}/>}<span className="desktop-menu-label" title={member.label}>{member.label}</span></button>)}{unavailableRecipients && <button type="button" onClick={() => setRecipients([])}>{t("清除回复选择")}</button>}</DesktopMenu></>}<span className="draft-save-status" hidden={recording || uploadProgress !== undefined || canStopActive} role={draft || draftSaving || draftSaveFailed || richDraftSaving || richDraftError || richDraftContent ? "status" : undefined} aria-label={t("草稿状态")} aria-live={draftSaveNeedsAttention ? "polite" : "off"}>{draftStatusText && <span className={!draftSaveNeedsAttention ? "screen-reader-only" : undefined}>{draftStatusText}</span>}</span><span className={`composer-hint${uploadProgress === undefined && !recording ? canStopActive ? " is-queue" : " is-tip" : ""}`}>{uploadProgress !== undefined ? uploadRecovering ? t("连接中断，等待恢复…") : t("上传 {0}%", Math.round(uploadProgress * 100)) : recording ? t("正在录音…") : current?.type === "group" && sending ? t("正在发送…") : discussionComposer ? discussionSendHint : (piOrOmpDirect || agyChoice || opencodeChoice) && composerQueues ? t("等待当前任务结束后再处理") : codexSupplement ? t("发送可补充当前任务") : continueCurrent ? nativeInput ? queueChosen ? t("等待当前任务结束后再处理") : t("发送后由 CLI 适时读入") : t("发送可补充当前任务") : nativeInput && (files.length || reply) ? t("附件和引用将在当前任务结束后处理") : canStopActive ? t("普通发送将排队") : macKeyboard ? t("Shift / ⌘ + Enter 换行") : t("Shift / Alt + Enter 换行")}</span>{!phone && canStopRoom && <>{!!replying && steeringAvailable && !nativeInput && !continueCurrent && !showSendChoice && !(retainedSteerDirect && draft.trimStart().startsWith("/") && !(piDirect && isPiLiveCommand(draft, nativePiCommands))) && <button className="composer-steer" aria-label={t("引导当前任务")} title={t("补充到当前任务，不改变待执行顺序")} disabled={connection.isReadOnly || !richDraftReady || steeringBusy || uploadProgress !== undefined || recording} onClick={() => report(steer())}>{steeringBusy ? <LoaderCircle size={16} className="spin"/> : <Compass size={16}/>}<span>{t("引导")}</span></button>}<button className={`icon-button composer-stop${canStopRoom ? " is-live" : ""}`} title={composerStopLabel} aria-label={composerStopLabel} disabled={discussionStopping} onClick={() => report(requestComposerStop())}><CircleStop size={19}/></button></>}{usageIndicators}{composerModelControls}{phoneStop ? <button key="stop" className="icon-button composer-stop is-live" title={composerStopLabel} aria-label={composerStopLabel} disabled={discussionStopping} onClick={() => report(requestComposerStop())}><CircleStop size={19}/></button> : <button aria-busy={groupSending || undefined} key="send" className={`send-button${discussionPaused ? " has-discussion-action" : ""}`} aria-label={pane ? t("发送到 {0} · {1}", pane.host.name, current?.title ?? selected) : t("发送消息")} title={groupSending ? t("正在发送…") : composerQueues || nativeWorkOnline && state.promptQueueAvailable ? t("等待当前任务结束后再处理") : discussionComposer ? discussionSendHint : codexSupplement ? t("补充到当前任务，不改变待执行顺序") : continueCurrent ? nativeInput ? nativeInput.sendNow ? t("普通发送，不打断当前任务；Ctrl+Enter 立即发送") : t("普通发送，不打断当前任务") : t("补充当前任务，不停止子代理") : canStopActive ? t("发送消息，任务执行中会排队") : t("发送消息")} disabled={connection.isReadOnly || history.sendBlocked || !richDraftReady || !replyReady || sending || steeringBusy || recording || discussionTransitioning || !discussionSendActionAllowed || (!draft.trim() && !files.length) || uploadProgress !== undefined} onClick={() => report(sendFromComposer())}>{discussionPaused && <span>{discussionSendHint}</span>}{groupSending ? <Hourglass size={18} aria-hidden="true"/> : composerQueues ? <ListOrdered size={18} aria-hidden="true"/> : preferences.palette === "cli" ? <CornerDownLeft size={18} aria-hidden="true"/> : <ArrowUp size={18} aria-hidden="true"/>}</button>}</div></div>}</div></div>}
   </main>
   {terminalEligible && <TerminalPanel connection={connection} conversationId={selected} hostName={hostName} visible={terminalVisible && sideWindowLayout !== "pending"} close={() => setRightMode("side")} onUnauthorized={() => setTerminalAccess({ connection, allowed: false })}/>}
-  {screenOpened && <RemoteScreenPanel connection={connection} hostName={hostName} visible={screenVisible && (!!pane || sideWindowLayout !== "pending")} close={closeScreen} openSettings={() => { setSettingsFromMenu(false); setSettingsSection("screen"); setSettings(true); }}/> }
-  {workbench.controller ? <Suspense fallback={workbenchLoading}><Workbench id={workbenchId} compact={!!pane && paneWorkbenchCompact} controller={workbench.controller} pluginRegistry={activePluginRegistry ?? undefined} visible={workbenchVisible && (phone || sideWindowLayout !== "pending")} phone={phone} onManageFiles={() => { setSettingsFromMenu(false); setSettingsSection("workbench"); setSettings(true); }} onOpenPlugins={() => setPluginsOpen(true)} onAnnotate={annotateWorkbench} onDesignCompose={composeDesign} onCompose={dispatchWidgetCompose} onRequestInstallPlugin={(pluginId) => { setPluginInstallId(pluginId); setPluginsOpen(true); }} onClose={() => { closeWorkbench(); workbenchTrigger.current?.focus({ preventScroll: true }); }}/></Suspense> : !phone && !pane ? workbenchLoading : null}
-  {filesEligible && selected && filesBotId && <WorkspaceFilesPanel id={filesId} connection={connection} conversationId={selected} botId={filesBotId} visible={filesVisible && (phone || sideWindowLayout !== "pending")} phone={phone} turnVersion={messages.length + connection.conversationRevision(selected)} onMentionFile={mentionWorkspaceFile} changesMessage={filesChangesMessage} focusChanges={focusedRunChanges ? filesFocus?.token : undefined} onChangesSeen={onFilesChangesSeen} onClose={() => { setFilesFocus(undefined); setRightMode("side"); filesTrigger.current?.focus({ preventScroll: true }); }}/>}
-  {activePluginRegistry && pluginSideVisible && activePluginRecord && activePluginPanel && <aside id={pluginSidePanelId} ref={pluginSidePanelRef} className="conversation-side-panel plugin-side-panel" hidden={sideWindowLayout === "pending"} aria-label={activePluginPanel.title}><SidePanelResize panel={pluginSidePanelRef} visible={pluginSideVisible && sideWindowLayout !== "pending"} controls={pluginSidePanelId} label={t("调整插件面板宽度")}/><header className="plugin-side-panel-header"><span className="plugin-side-panel-title"><InstalledPluginGlyph plugin={activePluginRecord} contributionId={activePluginPanel.contributionId} size={16}/><strong>{activePluginPanel.title}</strong></span><button type="button" className="icon-button" aria-label={t("关闭侧边面板")} onClick={() => { setRightMode("side"); setActivePluginPanel(undefined); }}><X size={16}/></button></header><div className="plugin-side-panel-body"><PluginSandboxFrame plugin={activePluginRecord} title={activePluginPanel.title} registry={activePluginRegistry} connection={connection} conversationId={selected}/></div></aside>}
-  {pluginRuntimeAvailable && activePluginRegistry && phone && !pane && visible && mobilePluginPanel && mobilePluginRecord?.enabled && <MobilePluginSheet plugin={mobilePluginRecord} contributionId={mobilePluginPanel.contributionId} title={mobilePluginPanel.title} registry={activePluginRegistry} connection={connection} conversationId={selected} close={() => setMobilePluginPanel(undefined)}/>}
+  {screenOpened && <RemoteScreenPanel connection={connection} hostName={hostName} visible={screenVisible && (!!pane || sideWindowLayout !== "pending")} close={() => { closeScreen(); (screenTrigger.current ?? chatMoreTrigger.current)?.focus({ preventScroll: true }); }} openSettings={() => { setSettingsFromMenu(false); setSettingsSection("screen"); setSettings(true); }}/> }
+  {workbench.controller ? <Suspense fallback={workbenchLoading}><Workbench id={workbenchId} compact={!!pane && paneWorkbenchCompact} sidePanel={sidePanelStartPage} controller={workbench.controller} pluginRegistry={activePluginRegistry ?? undefined} visible={workbenchVisible && (phone || sideWindowLayout !== "pending")} phone={phone} onManageFiles={() => { setSettingsFromMenu(false); setSettingsSection("workbench"); setSettings(true); }} onOpenPlugins={() => setPluginsOpen(true)} onAnnotate={annotateWorkbench} onDesignCompose={composeDesign} onCompose={dispatchWidgetCompose} onRequestInstallPlugin={(pluginId) => { setPluginInstallId(pluginId); setPluginsOpen(true); }} onClose={sidePanelChrome ? closeSidePanel : returnFromWorkbench}/></Suspense> : !phone && !pane ? workbenchLoading : null}
+  {filesEligible && selected && filesBotId && <WorkspaceFilesPanel key={JSON.stringify([rightModeScope, filesBotId])} navigation={phone ? undefined : filesNavigation} id={filesId} tabRow={sidePanelTabRow(filesVisible)} filterRequest={filesFilterRequest?.scope === rightModeScope ? filesFilterRequest : undefined} connection={connection} conversationId={selected} botId={filesBotId} visible={filesVisible && (phone || sideWindowLayout !== "pending")} phone={phone} turnVersion={messages.length + connection.conversationRevision(selected)} onMentionFile={mentionWorkspaceFile} changesMessage={filesChangesMessage} focusChanges={focusedRunChanges ? filesFocus?.token : undefined} onClose={sidePanelChrome ? closeSidePanel : () => { setFilesFocus(undefined); setRightMode("side"); }}/>}
+  {/* Keep each open desktop tab in its original conversation. Hiding the guest
+      suspends live tools but keeps in-memory work and pending Bot replies. */}
+  {pluginRuntimeAvailable && [...pluginPanels].map(([scope, panel]) => {
+    const record = pluginStore.installed[panel.pluginId];
+    if (!record || !panelAvailable(scope, panel)) return null;
+    const showing = sidePanelLayout && scope === rightModeScope && pluginSideVisible;
+    const foreground = showing && sideWindowLayout !== "pending";
+    return <aside key={JSON.stringify([scope, panel.pluginId, panel.contributionId])}
+      id={showing ? pluginSidePanelId : undefined} ref={showing ? pluginSidePanelRef : undefined}
+      className="conversation-side-panel plugin-side-panel" hidden={!foreground} inert={!foreground} aria-label={panel.title}>
+      {showing && <SidePanelResize panel={pluginSidePanelRef} visible={foreground} controls={pluginSidePanelId} label={t("调整插件面板宽度")}/>}
+      {showing && sidePanelTabRow(true)}
+      <div className="plugin-side-panel-body">
+        <DesktopPluginPanel key={JSON.stringify([record.installedAt, record.manifest.artifact.sha256, record.grantedCapabilities, record.grantedDomains])}
+          label={[hostName, conversationTitles.get(panel.conversationId), panel.title].filter(Boolean).join(" · ")}
+          closePanel={() => closePluginPanel(scope, panel)} hidePanel={closeSidePanel}
+          plugin={record} title={panel.title} registry={activePluginRegistry} connection={connection}
+          conversationId={panel.conversationId || undefined} pluginAgentVisible={foreground}/>
+      </div>
+    </aside>;
+  })}
+  {pluginRuntimeAvailable && phone && !pane && visible && mobilePluginPanel && mobilePluginRecord?.enabled && <MobilePluginSheet plugin={mobilePluginRecord} contributionId={mobilePluginPanel.contributionId} title={mobilePluginPanel.title} registry={activePluginRegistry} connection={connection} conversationId={current?.id} close={() => setMobilePluginPanel(undefined)}/>}
+  {visible && replacement && replacement.previous === activePluginPanel && <CreationDialog title={t("关闭「{0}」并打开「{1}」？", replacement.previous.title, replacement.next.title)}
+    close={() => setReplacement(undefined)} showHost={false}>
+    <p>{t("关闭后，未保存的进度将丢失。")}</p>
+    <button type="button" onClick={() => setReplacement(undefined)}>{t("取消")}</button>
+    <button type="button" onClick={() => {
+      setDetails(false); closeSearch(); setActivePluginPanel(replacement.next); setRightMode("plugin"); setReplacement(undefined);
+    }}>{t("关闭并继续")}</button>
+  </CreationDialog>}
   {pluginsOpen && <PluginsModal platform={phone ? "phone" : "desktop"} registry={activePluginRegistry} connection={connection} initialInstallId={pluginInstallId} close={() => { setPluginsOpen(false); setPluginInstallId(undefined); }} onOpenContribution={openPluginContribution}/>}
-  {side.shown && sideEligible && <SideConversation key={side.scope} side={side} appearance={`${preferences.palette}:${preferences.fontSize}`} mainRecording={recording} recordingChanged={setSideRecording} online={state.status === "online" && !!activeBot?.online} visible={sideVisible && sideWindowLayout !== "pending"} trigger={sideTrigger} close={() => { void side.close(); }} returnToComposer={() => composer.current?.focus({ preventScroll: true })} insert={text => { changeDraft(`${draft}${draft ? "\n\n" : ""}${text.split("\n").map(line => `> ${line}`).join("\n")}`); composer.current?.focus({ preventScroll: true }); }}/>}
+  {side.shown && sideEligible && <SideConversation key={side.scope} tabRow={sidePanelTabRow(sideVisible)} side={side} appearance={`${preferences.palette}:${preferences.fontSize}`} mainRecording={recording} recordingChanged={setSideRecording} online={state.status === "online" && !!activeBot?.online} visible={sideVisible && sideWindowLayout !== "pending"} trigger={sideTrigger} close={() => { void side.close(); }} returnToComposer={() => composer.current?.focus({ preventScroll: true })} insert={text => { changeDraft(`${draft}${draft ? "\n\n" : ""}${text.split("\n").map(line => `> ${line}`).join("\n")}`); composer.current?.focus({ preventScroll: true }); }}/>}
   {workspaceVisible && current && <ConversationWorkspace id={workspaceId} connection={connection} conversation={current} group={group} bots={state.bots} botLabels={labels} hostName={hostName} connectionSummary={connectionSummary} contextUsage={current.type === "direct" && current.botIds.length === 1 ? usage.context : undefined} quotaUsage={current.type === "direct" && current.botIds.length === 1 ? usage.quota : undefined} streamingBots={streamingBots} messages={messages} messagesReady={messagesReady} comms={workspaceComms.data} commsLoading={workspaceComms.loading} commsError={workspaceComms.error} onRefreshComms={() => { void workspaceComms.refresh(); }} returnFocus={workspaceRailTrigger} takeFocus={workspaceTakesFocus} onClose={closeWorkspace} onJumpConversation={(conversationId, messageId) => {
     // The rail can be a little behind: the other conversation may have been deleted or left since it was read.
     if (!conversations.some(item => item.id === conversationId)) { setError(t("协作对话已不存在，或当前不可访问。")); void workspaceComms.refresh(); return; }
@@ -2969,10 +3314,10 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
   {details && current && chatVisible && !searching && <ConversationDetails globalChanges={globalModelChanges} historySource={conversations.find(value => value.id === current.historyOrigin?.sourceConversationId)} openHistorySource={id => { setDetails(false); selectChat(id); }} key={`details:${current.id}`} suspended={manage || !!conversationFiles || fileCenter || capabilities || operations || resourcesOpen || settings} phone={phone} browseBot={phone ? browseBotConversations : undefined} returnFocus={detailTrigger} connection={connection} conversation={current} group={group} groupMembers={groupMembers} bots={state.bots} hostName={hostName} connectionSummary={connectionSummary} close={() => setDetails(false)} newChat={botId => { setDetails(false); setNewChat({ kind: "direct", botId }); }} open={(destination, botId) => { setDetailBot(botId); if (destination === "manage") setManage(true); else if (destination === "conversation-files") setConversationFiles(current); else if (destination === "files") setFileCenter(true); else if (destination === "capabilities") setCapabilities(true); else if (destination === "operations") { const bot = state.bots.find(value => value.id === botId); setOperationBot(bot ? { botId: bot.id, name: labels.get(bot.id) ?? bot.name, view: "dashboard" } : undefined); setOperations(true); } else { setSettingsSection("connection"); setSettings(true); } }}/>}
   {phone && !discussionComposer && menu === "recipients" && <CreationDialog title={t("回复的 Bot")} closeLabel={t("关闭回复选择")} close={closeMenu} returnFocus={recipientTrigger}><div className="mobile-chat-action-list">{recipientOptions.map(member => <button key={member.id} role="checkbox" aria-label={member.label} aria-checked={recipients.includes(member.id)} onClick={() => setRecipients(old => old.includes(member.id) ? old.filter(id => id !== member.id) : [...old, member.id])}><span className="recipient-check" aria-hidden="true">{recipients.includes(member.id) && <Check size={14}/>}</span>{<GroupMemberAvatar memberKey={member.id} portrait={current?.remoteAvatarMembers?.find(p => p.memberKey === member.id)} name={member.name} size={26}/>}{member.bot && !member.source ? <BotName id={member.botId} name={member.name} bot={member.bot}/> : <span>{member.label}</span>}</button>)}{unavailableRecipients && <button type="button" onClick={() => setRecipients([])}>{t("清除回复选择")}</button>}</div><button className="primary full" onClick={closeMenu}>{t("完成")}</button></CreationDialog>}
   {attachments.input}{attachments.sheet}
-  {delegation && current && <DelegationDialog key={current.id} connection={connection} bots={state.bots} members={current.botIds} initialBot={recipients.length === 1 && current.botIds.includes(recipients[0]!) ? recipients[0] : current.botIds[0]} initialMode={delegation} prompt={draft} changePrompt={changeDraft} close={() => setDelegation(undefined)} createBot={() => { setDelegation(undefined); setNewBot(true); }} send={async (text, botId, clientMsgId) => {
+  {delegation && current && <AssignDialog key={current.id} connection={connection} bots={state.bots} members={current.botIds} initialBot={recipients.length === 1 && current.botIds.includes(recipients[0]!) ? recipients[0] : current.botIds[0]} hostName={state.hostProfile?.name || state.network?.host.name} owner={state.user?.role === "owner"} prompt={draft} changePrompt={changeDraft} close={() => setDelegation(false)} createBot={() => { setDelegation(false); setNewBot(true); }} send={async (text, botId, clientMsgId) => {
     const revision = draftRevision.current, sentDraft = draft;
     await connection.send({ v: 1, type: "message.send", conversationId: current.id, clientMsgId, text, attachments: [], mentions: wireRecipients([botId]) });
-    // The wire command adds /ask, /fan, etc.; the saved draft contains only the prompt.
+    // The sent text adds the assignment line; the saved draft contains only the prompt.
     if (draftRevision.current === revision) { setDraft(""); await clearSentDraft(current.id, sentDraft); }
     setRecipients([botId]);
   }}/>}
@@ -3040,7 +3385,7 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
       {phoneEffortBot && phoneEffortSummary && <button aria-label={t("此对话思考强度")} className="action-with-note" onClick={() => { setChatActions(false); setConversationEffortDialog(true); }}><Zap size={20}/><span className="action-text"><span className="action-label">{t("此对话思考强度")}</span><small className="action-note">{phoneEffortSummary.summary}</small></span><ChevronRight className="action-chevron" size={18}/></button>}
       <MobileSpeedActionRow bot={composerBot} available={!!state.speedSettingsAvailable} owner={state.user?.role === "owner" && !connection.isReadOnly} online={state.status === "online" && !!composerBot?.online && !connection.isReadOnly} onOpen={() => { setChatActions(false); setMobileSpeedOpen(true); }}/>
       <button disabled={!conversationBots.length} aria-label={t("Bot 设置")} className="action-with-note" onClick={() => { setChatActions(false); showBotSettings(conversationBots.map(bot => bot.id), chatMoreTrigger.current); }}><Settings size={20}/><span className="action-text"><span className="action-label">{t("Bot 设置")}</span><small className="action-note">{t("思考强度与审批权限")}</small></span></button>
-      <button disabled={connection.isReadOnly || !richDraftReady || uploadProgress !== undefined || recording || !!files.length || !!reply || state.status !== "online"} onClick={() => { setChatActions(false); setDelegation("ask"); }}><BotIcon size={20}/>{t("发起 Bot 协作")}</button>
+      <button disabled={connection.isReadOnly || !richDraftReady || uploadProgress !== undefined || recording || !!files.length || !!reply || state.status !== "online"} onClick={() => { setChatActions(false); setDelegation(true); }}><BotIcon size={20}/>{t("指派给 Bot")}</button>
       <button onClick={() => { setChatActions(false); setConversationFiles(current); }} disabled={!current}><FolderOpen size={20}/>{t("文件")}</button>
       <button onClick={() => { setChatActions(false); setDetails(true); }}><Settings size={20}/>{t("对话详情")}</button>
       <HistoryForkMenu phone action={history.fork && { ...history.fork, run: origin => { setChatActions(false); history.fork!.run(origin); } }}/>
@@ -3048,8 +3393,9 @@ export function Workspace({ connection, forget, shell, pane }: WorkspaceProps) {
     </div>
     <div className="mobile-chat-action-list">
       {filesEligible && <button onClick={() => { setChatActions(false); openFiles(); }}><Folder size={20}/><span className="action-label">{t("工作区文件")}</span><ChevronRight className="action-chevron" size={18}/></button>}
-      {!pane&&isMobileScreenApp()&&<button onClick={()=>{setChatActions(false);openScreen();}}><MonitorPlay size={20}/><span className="action-label">{t("查看屏幕")}</span><ChevronRight className="action-chevron" size={18}/></button>}
-      {!pane&&isMobileScreenApp()&&<button onClick={()=>{setChatActions(false);setSettingsFromMenu(true);setSettingsSection("screen");setSettings(true);}}><MonitorCog size={20}/><span className="action-label">{t("屏幕控制设置")}</span><ChevronRight className="action-chevron" size={18}/></button>}
+      {mobileScreenActions && workbenchEligible && <button onClick={() => { setChatActions(false); void openWorkbench().catch(reportWorkbenchOpenError); }}><Monitor size={20}/><span className="action-label">{t("工作台")}</span><ChevronRight className="action-chevron" size={18}/></button>}
+      {mobileScreenActions && <button onClick={() => { setChatActions(false); openScreen(); }}><RemoteScreenIcon size={20}/><span className="action-label">{t("查看屏幕")}</span><ChevronRight className="action-chevron" size={18}/></button>}
+      {mobileScreenActions && <button onClick={() => { setChatActions(false); setSettingsFromMenu(true); setSettingsSection("screen"); setSettings(true); }}><MonitorCog size={20}/><span className="action-label">{t("屏幕控制设置")}</span><ChevronRight className="action-chevron" size={18}/></button>}
       {phone && usage.quota && <button aria-label={t("额度")} aria-describedby={`${chatActionNote}-quota`} onClick={openQuotaDetails}><QuotaBattery left={usage.quota.left} stale={usage.quota.stale}/><span className="action-label">{t("额度")}</span><span id={`${chatActionNote}-quota`} className="action-value" data-tone={usage.quota.stale ? undefined : usageTone(usage.quota.left)} data-stale={usage.quota.stale ? "true" : undefined}>{usage.quota.left}%</span><ChevronRight className="action-chevron" size={18}/></button>}
       <button aria-label={t("打开连接设置")} aria-describedby={`${chatActionNote}-connection`} onClick={() => { setChatActions(false); setSettingsFromMenu(true); setSettingsSection("connection"); setSettings(true); }}>{state.status === "online" ? <Wifi size={20}/> : <WifiOff size={20}/>}<span className="action-label">{t("连接状态与线路")}</span><span id={`${chatActionNote}-connection`} className="action-value">{connectionSummary}</span><ChevronRight className="action-chevron" size={18}/></button>
       <button onClick={() => { setChatActions(false); setArchives(true); }}><Archive size={20}/><span className="action-label">{t("已归档对话")}</span>{archivedChats.length > 0 && <span className="action-value">{archivedChats.length}</span>}<ChevronRight className="action-chevron" size={18}/></button>

@@ -1,5 +1,5 @@
 import { preparePairing } from "./fixtures/pairing-invite.js";
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
@@ -16,9 +16,46 @@ async function pair(page: Page, hub: HubServer, name: string) {
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
   await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
 }
-// Electron trafficLightPosition 18,21 draws three 14px buttons from x 18 to 77, y 21 to 34.
-const controls = [[19, 22], [25, 28], [48, 28], [71, 28], [77, 34]] as const;
+// Electron trafficLightPosition 18,17 draws three 14px buttons from x 18 to 77, y 17 to 30.
+const controls = [[19, 18], [25, 24], [48, 24], [71, 24], [77, 30]] as const;
 const underControls = (page: Page) => page.evaluate(points => points.map(([x, y]) => document.elementFromPoint(x, y)?.closest("button,a,input,select,textarea,[role=button],[role=tab]")?.outerHTML.slice(0, 80) ?? null), controls);
+
+async function checkChatHeaderAlignment(page: Page) {
+  const shell = page.locator(".host-workspace:not([hidden]) > .app-shell");
+  const brand = shell.locator(":scope > .sidebar > .brand");
+  const header = shell.locator(":scope > .conversation-main > .conversation-header");
+  await expect(brand).toHaveCSS("height", "48px");
+  await expect(header).toHaveCSS("height", "48px");
+  const box = async (locator: Locator) => {
+    await expect(locator).toBeVisible();
+    return (await locator.boundingBox())!;
+  };
+  const title = await box(brand.locator(".wordmark-text"));
+  const toggle = await box(brand.locator(".sidebar-toggle"));
+  const glyph = await box(brand.locator(".sidebar-toggle > svg"));
+  const team = await box(brand.locator(".agent-bus-entry"));
+  const create = await box(brand.locator(".sidebar-create-trigger"));
+  const avatar = await box(header.locator(".chat-identity > .profile-avatar"));
+  const tools = await box(header.locator(".side-panel-trigger"));
+  const mid = (rect: { y: number; height: number }) => rect.y + rect.height / 2;
+  for (const item of [title, toggle, team, create, tools]) {
+    expect(Math.abs(mid(item) - mid(avatar))).toBeLessThanOrEqual(1);
+  }
+  expect(toggle.x).toBeGreaterThanOrEqual(title.x + title.width - 0.5);
+  expect(toggle.x - title.x - title.width).toBeLessThanOrEqual(4);
+  // Leave breathing room after the wordmark. Only the ink moves down,
+  // keeping the hit target on the same centre line as the other buttons.
+  const gap = glyph.x - title.x - title.width;
+  expect(gap).toBeGreaterThanOrEqual(9);
+  expect(gap).toBeLessThanOrEqual(10.5);
+  expect(mid(glyph) - mid(toggle)).toBeCloseTo(1);
+  expect(toggle.height).toBe(32);
+  expect(toggle.width).toBeGreaterThanOrEqual(26);
+  expect(team.x).toBeGreaterThanOrEqual(toggle.x + toggle.width - 0.5);
+  expect(create.x).toBeGreaterThanOrEqual(team.x + team.width - 0.5);
+  const row = await box(brand);
+  expect(Math.abs(row.x + row.width - create.x - create.width)).toBeLessThanOrEqual(1);
+}
 
 test("host notices above the title bar exclude only their own rectangle from native dragging", async ({ page, browserName }) => {
   test.skip(browserName !== "chromium", "Electron's app-region property belongs to Chromium");
@@ -169,7 +206,12 @@ test("the macOS overlay title bar keeps the traffic lights clear in every deskto
     // Wide: the lights sit in the brand row; the host filter and search start below it.
     expect(await underControls(page)).toEqual([null, null, null, null, null]);
     expect(await brand.locator(":scope>*").first().evaluate(node => node.getBoundingClientRect().left)).toBeGreaterThanOrEqual(88);
-    expect(await page.locator(".host-controls").filter({ visible: true }).first().evaluate(node => node.getBoundingClientRect().top)).toBeGreaterThanOrEqual(56);
+    await checkChatHeaderAlignment(page);
+    const rowBottom = await brand.evaluate(node => node.getBoundingClientRect().bottom);
+    expect(await page.locator(".host-controls").filter({ visible: true }).first().evaluate(node => node.getBoundingClientRect().top)).toBeGreaterThanOrEqual(rowBottom);
+    const productName = brand.locator(".wordmark-text");
+    await expect(productName).toBeVisible();
+    expect(await productName.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     // Team work covers the window; its top bar starts after the lights too.
     await brand.getByRole("button", { name: "打开 Team work", exact: true }).click();
     const back = page.getByRole("region", { name: "Team work" }).getByRole("button", { name: "返回聊天", exact: true });
@@ -203,15 +245,25 @@ test("the macOS overlay title bar keeps the traffic lights clear in every deskto
     await expect(menu.getByRole("button").first()).toBeFocused();
     await page.keyboard.press("Escape"); await expect(menu).toHaveCount(0);
     await expect(brand.getByRole("button", { name: "新建", exact: true })).toBeFocused();
-    // At the sidebar's supported minimum, the wordmark must not paint over
-    // the Agent Bus control after the native buttons consume their space.
+    // At minimum width the native lights and all three controls take priority.
     const separator = shell.getByRole("separator", { name: "调整侧栏宽度", exact: true });
     await separator.focus(); await page.keyboard.press("Home");
     await expect(separator).toHaveAttribute("aria-valuenow", "200");
-    const wordmark = brand.locator(".wordmark-text");
-    await expect(wordmark).toHaveCSS("overflow", "hidden");
-    await expect(wordmark).toHaveCSS("text-overflow", "ellipsis");
-    expect(await wordmark.evaluate(node => node.getBoundingClientRect().right)).toBeLessThanOrEqual(await brand.getByRole("button", { name: "打开 Team work", exact: true }).evaluate(node => node.getBoundingClientRect().left));
+    await expect(productName).toBeHidden();
+    const team = brand.getByRole("button", { name: "打开 Team work", exact: true });
+    expect(await team.evaluate(el => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(88);
+    await expect(team.locator(".teamwork-entry-label")).toBeVisible();
+    const collapse = brand.getByRole("button", { name: "收起侧栏", exact: true });
+    const toggle = await collapse.boundingBox();
+    expect(toggle!.x).toBeGreaterThanOrEqual(88);
+    expect(toggle!.x + toggle!.width).toBeLessThanOrEqual((await team.boundingBox())!.x + 0.5);
+    const right = await brand.locator(".sidebar-create-trigger").evaluate(el => el.getBoundingClientRect().right);
+    expect(right).toBeLessThanOrEqual(await separator.evaluate(el => el.getBoundingClientRect().left));
+    await collapse.click();
+    await expect(brand).toBeHidden();
+    expect(await underControls(page)).toEqual([null, null, null, null, null]);
+    await shell.getByRole("button", { name: "展开侧栏", exact: true }).click();
+    await expect(brand).toBeVisible();
     await separator.dblclick();
     // Mid-width with details open hides the sidebar; the header takes the corner.
     await page.setViewportSize({ width: 1000, height: 760 });
@@ -258,4 +310,170 @@ test("only the visible Mac image title row receives pointer input; fullscreen an
     // Controls still receive clicks instead of inheriting a drag surface.
     await viewer.getByRole("button", { name: "关闭", exact: true }).click(); await expect(viewer).toHaveCount(0);
   } finally { await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("the Windows overlay reserves the right edge for native buttons as the visible pane changes", async ({ browser }) => {
+  const fixture = await import("./fixtures/workspace-rail.js");
+  const hub = await fixture.makeHub("zh");
+  const { page, context } = await fixture.newPage(browser, "zh", { width: 1240, height: 780 });
+  try {
+    await fixture.pair(page, hub, "zh");
+    await fixture.openConv(page, hub.mainTitle);
+    const click = (name: string) => page.getByRole("button", { name, exact: true }).filter({ visible: true }).first().click();
+    await page.evaluate(() => {
+      document.documentElement.dataset.desktopEngine = "electron";
+      document.documentElement.dataset.windowChrome = "windows-overlay";
+    });
+    // Chromium without a native overlay uses the fallback 144px button width.
+    const covered = () => page.evaluate(() => {
+      const top = innerWidth <= 760 ? 32 : 48;
+      const hits = new Set<string>();
+      for (let y = 3; y < top; y += 6) for (let x = innerWidth - 142; x < innerWidth; x += 6) {
+        const button = document.elementFromPoint(x, y)?.closest("button, input, select, a, [role=button]");
+        if (button) hits.add(button.getAttribute("aria-label") || button.className || button.textContent || "unknown");
+      }
+      return [...hits];
+    });
+    const clear = () => expect.poll(covered, { timeout: 4000 }).toEqual([]);
+    const header = page.locator(".conversation-main>.conversation-header:visible").first();
+    await expect(header).toHaveCSS("padding-right", "160px");
+    await checkChatHeaderAlignment(page);
+    await clear();
+    await click("会话工作区");
+    await expect(page.locator(".workspace-rail-header:visible")).toBeVisible();
+    await expect(header).toHaveCSS("padding-right", "16px");
+    await clear();
+    await click("刷新工作区");
+    await click("会话工作区");
+    await expect(page.locator(".workspace-rail-header:visible")).toHaveCount(0);
+    await click("侧边栏");
+    const sidePanel = page.getByRole("complementary", { name: "工作台", exact: true });
+    const toolbar = sidePanel.locator(".workbench-tabrow");
+    const actions = toolbar.locator(".workbench-tab-actions");
+    const expectToolbarLayout = async (twoRows: boolean, tabrow = toolbar) => {
+      await expect.poll(() => tabrow.evaluate((row, twoRows) => {
+        const bounds = row.getBoundingClientRect();
+        const group = row.querySelector(".workbench-tab-actions")!.getBoundingClientRect();
+        const tabs = row.querySelector(".workbench-tab-strip")!.getBoundingClientRect();
+        const buttons = [...row.querySelectorAll(".workbench-tab-actions > button")];
+        const rowEnd = bounds.top >= 48 ? bounds.right : Math.min(bounds.right, innerWidth - 144);
+        const contentEnd = twoRows ? Math.max(...buttons.map(button => button.getBoundingClientRect().right)) : tabs.right;
+        const hit = document.elementFromPoint((contentEnd + rowEnd) / 2, group.top + group.height / 2);
+        return {
+          actionsAtLeft: Math.abs(group.left - bounds.left) < 1
+            && Math.abs(buttons[0]!.getBoundingClientRect().left - bounds.left - 4) < 1,
+          tabPlacement: twoRows ? tabs.top >= group.bottom && Math.abs(tabs.left - bounds.left) < 1
+            : tabs.left >= group.right && Math.abs(tabs.top - group.top) < 1,
+          buttonsReachable: buttons.every(button => {
+            const rect = button.getBoundingClientRect();
+            return rect.right <= rowEnd && Math.abs(rect.top + rect.height / 2 - (group.top + group.height / 2)) < 1
+              && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+          }),
+          blankGap: rowEnd - contentEnd >= (twoRows ? 5 : 15) && !!hit && row.contains(hit) && !hit.closest("button, [role=tablist]"),
+        };
+      }, twoRows)).toEqual({ actionsAtLeft: true, tabPlacement: true, buttonsReachable: true, blankGap: true });
+    };
+    const expectPopoverInPanel = async (popover: Locator) => {
+      await expect(popover).toBeVisible();
+      await expect.poll(() => popover.evaluate(node => {
+        const row = node.closest(".workbench-tabrow")!.getBoundingClientRect();
+        const panel = node.closest(".workbench")!.getBoundingClientRect();
+        const box = node.getBoundingClientRect();
+        return box.left >= panel.left && box.right <= panel.right && box.top >= row.bottom
+          && box.bottom <= panel.bottom && node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+      })).toBe(true);
+    };
+    const checkDisclosures = async () => {
+      const allTabs = actions.getByRole("button", { name: "全部标签和已关闭内容", exact: true });
+      const menu = actions.getByRole("menu");
+      await allTabs.press("Enter");
+      await expectPopoverInPanel(menu);
+      await expect(menu.getByRole("button").first()).toBeFocused();
+      await expect(menu.getByRole("button", { name: "First.md", exact: true })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(menu).toHaveCount(0);
+      await expect(allTabs).toBeFocused();
+      const split = actions.getByRole("button", { name: "分屏", exact: true });
+      const picker = actions.getByRole("dialog", { name: "选择分屏标签", exact: true });
+      await split.click();
+      await expectPopoverInPanel(picker);
+      await expect(picker.getByRole("checkbox", { name: "Second.md", exact: true })).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(picker).toHaveCount(0);
+      await expect(split).toBeFocused();
+    };
+    await expect(sidePanel).toBeVisible();
+    const closeTab = sidePanel.getByRole("button", { name: "关闭新标签页", exact: true });
+    await expect(closeTab).toBeVisible();
+    for (const width of [1240, 950, 761]) {
+      await page.setViewportSize({ width, height: 780 });
+      await clear();
+      await expectToolbarLayout(true);
+      // A clipped tab can pass toBeVisible() and click() can scroll it into view.
+      // Check the label and the close target before any interaction.
+      await expect.poll(() => closeTab.evaluate(close => {
+        const tabs = close.closest(".workbench-tabs")!.getBoundingClientRect();
+        const tab = close.previousElementSibling!.getBoundingClientRect();
+        const box = close.getBoundingClientRect();
+        return tab.left >= tabs.left && box.right <= tabs.right
+          && close.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      })).toBe(true);
+    }
+    await closeTab.click();
+    await expect(sidePanel).toHaveCount(0);
+    await page.setViewportSize({ width: 1240, height: 780 });
+    await click("侧边栏");
+    await expect(sidePanel).toBeVisible();
+    const notes = ["First", ...Array.from({ length: 6 }, (_, index) => `Long layout fixture tab ${index + 1}`), "Second"];
+    await sidePanel.locator('input[accept^=".md"]').setInputFiles(notes.map(name => ({
+      name: `${name}.md`, mimeType: "text/markdown", buffer: Buffer.from(`# ${name}\n`),
+    })));
+    await expect(sidePanel.getByRole("tab", { name: "Second.md", exact: true })).toHaveAttribute("aria-selected", "true");
+    await page.setViewportSize({ width: 761, height: 780 });
+    await expectToolbarLayout(true);
+    await checkDisclosures();
+    await clear();
+    await page.setViewportSize({ width: 1440, height: 780 });
+    const divider = sidePanel.getByRole("separator", { name: "调整工作台宽度", exact: true });
+    await divider.press("End");
+    await expectToolbarLayout(false);
+    await expect.poll(() => toolbar.getByRole("tablist").evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+    await checkDisclosures();
+    await clear();
+    await actions.getByRole("button", { name: "展开到主区", exact: true }).click();
+    await expect(sidePanel).toHaveClass(/workbench-wide/);
+    await expectToolbarLayout(false);
+    await checkDisclosures();
+    await clear();
+    await actions.getByRole("button", { name: "返回右侧", exact: true }).click();
+    await sidePanel.getByRole("tab", { name: "文件", exact: true }).click();
+    const files = page.locator("aside.workspace-files-panel");
+    await expect(files).toBeVisible();
+    const filesToolbar = files.locator(".side-panel-tabrow");
+    await expect(filesToolbar.getByRole("tab", { name: "文件", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expectToolbarLayout(false, filesToolbar);
+    await expect.poll(() => filesToolbar.getByRole("tablist").evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+    await clear();
+    await page.setViewportSize({ width: 761, height: 780 });
+    await expectToolbarLayout(true, filesToolbar);
+    await clear();
+    await filesToolbar.getByRole("button", { name: "返回聊天", exact: true }).press("Enter");
+    await expect(files).toBeHidden();
+    await expect(header.getByRole("button", { name: "侧边栏", exact: true })).toBeFocused();
+    await page.setViewportSize({ width: 1240, height: 780 });
+    await page.evaluate(() => { document.documentElement.dataset.windowFullscreen = "true"; });
+    await expect(header).toHaveCSS("padding-right", "16px");
+    await page.evaluate(() => { delete document.documentElement.dataset.windowFullscreen; });
+    for (const width of [900, 600, 1240]) {
+      await page.setViewportSize({ width, height: 780 });
+      await clear();
+    }
+    await click("打开 Team work");
+    await expect(page.locator(".teamwork-topbar")).toBeVisible();
+    await expect(page.locator(".teamwork-topbar")).toHaveCSS("margin-right", "144px");
+    await clear();
+  } finally {
+    await context.close();
+    await fixture.closeHub(hub);
+  }
 });

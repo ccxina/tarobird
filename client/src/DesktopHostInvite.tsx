@@ -7,6 +7,7 @@ import { ConnectionInviteCode } from "./ConnectionInviteCode.js";
 import { WindowsFirewallNotice } from "./WindowsFirewallNotice.js";
 import { describeNetworkCandidate } from "./network-address-label.js";
 import { connectionPairingPayload } from "./pairing-link.js";
+import { routeSelfCheckConflictMessage } from "./route-self-check.js";
 import { useDesktopHostAccess, type DesktopHostAccessReady } from "./useDesktopHostAccess.js";
 import { t, useLocale } from "./i18n.js";
 import "./desktop-host.css";
@@ -38,6 +39,7 @@ export function DesktopHostInvite({
     routes,
     candidates,
     windowsFirewall,
+    routeConflicts,
     selected,
     setSelected,
     publishedRoute,
@@ -111,6 +113,7 @@ export function DesktopHostInvite({
       <button type="button" disabled={busy || publishingRoute || disabled} onClick={() => void prepare()}>{purpose === "network" ? t("重新准备线路") : t("网络变了？重新准备线路")}</button>
     </>}
     {!compact && purpose === "pairing" && (method === "tailscale" ? <p className="settings-note">{t("手机已经配对过？在手机「连接状态与线路」中点击「扫描二维码更新连接」，若尚未自动同步地址，可扫描这里的码添加线路，无需重新配对。")}</p> : <p className="muted">{t("局域网二维码不支持手机流量直连。外出使用请选择「Tailscale 异地连接」，或在「连接状态与线路」中配置 VPS 中转。")}</p>)}
+    {routeConflicts.map(conflict => <p key={conflict.url} className="settings-warning" role="alert">{routeSelfCheckConflictMessage(conflict)}</p>)}
     {unavailableRouteCount > 0 && <p className="settings-note" role="status">{t("{0} 个地址暂未就绪，已显示可用地址。", unavailableRouteCount)}</p>}
     {error && <p className="error-text" role="alert">{error}</p>}
   </section>;

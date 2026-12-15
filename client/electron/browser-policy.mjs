@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 // Policy for workbench web sessions. These sessions never receive the App's
 // protocols, preload, permission grants or network policy (`secureSession`).
 const EXTERNAL = new Set(['mailto:', 'tel:', 'sms:']);
-/** Google account/authorization pages must use the system browser, not an
- * application-controlled Electron page. Match the origin, never a substring. */
+/** Exact HTTPS Google Accounts origin. User-driven sign-in loads directly in
+ * the managed tab/popup; Bot-driven actions stop for the user (`needs_user`). */
 export function isGoogleSignInURL(raw) {
   try {
     const url = new URL(raw);

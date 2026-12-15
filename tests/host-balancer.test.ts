@@ -304,6 +304,52 @@ describe("Auto-select Host load balancing (#88)", () => {
       defaults: { model: longPiModel, effort: "", permission: "bypass" },
     });
 
+    // OpenCode supports >128-char provider/model IDs, validates format, and checks ready catalog membership
+    const longOpenCodeModel = `openrouter/${"a".repeat(160)}`;
+    const openCodeEntry: BotCatalog["engines"][number] = {
+      id: "opencode",
+      available: true,
+      catalogStatus: "ready",
+      defaultModel: "",
+      defaultEffort: "",
+      permissions: { defaultChoice: "normal", choices: [] },
+      models: [
+        { id: "openai/gpt-5.4", provider: "openai", modelId: "gpt-5.4", efforts: ["", "high"] },
+        { id: longOpenCodeModel, provider: "openrouter", modelId: "a".repeat(160), efforts: ["", "low"] },
+      ],
+    };
+    expect(resolveCatalogBotDefaults("opencode", openCodeEntry, longOpenCodeModel)).toEqual({
+      ok: true,
+      defaults: { model: longOpenCodeModel, effort: "", permission: "normal" },
+    });
+    expect(resolveCatalogBotDefaults("opencode", openCodeEntry, "")).toEqual({
+      ok: true,
+      defaults: { model: "", effort: "", permission: "normal" },
+    });
+    expect(resolveCatalogBotDefaults("opencode", openCodeEntry, "invalid-no-slash")).toEqual({
+      ok: false,
+      reason: "engine_unavailable",
+    });
+    expect(resolveCatalogBotDefaults("opencode", openCodeEntry, "openai/not-in-catalog")).toEqual({
+      ok: false,
+      reason: "engine_unavailable",
+    });
+    expect(resolveCatalogBotDefaults("opencode", { ...openCodeEntry, catalogStatus: "unavailable" }, "invalid-no-slash")).toEqual({
+      ok: false,
+      reason: "engine_unavailable",
+    });
+    expect(resolveCatalogBotDefaults("opencode", { ...openCodeEntry, catalogStatus: "unavailable" }, "openai/custom-model")).toEqual({
+      ok: true,
+      defaults: { model: "openai/custom-model", effort: "", permission: "normal" },
+    });
+
+    // omp also supports >128-char model IDs
+    const longOmpModel = `provider/${"o".repeat(160)}`;
+    expect(resolveCatalogBotDefaults("omp", { ...catalog.engines[1]!, id: "omp", models: [{ id: longOmpModel, efforts: [""] }] }, longOmpModel)).toEqual({
+      ok: true,
+      defaults: { model: longOmpModel, effort: "", permission: "bypass" },
+    });
+
     // Existing usable external Bot stays eligible even when catalog says available=false
     const external = evaluateHostEngineCandidate({
       engine: "claude",

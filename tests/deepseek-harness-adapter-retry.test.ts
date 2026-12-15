@@ -105,6 +105,8 @@ describe("DeepSeek Harness native transient retry receipts", () => {
     ["context", { message: "Context window exceeded", code: "CONTEXT_WINDOW_EXCEEDED" }],
     ["empty response", { message: "Empty response", code: "EMPTY_RESPONSE" }],
     ["tool activation", { message: "Tool could not be activated", code: "TOOL_ACTIVATION_FAILED" }],
+    ["tool registry", { message: "The selected tool registry is unavailable", code: "TOOL_REGISTRY_UNAVAILABLE" }],
+    ["invalid tool arguments", { message: "Tool call \"write\": Tool arguments must be a JSON object\n\nReceived arguments:\n[\"synthetic private argument\"]", code: "INVALID_TOOL_ARGUMENTS" }],
     ["unknown", { message: "503 Service Unavailable, server overloaded", code: "UNKNOWN" }],
   ])("keeps %s failures fatal", async (_label, failure) => {
     const { adapter, gateway, start, prompted } = boot();
@@ -118,6 +120,8 @@ describe("DeepSeek Harness native transient retry receipts", () => {
     expect(error).not.toBeInstanceOf(EngineRetryableError);
     expect(error).toBeInstanceOf(DeepSeekHarnessRunFailure);
     expect(error).toMatchObject({ origin: "turn-end", status: "error", code: failure.code });
+    expect(String(error)).not.toContain("synthetic private argument");
+    expect(gateway.calls.filter(call => call.method === "session.prompt")).toHaveLength(1);
     await adapter.destroy();
   });
 

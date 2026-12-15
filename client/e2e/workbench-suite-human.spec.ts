@@ -35,7 +35,7 @@ async function fixture(page: Page) {
   await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner"); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
   await waitForClientOnline(page); await showDisconnectedBots(page); await selectConversation(page, conversation.title);
   const broker = (hub as unknown as { workbench: WorkbenchBroker }).workbench, actor = { userId: "owner", conversationId: conversation.id, validate: async () => undefined };
-  await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(panel(page)).toBeVisible();
+  await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(panel(page)).toBeVisible();
   await expect.poll(async () => (await workbenchContentTargets(broker, actor)).length).toBe(1);
   return { hub, conversation, targets: () => workbenchContentTargets(broker, actor), command: (request: WorkbenchRequest) => broker.request(actor, request), close: async () => { await page.close({ runBeforeUnload: false }); await hub.close(); await rm(directory, { recursive: true, force: true }); } };
 }
@@ -96,7 +96,7 @@ test("bilingual PPT manual typing, close/reopen and imported backup preserve con
   const bytes=await readFile((await saved.path())!);const backup=JSON.parse(bytes.toString());expect(backup.document.format).toBe("slides");
   await panel(page).locator('input[accept=".tarobot-design.json"]').setInputFiles({name:"季度副本 English.tarobot-design.json",mimeType:"application/json",buffer:bytes});
   await expect(panel(page).getByRole("tab",{name:title,exact:true})).toHaveCount(2);await expect(editor.getByText(edited,{exact:true}).first()).toBeVisible({timeout:45000});
-  await page.reload();await waitForClientOnline(page);await selectConversation(page,f.conversation.title);await page.getByRole("button",{name:"工作台",exact:true}).click();await expect(editor.getByText(edited,{exact:true}).first()).toBeVisible({timeout:45000});
+  await page.reload();await waitForClientOnline(page);await selectConversation(page,f.conversation.title);await page.getByRole("button",{name:"侧边栏",exact:true}).click();await expect(editor.getByText(edited,{exact:true}).first()).toBeVisible({timeout:45000});
   await page.screenshot({path:info.outputPath("bilingual-ppt.png")});
  }finally{await f.close();}
 });
@@ -108,12 +108,12 @@ for (const language of ["zh", "en"] as const) test(`PPT user entrypoints preserv
  try {
   if(language==="en") {await openSettings(page,"general");await page.locator("#language").selectOption("en");await closeSettings(page,true);}
   const wb=page.getByRole("complementary",{name:language==="en"?"Workbench":"工作台",exact:true});
-  const newButton=wb.getByRole("button",{name:language==="en"?"New content":"新建内容",exact:true});
+  const start=wb.locator(".side-panel-start"), newTab=wb.getByRole("button",{name:language==="en"?"New tab":"新标签页",exact:true});
   const removedCanvas=language==="en"?"Canvas":"画布", slidesName=language==="en"?"Presentation":"演示文稿";
   const times:Record<string,number>={};let phase=Date.now();
-  await newButton.click();
-  await expect(wb.getByRole("menu").getByRole("button",{name:removedCanvas,exact:true})).toHaveCount(0);
-  await wb.getByRole("menu").getByRole("button",{name:slidesName,exact:true}).click();
+  await expect(start).toBeVisible();
+  await expect(start.getByText(removedCanvas,{exact:true})).toHaveCount(0);
+  await start.getByRole("button",{name:slidesName,exact:true}).click();
   const editor=page.frameLocator(".workbench-design-frame:visible");
   // A new deck's cover carries the tab title; the presentation editor is addressed by its text, as in workbench-slides.spec.ts.
   const heading=editor.getByText(slidesName,{exact:true}).first();
@@ -122,7 +122,9 @@ for (const language of ["zh", "en"] as const) test(`PPT user entrypoints preserv
   await heading.dblclick();await page.keyboard.press("Meta+A");await page.keyboard.insertText(edited);await page.keyboard.press("Escape");
   const editedText=editor.getByText(edited,{exact:true}).first();
   await expect(editedText).toBeVisible();
-  await newButton.click();await expect(page.locator(".workbench-design-frame")).not.toBeVisible();await page.keyboard.press("Escape");await expect(editedText).toBeVisible();
+  // 新标签页 puts the start page in front; closing it shows the deck again with the edit kept.
+  await newTab.click();await expect(page.locator(".workbench-design-frame")).not.toBeVisible();
+  await wb.getByRole("button",{name:language==="en"?"Close new tab":"关闭新标签页",exact:true}).click();await expect(editedText).toBeVisible();
   await expect(page.locator(".workbench-design-frame:visible")).toHaveCount(1);
   console.log("HUMAN_ENTRY_TIMING",JSON.stringify({language,...times}));
   await page.screenshot({path:info.outputPath(`entrypoints-${language}.png`)});

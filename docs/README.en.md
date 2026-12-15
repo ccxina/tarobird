@@ -25,6 +25,7 @@
 ## Hosts, connections and data
 
 - [Client architecture](client/architecture.md) and [protocol](client/protocol.md)
+- [Linux desktop App & packager guide](linux-desktop.md) ([中文](linux-desktop.zh-CN.md) · [日本語](linux-desktop.ja.md))
 - [Security model](client/security.md): pairing, device revocation and TLS identity
 - [Host deployment — 中文](client/host-deployment.md) and [relay deployment](client/relay-deployment.md)
 - [Remote phone access with an Agent](client/remote-access.en.md) or [manual VPS relay commands](client/vps-relay-manual.md)

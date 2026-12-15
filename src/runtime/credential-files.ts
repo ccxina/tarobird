@@ -10,6 +10,7 @@ const CREDENTIAL_FILE_NAME_PATTERNS: RegExp[] = [
 // Both separators are recognized regardless of the host doing the preflight.
 const CREDENTIAL_PATH_PATTERNS: RegExp[] = [
   /(?:^|\/)\.codex\/auth\.json$/i,
+  /(?:^|\/)opencode\/auth\.json$/i,
   /(?:^|\/)\.kimi-code\/(?:config\.toml|credentials\/[^/]+\.json)$/i,
   /(?:^|\/)\.aws\/(?:credentials|sso\/cache\/[^/]+\.json)$/i,
   /(?:^|\/)gh\/hosts\.ya?ml$/i,

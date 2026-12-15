@@ -11,7 +11,6 @@ import { RuntimeHostContext } from "./RuntimeHost.js";
 import { DesktopMenuPortalContext } from "./DesktopMenu.js";
 import { WorkspaceFooter, type WorkspaceTool } from "./WorkspaceFooter.js";
 import { PreferencesPanel } from "./PreferencesPanel.js";
-import { ConnectionPanel } from "./ConnectionPanel.js";
 import { FileCenter } from "./FileCenter.js";
 import { CapabilitiesPanel } from "./CapabilitiesPanel.js";
 import { CapabilityHelpDialog, type CapabilityHelpRequest } from "./CapabilityHelpDialog.js";
@@ -19,8 +18,6 @@ import { OperationsPanel } from "./OperationsPanel.js";
 import { ResourcesManagerDialog, useAnyHostResourcesAvailable } from "./ResourcesPanel.js";
 import { ScheduledTasks } from "./ScheduledTasks.js";
 import { ArchivedConversations } from "./ArchivedConversations.js";
-import { PluginsModal } from "./PluginsPanel.js";
-import { getPluginRegistry, resolvePluginScopeId } from "./plugin-registry.js";
 import { useLocale } from "./i18n.js";
 
 export type AdhdToolActions = { manageHosts: OpenNetwork; manageConnections: OpenNetwork; addHost: () => void; createBot: (hostId: string) => void };
@@ -46,9 +43,8 @@ export function AdhdWorkspaceTools({ host, hosts, connection, preferences, updat
   const close = () => setView(undefined);
   const openConversation = (id: string, title?: string) => { close(); setHelp(undefined); navigate(id, title); };
   return <DesktopMenuPortalContext.Provider value><RuntimeHostContext.Provider value={host.host.name}><AvatarProvider connection={connection} conversations={conversations} directory={host.directory?.bots}><BotReferences bots={bots}>
-    <WorkspaceFooter hostName={host.host.name} status={state.status} userId={state.user?.id} archivedCount={archived.length} menuId={menuId} menuOpen={menu} trigger={trigger} toggleMenu={() => setMenu(value => !value)} closeMenu={() => setMenu(false)} open={setView} manageHosts={actions.manageHosts} addHost={actions.addHost} resourcesAvailable={resourcesAvailable}/>
+    <WorkspaceFooter hostName={host.host.name} status={state.status} userId={state.user?.id} archivedCount={archived.length} menuId={menuId} menuOpen={menu} trigger={trigger} toggleMenu={() => setMenu(value => !value)} closeMenu={() => setMenu(false)} open={setView} resourcesAvailable={resourcesAvailable}/>
     {createPortal(<>{(view === "settings" || view === "profile") && <PreferencesPanel connection={connection} preferences={preferences} update={updatePreferences} close={close} manageNetwork={(beforeLeave, hostKey, options) => actions.manageHosts(beforeLeave, hostKey ?? connection.identity.hubPublicKey, options)} manageConnections={actions.manageConnections} forget={async () => { close(); actions.manageHosts(); }}/>}
-    {view === "connection" && <ConnectionPanel connection={connection} close={close}/>}
     {view === "files" && <FileCenter connection={connection} bots={bots} close={close}/>}
     {view === "capabilities" && <CapabilitiesPanel connection={connection} bots={bots} close={close} help={request => { const bot = bots.find(item => item.id === request.botId); if (bot) setHelp({ request, bot }); }}/>}
     {help && <CapabilityHelpDialog connection={connection} request={help.request} bot={help.bot} close={() => setHelp(undefined)} created={conversation => openConversation(conversation.id, conversation.title)}/>}
@@ -56,7 +52,6 @@ export function AdhdWorkspaceTools({ host, hosts, connection, preferences, updat
     {view === "resources" && <ResourcesManagerDialog hosts={resourceHosts} activeHostId={host.host.id} visible onClose={close} returnFocus={trigger}/>}
     {view === "schedules" && <ScheduledTasks connection={connection} bots={bots} conversations={listed} close={close} openConversation={openConversation} newBot={() => { close(); actions.createBot(host.host.id); }}/>}
     {view === "archives" && <ArchivedConversations connection={connection} conversations={listed} close={close} open={openConversation}/>}
-    {view === "plugins" && <PluginsModal platform="desktop" registry={(() => { const scope = resolvePluginScopeId(connection.identity.hubPublicKey, state.user?.id, connection.identity.deviceId); return scope ? getPluginRegistry(scope) : null; })()} connection={connection} close={close}/>}
     </>, document.body)}
   </BotReferences></AvatarProvider></RuntimeHostContext.Provider></DesktopMenuPortalContext.Provider>;
 }

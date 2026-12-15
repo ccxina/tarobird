@@ -32,7 +32,7 @@ async function startFixture(page: Page) {
 
   const broker = (hub as unknown as { workbench: WorkbenchBroker }).workbench;
   const actor = { userId: "owner", conversationId: conversation.id, validate: async () => undefined };
-  await page.getByRole("button", { name: "工作台", exact: true }).click();
+  await page.getByRole("button", { name: "侧边栏", exact: true }).click();
   await expect(panel(page)).toBeVisible();
   await expect.poll(async () => (await workbenchContentTargets(broker, actor)).length).toBe(1);
 
@@ -477,7 +477,7 @@ test("measures visible and hidden-then-reopened whiteboard live canvas repaint t
     });
     expect(patchHidden).toMatchObject({ status: "not_executed", error: "workbench_hidden" });
 
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await expect(panel(page)).toBeVisible();
     await expect(panel(page).locator(`.workbench-canvas[data-board-id="${board1}"]`)).toBeVisible();
     await expect.poll(async () => ((await snapshotStaticCanvas(page, board1)) as CanvasSnap).inkHash).toBe(snapE.inkHash);
@@ -486,7 +486,7 @@ test("measures visible and hidden-then-reopened whiteboard live canvas repaint t
     await page.reload();
     await waitForClientOnline(page);
     await selectConversation(page, f.conversation.title);
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await expect(panel(page).locator(`.workbench-canvas[data-board-id="${board1}"][data-board-saved="true"]`)).toBeVisible();
     await expect.poll(async () => {
       const s = await snapshotStaticCanvas(page, board1);

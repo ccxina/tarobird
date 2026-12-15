@@ -1,4 +1,4 @@
-import { SCREEN_MAC_KEYCODES, SCREEN_MODIFIERS, SCREEN_WINDOWS_SCANCODES, screenIsModifier, screenKeyExtraFlags, screenWheelToMac, screenWheelToWindows } from '../../src/client-protocol/screen-keys.ts';
+import { SCREEN_LINUX_KEYCODES, SCREEN_MAC_KEYCODES, SCREEN_MODIFIERS, SCREEN_WINDOWS_SCANCODES, screenIsModifier, screenKeyExtraFlags, screenWheelToLinux, screenWheelToMac, screenWheelToWindows } from '../../src/client-protocol/screen-keys.ts';
 import { toGlobalPoint, toPhysicalPoint } from './screen-geometry.mjs';
 
 export const SCREEN_LEASE_MAX_MS = 6000;
@@ -25,8 +25,12 @@ export class ScreenInput {
   constructor({ native, geometry, frames, ready, monotonic = () => performance.now(), wall = Date.now, onReleased = () => {}, target = 'macos', holding = () => {}, settled = () => {} }) {
     Object.assign(this, { native, geometry, frames, ready, monotonic, wall, onReleased, target, holding, settled });
     this.windows = target === 'windows';
+    this.linux = target === 'linux';
+    this.physical = this.windows || this.linux;
   }
   get lease() { return this.#lease && { ...this.#lease }; }
+  /** Highest input sequence accepted under the active lease (0 before first input). */
+  get sequence() { return this.#sequence; }
   /** Last remote pointer position and when it was posted (local-takeover check).
    * `scale`: units of that position per display point (1 on macOS). */
   get pointer() { return this.#lease && this.#point ? { ...this.#point, at: this.#pointAt, scale: this.#pointScale } : undefined; }
@@ -59,7 +63,9 @@ export class ScreenInput {
   apply(input) {
     const lease = this.#lease;
     if (!lease || input.sessionId !== lease.sessionId || input.generation !== lease.generation || input.leaseId !== lease.leaseId) return 'screen_lease_mismatch';
-    if (this.monotonic() > lease.deadline || this.wall() > lease.expiresAt) { this.release('screen_lease_invalid'); return 'screen_lease_invalid'; }
+    // Enforce active lease TTL strictly on the monotonic clock so NTP or system
+    // wall-clock adjustments never falsely drop an active lease.
+    if (this.monotonic() > lease.deadline) { this.release('screen_lease_invalid'); return 'screen_lease_invalid'; }
     if (input.sequence <= this.#sequence) return 'screen_input_replayed';
     this.#sequence = input.sequence;
     const { event } = input;
@@ -74,7 +80,7 @@ export class ScreenInput {
     return this.#post(() => this.#press(event, display)) ?? null;
   }
 
-  #fresh(frame) { return this.wall() <= frame.captureMs + SCREEN_FRAME_FRESH_MS && this.monotonic() <= frame.receivedMono + SCREEN_FRAME_FRESH_MS; }
+  #fresh(frame) { return this.monotonic() <= frame.receivedMono + SCREEN_FRAME_FRESH_MS; }
   #releasing(event) {
     return event.kind === 'key' && !event.down && this.#keys.has(event.code)
       || event.kind === 'button' && !event.down && this.#buttons.has(event.button);
@@ -84,14 +90,14 @@ export class ScreenInput {
     catch { this.release('screen_input_denied'); return 'screen_input_denied'; }
   }
   #flags() {
-    if (this.windows) return 0;
+    if (this.physical) return 0;
     let flags = 0;
     for (const code of this.#keys.keys()) if (screenIsModifier(code)) flags |= SCREEN_MODIFIERS[code].flag | SCREEN_MODIFIERS[code].device;
     return flags;
   }
   /** Where a normalized position on `display` is for the native layer. */
   #locate(display, x, y) {
-    if (!this.windows) return toGlobalPoint(display, x, y);
+    if (!this.physical) return toGlobalPoint(display, x, y);
     const rect = this.geometry.physical(display.id);
     if (!rect) throw new Error('screen_geometry_changed');
     this.#pointScale = display.scale;
@@ -110,7 +116,7 @@ export class ScreenInput {
         this.#point = this.#locate(display, event.x, event.y);
         if (!event.down) return; // an up for a button this lease never pressed
         let name = BUTTONS[event.button];
-        if (this.windows) {
+        if (this.physical) {
           // Decide which physical button, record it, then press that very one.
           name = this.#physical.get(event.button) ?? this.native.physicalButton(name);
           if (!this.#buttons.has(event.button)) this.holding('button', name);
@@ -128,15 +134,22 @@ export class ScreenInput {
           if (vertical || horizontal) this.native.scroll(this.#point.x, this.#point.y, vertical, horizontal, 0);
           return;
         }
+        if (this.linux) {
+          const { vertical, horizontal, carry } = screenWheelToLinux(event.dx, event.dy, this.#wheel);
+          this.#wheel = carry;
+          if (vertical || horizontal) this.native.scroll(this.#point.x, this.#point.y, vertical, horizontal, 0);
+          return;
+        }
         const { wheel1, wheel2 } = screenWheelToMac(event.dx, event.dy);
         if (wheel1 || wheel2) this.native.scroll(this.#point.x, this.#point.y, wheel1, wheel2, this.#flags());
         return;
       }
       case 'key': {
-        const keycode = (this.windows ? SCREEN_WINDOWS_SCANCODES : SCREEN_MAC_KEYCODES)[event.code];
+        const table = this.windows ? SCREEN_WINDOWS_SCANCODES : this.linux ? SCREEN_LINUX_KEYCODES : SCREEN_MAC_KEYCODES;
+        const keycode = table[event.code];
         if (keycode === undefined || !event.down) return;
         const repeat = this.#keys.has(event.code);
-        if (this.windows && !repeat) this.holding('key', keycode);
+        if (this.physical && !repeat) this.holding('key', keycode);
         this.#keys.set(event.code, keycode);
         if (screenIsModifier(event.code)) { if (!repeat) this.native.key(keycode, true, this.#flags(), { modifier: true, repeat: false }); return; }
         this.native.key(keycode, true, this.#extra(event.code), { modifier: false, repeat });
@@ -146,11 +159,12 @@ export class ScreenInput {
         // Committed IME/explicit text is typed as Unicode, never via the clipboard,
         // and never combined with held shortcut modifiers.
         if ([...this.#keys.keys()].some(code => screenIsModifier(code) && !code.startsWith('Shift'))) throw new Error('screen_text_with_modifiers');
-        if (!this.windows) { this.native.text(event.text); return; }
-        // On Windows a line break and a tab are typed as the real Enter and Tab
-        // keys. They are recorded like any other key for as long as the text is
-        // being typed, unless this lease already holds them.
-        const typed = [['Enter', /[\n\r]/], ['Tab', /\t/]].filter(([code, pattern]) => pattern.test(event.text) && !this.#keys.has(code)).map(([code]) => SCREEN_WINDOWS_SCANCODES[code]);
+        if (!this.physical) { this.native.text(event.text); return; }
+        // On Windows and Linux X11 a line break and a tab are typed as the real
+        // Enter and Tab keys. They are recorded like any other key while typing
+        // unless this lease already holds them.
+        const table = this.windows ? SCREEN_WINDOWS_SCANCODES : SCREEN_LINUX_KEYCODES;
+        const typed = [['Enter', /[\n\r]/], ['Tab', /\t/]].filter(([code, pattern]) => pattern.test(event.text) && !this.#keys.has(code)).map(([code]) => table[code]);
         for (const scan of typed) this.holding('key', scan);
         this.native.text(event.text);
         for (const scan of typed) this.settled('key', scan);
@@ -159,21 +173,57 @@ export class ScreenInput {
       default: throw new Error('screen_input_unknown');
     }
   }
-  #extra(code) { return this.windows ? 0 : this.#flags() | screenKeyExtraFlags(code); }
+  #extra(code) { return this.physical ? 0 : this.#flags() | screenKeyExtraFlags(code); }
   #release(event) {
     if (event.kind === 'button') {
       const clicks = this.#buttons.get(event.button); this.#buttons.delete(event.button);
       const point = this.#point ?? this.native.location();
       const name = this.#physical.get(event.button) ?? BUTTONS[event.button]; this.#physical.delete(event.button);
       this.native.mouse('up', name, point.x, point.y, clicks, this.#flags());
-      if (this.windows) this.settled('button', name);
+      if (this.physical) this.settled('button', name);
       return;
     }
     const keycode = this.#keys.get(event.code); this.#keys.delete(event.code);
     if (screenIsModifier(event.code)) this.native.key(keycode, false, this.#flags(), { modifier: true, repeat: false });
     else this.native.key(keycode, false, this.#extra(event.code), { modifier: false, repeat: false });
     // Only an up the native layer did not refuse: a refused one threw above.
-    if (this.windows) this.settled('key', keycode);
+    if (this.physical) this.settled('key', keycode);
+  }
+
+  /** Releases every key and mouse button currently held by the active lease
+   * without ending the lease itself (input fence across transport handovers). */
+  releaseHeld() {
+    if (!this.#lease) return true;
+    const keys = [...this.#keys.entries()].reverse(), buttons = [...this.#buttons.entries()];
+    const physical = new Map(this.#physical);
+    this.#keys.clear(); this.#buttons.clear(); this.#physical.clear();
+    this.#wheel = undefined;
+    if (!keys.length && !buttons.length) return true;
+    const errors = [];
+    const attempt = fn => { try { fn(); } catch (error) { errors.push(error); } };
+    if (!this.physical) {
+      for (const [code, keycode] of keys.filter(([code]) => !screenIsModifier(code))) attempt(() => this.native.key(keycode, false, 0, { modifier: false, repeat: false }));
+      for (const [, keycode] of keys.filter(([code]) => screenIsModifier(code))) attempt(() => this.native.key(keycode, false, 0, { modifier: true, repeat: false }));
+      if (buttons.length) {
+        let point = this.#point; if (!point) attempt(() => { point = this.native.location(); });
+        for (const [button, clicks] of buttons) if (point) attempt(() => this.native.mouse('up', BUTTONS[button], point.x, point.y, clicks, 0));
+      }
+      attempt(() => this.native.releaseAll());
+      if (errors.length > 0) this.release('screen_input_denied');
+    } else {
+      try {
+        this.native.releaseAll();
+        for (const [, keycode] of keys) this.settled('key', keycode);
+        for (const [button] of buttons) {
+          const name = physical.get(button) ?? BUTTONS[button];
+          this.settled('button', name);
+        }
+      } catch (error) {
+        errors.push(error);
+        this.release('screen_input_denied');
+      }
+    }
+    return errors.length === 0;
   }
 
   /** Releases everything this lease pressed, then forgets the lease. Never
@@ -185,9 +235,9 @@ export class ScreenInput {
     this.#keys.clear(); this.#buttons.clear(); this.#physical.clear();
     const errors = [];
     const attempt = fn => { try { fn(); } catch (error) { errors.push(error); } };
-    // On Windows only the native layer knows what the system actually took, and
-    // it lifts buttons where the pointer is now instead of moving it back.
-    if (!this.windows) {
+    // On Windows and Linux X11 only the native layer knows what the system
+    // actually took, and it lifts buttons where the pointer is now instead of moving it back.
+    if (!this.physical) {
       for (const [code, keycode] of keys.filter(([code]) => !screenIsModifier(code))) attempt(() => this.native.key(keycode, false, 0, { modifier: false, repeat: false }));
       for (const [, keycode] of keys.filter(([code]) => screenIsModifier(code))) attempt(() => this.native.key(keycode, false, 0, { modifier: true, repeat: false }));
       if (buttons.length) {

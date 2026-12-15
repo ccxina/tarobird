@@ -79,3 +79,37 @@ it("stops during a long silent render and keeps a late answer out of the handoff
   expect(h.answered).not.toHaveBeenCalled();
   expect(h.delivered).toHaveBeenLastCalledWith(review);
 });
+
+function inTurn(foregroundTaskIds: string[] | undefined) {
+  const delivered = vi.fn<(event: EngineStreamEvent) => void>();
+  const answered = vi.fn();
+  const settled = { type: "task_notification", taskId: "own-task", origin: "bound", status: "completed", reason: "no_result",
+    text: "Command exited: completed; no separate review started within the bounded grace window.", suppressUserDelivery: true } as const;
+  const result = awaitTeamworkBackgroundAnswer({
+    chatId: 1, userId: 1, chatType: "private", text: "Run the task", files: [], onEngineEvent: delivered,
+  }, async input => {
+    const observe = input.onEngineEvent!;
+    await observe({ type: "tool_use", toolName: "Bash", toolUseId: "own-call", toolInput: { run_in_background: true } });
+    await observe(started);
+    await observe({ type: "background_task_finished", origin: "bound", taskId: "own-task", status: "completed" });
+    // The Host's sweep settles the system-only notification while this turn is still running.
+    await observe(settled);
+    await observe({ type: "tool_use", toolName: "Bash", toolUseId: "poll", toolInput: { command: "tail render.log" } });
+    await observe({ type: "result", text: "Delivered", ...(foregroundTaskIds ? { foregroundTaskIds } : {}) });
+    return { text: "Delivered" };
+  }, answered);
+  void result.catch(() => undefined);
+  return { result, answered, delivered, settled };
+}
+
+it("accepts a task its own running turn saw finish and then answered", async () => {
+  const h = inTurn(["own-task"]);
+  await expect(h.result).resolves.toMatchObject({ text: "Delivered" });
+  expect(h.answered).not.toHaveBeenCalled();
+  expect(h.delivered).toHaveBeenCalledWith(h.settled);
+});
+
+it("still fails when the running turn ends without answering a task settled inside it", async () => {
+  const h = inTurn(undefined);
+  await expect(h.result).rejects.toBeInstanceOf(TeamworkBackgroundAnswerError);
+});

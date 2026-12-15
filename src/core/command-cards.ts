@@ -103,7 +103,7 @@ export function renderCoreStatusCard(input: {
 }
 
 export function renderCoreResumeScanCard(input: {
-  kind: "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp";
+  kind: "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "opencode";
   sessions: ScannedSession[];
   locale: Locale;
   conversationKey: string;
@@ -194,7 +194,7 @@ function statusLabels(locale: Locale): { title: string; config: string; resume: 
   };
 }
 
-function resumeLabels(locale: Locale, kind: "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp"): {
+function resumeLabels(locale: Locale, kind: "claude" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "opencode"): {
   title: string;
   hint: string;
   empty: string;
@@ -202,11 +202,13 @@ function resumeLabels(locale: Locale, kind: "claude" | "antigravity" | "kimi" | 
   workspaceUnknown: string;
 } {
   const titleKey = kind === "omp" ? "恢复 oh-my-pi 会话" : kind === "pi" ? "恢复 Pi 会话"
+    : kind === "opencode" ? "恢复 OpenCode 会话"
     : kind === "antigravity" ? "最近的 Antigravity conversation"
     : kind === "deepseek" ? "恢复 DeepSeek Harness session"
     : kind === "kimi" ? "恢复 Kimi session"
     : "恢复历史会话";
   const emptyKey = kind === "omp" ? "没有找到 oh-my-pi 会话。" : kind === "pi" ? "没有找到 Pi 会话。"
+    : kind === "opencode" ? "没有找到 OpenCode 会话。"
     : kind === "antigravity" ? "最近 24 小时内没有找到 Antigravity conversation。"
     : kind === "deepseek" ? "没有找到 DeepSeek Harness session。"
     : kind === "kimi" ? "没有找到 Kimi session。"

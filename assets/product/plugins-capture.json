@@ -1,62 +1,14 @@
 {
-  "sourceRevision": "e3f063fca83bea1c0e40c977adedc73b3d49f792",
+  "sourceRevision": "f6e49f62ff214760b8336b2a770b9f7e62501db5",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-BLj2BQIV.js",
-    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
-    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+    "file": "assets/index-DnyN24TW.js",
+    "sha256": "f0abf6b963e61c1042b2ebafada7d90cf630690f51718263a086f4aabff70733",
+    "indexSha256": "8a424f4e5332d659efb95f3c9f0ec993bdde015b9493339b21fdafbff49ebbf3"
   },
-  "captured": "2026-12-07T00:09:42.259Z",
+  "captured": "2026-12-13T09:16:01.945Z",
   "source": "Real Plugin Marketplace (Discover) on one disposable Host with fictional names. The signed official catalog was refreshed and Weather, Calculator and Drawing Board were installed through Verify & install; no model execution.",
   "images": [
-    {
-      "file": "plugins-zh.png",
-      "locale": "zh",
-      "viewport": {
-        "width": 1280,
-        "height": 960
-      },
-      "scale": 2,
-      "kind": "real-plugin-marketplace",
-      "officialCatalog": true,
-      "installed": [
-        "cloveric.weather",
-        "tarobird.calculator",
-        "tarobird.drawing-board"
-      ],
-      "palette": "mono",
-      "monoAccent": "warm-gray",
-      "theme": "light",
-      "accentFill": "#e7e2dc",
-      "layoutSwitches": [
-        {
-          "width": 247,
-          "buttons": [
-            {
-              "label": "按 Bot",
-              "width": 61.171875,
-              "fits": true
-            },
-            {
-              "label": "按对话",
-              "width": 62.46875,
-              "fits": true
-            },
-            {
-              "label": "ADHD",
-              "width": 60.890625,
-              "fits": true
-            },
-            {
-              "label": "全览",
-              "width": 50.46875,
-              "fits": true
-            }
-          ]
-        }
-      ],
-      "sha256": "aca7640ea5ce98fbdf762e42e8c4f51f92c6a581d00597d965ffc5aee12c40c4"
-    },
     {
       "file": "plugins-en.png",
       "locale": "en",
@@ -82,28 +34,86 @@
           "buttons": [
             {
               "label": "Bots",
-              "width": 47.484375,
+              "width": 34.796875,
               "fits": true
             },
             {
               "label": "Chats",
-              "width": 56.4375,
+              "width": 43.75,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 56.4375,
+              "width": 43.734375,
               "fits": true
             },
             {
               "label": "Overview",
-              "width": 74.640625,
+              "width": 61.953125,
+              "fits": true
+            },
+            {
+              "label": "Recent",
+              "width": 48.765625,
               "fits": true
             }
           ]
         }
       ],
-      "sha256": "76e9c857a86376925d135e7da189ec8db87505159d85bc5f95239cd2b6aa4544"
+      "sha256": "f6bc1fc742bb57b1832898059e66fc6973816f436fe4fb66fcb07342c24005da"
+    },
+    {
+      "file": "plugins-zh.png",
+      "locale": "zh",
+      "viewport": {
+        "width": 1280,
+        "height": 960
+      },
+      "scale": 2,
+      "kind": "real-plugin-marketplace",
+      "officialCatalog": true,
+      "installed": [
+        "cloveric.weather",
+        "tarobird.calculator",
+        "tarobird.drawing-board"
+      ],
+      "palette": "mono",
+      "monoAccent": "warm-gray",
+      "theme": "light",
+      "accentFill": "#e7e2dc",
+      "layoutSwitches": [
+        {
+          "width": 247,
+          "buttons": [
+            {
+              "label": "按 Bot",
+              "width": 50.6875,
+              "fits": true
+            },
+            {
+              "label": "按对话",
+              "width": 51.96875,
+              "fits": true
+            },
+            {
+              "label": "ADHD",
+              "width": 50.40625,
+              "fits": true
+            },
+            {
+              "label": "全览",
+              "width": 39.96875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 39.96875,
+              "fits": true
+            }
+          ]
+        }
+      ],
+      "sha256": "c8fa215b952d39a42b53255ec65f66a0f040b0b7922864b88dbf5e61a86edcbc"
     },
     {
       "file": "plugins-ja.png",
@@ -130,28 +140,33 @@
           "buttons": [
             {
               "label": "Bot 別",
-              "width": 55.171875,
+              "width": 45.875,
               "fits": true
             },
             {
               "label": "チャット別",
-              "width": 80.46875,
+              "width": 71.171875,
               "fits": true
             },
             {
               "label": "ADHD",
-              "width": 54.890625,
+              "width": 45.609375,
               "fits": true
             },
             {
               "label": "全体",
-              "width": 44.46875,
+              "width": 35.171875,
+              "fits": true
+            },
+            {
+              "label": "最近",
+              "width": 35.171875,
               "fits": true
             }
           ]
         }
       ],
-      "sha256": "d8aa4180953095d86aff7cf6cc3c823db1e0aa334ec6076803a4568d1e8262ed"
+      "sha256": "799a05a18988f0a5759cd8f52bd12604fa4aac6ac12751c901ba821725771cd5"
     }
   ]
 }

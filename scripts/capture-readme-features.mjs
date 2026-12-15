@@ -123,7 +123,7 @@ try {
       await page.goto(hub.url);
       await prepareReadmePairing(page, hub);
       await pairReadmeDevice(page, hub);
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       await preferences(page, locale); await page.reload();
       const select = async title => { await page.locator('.conversation-row').filter({ has: page.getByText(title, { exact: true }) }).click(); await page.getByRole('heading', { name: title, exact: true, level: 1 }).waitFor(); };
       const capture = async (name, selector) => {

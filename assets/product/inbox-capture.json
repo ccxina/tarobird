@@ -1,13 +1,13 @@
 {
-  "clientVersion": "1.8.0",
-  "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
+  "clientVersion": "1.10.0",
+  "sourceRevision": "f6e49f62ff214760b8336b2a770b9f7e62501db5",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-BLj2BQIV.js",
-    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
-    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+    "file": "assets/index-DnyN24TW.js",
+    "sha256": "f0abf6b963e61c1042b2ebafada7d90cf630690f51718263a086f4aabff70733",
+    "indexSha256": "8a424f4e5332d659efb95f3c9f0ec993bdde015b9493339b21fdafbff49ebbf3"
   },
-  "captured": "2026-12-06T23:17:03.189Z",
+  "captured": "2026-12-13T09:13:13.706Z",
   "source": "Built shared client in two browser contexts (desktop and phone) paired with an isolated loopback Hub. Conversations are synthetic; the phone message is typed in the real composer and the single Bot reply comes from a scripted gateway bridge. No model call, approval, repository operation or native-device acceptance.",
   "animations": [
     {
@@ -47,7 +47,7 @@
           "peach-patch-cat"
         ]
       },
-      "duration": 12.75,
+      "duration": 12.8,
       "fps": 10,
       "size": {
         "width": 1280,
@@ -92,15 +92,15 @@
           "action": "Phone: open Launch plan"
         },
         {
-          "at": 7.34,
+          "at": 7.35,
           "action": "Phone: type and send a continuation"
         },
         {
-          "at": 8.83,
+          "at": 8.88,
           "action": "Desktop: the phone message arrives in the open conversation"
         },
         {
-          "at": 10.14,
+          "at": 10.2,
           "action": "Scripted Bot reply shown on both devices"
         }
       ],
@@ -108,10 +108,10 @@
       "fixtureCapabilityProbes": {
         "409 tasks": 2,
         "503 steer": 2,
-        "503 speed": 3
+        "503 speed": 4
       },
-      "bytes": 1399365,
-      "sha256": "39b8b65d458a3f6f04bb63f6d803e8139cdaf6948ee85a8648741f8740a06705"
+      "bytes": 1430847,
+      "sha256": "d3744d4761ae1bf90f0ef40a355522f88fa857b8173a2fb09b6fe79dcd5c8933"
     },
     {
       "file": "inbox-demo-ja.gif",
@@ -150,7 +150,7 @@
           "peach-patch-cat"
         ]
       },
-      "duration": 12.72,
+      "duration": 12.74,
       "fps": 10,
       "size": {
         "width": 1280,
@@ -199,22 +199,22 @@
           "action": "Phone: type and send a continuation"
         },
         {
-          "at": 8.8,
+          "at": 8.82,
           "action": "Desktop: the phone message arrives in the open conversation"
         },
         {
-          "at": 10.12,
+          "at": 10.13,
           "action": "Scripted Bot reply shown on both devices"
         }
       ],
       "consoleErrors": 0,
       "fixtureCapabilityProbes": {
         "409 tasks": 2,
-        "503 speed": 3,
-        "503 steer": 2
+        "503 steer": 2,
+        "503 speed": 3
       },
-      "bytes": 1380860,
-      "sha256": "e7dff475bbefb11ef6332c9225fff3752d3099f4836533a29e6fa97724067d3e"
+      "bytes": 1550384,
+      "sha256": "a00cba1e933c48b1e945bbc0e753c9663a7296b66eeadc341d7148bffad2fe07"
     },
     {
       "file": "inbox-demo-zh.gif",
@@ -253,7 +253,7 @@
           "peach-patch-cat"
         ]
       },
-      "duration": 12.39,
+      "duration": 12.36,
       "fps": 10,
       "size": {
         "width": 1280,
@@ -298,26 +298,26 @@
           "action": "Phone: open 发布计划"
         },
         {
-          "at": 7.32,
+          "at": 7.34,
           "action": "Phone: type and send a continuation"
         },
         {
-          "at": 8.48,
+          "at": 8.45,
           "action": "Desktop: the phone message arrives in the open conversation"
         },
         {
-          "at": 9.79,
+          "at": 9.76,
           "action": "Scripted Bot reply shown on both devices"
         }
       ],
       "consoleErrors": 0,
       "fixtureCapabilityProbes": {
         "409 tasks": 2,
-        "503 steer": 2,
-        "503 speed": 4
+        "503 speed": 4,
+        "503 steer": 2
       },
-      "bytes": 1258705,
-      "sha256": "1616f80aeaf7ae752b9bf8054a59af09023a24754952e0acb119716fca27325c"
+      "bytes": 1154854,
+      "sha256": "2bffefc5779add5e30cb3664e6caf9c91271395d37839a7f356929081a3ea1b3"
     }
   ]
 }

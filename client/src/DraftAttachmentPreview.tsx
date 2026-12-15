@@ -5,6 +5,7 @@ import { exportAttachment, shareAttachment, openAttachmentExternally, previewAtt
 import { MediaReader } from "./MediaReader.js";
 import { LocalImagePreview } from "./LocalImagePreview.js";
 import { DocumentReader, MarkdownReader, SpreadsheetReader } from "./DocumentReader.js";
+import { HtmlReader } from "./HtmlReader.js";
 import { PdfReader } from "./PdfReader.js";
 import { useBackAction } from "./back-navigation.js";
 import { t } from "./i18n.js";
@@ -57,6 +58,7 @@ export function DraftAttachmentPreview({ file, close, returnFocus }: { file: Fil
         : preview.kind === "docx" ? <DocumentReader blob={preview.blob}/>
         : preview.kind === "pdf" ? <PdfReader blob={preview.blob} name={file.name}/>
         : preview.kind === "markdown" ? <MarkdownReader text={preview.text} truncated={preview.truncated}/>
+        : preview.kind === "html" ? <HtmlReader text={preview.text} truncated={preview.truncated} name={file.name}/>
         : preview.kind === "text" ? <><pre>{preview.text}</pre>{preview.truncated && <p>{t("预览显示前 1 MB，另存为可查看完整文件。")}</p>}</>
         : <p>{t("此文件不支持内置预览，请另存为后使用对应应用打开。")}</p>)}
     </section>

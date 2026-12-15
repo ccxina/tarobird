@@ -37,7 +37,7 @@ test("SIGKILL mid-stream preserves every chunk and replays once after a real Hub
     await page.getByRole("button", { name: "粘贴连接信息", exact: true }).click();
     await page.getByLabel("配对信息", { exact: true }).fill(String(invitation));
     await page.getByRole("button", { name: "使用配对信息", exact: true }).click();
-    await page.getByRole("button", { name: "配对此设备", exact: true }).click(); await rpc(processHub.process, "approve", { code: await page.getByLabel("配对码", { exact: true }).innerText() }); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+    await page.getByRole("button", { name: "配对此设备", exact: true }).click(); await rpc(processHub.process, "approve", { code: await page.getByLabel("配对码", { exact: true }).innerText() }); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
     await page.getByRole("textbox", { name: "消息", exact: true }).fill("开始流式恢复验收"); await page.getByRole("button", { name: "发送消息", exact: true }).click(); await expect(page.getByText("段落 04 · 流式内容保持完整。", { exact: true })).toBeVisible();
     // Measure the actual DOM transition, not Playwright's polling/IPC return.
     // The latter can add a polling interval after the connection is online.
@@ -52,7 +52,7 @@ test("SIGKILL mid-stream preserves every chunk and replays once after a real Hub
       observer.observe(document.documentElement, { subtree: true, attributes: true, childList: true });
     });
     await stop(processHub.process, "SIGKILL"); await page.waitForTimeout(300); processHub = await boot(hubDir, port); const started = Date.now();
-    await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached({ timeout: 10_000 });
     const recovered = await page.evaluate(() => (window as any).crashRecoveryReceipt);
     const recoveryMs = Math.max(0, recovered.onlineAt - started);
     await info.attach("single-route-recovery-ms", { body: String(recoveryMs), contentType: "text/plain" });

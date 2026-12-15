@@ -80,9 +80,9 @@ try {
       await page.getByLabel(anyReadmeLabel('主机名称')).fill(n.host);
       await page.getByLabel(anyReadmeLabel('Hub 地址')).fill(hub.url);
       await prepareReadmePairing(page, hub); await pairReadmeDevice(page, hub);
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       await readmePreferences(page, locale); await page.reload();
-      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+      await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
       await page.locator(`.sidebar [data-conversation-id="${chat.id}"]`).filter({ visible: true }).first().click();
       // Install the three plugins from the refreshed, signature-checked official catalog.
       const market = page.getByRole('button', { name: label('插件市场'), exact: true }).filter({ visible: true });
@@ -99,11 +99,17 @@ try {
       }
       await modal.getByRole('button', { name: label('关闭') }).first().click();
       await modal.waitFor({ state: 'hidden' });
-      // Open a side-panel plugin from the conversation header's plugin menu (labels follow the App language).
+      // 1.10: side-panel plugins are tiles on the unified side panel's start page (labels follow the App language).
       const titles = { 'cloveric.weather': /^(?:Weather|天气)$/, 'tarobird.calculator': /^(?:Calculator|计算器)$/, 'tarobird.drawing-board': /^(?:Drawing Board|绘画板)$/ };
       const openPanel = async id => {
-        await page.locator('.plugin-menu-trigger').filter({ visible: true }).first().click();
-        await page.locator('.plugin-menu .plugin-menu-open').filter({ has: page.locator('.desktop-menu-label', { hasText: titles[id] }) }).first().click();
+        const start = page.locator('.workbench-start').filter({ visible: true });
+        const newTab = page.getByRole('button', { name: label('新标签页'), exact: true }).filter({ visible: true });
+        if (!await start.count()) {
+          if (await newTab.count()) await newTab.first().click();
+          else await page.getByRole('button', { name: label('侧边栏'), exact: true }).filter({ visible: true }).click();
+        }
+        if (!await start.count()) await newTab.first().click();
+        await page.locator('.side-panel-app').filter({ visible: true }).filter({ has: page.locator('small', { hasText: titles[id] }) }).first().click();
         const frame = page.frameLocator('.plugin-side-panel iframe').first().frameLocator('iframe').first();
         await frame.locator('body').waitFor();
         await page.mouse.move(VIEW.width - PANEL_W - 40, VIEW.height - 40);
@@ -152,16 +158,27 @@ try {
           for (const point of points.slice(1)) await page.mouse.move(...at(...point), { steps });
           await page.mouse.up();
         };
-        const tool = async (title, swatch) => {
-          await frame.locator(`button[title^="${title}"]`).first().click();
-          await frame.getByRole('button', { name: swatch, exact: true }).click();
+        // The board follows the App language (1.10), so tools are found by their visible name in any language
+        // and colours by the palette swatch (data-color) nearest to the wanted colour.
+        const TOOLS = { watercolor: /水彩|\bWatercolou?r\b/, marker: /马克笔|\bMarker\b|マーカー/, ellipse: /椭圆|\bEllipse\b|楕円/ };
+        const tool = async (name, rgb) => {
+          await frame.locator('button').filter({ hasText: TOOLS[name] }).first().click();
+          await frame.locator('button.swatch[data-color]').evaluateAll((swatches, target) => {
+            let best, bestD = Infinity;
+            for (const swatch of swatches) {
+              const hex = swatch.dataset.color.replace('#', ''), c = [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16));
+              const d = (c[0] - target[0]) ** 2 + (c[1] - target[1]) ** 2 + (c[2] - target[2]) ** 2;
+              if (d < bestD) { bestD = d; best = swatch; }
+            }
+            best?.click();
+          }, rgb);
           await sleep(250);
         };
-        await tool('水彩', '群青蓝');
+        await tool('watercolor', [43, 79, 160]);
         await stroke([[0.06, 0.84], [0.22, 0.78], [0.38, 0.86], [0.54, 0.78], [0.7, 0.86], [0.86, 0.78], [0.95, 0.82]], 8);
-        await tool('马克笔', '松针绿');
+        await tool('marker', [31, 122, 80]);
         await stroke([[0.04, 0.7], [0.2, 0.48], [0.36, 0.66], [0.52, 0.42], [0.7, 0.68], [0.96, 0.52]], 8);
-        await tool('椭圆', '明橙');
+        await tool('ellipse', [232, 130, 42]);
         const fill = frame.getByRole('checkbox').first();
         if (await fill.count() && !await fill.isChecked()) await fill.check();
         await stroke([[0.7, 0.1], [0.86, 0.32]], 14);

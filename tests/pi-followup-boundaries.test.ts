@@ -47,6 +47,13 @@ describe("Pi error boundaries", () => {
     expect(extractModelEffortMismatch(error)?.effort).toBe(effort);
   });
 
+  it("classifies an unsupported Codex persistent effort as settings", () => {
+    const error = unsupportedEngineEffortError("codex", "persistent", "gpt-6.2-astra");
+    expect(classifyFailure(error)).toBe("engine-settings");
+    expect(extractModelEffortMismatch(error)).toEqual({ model: "gpt-6.2-astra", effort: "persistent", available: ["low", "medium", "high", "xhigh", "max", "ultra"] });
+    expect(extractModelEffortMismatch(unsupportedEngineEffortError("codex", "minimal", "gpt-6.3-astra"))?.available).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+  });
+
   it("preserves Pi provider/model identity and off/minimal choices without exposing diagnostic tails", () => {
     const model = "fixture%2Fprovider/org/model:latest[1m]";
     const error = new PiNativeRejectedError(`Invalid model selection: ${model} has no "high" effort (available: off, minimal)\n/private/secret=do-not-render`, "thinking-unsupported", ["off", "minimal"]);

@@ -41,7 +41,7 @@ export function teamworkPermissionScope(
 ): string {
   const directions = teamworkCrossHostDirections(nodes, edges);
   const hostByPublicKey = new Map(hosts.map(host => [host.host.publicKey, host]));
-  const receivers = [...new Set(directions.map(direction => direction.targetHostPublicKey))].map(publicKey => {
+  const receivers = [...new Set(directions.flatMap(direction => [direction.targetHostPublicKey, direction.sourceHostPublicKey]))].map(publicKey => {
     const host = hostByPublicKey.get(publicKey);
     const connection = host?.connection;
     let id = connection && connectionIds.get(connection);
@@ -94,7 +94,7 @@ export async function checkTeamworkCrossHostPermissions(
   const snapshots = new Map<string, { snapshot?: CrossHostMessageGrantsSnapshot; status: CrossHostDirectionStatus }>();
   const targetKeys = [...new Set(directions.map(d => d.targetHostPublicKey))];
 
-  await Promise.all(targetKeys.map(async (targetKey) => {
+  async function readSnapshot(targetKey: string) {
     const targetHost = hostByPublicKey.get(targetKey);
     const conn = targetHost?.connection;
     if (!targetHost || !conn || targetHost.blocked || conn.state.status !== "online") {
@@ -112,7 +112,17 @@ export async function checkTeamworkCrossHostPermissions(
     } catch {
       snapshots.set(targetKey, { status: "unsupported" });
     }
-  }));
+  }
+  await Promise.all(targetKeys.map(readSnapshot));
+  // A directed grant only needs one read. Check both owner consents for pair policies.
+  const senders = new Set<string>();
+  for (const d of directions) {
+    const snapshot = snapshots.get(d.targetHostPublicKey)?.snapshot;
+    if (snapshot?.mutual?.sources.includes(await computeMessageHostId(d.sourceHostPublicKey)) && !snapshots.has(d.sourceHostPublicKey)) {
+      senders.add(d.sourceHostPublicKey);
+    }
+  }
+  await Promise.all([...senders].map(readSnapshot));
 
   const checks: TeamworkCrossHostPermissionCheck[] = [];
   for (const direction of directions) {
@@ -133,12 +143,20 @@ export async function checkTeamworkCrossHostPermissions(
     const isGranted = snap.grants.some(
       g => g.sourceHost === sourceMessageHostId && g.sourceBot === direction.sourceBotId && g.targetBot === direction.targetBotId,
     );
-    if (isGranted && sourceInNetwork && targetBotLive) {
+    const sender = snapshots.get(direction.sourceHostPublicKey)?.snapshot;
+    const scope = snap.hosts.find(h => h.id === sourceMessageHostId && h.available)?.pairScope;
+    const paired = !!scope && !!snap.mutual?.sources.includes(sourceMessageHostId)
+      && sender?.host.id === sourceMessageHostId && snap.host.id === await computeMessageHostId(direction.targetHostPublicKey)
+      && sender.mutual?.networkId === snap.mutual.networkId && sender.mutual.sources.includes(snap.host.id)
+      && sender.hosts.some(h => h.id === snap.host.id && h.available && h.pairScope === scope)
+      && sender.bots.some(b => b.id === direction.sourceBotId && !b.deleted && !b.pairExcluded)
+      && snap.bots.some(b => b.id === direction.targetBotId && !b.deleted && !b.pairExcluded);
+    if ((isGranted || paired) && sourceInNetwork && targetBotLive) {
       checks.push({
         direction,
         sourceMessageHostId,
         status: "allowed",
-        canToggle: true,
+        canToggle: !paired,
         revision: snap.revision,
       });
     } else if (!sourceInNetwork) {

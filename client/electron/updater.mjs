@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { DESKTOP_EVENT, isObject } from './contract.mjs';
@@ -30,6 +30,207 @@ const methods = {
 };
 const EVENTS = new Set(['Started', 'Progress', 'Finished', 'WaitingForHost', 'Installing', 'RestartingHost']);
 const MAX_LINE_BYTES = 256 * 1024;
+const MAX_CONFIG_BYTES = 64 * 1024;
+const MAX_RELEASE_RESPONSE_BYTES = 512 * 1024;
+const MAX_RELEASE_NOTES_CHARS = 16 * 1024;
+const STABLE_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const GITHUB_REPOSITORY = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+
+export function isUpdateCheckDisabled({ env = process.env, config, metadata } = {}) {
+  for (const key of ['TAROBIRD_DISABLE_UPDATE_CHECK', 'TAROBOT_DISABLE_UPDATE_CHECK']) {
+    const raw = env?.[key];
+    if (typeof raw === 'string' && /^(1|true|yes|on)$/i.test(raw.trim())) return true;
+  }
+  if (metadata?.disableUpdateCheck === true) return true;
+  if (config?.disableUpdateCheck === true) return true;
+  const linux = config?.['linux-updates'];
+  if (linux && (linux.disabled === true || linux.mode === 'disabled')) return true;
+  return false;
+}
+
+export function compareStableVersions(left, right) {
+  const a = typeof left === 'string' && STABLE_VERSION.test(left) ? left.split('.').map(BigInt) : null;
+  const b = typeof right === 'string' && STABLE_VERSION.test(right) ? right.split('.').map(BigInt) : null;
+  if (!a || !b) return null;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+function validGithubReleaseUrl(raw, repository) {
+  const fallback = `https://github.com/${repository}/releases/latest`;
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    const url = new URL(raw);
+    const prefix = `/${repository}/releases/`;
+    if (url.protocol !== 'https:' || url.hostname !== 'github.com' || url.port || url.username || url.password) return fallback;
+    if (!url.pathname.toLowerCase().startsWith(prefix.toLowerCase())) return fallback;
+    return url.href;
+  } catch {
+    return fallback;
+  }
+}
+
+async function readBoundedJson(response, maxBytes = MAX_RELEASE_RESPONSE_BYTES) {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('github_update_response');
+    return JSON.parse(text);
+  }
+  const chunks = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const item = await reader.read();
+      if (item.done) break;
+      bytes += item.value.byteLength;
+      if (bytes > maxBytes) throw new Error('github_update_response');
+      chunks.push(Buffer.from(item.value));
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+/** Phase 1 Linux updater: checks GitHub Releases for a newer stable version
+ * and returns a release page link. Never downloads or self-replaces in-App.
+ * Can be turned off completely at build time, via config, or at runtime for
+ * distro-packaged builds. */
+export class LinuxNoticeUpdater {
+  constructor(config, { exists = existsSync, readFile = readFileSync, stat = statSync, fetchImpl = fetch, env = process.env } = {}) {
+    this.config = config;
+    this.appVersion = config?.appVersion ?? '0.0.0';
+    this.fetch = fetchImpl;
+    this.noticeOnly = true;
+    this.downloading = false;
+    this.installing = false;
+    this.handoff = false;
+    this.restartRequired = false;
+    this.recoveryRequired = false;
+
+    let parsedConfig;
+    if (config?.configFile && exists(config.configFile)) {
+      try {
+        const info = stat(config.configFile);
+        if (info.isFile() && info.size <= MAX_CONFIG_BYTES) {
+          const parsed = JSON.parse(readFile(config.configFile, 'utf8'));
+          if (isObject(parsed)) parsedConfig = parsed;
+        }
+      } catch {
+        parsedConfig = undefined;
+      }
+    }
+    this.disabled = isUpdateCheckDisabled({ env, config: parsedConfig, metadata: config?.metadata });
+    const linux = isObject(parsedConfig?.['linux-updates']) ? parsedConfig['linux-updates'] : undefined;
+    // No built-in default: the release repository must be set at build time.
+    const rawRepo = typeof linux?.repository === 'string' && GITHUB_REPOSITORY.test(linux.repository)
+      ? linux.repository
+      : undefined;
+    this.repository = rawRepo;
+    this.releasesUrl = rawRepo ? validGithubReleaseUrl(linux?.releasesUrl, rawRepo) : undefined;
+    this.configured = !this.disabled && linux?.mode === 'notice-only' && Boolean(rawRepo);
+    this.repositoryMissing = !this.disabled && (linux?.mode === 'unconfigured' || linux?.mode === 'notice-only' && !rawRepo);
+    this.available = this.configured || this.disabled || this.repositoryMissing;
+  }
+
+  guardRuntime() {}
+  shutdown() {}
+
+  async call(method) {
+    if (method === 'info') {
+      if (this.disabled) {
+        return {
+          configured: false,
+          version: this.appVersion,
+          provider: 'linux-notice',
+          authenticated: false,
+          public: true,
+          noticeOnly: true,
+          disabledByPolicy: true,
+        };
+      }
+      if (this.repositoryMissing) {
+        return {
+          configured: false,
+          version: this.appVersion,
+          provider: 'linux-notice',
+          authenticated: false,
+          noticeOnly: true,
+          releaseRepositoryMissing: true,
+        };
+      }
+      if (!this.configured) {
+        return { configured: false, version: this.appVersion, provider: 'default', authenticated: false };
+      }
+      return {
+        configured: true,
+        version: this.appVersion,
+        provider: 'linux-notice',
+        authenticated: false,
+        public: true,
+        noticeOnly: true,
+        releaseUrl: this.releasesUrl,
+      };
+    }
+    if (method === 'close') return null;
+    if (method !== 'check') throw new Error('linux_update_notice_only');
+    if (this.disabled || !this.configured) throw new Error('github_update_configuration');
+    if (!STABLE_VERSION.test(this.appVersion)) throw new Error('github_update_configuration');
+
+    let response;
+    try {
+      response = await this.fetch(`https://api.github.com/repos/${this.repository}/releases/latest`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': `TaroBird/${this.appVersion}`,
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw new Error('github_update_network');
+    }
+    if (response.status === 404) throw new Error('github_update_repo_unavailable');
+    if (!response.ok) throw new Error('github_update_network');
+
+    let payload;
+    try {
+      payload = await readBoundedJson(response);
+    } catch {
+      throw new Error('github_update_response');
+    }
+    if (!isObject(payload) || payload.draft === true || payload.prerelease === true) return null;
+    const rawTag = typeof payload.tag_name === 'string' ? payload.tag_name.trim().replace(/^v/, '') : '';
+    const comparison = compareStableVersions(rawTag, this.appVersion);
+    if (comparison === null) throw new Error('github_update_response');
+    if (comparison <= 0) return null;
+
+    const releaseUrl = validGithubReleaseUrl(payload.html_url, this.repository);
+    const body = typeof payload.body === 'string' && payload.body.trim()
+      ? payload.body.trim().slice(0, MAX_RELEASE_NOTES_CHARS)
+      : undefined;
+    return {
+      offerId: `linux-${rawTag.replaceAll('.', '-')}`,
+      version: rawTag,
+      ...(body ? { body } : {}),
+      noticeOnly: true,
+      releaseUrl,
+    };
+  }
+
+  async download() {
+    throw new Error('linux_update_notice_only');
+  }
+
+  async install() {
+    throw new Error('linux_update_notice_only');
+  }
+}
 
 export function updaterArguments(config) {
   for (const key of ['executable', 'configFile', 'appBundle', 'resourcesDir', 'hostStateDir', 'workDir']) {
@@ -250,6 +451,9 @@ export class DesktopUpdates {
     }
     if (command === 'github_update_info' && !this.updater.available) {
       return { configured: false, version: this.version, provider: 'default', authenticated: false };
+    }
+    if (this.updater.noticeOnly === true && (command === 'github_update_download' || command === 'github_update_install')) {
+      throw new Error('linux_update_notice_only');
     }
     if (command === 'github_update_download') {
       return this.updater.download(args.offerId, event => { if (active()) this.emit({ offerId: args.offerId, event }); });

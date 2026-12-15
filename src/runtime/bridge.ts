@@ -6,7 +6,7 @@ import type { ClaudeNativeGoalUpdate } from "../codex/claude-native-goal.js";
 import type { SteeringApplication } from "../client-protocol/steering-outcome.js";
 import { EngineSteeringRejectedError } from "../codex/adapter.js";
 import { botInstructionsGuidance } from "./bot-instructions.js";
-import type { EngineTask, EngineTaskSnapshot, EngineTaskControlResult } from "../client-protocol/engine-tasks.js";
+import type { EngineTask, EngineTaskDetail, EngineTaskSnapshot, EngineTaskControlResult } from "../client-protocol/engine-tasks.js";
 import { createHash } from "node:crypto";
 import { getPiNativeControls } from "../codex/pi-rpc-adapter.js";
 import { decodePiModel, encodePiModel, parsePiModels } from "../codex/pi-models.js";
@@ -1173,6 +1173,15 @@ export class Bridge {
     const snapshot = await this.adapter.listTasks(session.sessionId);
     const current = await this.sessionManager.getExistingSession(this.conversationScope(input));
     return current?.sessionId === session.sessionId ? snapshot : { supported: true, tasks: [] };
+  }
+
+  async getTaskDetail(input: { chatId: number; conversationKey: string; taskId: string }): Promise<EngineTaskDetail | null> {
+    if (!this.adapter.getTaskDetail || !this.sessionManager.getExistingSession) return null;
+    const session = await this.sessionManager.getExistingSession(this.conversationScope(input));
+    if (!session) return null;
+    const detail = await this.adapter.getTaskDetail(session.sessionId, input.taskId);
+    const current = await this.sessionManager.getExistingSession(this.conversationScope(input));
+    return current?.sessionId === session.sessionId ? detail : null;
   }
 
   async stopTask(input: { chatId: number; conversationKey: string; taskId: string; sourceInputId?: string; isCurrentSession?: () => Promise<boolean> }): Promise<EngineTaskControlResult> {

@@ -1,7 +1,7 @@
 import type { Conversation } from '../../src/client-protocol/index.js';
 import type { ConversationActivity, SidebarLayout } from './storage.js';
 import { agentSignal } from './agent-state.js';
-import { buildConversationRows, navigationItems, type InboxHost } from './conversation-inbox.js';
+import { buildConversationRows, buildRecentRows, navigationItems, type InboxHost } from './conversation-inbox.js';
 import { overviewGroup } from './conversation-overview-groups.js';
 import { listedConversations } from './dispatcher.js';
 
@@ -78,11 +78,12 @@ export function conversationPendingQuestionTotal(all: readonly Conversation[], a
 /** The 工作中 badge for one Host: counts the exact visible sidebar Working entries,
  * preserving globally pinned topics as distinct rows while applying the same
  * per-conversation working classification and disconnected-Bot visibility as Conversation Overview. */
-export function sidebarWorkingTotal(host: InboxHost, showDisconnectedBots: boolean): number {
+export function sidebarWorkingTotal(host: InboxHost, showDisconnectedBots: boolean, recent = false): number {
   const match = filterUnreadHostItems(host.conversations, host.activity, host.globalPins, undefined, 'working');
   const listed = navigationItems({ ...host, conversations: match.conversations }, showDisconnectedBots);
-  return buildConversationRows([{ ...host, conversations: listed.conversations }]).filter(
-    row => match.matchingIds.has(row.conversation.id) || match.groupIds.has(row.conversation.id),
+  const buildRows = recent ? buildRecentRows : buildConversationRows;
+  return buildRows([{ ...host, conversations: listed.conversations }]).filter(
+    row => match.matchingIds.has(row.conversation.id) || !recent && match.groupIds.has(row.conversation.id),
   ).length;
 }
 

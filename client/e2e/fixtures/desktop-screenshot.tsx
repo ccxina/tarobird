@@ -17,8 +17,9 @@ const invoke = (command: string, args: unknown) => {
   calls.push(args);
   return new Promise<string | null>((resolve, fail) => { finish = resolve; reject = fail; });
 };
-if (new URL(location.href).searchParams.get('engine') === 'electron') {
-  Object.assign(window, { tarobotDesktop: { version: 1, engine: 'electron', platform: 'darwin', invoke,
+const params = new URL(location.href).searchParams;
+if (params.get('engine') === 'electron') {
+  Object.assign(window, { tarobotDesktop: { version: 1, engine: 'electron', platform: params.get('platform') ?? 'darwin', invoke,
     on: () => () => {}, openSocket: () => Promise.reject(new Error('unused_socket')) } });
 } else mockIPC(invoke);
 function Fixture() {

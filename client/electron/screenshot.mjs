@@ -23,7 +23,7 @@ export async function captureScreenshot(window, addon, args, active, platform = 
   const locale = resolveElectronLocale({ locale: args.locale, english: args.english });
   if (!window.isVisible() || !window.isFocused()) throw new Error('screenshot_window_unavailable');
   if (capturing) throw new Error('screenshot_busy');
-  if (!addon) throw new Error('screenshot_unavailable');
+  if (!addon || platform !== 'darwin' && platform !== 'win32') throw new Error('screenshot_unavailable');
   capturing = true;
   let root, hidden = false;
   try {

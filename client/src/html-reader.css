@@ -1,0 +1,40 @@
+/* =============================================================================
+   Sandboxed standalone HTML file preview (HtmlReader.tsx).
+   - Renders inside an opaque-origin sandboxed iframe on a clean white document
+     stage while toolbar controls follow the active TaroBird theme tokens.
+   - Controlled mode (hideToolbar) integrates into WorkspaceFilesPanel without
+     duplicating the preview header bar.
+   ========================================================================== */
+.html-reader{flex:1 1 auto;min-height:0;min-width:0;display:flex;flex-direction:column;gap:10px}
+.html-reader-toolbar{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 8px;min-width:0}
+.html-reader-segmented{display:inline-flex;align-items:center;gap:2px;padding:3px;border:1px solid var(--border);border-radius:var(--radius,8px);background:var(--surface);max-width:100%}
+.html-reader-segmented>button{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:30px;padding:0 12px;border:0;border-radius:calc(var(--radius,8px) - 2px);background:transparent;color:var(--muted);font-size:12.5px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;transition:background-color var(--t-fast,120ms) var(--ease,ease),color var(--t-fast,120ms) var(--ease,ease)}
+.html-reader-segmented>button:hover:not(:disabled){background:var(--hover);color:var(--text)}
+.html-reader-segmented>button.is-active,.html-reader-segmented>button.is-active:hover:not(:disabled){background:var(--raised,var(--bg));color:var(--text);font-weight:600;box-shadow:var(--elev-1,0 1px 2px #00000014)}
+:root[data-theme=dark] .html-reader-segmented{background:var(--raised,var(--bg))}
+:root[data-theme=dark] .html-reader-segmented>button.is-active,:root[data-theme=dark] .html-reader-segmented>button.is-active:hover:not(:disabled){background:var(--surface-alt,var(--hover));color:var(--text);box-shadow:0 0 0 1px color-mix(in srgb,var(--border-strong,var(--border)) 45%,transparent),0 1px 2px rgba(0,0,0,.35)}
+@media(prefers-color-scheme:dark){
+  :root[data-theme=system] .html-reader-segmented{background:var(--raised,var(--bg))}
+  :root[data-theme=system] .html-reader-segmented>button.is-active,:root[data-theme=system] .html-reader-segmented>button.is-active:hover:not(:disabled){background:var(--surface-alt,var(--hover));color:var(--text);box-shadow:0 0 0 1px color-mix(in srgb,var(--border-strong,var(--border)) 45%,transparent),0 1px 2px rgba(0,0,0,.35)}
+}
+.html-reader-reload{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:36px;padding:0 11px;border:1px solid var(--border);border-radius:var(--radius,8px);background:transparent;color:var(--muted);font-size:12.5px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;transition:background-color var(--t-fast,120ms) var(--ease,ease),color var(--t-fast,120ms) var(--ease,ease)}
+.html-reader-reload:hover:not(:disabled){background:var(--hover);color:var(--text)}
+.html-reader-scripts{margin-right:auto}
+.html-reader-scripts[aria-pressed=true]{border-color:color-mix(in srgb,var(--accent,var(--blue)) 32%,var(--border));background:color-mix(in srgb,var(--accent,var(--blue)) 9%,transparent);color:var(--text)}
+.html-reader-toolbar button>svg{flex:none}
+.html-preview-note{margin:0!important}
+.html-preview-stage{flex:1 1 auto;min-height:0;min-width:0;display:flex;border:1px solid var(--border);border-radius:var(--radius-lg,10px);overflow:hidden;background:#fff}
+.html-preview-frame{width:100%;height:100%;flex:1 1 auto;min-height:0;border:0;background:#fff;display:block}
+.html-preview-source{flex:1 1 auto;min-height:0;margin:0;padding:12px 14px;overflow:auto;overscroll-behavior:contain;white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--border);border-radius:var(--radius-lg,10px);background:var(--surface);color:var(--text);font:12.5px/1.6 var(--font-mono,ui-monospace,SFMono-Regular,Menlo,monospace)}
+.html-preview-source-wrap{flex:1 1 auto;min-height:0;min-width:0;display:flex;flex-direction:column}
+:root[data-palette=cli] .html-reader-segmented,:root[data-palette=cli] .html-reader-segmented>button,:root[data-palette=cli] .html-reader-reload,:root[data-palette=cli] .html-preview-stage,:root[data-palette=cli] .html-preview-source{border-radius:0}
+@media(max-width:760px),(hover:none) and (pointer:coarse){
+  .html-reader-segmented{padding:2px}
+  .html-reader-segmented>button{min-height:40px;padding:0 12px;font-size:13px}
+  .html-reader-reload{min-height:44px;padding:0 12px;font-size:13px}
+}
+@media(max-width:360px){
+  .html-reader-toolbar{gap:4px 6px}
+  .html-reader-segmented>button{padding:0 9px;gap:4px;font-size:12px}
+  .html-reader-reload{padding:0 9px;gap:4px;font-size:12px}
+}

@@ -162,6 +162,12 @@ test("a run card recovers from a failed, lost or unfinished stop without resendi
     const notice = card.getByText("尚未收到停止确认。请核对运行状态，需要时可再次停止。", { exact: true });
     await expect(card).toContainText("执行慢速任务 1"); await expect(stop).toHaveText("停止"); await expect(stop).toBeEnabled();
 
+    await expect(stop).toHaveAccessibleName("停止");
+    const glyph = stop.locator('svg[aria-hidden="true"]');
+    await expect(glyph).toBeVisible();
+    await expect(glyph.locator("rect")).toHaveAttribute("fill", "currentColor");
+    expect(await glyph.evaluate(el => [el.getBoundingClientRect().width, el.getBoundingClientRect().height])).toEqual([14, 14]);
+
     // stop_incomplete carries no run or Bot ID. Without a request from this
     // card, another stop's failure neither changes nor blames it.
     socket!.page.send(JSON.stringify({ v: 1, type: "error", code: "stop_incomplete", message: "stop_incomplete", retryable: true }));

@@ -17,7 +17,7 @@ const GENERIC="屏幕连接已结束，请检查主机状态后重试。";
 const CONGESTED="连接拥塞，屏幕已断开。请检查线路后重新连接。";
 const REVOKED="远程屏幕已关闭，或此设备的授权已撤销。请检查目标电脑的授权后重新连接。";
 const CLOSED="屏幕连接已关闭。请重新连接，再单独开始控制。";
-const LEASE_EXPIRED="控制授权已过期，请重新点击开始控制。";
+const AUTO_RESUMING="正在自动恢复控制…";
 const PROTOCOL="屏幕服务协议不兼容，请检查 App 与主机版本后重试。";
 const ready=(page:Page)=>page.waitForFunction(()=>!!(window as any).screenMobileFixture);
 const refresh=(page:Page)=>page.evaluate(()=>window.dispatchEvent(new Event("focus")));
@@ -115,14 +115,16 @@ test("a page call rejected as an Android session ends never hides why it ended",
 });
 
 // F-AND-3: control withdrawn by the Hub while a renew is on its way ends control, not the session.
-// Android and iOS native refuse it with the same screen_control_ended; both page paths keep viewing.
-for(const platform of ["android","ios"]) test(`a renew refused because the Hub already withdrew control returns to viewing (${platform})`,async({page})=>{
+// Android and iOS native refuse it with the same screen_control_ended; both page paths keep viewing
+// and bounded auto-resume reclaims control on the same open session without reconnecting.
+for(const platform of ["android","ios"]) test(`a renew refused because the Hub already withdrew control keeps the session and auto-resumes (${platform})`,async({page})=>{
   await page.goto(url(platform));await page.getByRole("button",{name:"连接屏幕",exact:true}).click();await expect(page.getByRole("button",{name:"开始控制",exact:true})).toBeEnabled();
   await page.getByRole("button",{name:"开始控制",exact:true}).click();await expect(page.getByRole("button",{name:"停止控制",exact:true})).toBeVisible();
   const opens=(await log(page)).opens;await page.evaluate(()=>{(window as any).screenMobileFixture.withdrawOnRenew=true;});
   await expect.poll(async()=>(await log(page)).withdrawOnRenew,{timeout:5000}).toBe(false);
-  await expect(status(page)).toHaveText(LEASE_EXPIRED);await expect(page.getByText(PROTOCOL)).toHaveCount(0);
-  await expect(page.getByRole("button",{name:"开始控制",exact:true})).toBeVisible();await expect(page.getByRole("button",{name:"停止控制",exact:true})).toHaveCount(0);
+  await expect(status(page)).toHaveText(AUTO_RESUMING);await expect(page.getByText(PROTOCOL)).toHaveCount(0);
+  await expect(status(page)).toContainText("正在控制",{timeout:5000});
+  await expect(page.getByRole("button",{name:"停止控制",exact:true})).toBeVisible();
   // Still the same viewing session: nothing closed it and no reconnect was needed.
   expect((await log(page)).calls.filter((call:any)=>call.method==="screenClose")).toHaveLength(0);expect((await log(page)).opens).toBe(opens);
   await expect(page.getByRole("button",{name:"断开",exact:true})).toBeVisible();await expect(page.getByRole("button",{name:"连接屏幕",exact:true})).toHaveCount(0);
@@ -149,7 +151,7 @@ for(const english of [false,true]) test(`mobile quality menu shows actual stream
     await expect(page.getByRole("button",{name:text("停止控制"),exact:true})).toBeVisible();
     await page.evaluate(()=>{(window as any).screenMobileFixture.withdrawOnRenew=true;});
     await expect.poll(async()=>(await log(page)).withdrawOnRenew,{timeout:5000}).toBe(false);
-    await expect(status(page)).toHaveText(text(LEASE_EXPIRED));
+    await expect(status(page)).toContainText(text("正在控制 · 可随时停止控制"),{timeout:5000});
     await expect(page.getByRole("button",{name:text("断开"),exact:true})).toBeVisible();
     await expect(page.locator(".screen-quality-actual")).toHaveText(actual);
     await expect(select).toHaveAttribute("title",`${actual} · ${hint}`);

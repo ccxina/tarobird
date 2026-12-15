@@ -10,7 +10,8 @@ import { isDirectRoute } from "../../src/client-protocol/routes.js";
 import { canOfferDesktopJoin } from "./desktop-join-intent.js";
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { LocalHostStartButton, LocalHostStartError, type LocalHostStartControl } from "./LocalHostStart.js";
-import { ArrowRight, Check, ChevronRight, Globe, Link, Monitor, MonitorSmartphone, Pencil, Plus, QrCode, RefreshCw, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import type { LocalHostRunState, LocalHostStopControl } from "./local-host-run.js";
+import { ArrowRight, Check, ChevronRight, Globe, Link, LoaderCircle, Monitor, MonitorSmartphone, Pencil, Plus, Power, QrCode, RefreshCw, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import type { NetworkHost, NetworkManifest, NetworkView } from "../../src/client-protocol/private-network.js";
 import { PRIVATE_NETWORK_RECOVERY_CAPABILITY, sharedRoutesSchema, unreadyRecoveryHosts } from "../../src/client-protocol/private-network.js";
 import { hostNameSchema, hostProfileSchema, type HostProfileState } from "../../src/client-protocol/host-profile.js";
@@ -91,7 +92,7 @@ const errorText = (error: unknown) => {
   return error instanceof Error && !/^[a-z_]+$/.test(error.message) ? error.message : t("操作未完成，请重试。");
 };
 
-export function NetworkManager({ entries, browserUnavailablePeers, close, addHost, manageConnections, confirmDevice, joined, onChanged, initialJoin, initialHostKey, initialHostDetails = false, localHostKey = "", localHostStart }: {
+export function NetworkManager({ entries, browserUnavailablePeers, close, addHost, manageConnections, confirmDevice, joined, onChanged, initialJoin, initialHostKey, initialHostDetails = false, localHostKey = "", localHostStart, localHostStop }: {
   entries: ConnectedHost[];
   browserUnavailablePeers?: ReadonlySet<string>;
   close: () => void;
@@ -113,6 +114,8 @@ export function NetworkManager({ entries, browserUnavailablePeers, close, addHos
   localHostKey?: string;
   /** Present only while this desktop's own host is explicitly stopped. */
   localHostStart?: LocalHostStartControl;
+  /** Desktop App only, while this desktop's own host is not stopped (#814). */
+  localHostStop?: LocalHostStopControl;
 }) {
   useLocale();
   const snapshot = useSyncExternalStore(notify => { const cleanups = entries.map(entry => entry.connection?.subscribe(notify)); return () => cleanups.forEach(cleanup => cleanup?.()); }, () => JSON.stringify(entries.map(entry => { const state = connectionOf(entry)?.state; return [state?.status, state?.network, state?.hostProfile, state?.networkAvailable, state?.networkRecoveryAvailable, state?.user?.role, state?.networkChange]; })));
@@ -158,6 +161,26 @@ export function NetworkManager({ entries, browserUnavailablePeers, close, addHos
   const [confirmConsent, setConfirmConsent] = useState(false);
   const [reinstateConfirm, setReinstateConfirm] = useState<{ publicKey: string; networkId: string; name: string; generation: number }>();
   const [reinstateConsent, setReinstateConsent] = useState(false);
+  // This computer's own Host details: running (App-managed) with a stop entry,
+  // or stopped with the same start entry as the banner and member row.
+  const [localRun, setLocalRun] = useState<LocalHostRunState>();
+  const [stopConfirm, setStopConfirm] = useState(false);
+  const stopControl = useRef(localHostStop); stopControl.current = localHostStop;
+  const localDetailsOpen = !!localHostKey && details === localHostKey;
+  const stopAvailable = !!localHostStop;
+  useEffect(() => {
+    setLocalRun(undefined);
+    if (!localDetailsOpen || !stopAvailable) { setStopConfirm(false); return; }
+    let alive = true;
+    void stopControl.current?.inspect().then(state => { if (alive) setLocalRun(state); }, () => undefined);
+    return () => { alive = false; };
+  }, [localDetailsOpen, stopAvailable]);
+  const openStopConfirm = () => {
+    setStopConfirm(true);
+    // Recount right before confirming: the warning names interrupted tasks.
+    void stopControl.current?.inspect().then(state => setLocalRun(old => old && state.stoppable ? { ...old, ...state } : old), () => undefined);
+  };
+  const confirmStop = async () => { if (await stopControl.current?.stop()) setStopConfirm(false); };
   const networkMap = new Map<string, NetworkManifest>();
   for (const entry of entries) {
     const manifest = currentNetwork(entry); if (!manifest) continue;
@@ -764,6 +787,20 @@ export function NetworkManager({ entries, browserUnavailablePeers, close, addHos
         <div className="network-detail-row"><span>{t("主机名称")}</span><strong className="network-detail-name">{hostName(detailEntry)}</strong><button type="button" className="network-secondary" aria-label={t("修改主机名称")} disabled={busy || !canManage(detailEntry)} onClick={() => void run(() => renameHost(detailEntry))}><Pencil size={15} aria-hidden="true"/>{t("修改")}</button></div>
         {rename?.publicKey === details && <form className="network-form network-rename" onSubmit={event => { event.preventDefault(); void run(async () => { const c = connectionOf(detailEntry)!; if (!canManage(detailEntry)) throw new Error("network_host_unavailable"); const name = hostNameSchema.parse(rename.name); const saved = hostProfileSchema.parse(await c.http("/api/host-profile", { method: "PATCH", body: JSON.stringify({ name, revision: rename.revision }) })); setConfirmedNames(old => ({ ...old, [detailEntry.host.publicKey]: saved })); setRename(undefined); await Promise.allSettled([c.refreshNetwork(), changed()]); }); }}><label className="network-field"><span className="network-visually-hidden">{t("主机名称")}</span><input maxLength={100} value={rename.name} disabled={busy} onChange={event => setRename({ ...rename, name: event.target.value })}/></label><p className="network-note">{t("名称会同步到连接这台主机的其他设备。")}</p><button type="submit" className="primary" disabled={busy || !hostNameSchema.safeParse(rename.name).success}>{t("保存名称")}</button></form>}
       </section>}
+      {localDetailsOpen && !detailRevokedHost && (localHostStart || localHostStop && localRun?.stoppable) && <section className="network-detail-section network-run" aria-labelledby="network-run-heading">
+        <h4 id="network-run-heading">{t("运行")}</h4>
+        <div className="network-detail-row">
+          <span>{t("本机主机")}</span>
+          {localHostStart
+            ? <strong className="network-member-status" data-tone="muted"><i aria-hidden="true"/>{t("已停止")}</strong>
+            : <strong className="network-member-status is-online" data-tone="ok"><i aria-hidden="true"/>{localRun?.workingBots ? t("运行中 · {0} 个 Bot 正在工作", localRun.workingBots) : t("运行中")}</strong>}
+          {localHostStart
+            ? <LocalHostStartButton control={localHostStart} className="network-secondary"/>
+            : <button type="button" className="network-secondary" aria-disabled={localHostStop!.busy || undefined} disabled={busy} onClick={() => { if (!localHostStop!.busy) openStopConfirm(); }}>{localHostStop!.busy ? <LoaderCircle size={15} className="spin" aria-hidden="true"/> : <Power size={15} aria-hidden="true"/>}{localHostStop!.busy ? t("正在停止本机主机…") : t("停止本机主机")}</button>}
+        </div>
+        {localHostStart ? <LocalHostStartError control={localHostStart}/> : <p className="network-note">{t("停止后这台电脑上的 Bot 不再工作，手机也连不上它；随时可以在这里重新启动。")}</p>}
+        {!localHostStart && !stopConfirm && localHostStop?.error && <p role="alert" className="error-text">{localHostStop.error}</p>}
+      </section>}
       {!detailRevokedHost && <section className="network-detail-section">
         <h4>{t("连接")}</h4>
         {detailEntry && connectionButton(detailEntry)}
@@ -902,6 +939,16 @@ export function NetworkManager({ entries, browserUnavailablePeers, close, addHos
         clearNetworkJoinAttempt(confirm.networkId, confirm.authorityKey, confirm.publicKey);
         setConfirm(undefined); setConfirmConsent(false); setLeaveDetails(true); await Promise.allSettled([refresh(), changed()]);
       })}>{busy ? t("处理中…") : confirm.dissolve ? t("解散网络") : confirm.state === "pending" ? t("取消加入") : confirm.operation === "remove" ? t("移出网络") : t("退出网络")}</button></footer>
+    </CreationDialog>}
+
+    {stopConfirm && localHostStop && <CreationDialog title={t("停止本机主机？")} close={() => { if (!localHostStop.busy) setStopConfirm(false); }} closeLabel={t("返回")} showHost={false} busy={localHostStop.busy} className="network-subpage network-confirm">
+      <p className="network-warning-lead">{localRun?.workingBots ? t("{0} 个 Bot 正在工作，停止会中断这些任务。", localRun.workingBots) : t("正在进行的任务会被中断。")}</p>
+      <ul className="network-departure-effects">
+        <li>{t("这台电脑上的 Bot 不再工作，手机也连不上它。")}</li>
+        <li>{t("本机主机会保持停止，App 不会自动重新启用；需要时在「设备与网络」点「启动本机主机」。")}</li>
+      </ul>
+      {localHostStop.error && <p role="alert" className="error-text">{localHostStop.error}</p>}
+      <footer className="network-actions"><button type="button" disabled={localHostStop.busy} onClick={() => setStopConfirm(false)}>{t("返回")}</button><button type="button" className="text-danger" disabled={localHostStop.busy} onClick={() => void confirmStop()}>{localHostStop.busy ? t("正在停止本机主机…") : t("停止本机主机")}</button></footer>
     </CreationDialog>}
 
     {connectionEntry && <RuntimeHostContext.Provider value={hostName(connectionEntry)}><ConnectionPanel key={connectionEntry.host.registrationId} connection={connectionEntry.connection!} close={() => setConnectionFor(undefined)} backLabel={routesFor === connectionFor ? t("返回地址同步") : confirm ? t("返回确认") : t("返回主机详情")}/></RuntimeHostContext.Provider>}

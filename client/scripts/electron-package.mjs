@@ -23,28 +23,35 @@ export const desktopMainBundleOptions = Object.freeze({
 export async function packageDesktop(options) {
   const root = await isolatedRoot(options.out), cache = await isolatedRoot(options.cache);
   const platform = options.platform ?? process.platform, arch = options.arch ?? process.arch;
-  if (!['darwin', 'win32'].includes(platform) || !['arm64', 'x64'].includes(arch)) throw new Error('unsupported_desktop_target');
+  if (!['darwin-arm64', 'darwin-x64', 'win32-x64', 'linux-x64', 'linux-arm64'].includes(`${platform}-${arch}`)) throw new Error('unsupported_desktop_target');
   if (platform === 'darwin' && process.platform !== 'darwin') throw new Error('macos_packaging_requires_macos');
+  if (platform === 'linux' && process.platform !== 'linux') throw new Error('linux_packaging_requires_linux');
   const production = options.production === true;
   const accountOrigin = cloudAccountOrigin(process.env.TAROBIRD_CLOUD_ORIGIN);
-  const developerSigned = production || options.signedAcceptance === true;
-  if (developerSigned && platform === 'darwin' && (!options.identity || options.identity === '-')) throw new Error('developer_signing_identity_required');
-  if (production && (platform === 'darwin' && !options.identity || !options.sourceCommit)) throw new Error('production_signing_and_source_required');
-  if (production && !options.updater) throw new Error('production_updater_required');
-  if (production && !options.exporter) throw new Error('production_migration_exporter_required');
+  const developerSigned = platform === 'darwin' && (production || options.signedAcceptance === true);
+  if (developerSigned && (!options.identity || options.identity === '-')) throw new Error('developer_signing_identity_required');
+  if (production && platform !== 'linux' && (platform === 'darwin' && !options.identity || !options.sourceCommit)) throw new Error('production_signing_and_source_required');
+  if (production && platform !== 'linux' && !options.updater) throw new Error('production_updater_required');
+  if (production && platform !== 'linux' && !options.exporter) throw new Error('production_migration_exporter_required');
   const source = path.join(root, 'application'), native = path.join(root, 'native'), host = path.join(root, 'host');
   await mkdir(source, { recursive: false }); await mkdir(native);
   const pkg = JSON.parse(await readFile(path.join(client, 'package.json'), 'utf8'));
   const nativeConfig = JSON.parse(await readFile(path.join(client, 'src-tauri/tauri.conf.json'), 'utf8'));
   const helper = await realpath(options.helper), addon = await realpath(options.addon);
   for (const file of [helper, addon]) if (!(await stat(file)).isFile()) throw new Error('native_input_missing');
-  const head = (await exec('git', ['rev-parse', 'HEAD'], { cwd: client })).stdout.trim();
-  const dirty = !!(await exec('git', ['status', '--porcelain'], { cwd: client })).stdout.trim();
-  if (production && (options.sourceCommit !== head || dirty)) throw new Error('production_requires_clean_bound_source');
+  let head = 'source', dirty = false;
+  try {
+    head = (await exec('git', ['rev-parse', 'HEAD'], { cwd: client })).stdout.trim();
+    dirty = !!(await exec('git', ['status', '--porcelain'], { cwd: client })).stdout.trim();
+  } catch (error) {
+    if (platform !== 'linux' || options.sourceCommit) throw error;
+  }
+  const verifySourceCommit = production && (platform !== 'linux' || Boolean(options.sourceCommit));
+  if (verifySourceCommit && (options.sourceCommit !== head || dirty)) throw new Error('production_requires_clean_bound_source');
   await Promise.all([
     build({ ...desktopMainBundleOptions, entryPoints: [path.join(client, 'electron/main.mjs')], outfile: path.join(source, 'main.mjs') }),
     build({ entryPoints: [path.join(client, 'electron/preload.mjs')], outfile: path.join(source, 'preload.cjs'), bundle: true, format: 'cjs', platform: 'node', target: 'node24', external: ['electron'] }),
-    // Remote screen (#99): isolated capture renderer page and its port-only preload.
+    // Remote screen (#99): isolated capture renderer page and its control port and VideoFrame preload.
     build({ entryPoints: [path.join(client, 'electron/screen-capture-preload.mjs')], outfile: path.join(source, 'screen-capture-preload.cjs'), bundle: true, format: 'cjs', platform: 'node', target: 'node24', external: ['electron'] }),
     build({ entryPoints: [path.join(client, 'electron/screen-capture-page.mjs')], outfile: path.join(source, 'screen-capture/capture.js'), bundle: true, format: 'iife', platform: 'browser', target: 'chrome140' }),
     mkdir(path.join(source, 'screen-capture'), { recursive: true }).then(() => Promise.all([
@@ -60,7 +67,14 @@ export async function packageDesktop(options) {
     cp(await realpath(options.host), host, { recursive: true, dereference: true }),
   ]);
   await writeFile(path.join(source, 'package.json'), JSON.stringify({ name: 'tarobot-desktop', productName: 'TaroBird', author: nativeConfig.bundle.publisher, version: pkg.version, main: 'main.mjs', type: 'module' }));
-  await writeFile(path.join(source, 'desktop.json'), JSON.stringify({ format: 1, mode: production ? 'production' : 'development', sourceCommit: head, dirty, cloudAccountOrigin: accountOrigin }));
+  await writeFile(path.join(source, 'desktop.json'), JSON.stringify({
+    format: 1,
+    mode: production ? 'production' : 'development',
+    sourceCommit: head,
+    dirty,
+    cloudAccountOrigin: accountOrigin,
+    ...(options.disableUpdateCheck ? { disableUpdateCheck: true } : {}),
+  }));
   if (options.updater) {
     const binary = await readFile(await realpath(options.updater));
     if (binary.includes(Buffer.from('TAROBOT_UPDATER_LAB'))) throw new Error('updater_lab_binary_forbidden');
@@ -74,22 +88,26 @@ export async function packageDesktop(options) {
   const updateConfig = options.updateConfig ? JSON.parse(await readFile(options.updateConfig, 'utf8')) : {};
   if (!updateConfig || typeof updateConfig !== 'object' || Array.isArray(updateConfig)) throw new Error('invalid_update_configuration');
   await writeFile(path.join(native, 'update-config.json'), JSON.stringify(updateConfig));
-  const rights = path.join(root, 'signing-policy'); await mkdir(rights);
-  for (const [role, names] of Object.entries(ELECTRON_RIGHTS)) await writeFile(path.join(rights, `${role}.plist`), entitlementsPlist(Object.fromEntries(names.map(name => [name, true]))));
+  const rights = path.join(root, 'signing-policy');
+  if (platform === 'darwin') {
+    await mkdir(rights);
+    for (const [role, names] of Object.entries(ELECTRON_RIGHTS)) await writeFile(path.join(rights, `${role}.plist`), entitlementsPlist(Object.fromEntries(names.map(name => [name, true]))));
+  }
   const identifier = production ? 'com.tarobot.client' : 'com.tarobot.electron.acceptance';
   const paths = await packager({ dir: source, name: 'TaroBird', executableName: 'tarocub-client',
     platform, arch, appBundleId: identifier, appVersion: pkg.version, buildVersion: pkg.version,
     electronVersion: pkg.devDependencies.electron, out: path.join(root, 'packages'), overwrite: false,
     tmpdir: path.join(root, 'packager.noindex'), download: { cacheRoot: cache },
-    icon: path.join(client, 'src-tauri/icons', platform === 'darwin' ? 'icon.icns' : 'icon.ico'),
+    icon: path.join(client, 'src-tauri/icons', platform === 'darwin' ? 'icon.icns' : platform === 'win32' ? 'icon.ico' : 'icon.png'),
     asar: true, asarIntegrityDigest: true, prune: false, extraResource: [native, host],
     appCategoryType: 'public.app-category.productivity', darwinDarkModeSupport: true,
     extendInfo: { NSCameraUsageDescription: '拍照后作为消息附件发送。', NSMicrophoneUsageDescription: '录制语音消息并发送给你选择的 bot。',
+      NSAudioCaptureUsageDescription: '在远程屏幕共享时发送本机系统声音。',
       LSMinimumSystemVersion: '13.0', CFBundleURLTypes: production ? [{ CFBundleURLName: identifier, CFBundleURLSchemes: ['tarocub'] }] : [] },
   });
   const frontendChecks = [];
   for (const directory of paths) {
-    const binary = platform === 'darwin' ? path.join(directory, 'TaroBird.app') : path.join(directory, 'tarocub-client.exe');
+    const binary = platform === 'darwin' ? path.join(directory, 'TaroBird.app') : platform === 'win32' ? path.join(directory, 'tarocub-client.exe') : path.join(directory, 'tarocub-client');
     if (platform === 'darwin') await exec('/usr/bin/plutil', ['-replace', 'CFBundleDisplayName', '-string', 'TaroBird', path.join(binary, 'Contents/Info.plist')]);
     if (platform === 'darwin' && options.exporter) {
       const reader = await readFile(await realpath(options.exporter));
@@ -107,7 +125,7 @@ export async function packageDesktop(options) {
       optionsForFile: target => ({ hardenedRuntime: developerSigned, entitlements: path.join(rights, `${electronSigningRole(binary, target)}.plist`),
         ...(credentialCodeIdentifier(binary, target, developerSigned) ? { additionalArguments: ['--identifier', credentialCodeIdentifier(binary, target, developerSigned)] } : {}) }) });
     frontendChecks.push(await verifyElectronShell({ resources: platform === 'darwin' ? path.join(binary, 'Contents/Resources') : path.join(directory, 'resources'),
-      frontend: path.join(client, 'dist'), version: pkg.version, ...(production ? { commit: head } : {}) }));
+      frontend: path.join(client, 'dist'), version: pkg.version, ...(verifySourceCommit ? { commit: head } : {}) }));
   }
   const receipt = { format: 1, sourceCommit: head, dirty, production, developerSigned, platform, arch, version: pkg.version, paths, frontendChecks };
   await writeFile(path.join(root, 'package-receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
@@ -119,6 +137,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     const name = process.argv[index];
     if (name === '--production') options.production = true;
     else if (name === '--signed-acceptance') options.signedAcceptance = true;
+    else if (name === '--disable-update-check') options.disableUpdateCheck = true;
     else if (['--out', '--cache', '--helper', '--addon', '--host', '--updater', '--exporter', '--updateConfig', '--platform', '--arch', '--identity', '--keychain', '--sourceCommit'].includes(name)) options[name.slice(2)] = process.argv[++index];
     else throw new Error('invalid_packaging_option');
   }

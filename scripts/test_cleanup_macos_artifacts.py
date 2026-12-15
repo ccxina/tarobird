@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import struct
 import tempfile
 import time
 import unittest
@@ -20,11 +21,24 @@ class CleanupTests(unittest.TestCase):
         self.empty={"builders":[],"commands":[],"opened":[]}
     def tearDown(self):
         self.temp.cleanup()
-    def app(self, relative, version="1.0.119"):
+    def app(self, relative, version="1.0.119", arch=None):
         p=self.root/relative
         (p/"Contents").mkdir(parents=True)
+        info={"CFBundleIdentifier":"com.tarobot.client","CFBundleShortVersionString":version}
+        if arch is not None:
+            info["CFBundleExecutable"]="TaroBird"
+            (p/"Contents/MacOS").mkdir(parents=True, exist_ok=True)
+            if arch == "arm64":
+                header=struct.pack("<II", 0xFEEDFACF, 0x0100000C) + b"\x00"*24
+            elif arch == "x64":
+                header=struct.pack("<II", 0xFEEDFACF, 0x01000007) + b"\x00"*24
+            elif arch == "universal":
+                header=struct.pack(">II", 0xCAFEBABE, 2) + struct.pack(">IIIII", 0x0100000C, 0, 0, 0, 0) + struct.pack(">IIIII", 0x01000007, 0, 0, 0, 0)
+            else:
+                raise ValueError(arch)
+            (p/"Contents/MacOS/TaroBird").write_bytes(header)
         with (p/"Contents/Info.plist").open("wb") as f:
-            plistlib.dump({"CFBundleIdentifier":"com.tarobot.client","CFBundleShortVersionString":version},f)
+            plistlib.dump(info,f)
         return p
     def age(self):
         old=self.now-c.HOURS-10
@@ -279,5 +293,56 @@ class CleanupTests(unittest.TestCase):
         with (other/"Contents/Info.plist").open("wb") as f:plistlib.dump({"CFBundleIdentifier":"org.other.app"},f)
         (self.root/"audit/data.sqlite").write_text("do not touch")
         self.assertNotIn(str(other),[i["path"] for i in self.plan()["items"]])
+
+    def test_x64_release_retains_latest_arm64_and_x64_backups(self):
+        arm_latest=self.app("release-1.9.0-arm64/macos-ready/TaroBird.app","1.9.0",arch="arm64")
+        arm_old=self.app("release-1.8.0-arm64/macos-ready/TaroBird.app","1.8.0",arch="arm64")
+        x64_latest=self.app("release-1.9.0-x64/macos-ready-x64/TaroBird.app","1.9.0",arch="x64")
+        x64_old=self.app("release-1.8.0-x64/macos-ready/TaroBird.app","1.8.0",arch="x64")
+        self.age()
+        report=self.plan(keep_version="1.9.0",keep_arch="x64")
+        self.assertFalse(report["blocked"])
+        self.assertEqual(report["keep"],str(x64_latest))
+        self.assertEqual(report["kept"],{"arm64":str(arm_latest),"x64":str(x64_latest)})
+        self.assertEqual({i["path"] for i in report["items"] if i["action"]=="trash"},{str(arm_old),str(x64_old)})
+        reasons={i["path"]:i["reason"] for i in report["items"]}
+        self.assertEqual(reasons[str(arm_latest)],"latest-macos-ready")
+        self.assertEqual(reasons[str(x64_latest)],"latest-macos-ready")
+
+    def test_keep_arch_blocks_when_only_other_arch_or_unknown_backup_matches_version(self):
+        arm_only=self.app("release-1.9.0-arm64/macos-ready/TaroBird.app","1.9.0",arch="arm64")
+        unknown=self.app("release-1.9.0-unknown/macos-ready/TaroBird.app","1.9.0")
+        old_x64=self.app("release-1.8.9-x64/macos-ready/TaroBird.app","1.8.9",arch="x64")
+        self.age()
+        report=self.plan(keep_version="1.9.0",keep_arch="x64")
+        self.assertTrue(report["blocked"])
+        self.assertEqual(report["keep"],str(old_x64))
+        self.assertEqual([i for i in report["items"] if i["action"]=="trash"],[])
+        self.assertTrue(self.plan(keep_version="1.9.0",keep_arch="arm64")["blocked"] is False)
+        self.assertEqual(self.plan(keep_version="1.9.0",keep_arch="arm64")["keep"],str(arm_only))
+        self.assertEqual(self.plan(keep_version="1.9.0",keep_arch="arm64")["kept"]["unknown"],str(unknown))
+
+    def test_perform_cleanup_verifies_every_kept_arch_backup_and_defers_if_other_arch_moves(self):
+        arm_latest=self.app("release-1.8.9-arm64/macos-ready/TaroBird.app","1.8.9",arch="arm64")
+        x64_latest=self.app("release-1.9.0-x64/macos-ready/TaroBird.app","1.9.0",arch="x64")
+        x64_old=self.app("release-1.8.0-x64/macos-ready/TaroBird.app","1.8.0",arch="x64")
+        self.age()
+        trash=self.root/"trash.noindex";trash.mkdir()
+        verified=[]
+        report=c.perform_cleanup([self.root],True,keep_version="1.9.0",keep_arch="x64",get_activity=lambda:self.empty,now=self.now,
+            trash=lambda e:e.rename(trash/e.name),verify_backup=lambda p:verified.append(p))
+        self.assertEqual(set(verified),{x64_latest,arm_latest})
+        self.assertEqual(report["trashed"],[str(x64_old)])
+        self.assertTrue(arm_latest.is_dir() and x64_latest.is_dir())
+        # Moving the arm64 backup during verification defers retirement even when keep_arch is x64.
+        x64_old2=self.app("release-1.7.0-x64/macos-ready/TaroBird.app","1.7.0",arch="x64")
+        self.age()
+        def move_arm_during_verify(p):
+            if p == arm_latest:
+                p.rename(p.with_name("Moved.app"))
+        deferred=c.perform_cleanup([self.root],True,keep_version="1.9.0",keep_arch="x64",get_activity=lambda:self.empty,now=self.now,
+            trash=lambda _:self.fail("must not trash when another arch backup moved"),verify_backup=move_arm_during_verify)
+        self.assertEqual(deferred["deferred"],"activity-or-backup-changed")
+        self.assertTrue(x64_old2.is_dir())
 
 if __name__=="__main__":unittest.main()

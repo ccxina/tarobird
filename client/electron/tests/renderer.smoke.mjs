@@ -36,7 +36,7 @@ try {
  app = await _electron.launch({ executablePath, args: [fileURLToPath(new URL('./runtime-main.mjs',import.meta.url)),`--tarobot-acceptance=${config}`], env:helperEnvironment(), timeout:30000 });
  const window = await app.firstWindow(); await window.waitForFunction(() => !!window.probe);
  const errors=[]; window.on('pageerror', e=>errors.push(e.message));
- assert.equal(await window.evaluate(()=>window.probe.nativePlatform()),process.platform==='win32'?'windows':'macos');checks.push('real-frontend-desktop-platform');
+ assert.equal(await window.evaluate(()=>window.probe.nativePlatform()),process.platform==='win32'?'windows':process.platform==='linux'?'linux':'macos');checks.push('real-frontend-desktop-platform');
  const roundtrip=()=>window.evaluate(async ({info,ca})=>{window.probe.rememberRouteTrust([{url:info.hub,certificateAuthority:ca}],info.key);const response=await window.probe.hubFetch(info.hub,'/health',info.key);return {status:response.status,key:(await response.json()).publicKey};},{info,ca});
  assert.deepEqual(await roundtrip(),{status:200,key:info.key});checks.push('frontend-pinned-fetch-and-chunk-decode');
  // The real native transport reads trust from its ordinary route registry. A

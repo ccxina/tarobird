@@ -1,3 +1,4 @@
+import { botRestartCancelSchema, botRestartStatusSchema } from "../client-protocol/bot-restart.js";
 import { PAIRING_INVITES_CAPABILITY, PAIRING_INVITES_PATH, PAIRING_INVITE_REVOKE_PATH, pairingInviteCreateSchema, pairingInviteIssuedSchema, pairingInviteListSchema, pairingInviteRevokeSchema, pairingInviteStatusSchema } from "../client-protocol/pairing-invites.js";
 import { chromeSettingsSchema, chromePatchSchema, type ChromePatch } from "../client-protocol/chrome.js";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -17,8 +18,8 @@ export class HostManagement {
   constructor(readonly client: LocalHostClient) {}
   bots(): Bot[] { return this.client.bots; }
   async catalog(workspace?: string, source?: DeepSeekConfigSource): Promise<BotCatalog> {
-    const params = new URLSearchParams({ includePi: "1", includeOmp: "1" });
-    if (process.platform === "win32") params.set(DEEPSEEK_CATALOG_INTERACTIVE_QUERY, "1");
+    const params = new URLSearchParams({ includePi: "1", includeOmp: "1", includeOpenCode: "1" });
+    if (source || process.platform === "win32") params.set(DEEPSEEK_CATALOG_INTERACTIVE_QUERY, "1");
     if (workspace) params.set("workspace", workspace);
     if (source) params.set("deepseekConfigSource", source);
     const catalog = await this.client.request<BotCatalog>(`/api/bots/catalog?${params}`);
@@ -31,7 +32,7 @@ export class HostManagement {
   }
   createBot(input: CreateBotInput): Promise<Bot> {
     const spec = createBotSchema.parse(input);
-    const route = spec.engine === "deepseek" && process.platform === "win32" ? `/api/bots?${DEEPSEEK_CATALOG_INTERACTIVE_QUERY}=1` : "/api/bots";
+    const route = spec.engine === "deepseek" ? `/api/bots?${DEEPSEEK_CATALOG_INTERACTIVE_QUERY}=1` : "/api/bots";
     return this.client.request(route, "POST", spec);
   }
   deleteBot(id: string, input: DeleteBotInput) { return this.client.request(`/api/bots/${idSchema.parse(id)}`, "DELETE", deleteBotSchema.parse(input)); }
@@ -41,6 +42,12 @@ export class HostManagement {
       await this.client.request(`/api/bots/${idSchema.parse(id)}/restart`, "POST", { receiptId: idSchema.parse(receiptId) }));
     if (!result.ok) throw new HostCliError(result.error);
     return result;
+  }
+  async restartStatus(id: string) {
+    return botRestartStatusSchema.parse(await this.client.request(`/api/bots/${idSchema.parse(id)}/restart`));
+  }
+  async cancelRestart(id: string, generation: string) {
+    return botRestartStatusSchema.parse(await this.client.request(`/api/bots/${idSchema.parse(id)}/restart`, "DELETE", botRestartCancelSchema.parse({ generation })));
   }
   botStatus(id: string) { return this.client.request(`/api/bots/${idSchema.parse(id)}/service-status`); }
   async botChrome(id: string, patch?: ChromePatch) {

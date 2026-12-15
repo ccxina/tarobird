@@ -11,8 +11,10 @@ import { AntigravityCommandStreamInterruptedError, EngineCancellationUnconfirmed
 import { formatCoreFileSize, isCoreAttachmentTooLargeError } from "./files.js";
 import { isChineseLocale, type Locale } from "../runtime/locale.js";
 import { hostT } from "../locales/index.js";
+import { redactCoreErrorDetail } from "./redaction.js";
 import { EngineRecoveryBudgetError, EngineRecoveryExhaustedError, EngineRecoveryUnconfirmedError } from "../runtime/engine-recovery.js";
 import { DeepSeekHarnessRunFailure } from "../codex/deepseek-harness-failure.js";
+import { DeepSeekHarnessStartupTimeoutError } from "../codex/deepseek-harness-host.js";
 import { DeepSeekHarnessRpcError } from "../codex/deepseek-harness-protocol.js";
 import { EngineRetryableError } from "../codex/turn-retry.js";
 import { TeamworkBackgroundAnswerError } from "./teamwork-background-answer.js";
@@ -27,7 +29,7 @@ const ATTACHMENT_KIND_KEYS: Record<string, string> = {
 /**
  * An oversize inbound attachment gets its own message: the generic file-workflow
  * text ("换一个文件") does not tell the user what actually happened, and the
- * generic prepare text ("准备飞书消息时失败") is actively misleading.
+ * generic prepare text ("准备这条消息时失败") is actively misleading.
  */
 function renderCoreAttachmentTooLarge(error: unknown, locale: Locale): string | undefined {
   if (!isCoreAttachmentTooLargeError(error)) {
@@ -36,7 +38,7 @@ function renderCoreAttachmentTooLarge(error: unknown, locale: Locale): string | 
   const size = formatCoreFileSize(error.attachmentBytes);
   const limit = formatCoreFileSize(error.limitBytes);
   const kind = hostT(locale, ATTACHMENT_KIND_KEYS[error.attachmentKind] ?? "文件");
-  return hostT(locale, "这个{0} {1}，超过飞书机器人可下载的上限（{2}），请压缩或切分后再发。", kind, size, limit);
+  return hostT(locale, "这个{0} {1}，超过可接收的附件上限（{2}），请压缩或切分后再发。", kind, size, limit);
 }
 
 /** Recovers the engine failure category from the user-facing text this module
@@ -94,6 +96,17 @@ export function renderCoreUserFacingError(
     return `${native}\n\n${renderCoreErrorText(error, phase, locale)}`;
   }
   return lead + native;
+}
+
+function findErrorInChain<T extends Error>(error: unknown, ctor: new (...args: never[]) => T): T | undefined {
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 8 && current instanceof Error && !seen.has(current); depth++) {
+    if (current instanceof ctor) return current;
+    seen.add(current);
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
 }
 
 function renderCoreErrorText(
@@ -168,6 +181,11 @@ function renderCoreErrorText(
   const piProvider = renderPiProviderFailure(error, category, locale);
   if (piProvider) return piProvider;
   const errorText = error instanceof Error ? `${error.name}\n${error.message}` : String(error);
+  const dshStartupTimeout = findErrorInChain(error, DeepSeekHarnessStartupTimeoutError);
+  if (dshStartupTimeout) {
+    const seconds = Math.max(1, Math.round(dshStartupTimeout.timeoutMs / 1000));
+    return hostT(locale, "错误：无法启动引擎，DeepSeek Harness 启动超时（{0} 秒）。首次冷启动或包含较慢的 MCP 连接时可能需要更长时间；请稍后重试，或检查已配置的 MCP 服务器是否卡住。", seconds);
+  }
   if (error instanceof OmpProtocolVersionError) return !isChineseLocale(locale)
     ? "Error: engine could not start because this oh-my-pi (omp) RPC protocol version is not supported. Update TaroBird or oh-my-pi on the host, then retry."
     : "错误：无法启动引擎，当前主机上的 oh-my-pi (omp) RPC 协议版本不受支持。请更新主机上的 TaroBird 或 oh-my-pi 后重试。";
@@ -195,6 +213,7 @@ function renderCoreErrorText(
       : hostT(locale, "错误：模型服务拒绝了本轮 omp 请求。请检查所选模型、思考强度和附件后重试；重启实例无效。原会话已保留，未自动重发请求。");
   }
   const isAntigravityAuth = category === "auth" && /(?:antigravity|\bagy\b)/i.test(errorText);
+  const isOpenCodeAuth = category === "auth" && /\bopencode\b/i.test(errorText);
   const isClaudeAuth = category === "auth" && error instanceof Error && error.name === "ClaudeError";
   const isKimiAuth = category === "auth" && error instanceof Error && /^Kimi Code authentication required(?:$|\n)/.test(error.message);
   const isKimiQuota = category === "engine-quota" && /(?:kimi|5-hour usage limit)/i.test(errorText);
@@ -219,6 +238,9 @@ function renderCoreErrorText(
     if (isClaudeAuth) return hostT(locale, "错误：Claude Code 尚未登录或登录已过期。请在运行此 Bot 的主机上执行 `claude auth login`，完成登录后重试。聊天记录会保留。");
     if (isAntigravityAuth) {
       return hostT(locale, "错误：Antigravity 认证刷新失败。请先在本机运行 `agy` 完成登录，再重试。");
+    }
+    if (isOpenCodeAuth) {
+      return hostT(locale, "错误：OpenCode 尚未登录或提供商凭据已失效。请在运行此 Bot 的主机上执行 `opencode auth login`（或配置提供商凭据），完成后重试。聊天记录会保留。");
     }
     return phase === "engine"
       ? hostT(locale, "错误：模型引擎尚未登录或登录已过期。请在运行此 Bot 的主机上登录对应 CLI，再重试。")
@@ -268,11 +290,29 @@ function renderCoreErrorText(
   }
 
   switch (phase) {
-    case "prepare":
-      return hostT(locale, "错误：准备飞书消息时失败，请稍后重试。");
+    case "prepare": {
+      const reason = prepareFailureReason(error);
+      return reason
+        ? hostT(locale, "错误：准备这条消息时失败（{0}），请稍后重试。", reason)
+        : hostT(locale, "错误：准备这条消息时失败，请稍后重试。");
+    }
     case "tool":
-      return hostT(locale, "错误：飞书工具执行失败，详细原因已记录到日志。");
+      return hostT(locale, "错误：工具执行失败，详细原因已记录到日志。");
     case "engine":
       return hostT(locale, "错误：本轮运行失败，详细原因已记录到日志。");
   }
+}
+
+/** The unclassified prepare failure used to say only "retry later", while the
+ * real cause (for example a Windows EPERM on the attachment write) stayed in the
+ * Host timeline the App user often cannot reach. Show one short, redacted line;
+ * absolute paths shrink to their last segment so no home directory leaks. */
+function prepareFailureReason(error: unknown): string | undefined {
+  const line = redactCoreErrorDetail(error).split(/\r?\n/, 1)[0]?.trim();
+  if (!line) return undefined;
+  const short = line
+    .replace(/'([^']+)'/g, (match, quoted: string) => /[\\/]/.test(quoted) ? `'${quoted.split(/[\\/]/).filter(Boolean).at(-1) ?? ""}'` : match)
+    .replace(/(?:[A-Za-z]:[\\/]|\\\\)[^'"\s]*/g, (match) => match.split(/[\\/]/).filter(Boolean).at(-1) ?? match)
+    .replace(/(?<![\w.])\/(?:[^/'"\s]+\/)+([^/'"\s]*)/g, (_match, last: string) => last);
+  return short.length > 160 ? `${short.slice(0, 159)}…` : short;
 }

@@ -82,7 +82,15 @@
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card{border-color:var(--border);border-radius:14px;box-shadow:0 1px 2px rgba(31,30,38,.03),0 8px 22px -18px rgba(31,30,38,.22)}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card>.card-body{padding:12px 18px 14px}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card>.card-header{padding-inline:18px}
-@media(max-width:760px){:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card>.card-body{padding:11px 15px 13px}}
+:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card.is-question-card>.card-header{padding:14px 18px 0}
+:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card.is-question-card>.card-body{padding:14px 18px 15px}
+:root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card.is-question-card>.card-header+.card-body{padding-top:8px}
+@media(max-width:760px){
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card>.card-body{padding:11px 15px 13px}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card.is-question-card>.card-header{padding:12px 15px 0}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card.is-question-card>.card-body{padding:13px 15px 14px}
+  :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message.bot .message-blocks>.rich-card.is-question-card>.card-header+.card-body{padding-top:8px}
+}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message .markdown .markdown-table>.table-scroll{border:1px solid var(--border);border-radius:10px}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message .markdown .markdown-table table{border-style:hidden}
 :root:is(:not([data-palette]),[data-palette^=white-],[data-palette=mono]) .message-meta>.message-actions:not(:has(>:is(a,.error-text))){padding:0 2px;border-radius:9px;background:var(--raised);box-shadow:0 0 0 1px var(--border),0 2px 6px -3px rgba(31,30,38,.12)}
@@ -516,8 +524,8 @@
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .message.bot .markdown :is(ul,ol)>li::marker{color:var(--mono-mark)}
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .message.bot .markdown ol>li::marker{font-weight:600;color:color-mix(in srgb,var(--mono-mark) 62%,var(--text))}
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .message.bot .markdown hr{height:1px;border:0;background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--mono-mark) 60%,transparent) 50%,transparent)}
-:root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .message.bot .markdown blockquote{border-left-color:var(--mono-mark)}
-:root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .message.bot .markdown a:not([class]){color:color-mix(in srgb,var(--mono-mark) 62%,var(--text))}
+:root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .message.bot .markdown:not(.reply-prose) blockquote{border-left-color:var(--mono-mark)}
+:root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .message.bot .markdown:not(.reply-prose) a:not([class]){color:color-mix(in srgb,var(--mono-mark) 62%,var(--text))}
 /* The working signals follow the chosen accent too: the reply status, the typing dots, the run spinner and the active filter. */
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]){--mono-signal:color-mix(in srgb,var(--mono-mark) 65%,var(--text))}
 :root[data-palette=mono][data-mono-accent]:not([data-mono-accent=none]) .connection-pill.online svg{color:color-mix(in srgb,var(--mono-mark) 62%,var(--text))}

@@ -18,6 +18,8 @@ export async function selectPaletteForCoverage(page: Page, palette: ColorPalette
 
 /** Close the actual page stack, leaving a discard confirmation open if needed. */
 export async function closeSettings(page: Page, english = false) {
+  const toNetwork = page.getByRole("button", { name: english ? "Back to network & connections" : "返回网络与连接", exact: true });
+  if (await toNetwork.isVisible()) await toNetwork.click();
   const connectionClose = page.getByRole("button", { name: english ? "Close connection status & routes" : "关闭连接状态与线路", exact: true });
   if (await connectionClose.isVisible()) { await connectionClose.click(); return; }
   const back = page.getByRole("button", { name: english ? "Back to settings categories" : "返回设置分类", exact: true });

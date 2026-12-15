@@ -9,6 +9,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { hashSecret } from "../../src/hub/auth.js";
 import { attachGateway } from "../../src/gateway/service.js";
 import { createCoreServiceRuntime } from "../../src/core/runtime.js";
+import { openSideConversation } from "./fixtures/side-panel.js";
 
 type TimingRecord = {
   id: number;
@@ -84,14 +85,14 @@ test("send timing probe tracks scrolled-up virtualizer reveal, side attachment/r
     // 1. Pre-guard Ctrl+Enter with empty draft when Workbench is open must not append phantom unretired records.
     await page.evaluate(() => (window as unknown as { __tarobirdSendTiming?: { clear(): void } }).__tarobirdSendTiming?.clear());
     const composer = page.getByRole("textbox", { name: "消息", exact: true });
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
-    await expect(page.getByRole("button", { name: "工作台", exact: true })).toHaveAttribute("aria-expanded", "true");
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
+    await expect(page.getByRole("button", { name: "侧边栏", exact: true })).toHaveAttribute("aria-expanded", "true");
     await composer.focus();
     await composer.press("Control+Enter");
     const afterEmptyWorkbenchCtrlEnter = await page.evaluate(() => (window as unknown as { __tarobirdSendTiming?: { records: TimingRecord[] } }).__tarobirdSendTiming?.records ?? []);
     expect(afterEmptyWorkbenchCtrlEnter).toHaveLength(0);
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
-    await expect(page.getByRole("button", { name: "工作台", exact: true })).toHaveAttribute("aria-expanded", "false");
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
+    await expect(page.getByRole("button", { name: "侧边栏", exact: true })).toHaveAttribute("aria-expanded", "false");
 
     // 2. Scrolled-up main send: composerClearedAt stamps immediately, bubbleVisibleAt stamps after clicking "回到最新消息".
     const scroller = page.locator(".message-scroll");
@@ -115,7 +116,7 @@ test("send timing probe tracks scrolled-up virtualizer reveal, side attachment/r
 
     // 3. Side conversation: attachment-only send and repeated question both record bubbleVisibleAt cleanly.
     await page.evaluate(() => (window as unknown as { __tarobirdSendTiming?: { clear(): void } }).__tarobirdSendTiming?.clear());
-    await page.getByRole("button", { name: "侧边对话", exact: true }).click();
+    await openSideConversation(page);
     const panel = page.getByRole("complementary", { name: "侧边对话", exact: true });
     const sideInput = panel.getByRole("textbox", { name: "侧边问题", exact: true });
     await expect(sideInput).toBeEnabled();

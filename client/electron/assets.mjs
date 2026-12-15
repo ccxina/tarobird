@@ -6,8 +6,9 @@ import { APP_ORIGIN } from './contract.mjs';
 export const APP_CSP = "default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src blob: data: tarobot-widget://sandbox; font-src 'self' data:";
 export const WIDGET_CSP = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-src about:; base-uri 'none'; form-action 'none'";
 export const PLUGIN_CSP = "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'none'; child-src about:; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src https: wss:; frame-src about:; base-uri 'none'; form-action 'none'; frame-ancestors tarobot://app";
-const SANDBOX_PATHS = ['/widget-sandbox.html', '/plugin-sandbox.html', '/design-loader.html'];
-const SANDBOX_FILES = ['widget-sandbox.html', 'plugin-sandbox.html', 'design-loader.html'];
+export const HTML_PREVIEW_CSP = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; worker-src 'none'; child-src about:; style-src 'unsafe-inline' data:; img-src data: blob:; media-src data:; font-src data:; connect-src 'none'; frame-src about:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors tarobot://app";
+const SANDBOX_PATHS = ['/widget-sandbox.html', '/plugin-sandbox.html', '/html-preview-sandbox.html', '/design-loader.html'];
+const SANDBOX_FILES = ['widget-sandbox.html', 'plugin-sandbox.html', 'html-preview-sandbox.html', 'design-loader.html'];
 export const SCHEMES = [
   { scheme: 'tarobot', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, codeCache: true } },
   { scheme: 'tarobot-widget', privileges: { standard: true, secure: true } },
@@ -49,9 +50,9 @@ export function assetHandler(root, fetchFile, { widget = false } = {}) {
       headers.set('Content-Type', mimeTypes[path.extname(file).toLowerCase()] ?? 'application/octet-stream');
       const base = path.basename(file);
       headers.set('Content-Security-Policy', widget
-        ? (base === 'design-loader.html' ? "frame-ancestors tarobot://app" : base === 'plugin-sandbox.html' ? PLUGIN_CSP : WIDGET_CSP)
+        ? (base === 'design-loader.html' ? "frame-ancestors tarobot://app" : base === 'plugin-sandbox.html' ? PLUGIN_CSP : base === 'html-preview-sandbox.html' ? HTML_PREVIEW_CSP : WIDGET_CSP)
         : /^canvas-node\.worker-[A-Za-z0-9_-]+\.js$/.test(base) ? "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'; worker-src 'none'" : APP_CSP);
-      if (widget && base === 'plugin-sandbox.html') headers.set('X-DNS-Prefetch-Control', 'off');
+      if (widget && (base === 'plugin-sandbox.html' || base === 'html-preview-sandbox.html')) headers.set('X-DNS-Prefetch-Control', 'off');
       headers.set('X-Content-Type-Options', 'nosniff');
       headers.set('Referrer-Policy', 'no-referrer');
       headers.set('Cache-Control', 'no-cache');

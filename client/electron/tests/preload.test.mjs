@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from '../../../node_modules/esbuild/lib/main.js';
-import { NATIVE_BOOTSTRAP, NATIVE_REQUEST, NATIVE_EVENT } from '../contract.mjs';
+import { NATIVE_BOOTSTRAP, NATIVE_REQUEST, NATIVE_EVENT, DESKTOP_MEMORY_PRESSURE } from '../contract.mjs';
 
 const bundled = await build({ entryPoints: [fileURLToPath(new URL('../preload.mjs', import.meta.url))], write: false,
   bundle: true, format: 'cjs', platform: 'node', target: 'node24', external: ['electron'] });
@@ -38,6 +38,23 @@ test('failed bootstrap is not cached forever, while retry attempts per call are 
   });
   await assert.rejects(f.api.invoke('net_document'), /not_committed/); assert.equal(bootstraps, 5);
   unavailable = false; assert.equal(await f.api.invoke('net_document'), 'doc'); assert.equal(bootstraps, 6);
+});
+test('memory pressure uses only a no-argument controller request and exposes a boolean', async () => {
+  let result = true;
+  const requests = [];
+  const f = preload(async (channel, request) => {
+    if (channel === NATIVE_BOOTSTRAP) return 'private-token';
+    assert.equal(channel, NATIVE_REQUEST);
+    requests.push(JSON.parse(JSON.stringify(request)));
+    return { ok: true, result };
+  });
+  await assert.rejects(f.api.invoke(DESKTOP_MEMORY_PRESSURE), /unknown_native_command/);
+  assert.equal(await f.api.isMemoryPressure({ raw: true }), true);
+  result = { total: 1234 };
+  assert.equal(await f.api.isMemoryPressure(), false);
+  f.hide();
+  await assert.rejects(f.api.isMemoryPressure(), /native_document_retired/);
+  assert.deepEqual(requests, Array(2).fill({ command: DESKTOP_MEMORY_PRESSURE, args: {}, token: 'private-token' }));
 });
 test('pagehide during bootstrap cannot issue the pending native command or renew authority', async () => {
   let release, requests = 0;

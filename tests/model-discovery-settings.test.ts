@@ -97,4 +97,25 @@ describe("discovered model settings", () => {
     expect(await effortSettings(dir, "codex", 0, { revision: luna.settings.revision, effort: "" })).toMatchObject({ ok: true, settings: { effort: "" } });
     expect(JSON.parse(await readFile(file, "utf8"))).not.toHaveProperty("effort");
   });
+
+  it.each(["1", "0"] as const)("persists persistent only on GPT-6.3-Astra with discovery set to %s", async discovery => {
+    vi.stubEnv("TAROBOT_MODEL_DISCOVERY", discovery);
+    vi.stubEnv("CODEX_EXECUTABLE", path.resolve("tests/fixtures/codex-models.mjs"));
+    const dir = await state("bot", { engine: "codex" });
+    const file = path.join(dir, "config.json");
+    const initial = await modelSettings(dir, "codex", 0);
+    if (!initial.ok) throw new Error(initial.error);
+    expect(initial.settings.choices.filter(choice => choice.efforts.includes("persistent")).map(choice => choice.id)).toEqual(["gpt-6.3-astra"]);
+    const updated = await modelSettings(dir, "codex", 0, { revision: initial.settings.revision, model: "gpt-6.3-astra", effort: "persistent" });
+    expect(updated).toMatchObject({ ok: true, settings: { model: "gpt-6.3-astra", effort: "persistent" } });
+    if (!updated.ok) throw new Error(updated.error);
+    expect(await loadInstanceConfig(dir)).toMatchObject({ model: "gpt-6.3-astra", effort: "persistent" });
+    const saved = await readFile(file, "utf8");
+    for (const other of ["gpt-6.2-astra", "gpt-6.2-fixture-sol", ""]) {
+      expect(await modelSettings(dir, "codex", 0, { revision: updated.settings.revision, model: other, effort: "persistent" })).toEqual({ ok: false, error: "model_effort_incompatible" });
+    }
+    expect(await readFile(file, "utf8")).toBe(saved);
+    const ultra = await effortSettings(dir, "codex", 0, { revision: updated.settings.revision, effort: "ultra" });
+    expect(ultra).toMatchObject({ ok: true, settings: { model: "gpt-6.3-astra", effort: "ultra" } });
+  });
 });

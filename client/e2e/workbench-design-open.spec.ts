@@ -223,7 +223,7 @@ test("ADHD retires Design requests and hides optional shortcuts until returning 
 
     // ADHD deliberately omits these shortcuts. Content/library entrypoints
     // are covered by workbench-adhd; return to ordinary chat for Design here.
-    await expect(card.getByRole("button", { name: "工作台", exact: true })).toHaveCount(0);
+    await expect(card.getByRole("button", { name: "侧边栏", exact: true })).toHaveCount(0);
     await expect(card.getByRole("button", { name: "屏幕控制", exact: true })).toHaveCount(0);
 
     await card.getByRole("button", { name: "在单对话中打开", exact: true }).click();

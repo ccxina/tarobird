@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState, type SetStateAction } f
 import type { Message } from "../../src/client-protocol/index.js";
 import type { LinkPreviewStyle } from "../../src/client-protocol/links.js";
 import type { ClientCache, ConversationDraft, Identity } from "./storage.js";
-import type { WorkbenchDraft } from "./workbench-draft.js";
+import { workbenchDraftFilesMatch, type WorkbenchDraft } from "./workbench-draft.js";
 
 type Draft = ConversationDraft;
 type Entry = { draft: Draft; revision?: string; ready: boolean; loading?: Promise<void>; tail: Promise<void>; pending: number; error?: string; edits: ((draft: Draft) => Draft)[]; replayBase?: Draft };
@@ -17,7 +17,9 @@ export function settleSentDraft(current: Draft, sent: Draft, clearPreview: boole
   const resetPreview = clearPreview && current.previewChoice === sent.previewChoice && current.previewStyle === sent.previewStyle;
   const previewChoice = resetPreview ? undefined : current.previewChoice;
   const previewStyle = resetPreview ? "card" as const : current.previewStyle;
-  const workbench = current.workbench === sent.workbench && current.files === sent.files ? undefined : current.workbench;
+  const workbench = current.workbench === sent.workbench ? undefined
+    : current.workbench?.context.kind === "whiteboard" && !workbenchDraftFilesMatch(current.workbench, files) ? undefined
+    : current.workbench;
   const replyRecipient = current.replyRecipient?.nonce === sent.replyRecipient?.nonce ? undefined : current.replyRecipient;
   const mentionTargets = current.mentionTargets === sent.mentionTargets ? undefined : current.mentionTargets;
   if (files === current.files && reply === current.reply && previewChoice === current.previewChoice && previewStyle === current.previewStyle && workbench === current.workbench && replyRecipient === current.replyRecipient && mentionTargets === current.mentionTargets) return current;
@@ -33,9 +35,10 @@ export function keptMentionTargets(targets: Draft["mentionTargets"], text: strin
 
 /** The cache belongs to one pairing. Delayed setters keep their conversation;
  * IDB compares revisions, so another window's edits cannot be silently erased. */
-export function useConversationDrafts(conversationId: string, cache: ClientCache, identity: Identity) {
+export function useConversationDrafts(conversationId: string, cache: ClientCache, identity: Identity, readOnly = false) {
   const entries = useRef(new Map<string, Entry>());
   const activeConversation = useRef(conversationId); activeConversation.current = conversationId;
+  const readOnlyRef = useRef(readOnly); readOnlyRef.current = readOnly;
   const [, render] = useState(0), mounted = useRef(true);
   const notify = useCallback(() => { if (mounted.current) render(value => value + 1); }, []);
   const entry = (id: string): Entry => {
@@ -63,10 +66,18 @@ export function useConversationDrafts(conversationId: string, cache: ClientCache
     value.loading = cache.conversationDraft(id, identity).then(saved => {
       // An unchanged revision retains File/reference identity for in-flight
       // receipt comparisons. Edits made during this read replay exactly once.
-      value.revision = saved.revision; value.draft = value.edits.reduce((draft, edit) => edit(draft), saved.revision === revision ? baseline : saved.draft);
+      value.revision = saved.revision;
+      const base = saved.revision === revision ? baseline : saved.draft;
+      let loaded = value.edits.reduce((draft, edit) => edit(draft), base);
+      let repaired = false;
+      if (loaded.workbench?.context.kind === "whiteboard" && !workbenchDraftFilesMatch(loaded.workbench, loaded.files)) {
+        loaded = { ...loaded, workbench: undefined };
+        repaired = true;
+      }
+      value.draft = loaded;
       value.replayBase = undefined;
       value.ready = true; value.error = undefined;
-      if (value.edits.length) { value.edits = []; persist(id, value); }
+      if (value.edits.length || (repaired && !readOnlyRef.current)) { value.edits = []; persist(id, value); }
     }).catch(error => { value.error = error instanceof Error ? error.message : "draft_read_failed"; })
       .finally(() => { value.loading = undefined; notify(); });
   };
@@ -124,7 +135,13 @@ export function useConversationDrafts(conversationId: string, cache: ClientCache
       if (!conversationId || activeConversation.current !== conversationId || !current?.ready) throw new Error("draft_not_ready");
       return current.draft.workbench;
     },
-    setFiles: (action: SetStateAction<File[]>) => update("files", action),
+    setFiles: (action: SetStateAction<File[]>) => updateDraft(draft => {
+      const files = typeof action === "function" ? action(draft.files) : action;
+      if (files === draft.files) return draft;
+      const workbench = draft.workbench?.context.kind === "whiteboard" && !workbenchDraftFilesMatch(draft.workbench, files)
+        ? undefined : draft.workbench;
+      return { ...draft, files, workbench };
+    }),
     addWorkbenchAnnotation: (files:File[],workbench:WorkbenchDraft) => updateDraft(draft=>{
       if (draft.files.length+files.length>32) throw new Error("draft_capacity_exceeded");
       return {...draft,files:[...draft.files,...files],workbench};

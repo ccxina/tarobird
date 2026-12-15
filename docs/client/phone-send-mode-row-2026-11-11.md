@@ -25,8 +25,11 @@ own scope and leaves these native phone rules unchanged.
   send button is narrowed to make the accessory row fit.
 
 `PromptQueue` and `ClaudeSendChoice` remain in their original parent with the
-same keys. No send, steer, receipt, queue mutation, task, polling or draft logic
-changes. Codex still defaults to queue; selecting a mode does not send anything.
+same keys. This layout change preserved send, steer, receipt, queue mutation,
+task, polling and draft logic. Changing the selector does not send anything.
+In [Codex direct chats](../entrypoint-map.md#main-entrypoints), plain text
+defaults to supplementing a confirmed running task. Choosing Queue applies to
+that task until you switch back or the task ends.
 The shared current-mode explanation reuses the exact existing localized title
 text, including Claude/Codex and rich-input distinctions.
 

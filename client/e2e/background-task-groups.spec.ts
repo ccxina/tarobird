@@ -41,7 +41,7 @@ for (const width of [390, 1360]) for (const theme of ["light", "dark"] as const)
     await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner");
     await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" });
     if (width === 390) { await expect(mobileHome(page)).toBeVisible(); await enterMobileChat(page, chat.title); }
-    else { await expect(page.locator(".connection-pill.online")).toBeVisible(); await page.locator(".conversation-row").filter({ hasText: chat.title }).click(); }
+    else { await expect(page.locator(".connection-pill.online")).toBeAttached(); await page.locator(".conversation-row").filter({ hasText: chat.title }).click(); }
     const composer = page.getByRole("textbox", { name: "消息", exact: true });
     await composer.fill("把帖子、回帖和 GitHub 视频整理成素材。"); await page.getByRole("button", { name: "发送消息", exact: true }).click();
     const card = page.locator(".background-task-group").first(), rows = card.locator(".background-task-row:visible");

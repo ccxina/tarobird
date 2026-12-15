@@ -33,7 +33,7 @@
 - [代码入口](entrypoint-map.md) · [客户端架构](client/architecture.md) · [协议](client/protocol.md)
 - [功能对照](client/capability-map.md) · [effort](client/effort-settings.md) · [执行中引导](client/steering.md)
 - [Skills 与 MCP](client/skills-mcp.md) · [App 提示词与结构化能力](client/app-platform-prompt.md)
-- [macOS 构建](client/macos-build.md) · [Android 构建](client/android-build.md)
+- [macOS 构建](client/macos-build.md) · [Linux 桌面端与打包（中文](linux-desktop.zh-CN.md) / [English](linux-desktop.md) / [日本語](linux-desktop.ja.md)） · [Android 构建](client/android-build.md)
 - [验收门槛](client/acceptance-gates.md) · [实现记录](client/implementation-status.md)
 
 ## 原有通道

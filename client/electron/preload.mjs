@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import { BRIDGE_VERSION, SCREEN_PORT, APP_ORIGIN, NATIVE_REQUEST, NATIVE_BOOTSTRAP, NATIVE_EVENT, DESKTOP_EVENT, DESKTOP_EVENTS, DESKTOP_COMMANDS, VIEW_COMMANDS, isEntryURL, isObject } from './contract.mjs';
+import { BRIDGE_VERSION, SCREEN_PORT, APP_ORIGIN, NATIVE_REQUEST, NATIVE_BOOTSTRAP, NATIVE_EVENT, DESKTOP_EVENT, DESKTOP_EVENTS, DESKTOP_COMMANDS, DESKTOP_MEMORY_PRESSURE, VIEW_COMMANDS, isEntryURL, isObject } from './contract.mjs';
 import { installExternalLinks } from './external-links.mjs';
 
 // Built as one CJS file for a sandboxed preload. Never expose ipcRenderer,
@@ -58,6 +58,7 @@ if (process.isMainFrame && isEntryURL(location.href)) {
   installExternalLinks(addEventListener, url => send({ command: 'desktop_open_url', args: { url } }));
   contextBridge.exposeInMainWorld('tarobotDesktop', {
     version: BRIDGE_VERSION, engine: 'electron', platform: process.platform,
+    isMemoryPressure: async () => await send({ command: DESKTOP_MEMORY_PRESSURE, args: {} }) === true && !retired,
     on: (name, receive) => {
       if (retired || !DESKTOP_EVENTS.includes(name) || typeof receive !== 'function') throw new Error('invalid_desktop_listener');
       const listeners = desktopListeners.get(name) ?? new Set();
@@ -66,7 +67,8 @@ if (process.isMainFrame && isEntryURL(location.href)) {
       return () => { listeners.delete(receive); };
     },
     invoke: async (command, args = {}) => {
-      if (![...VIEW_COMMANDS, ...DESKTOP_COMMANDS].includes(command) || command === 'net_socket_open' || !isObject(args)) throw new Error('unknown_native_command');
+      if (![...VIEW_COMMANDS, ...DESKTOP_COMMANDS].includes(command) || command === 'net_socket_open'
+        || command === DESKTOP_MEMORY_PRESSURE || !isObject(args)) throw new Error('unknown_native_command');
       if (command === 'net_document') { subscriptions.clear(); socketSubscriptions.clear(); }
       if (command === 'net_cancel') {
         subscriptions.delete(socketSubscriptions.get(args.id)); socketSubscriptions.delete(args.id);

@@ -3,7 +3,17 @@ import { invoke } from "./desktop-bridge.js";
 import { mergeNetworkInviteRoute } from "./network-routes.js";
 import type { HubConnection } from "./connection.js";
 import type { Route } from "./storage.js";
-import { HOST_ROUTES_PATH, HOST_LAN_SELECTION_PATH, hostRoutesViewSchema } from "../../src/client-protocol/host-routes.js";
+import {
+  HOST_ROUTES_PATH,
+  HOST_LAN_SELECTION_PATH,
+  HOST_ROUTE_SELF_CHECK_PATH,
+  hostRouteSelfCheckEntrySchema,
+  hostRouteSelfCheckViewSchema,
+  hostRoutesViewSchema,
+  type HostRouteSelfCheckEntry,
+} from "../../src/client-protocol/host-routes.js";
+import { timeoutSignal } from "./abort-signals.js";
+import { parseDesktopHostTlsConflict, routeSelfCheckConflictMessage } from "./route-self-check.js";
 import { networkCanonical } from "../../src/client-protocol/private-network.js";
 import {
   networkCandidateMetaSchema,
@@ -22,6 +32,7 @@ export type DesktopHostAccessReady = (
   allRoutes?: Route[],
   candidates?: NetworkCandidateMeta[],
   windowsFirewall?: WindowsFirewallStatus,
+  routeConflicts?: HostRouteSelfCheckEntry[],
 ) => void;
 
 /** Shared explicit listener preparation for invitations and connection settings. */
@@ -44,6 +55,7 @@ export function useDesktopHostAccess({
   const [routes, setRoutes] = useState<Route[]>([]), [selected, setSelected] = useState(-1);
   const [candidates, setCandidates] = useState<NetworkCandidateMeta[]>([]);
   const [windowsFirewall, setWindowsFirewall] = useState<WindowsFirewallStatus>();
+  const [routeConflicts, setRouteConflicts] = useState<HostRouteSelfCheckEntry[]>([]);
   const [unavailableRouteCount, setUnavailableRouteCount] = useState(0);
   const [publishedRoute, setPublishedRoute] = useState("");
   const [publishingRoute, setPublishingRoute] = useState(false);
@@ -106,16 +118,16 @@ export function useDesktopHostAccess({
     const route = routes[selected];
     if (purpose === "pairing" && route && publishedRoute === route.url && announced.current !== route.url) {
       announced.current = route.url;
-      onReady?.(route, unavailableRouteCount, routes, candidates, windowsFirewall);
+      onReady?.(route, unavailableRouteCount, routes, candidates, windowsFirewall, routeConflicts);
     }
-  }, [purpose, routes, candidates, windowsFirewall, selected, publishedRoute, unavailableRouteCount, onReady]);
+  }, [purpose, routes, candidates, windowsFirewall, routeConflicts, selected, publishedRoute, unavailableRouteCount, onReady]);
 
   const operationBusy = busy || publishingRoute || !!routes[selected] && publishedRoute !== routes[selected]!.url && !error && !!connection;
   useEffect(() => { busyChange?.(operationBusy); return () => busyChange?.(false); }, [operationBusy, busyChange]);
 
   const operation = useRef(0), preparing = useRef(false);
   useEffect(() => {
-    setRoutes([]); setCandidates([]); setWindowsFirewall(undefined);
+    setRoutes([]); setCandidates([]); setWindowsFirewall(undefined); setRouteConflicts([]);
     setSelected(-1); setUnavailableRouteCount(0); setError(""); setPublicationFailed(false); setBusy(false);
     preparing.current = false;
     return () => { ++operation.current; };
@@ -124,7 +136,7 @@ export function useDesktopHostAccess({
   async function prepare() {
     if (preparing.current || operationBusy || disabled) return;
     preparing.current = true; const current = ++operation.current;
-    setBusy(true); setError(""); setPublicationFailed(false); setRoutes([]); setCandidates([]); setWindowsFirewall(undefined);
+    setBusy(true); setError(""); setPublicationFailed(false); setRoutes([]); setCandidates([]); setWindowsFirewall(undefined); setRouteConflicts([]);
     setSelected(-1); setUnavailableRouteCount(0); setPublishedRoute("");
     try {
       const local = await invoke<{ running: boolean; publicKey?: string }>("desktop_host", { action: "status" });
@@ -137,6 +149,7 @@ export function useDesktopHostAccess({
         candidates?: unknown[];
         windowsFirewall?: unknown;
         unavailableRouteCount?: number;
+        routeConflicts?: unknown[];
       }>("desktop_host", { action: method });
       if (current !== operation.current) return;
       if (!result.running || result.publicKey !== hubKey || !result.routes.length) throw new Error("invalid_host");
@@ -150,9 +163,16 @@ export function useDesktopHostAccess({
       const parsedFirewall = result.windowsFirewall !== undefined
         ? windowsFirewallStatusSchema.safeParse(result.windowsFirewall)
         : undefined;
+      const parsedConflicts = Array.isArray(result.routeConflicts)
+        ? result.routeConflicts.flatMap(item => {
+          const parsed = hostRouteSelfCheckEntrySchema.safeParse(item);
+          return parsed.success && parsed.data.conflict ? [parsed.data] : [];
+        })
+        : [];
       setRoutes(readyRoutes);
       setCandidates(parsedCandidates);
       setWindowsFirewall(parsedFirewall?.success ? parsedFirewall.data : undefined);
+      setRouteConflicts(parsedConflicts);
       const omitted = Number.isSafeInteger(result.unavailableRouteCount) && result.unavailableRouteCount! > 0 ? result.unavailableRouteCount! : 0;
       setUnavailableRouteCount(omitted);
 
@@ -170,15 +190,39 @@ export function useDesktopHostAccess({
       }
     } catch (cause) {
       if (current !== operation.current) return;
-      setError(cause instanceof Error && ["not_local_host", "invalid_host"].includes(cause.message)
-        ? t("请先启动当前电脑上的主机，并确认正在为这台主机添加设备。")
-        : method === "tailscale" ? t("未能建立 Tailscale 连接。请确认电脑已安装并连接 Tailscale，然后重试。") : t("未能建立局域网连接。请确认电脑已连接 Wi-Fi 或有线网络，然后重试。"));
+      if (cause instanceof Error && ["not_local_host", "invalid_host"].includes(cause.message)) {
+        setError(t("请先启动当前电脑上的主机，并确认正在为这台主机添加设备。"));
+        return;
+      }
+      let conflictEntry: { reason: HostRouteSelfCheckEntry["reason"]; port?: number } | undefined;
+      const parsedReason = parseDesktopHostTlsConflict(cause);
+      if (parsedReason) conflictEntry = { reason: parsedReason };
+      // Also query the Host's bounded self-check when available so we recover
+      // the exact port number (and still classify conflicts through older native shells).
+      if (connection?.state.status === "online" && connection.state.hostRouteSelfCheckAvailable) {
+        try {
+          const check = hostRouteSelfCheckViewSchema.parse(await connection.http(HOST_ROUTE_SELF_CHECK_PATH, { signal: timeoutSignal(4000) }));
+          if (current !== operation.current) return;
+          if (check.hostPublicKey === hubKey) {
+            const expectedName = method === "tailscale" ? "Tailscale" : "Direct";
+            const matched = check.results.find(item => item.conflict && item.name === expectedName);
+            if (matched) conflictEntry = matched;
+          }
+        } catch { /* fallback to native reason or generic message */ }
+      }
+      if (conflictEntry) {
+        setError(routeSelfCheckConflictMessage(conflictEntry));
+      } else {
+        setError(method === "tailscale"
+          ? t("未能建立 Tailscale 连接。请确认电脑已安装并连接 Tailscale，然后重试。")
+          : t("未能建立局域网连接。请确认电脑已连接 Wi-Fi 或有线网络，然后重试。"));
+      }
     } finally { if (current === operation.current) { preparing.current = false; setBusy(false); } }
   }
 
   function chooseMethod(value: "network" | "tailscale") {
     if (operationBusy || disabled || value === method) return;
-    setMethod(value); setPublicationFailed(false); setRoutes([]); setCandidates([]); setWindowsFirewall(undefined);
+    setMethod(value); setPublicationFailed(false); setRoutes([]); setCandidates([]); setWindowsFirewall(undefined); setRouteConflicts([]);
     setSelected(-1); setUnavailableRouteCount(0); setPublishedRoute(""); setError("");
   }
 
@@ -194,6 +238,7 @@ export function useDesktopHostAccess({
     routes,
     candidates,
     windowsFirewall,
+    routeConflicts,
     selected,
     setSelected: chooseRoute,
     unavailableRouteCount,

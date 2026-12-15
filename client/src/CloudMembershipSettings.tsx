@@ -37,13 +37,18 @@ function periodText(value: string | undefined, locale: string) {
   return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long" }).format(Number(match[1]));
 }
 
+const LINUX_SECRET_SERVICE_KEY = "未检测到 Linux 密钥环服务（GNOME Keyring 或 KWallet）。为避免以明文保存云账号凭据，已禁止保存登录状态。请安装并解锁系统 Secret Service 后重试。";
+
 function issue(error: unknown): Notice {
   if (error instanceof CloudAccountError && error.status === 429) return { error: true, key: "操作过于频繁，请稍后重试。" };
+  if (error instanceof Error && error.message === "cloud_account_linux_secret_service_required") return { error: true, key: LINUX_SECRET_SERVICE_KEY };
+  if (error instanceof Error && error.message === "cloud_account_vault_unavailable") return { error: true, key: "系统安全凭据存储不可用，无法读取或保存云账号登录状态。" };
   return { error: true, key: "云账号暂不可用，请重试。" };
 }
 
 export function CloudMembershipSettings({ surface }: { surface: CloudAccountSurface }) {
-  const { account, store } = surface;
+  const { account, store, vaultUnavailableReason } = surface;
+  const vaultBlocked = Boolean(vaultUnavailableReason);
   const locale = useLocale();
   const [session, setSession] = useState<CloudSession | null>();
   const [member, setMember] = useState<CloudMembership>();
@@ -74,6 +79,11 @@ export function CloudMembershipSettings({ surface }: { surface: CloudAccountSurf
   }
 
   useEffect(() => {
+    if (vaultBlocked) {
+      setSession(null);
+      setNotice({ error: true, key: vaultUnavailableReason === "cloud_account_linux_secret_service_required" ? LINUX_SECRET_SERVICE_KEY : "系统安全凭据存储不可用，无法读取或保存云账号登录状态。" });
+      return;
+    }
     let live = true;
     void loadCloudSession(account).then(async current => {
       if (!live) return;
@@ -86,7 +96,7 @@ export function CloudMembershipSettings({ surface }: { surface: CloudAccountSurf
     });
     return () => { live = false; };
   // Hydrate once for a fixed native surface.
-  }, [surface]);
+  }, [surface, vaultBlocked, vaultUnavailableReason]);
 
   useEffect(() => {
     if (!login) return;
@@ -324,7 +334,7 @@ export function CloudMembershipSettings({ surface }: { surface: CloudAccountSurf
       </div>
     </> : <>
       <p>{t("已经订阅？请先使用购买时登录的 Apple 或 Google 身份，取回已有会员。")}</p>
-      <button type="button" className="primary" disabled={busy} onClick={() => { void start(); }}>{t("使用 Apple 或 Google 登录")}</button>
+      <button type="button" className="primary" disabled={busy || vaultBlocked} onClick={() => { void start(); }}>{t("使用 Apple 或 Google 登录")}</button>
     </>}
     {busy && <p role="status">{t("正在处理…")}</p>}
     {notice && <p className={notice.error ? "error-text" : "settings-note"} role={notice.error ? "alert" : "status"}>{t(notice.key)}</p>}

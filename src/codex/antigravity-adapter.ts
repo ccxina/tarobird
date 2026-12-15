@@ -28,6 +28,7 @@ import { renderPrivateTurnInstructions } from "./turn-instructions.js";
 import { DEFAULT_APPROVAL_MODE, normalizeApprovalMode, type ApprovalMode } from "../state/approval-mode.js";
 import { ANTIGRAVITY_EFFORT_LEVELS } from "../state/instance-config.js";
 import { discoverAntigravityModels } from "./antigravity-models.js";
+import { applyAntigravityChildEnv } from "./antigravity-acp-support.js";
 
 type SpawnOptions = {
   stdio: ["pipe", "pipe", "pipe"];
@@ -448,11 +449,11 @@ export class ProcessAntigravityAdapter implements CodexAdapter {
       delete env.TELEGRAM_BOT_TOKEN;
       return env;
     };
-    this.childEnv = typeof childEnvOrSpawn === "function"
-      ? buildChildEnv()
-      : { ...(childEnvOrSpawn ?? buildChildEnv()) };
-    delete this.childEnv.TELEGRAM_BOT_TOKEN;
-    this.childEnv.AGY_CLI_HIDE_ACCOUNT_INFO ??= "1";
+    this.childEnv = applyAntigravityChildEnv(
+      typeof childEnvOrSpawn === "function"
+        ? buildChildEnv()
+        : (childEnvOrSpawn ?? buildChildEnv()),
+    );
     this.spawnAntigravity = typeof childEnvOrSpawn === "function"
       ? childEnvOrSpawn
       : spawnAntigravityArg ?? (spawnEngine as unknown as SpawnAntigravity);

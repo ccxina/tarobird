@@ -10,6 +10,7 @@ import type { NetworkHost } from "../../src/client-protocol/private-network.js";
 import type { Route } from "./storage.js";
 import { DEFAULT_MONO_ACCENT, DEFAULT_PALETTE, isColorPalette, isMonoAccent } from "./palettes.js";
 import { normalizeLayoutDensity } from "./layout-density.js";
+import { normalizeReplyColors } from "./reply-colors.js";
 import { hostProfileSchema, type HostProfileState } from "../../src/client-protocol/host-profile.js";
 import { removeCrossHostFolderOrderHost } from "./cross-host-folder-order.js";
 import { forgetSavedQuotaHost } from "./usage-readings.js";
@@ -55,6 +56,7 @@ export type HostRemovalBackend = {
   shared: (host: RuntimeHost) => Promise<void>;
   push: (host: RuntimeHost) => Promise<void>;
   browser: (host: RuntimeHost, scopes: BrowserScope[]) => Promise<void>;
+  wake?: (host: RuntimeHost) => Promise<void>;
   key: (keyRef: string) => Promise<void>;
 };
 function publicRecord({ pendingIdentity: _pendingIdentity, cleaned: _cleaned, cacheOwned: _cacheOwned, ...host }: StoredHost): RuntimeHost { return host; }
@@ -95,7 +97,7 @@ export class HostRegistry {
     const preferences = { ...defaultPreferences, ...stored };
     // Retired palettes fall back without resetting the other device preferences.
     // Ignore an old disabled-animation choice after removing the App switch.
-    return { ...preferences, locale: storedLocale(stored), palette: isColorPalette(stored?.palette) ? stored.palette : DEFAULT_PALETTE, monoAccent: isMonoAccent(stored?.monoAccent) ? stored.monoAccent : DEFAULT_MONO_ACCENT, animations: true, animatedAvatars: stored?.animatedAvatars !== false, linkPreviewStyle: stored?.linkPreviewStyle === "inline" ? "inline" : "card", layoutDensity: normalizeLayoutDensity(stored?.layoutDensity), sidebarGroupByHost: preferences.sidebarGroupByHost === true, showDisconnectedBots: preferences.showDisconnectedBots === true, showTicketConversations: preferences.showTicketConversations === true, globalModelChanges: preferences.globalModelChanges === true, sidebarLayout: preferences.sidebarLayout === "conversations" ? "conversations" : "bots" };
+    return { ...preferences, locale: storedLocale(stored), palette: isColorPalette(stored?.palette) ? stored.palette : DEFAULT_PALETTE, monoAccent: isMonoAccent(stored?.monoAccent) ? stored.monoAccent : DEFAULT_MONO_ACCENT, replyColors: normalizeReplyColors(stored?.replyColors), animations: true, animatedAvatars: stored?.animatedAvatars !== false, linkPreviewStyle: stored?.linkPreviewStyle === "inline" ? "inline" : "card", layoutDensity: normalizeLayoutDensity(stored?.layoutDensity), sidebarGroupByHost: preferences.sidebarGroupByHost === true, showDisconnectedBots: preferences.showDisconnectedBots === true, showTicketConversations: preferences.showTicketConversations === true, globalModelChanges: preferences.globalModelChanges === true, sidebarLayout: preferences.sidebarLayout === "conversations" || preferences.sidebarLayout === "recent" ? preferences.sidebarLayout : "bots" };
   }
   async savePreferences(value: Preferences): Promise<void> { await (await this.db).put("meta", JSON.stringify(value), "preferences"); }
   async adhdBoard(): Promise<AdhdBoardState> {
@@ -385,11 +387,16 @@ export class HostRegistry {
         // registry/key in that case, never its replacement's website data.
         await step("browser", async () => { if (cache) await backend.browser(host, await cache.workbenchBrowserScopes(host.publicKey)); });
         await step("key", async () => {
-          if (!record!.keyRef) return;
+          let replacement: Identity | undefined;
           if (!cache) {
             const current = new ClientCache(record!.databaseName);
-            try { if ((await current.identity())?.keyRef === record!.keyRef) throw new Error("host_key_in_use"); } finally { current.close(); }
+            try { replacement = await current.identity(); } finally { current.close(); }
           }
+          // Wake settings are keyed by host.id, which derives from the Hub key:
+          // only a replacement pairing with the same Hub still owns them.
+          if (replacement?.hubPublicKey !== host.publicKey) await backend.wake?.(host);
+          if (!record!.keyRef) return;
+          if (replacement?.keyRef === record!.keyRef) throw new Error("host_key_in_use");
           await backend.key(record!.keyRef);
         });
         await step("cache", async () => { await cache?.finishReset(); });

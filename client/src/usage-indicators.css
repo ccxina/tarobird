@@ -59,6 +59,13 @@
 .usage-sheet .usage-row>span,.usage-sheet .usage-note{font-size:12.5px}
 .usage-sheet .usage-bar{height:6px}
 .conversation-header>.quota-mark{display:inline-flex;align-items:center;justify-content:center;flex:none;min-width:32px;min-height:32px;margin:0 2px 0 4px;padding:0;border:0;background:transparent}
-/* The name with its battery keeps the same distance from the reply dot as the name alone (host-source-badge.css). */
-.conversation-header>.header-host-usage{display:inline-flex;flex-direction:column;align-items:center;gap:3px;flex-shrink:0;min-width:0;max-width:24%;margin:0 -6px 0 12px;padding:0;border:0;background:transparent}
+/* Keep the 6px total inline margin while clearing the reply dot and the next touch target. */
+.conversation-header>button.header-host-usage{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;flex-shrink:0;min-width:0;max-width:24%;min-height:44px;margin-block:0;margin-inline:6px 0;padding:0;border:0;background:transparent}
 .header-host-usage>.host-source-badge.header-host-source{display:inline-flex;max-width:100%;margin:0;font-size:10px}
+/* Native phones keep both tools in More. Let the name ellipsize before the battery
+   or menu is squeezed, and reserve space for the title on narrow phones. */
+:root:is([data-platform=ios],[data-platform=android]) .conversation-header>button.header-host-usage{
+  flex-direction:row;justify-content:flex-end;gap:8px;margin-inline:8px 0;
+  min-width:44px;max-width:min(33%,clamp(85px,100vw - 235px,155px));
+}
+:root:is([data-platform=ios],[data-platform=android]) .header-host-usage>.host-source-badge.header-host-source{font-size:11px}

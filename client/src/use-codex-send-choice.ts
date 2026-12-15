@@ -1,37 +1,48 @@
-import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { HubConnection } from './connection.js';
 
 type Status = { targetId?: string; idle?: boolean };
-type Store = { targets: Map<string, string>; listeners: Set<() => void> };
+type Store = { queueTargets: Map<string, string>; listeners: Set<() => void> };
 const stores = new WeakMap<HubConnection, Store>();
 
-/** Only a deliberate supplement has state. Every new Codex task defaults to
- * the ordinary queue; unknown/offline status is not proof of a new task. */
-export function codexSupplementTarget(target: string | undefined, status: Status): string | undefined {
-  return status.idle || status.targetId && status.targetId !== target ? undefined : target;
+/** A newly confirmed task defaults to supplement. Keep the last choice when
+ * polling is inconclusive so Send can still preflight against the same task. */
+export function codexChoiceForStatus(previousTargetId: string | undefined, queueTargetId: string | undefined, status: Status) {
+  if (status.idle) return undefined;
+  const targetId = status.targetId ?? previousTargetId;
+  return targetId ? { targetId, next: targetId === queueTargetId } : undefined;
 }
 
-export function useCodexSendChoice(connection: HubConnection, conversationId: string, botId: string | undefined, status: Status) {
+export function useCodexSendChoice(connection: HubConnection, userId: string | undefined, conversationId: string, botId: string | undefined, status: Status) {
   let entry = stores.get(connection);
-  if (!entry) { entry = { targets: new Map(), listeners: new Set() }; stores.set(connection, entry); }
-  const store = entry, key = `${conversationId}:${botId ?? ''}`;
+  if (!entry) { entry = { queueTargets: new Map(), listeners: new Set() }; stores.set(connection, entry); }
+  const store = entry, key = JSON.stringify([userId, conversationId, botId]);
   const subscribe = useCallback((notify: () => void) => { store.listeners.add(notify); return () => { store.listeners.delete(notify); }; }, [store]);
-  const snapshot = useCallback(() => store.targets.get(key), [store, key]);
-  const selected = useSyncExternalStore(subscribe, snapshot);
+  const snapshot = useCallback(() => store.queueTargets.get(key), [store, key]);
+  const queuedTargetId = useSyncExternalStore(subscribe, snapshot);
+  // Capability is observed by individual views. Only share the manual choice:
+  // another pane's older poll cannot overwrite this pane's confirmed target.
+  const [confirmed, setConfirmed] = useState<{ store: Store; key: string; targetId: string }>();
+  const previousTargetId = confirmed?.store === store && confirmed.key === key ? confirmed.targetId : undefined;
   // Derive before effects: a new target must never render the old selection
-  // for a frame or permit a click to supplement the wrong task.
-  const targetId = codexSupplementTarget(selected, status);
-  const choose = useCallback((next: boolean) => {
-    if (!next) {
-      // A repeated tap while the status poll is unavailable must not silently
-      // change an existing supplement into an ordinary queued message.
-      if (!status.targetId || status.idle) return;
-      store.targets.set(key, status.targetId);
-    } else store.targets.delete(key);
+  // for a frame. Send captures this target before any asynchronous work.
+  const choice = codexChoiceForStatus(previousTargetId, queuedTargetId, status);
+  const targetId = choice?.targetId;
+  const clearQueue = useCallback((target: string) => {
+    if (store.queueTargets.get(key) !== target) return;
+    store.queueTargets.delete(key);
     for (const notify of store.listeners) notify();
-  }, [store, key, status.targetId, status.idle]);
+  }, [store, key]);
+  const choose = useCallback((next: boolean) => {
+    if (!targetId) return;
+    if (!next) { clearQueue(targetId); return; }
+    if (store.queueTargets.get(key) === targetId) return;
+    store.queueTargets.set(key, targetId);
+    for (const notify of store.listeners) notify();
+  }, [store, key, targetId, clearQueue]);
   useEffect(() => {
-    if (selected && !targetId && store.targets.get(key) === selected) choose(true);
-  }, [store, key, selected, targetId, choose]);
-  return { targetId, choose };
+    if (status.idle && previousTargetId) clearQueue(previousTargetId);
+    if (targetId !== previousTargetId) setConfirmed(targetId ? { store, key, targetId } : undefined);
+  }, [store, key, status.idle, targetId, previousTargetId, clearQueue]);
+  return { choice, choose };
 }

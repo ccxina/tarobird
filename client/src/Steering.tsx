@@ -29,8 +29,8 @@ function LegacySteeringReceipt({ block, message, connection }: { block: Extract<
   useLocale(); const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const context = useContext(NativeInputContext);
   useEffect(() => {
-    if (!message.historyContext && connection.state.user?.id === message.authorId) settleSteeringRequest(connection, message, () => context.draftText?.(message.conversationId));
-  }, [connection, message, context]);
+    if (!block.fromQueue && !message.historyContext && connection.state.user?.id === message.authorId) settleSteeringRequest(connection, message, () => context.draftText?.(message.conversationId));
+  }, [block.fromQueue, connection, message, context]);
   const check = async () => {
     if (message.historyContext || busy || !message.clientMsgId) return;
     setBusy(true); setError("");
@@ -45,8 +45,8 @@ function LegacySteeringReceipt({ block, message, connection }: { block: Extract<
   const label = application?.status === "applied" ? t("补充已进入模型上下文") : application?.status === "absorbed" ? t("补充已进入后台复核上下文") : application?.status === "dropped" ? t("补充未进入模型，可重新发送") : block.outcome === "accepted" ? t("CLI 已接收引导") : block.outcome === "pending" ? t("等待 CLI 引导回执…") : steerReason(block.reason);
   return <div className={`steering-receipt ${application?.status === "dropped" ? "rejected" : block.outcome}`} role="status">
     {block.outcome === "accepted" && application?.status !== "dropped" ? <Check size={13}/> : block.outcome === "pending" ? <LoaderCircle size={13} className="spin"/> : <Compass size={13}/>}
-    <span>{label}</span>
-    {!application && (block.outcome === "unknown" || block.outcome === "pending") && <button disabled={busy || !!message.historyContext} onClick={() => void check()}>{t("核对引导回执")}</button>}
+    <span>{block.fromQueue && block.outcome === "unknown" && !application ? t("无法确认补充是否送达，未自动重发。请先核对原对话。") : label}</span>
+    {!block.fromQueue && !application && (block.outcome === "unknown" || block.outcome === "pending") && <button disabled={busy || !!message.historyContext} onClick={() => void check()}>{t("核对引导回执")}</button>}
     {error && <span>{error}</span>}
   </div>;
 }

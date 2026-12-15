@@ -8,7 +8,7 @@ import { botRoleSchema } from "../client-protocol/dispatch.js";
 import { CHUNK_BYTES, idSchema, MAX_FRAME_BYTES, pairingSchema } from "../client-protocol/index.js";
 import { CROSS_HOST_GROUPS_CAPABILITY, GROUP_REMOTE_SPEAKERS_CAPABILITY } from "../client-protocol/group-members.js";
 import { nodeFrameReader } from "../client-protocol/fragments-node.js";
-import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS } from "../client-protocol/deepseek-catalog-timing.js";
+import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS, DEEPSEEK_CATALOG_INTERACTIVE_QUERY } from "../client-protocol/deepseek-catalog-timing.js";
 import { BOT_LOCAL_REQUEST_TIMEOUT_MS } from "../client-protocol/bot-messages.js";
 import { boundDeviceActionStatement, deviceActionProofText, type DeviceAction, type DeviceActionProof } from "../client-protocol/device-actions.js";
 import { deviceProof, hashSecret, parsePublicKey, serverProof } from "../hub/auth.js";
@@ -181,12 +181,13 @@ export class LocalHostClient {
   async request<T = unknown>(route: string, method = "GET", body?: unknown): Promise<T> {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     if (payload && Buffer.byteLength(payload) > (route === "/api/bot-messages/local" ? 12 * 1024 * 1024 : MAX_REPLY_BYTES)) throw new HostCliError("cli_request_too_large");
-    const [pathname] = route.split("?", 1);
-    const windowsCatalog = process.platform === "win32" && (
-      (method === "GET" && pathname === "/api/bots/catalog") ||
-      (method === "POST" && pathname === "/api/bots" && body !== null && typeof body === "object" && "engine" in body && body.engine === "deepseek")
-    );
-    const timeoutMs = route === "/api/bot-messages/local" ? BOT_LOCAL_REQUEST_TIMEOUT_MS : windowsCatalog ? DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS : TIMEOUT_MS;
+    const [pathname, query] = route.split("?", 2);
+    const deepseekCatalog = (method === "GET" && pathname === "/api/bots/catalog") ||
+      (method === "POST" && pathname === "/api/bots" && body !== null && typeof body === "object" && "engine" in body && body.engine === "deepseek");
+    const settings = pathname?.match(/^\/api\/bots\/([A-Za-z0-9_-]+)\/(?:model|effort)$/);
+    const interactiveCatalog = (deepseekCatalog && new URLSearchParams(query).get(DEEPSEEK_CATALOG_INTERACTIVE_QUERY) === "1")
+      || (settings && this.bots.some(bot => bot.id === settings[1] && bot.engine === "deepseek"));
+    const timeoutMs = route === "/api/bot-messages/local" ? BOT_LOCAL_REQUEST_TIMEOUT_MS : interactiveCatalog ? DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS : TIMEOUT_MS;
     return this.exchange<T>(route, method, payload === undefined ? undefined : Buffer.from(payload), "application/json", timeoutMs);
   }
   /** One upload chunk to the same authenticated upload API the App uses. */

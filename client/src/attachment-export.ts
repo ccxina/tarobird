@@ -7,6 +7,7 @@ import { t } from "./i18n.js";
 import { browserDownload } from "./browser-download.js";
 import { attachmentMime } from "../../src/client-protocol/attachment-mime.js";
 import { encodeDesktopBytes } from "./desktop-base64.js";
+import { isHtmlFilename } from "./html-preview.js";
 
 const CHUNK = 1024 * 1024;
 /** Download/save, share and open are distinct operations on every platform. */
@@ -213,7 +214,7 @@ export function shareAttachment(blob: Blob, name: string, report: ExportReport =
 }
 export function attachmentSaveLabel(): string { return Capacitor.isNativePlatform() ? t("保存到手机") : t("另存为"); }
 
-export type AttachmentPreview = { kind: "text" | "markdown"; text: string; truncated: boolean } | { kind: "pdf" | "docx" | "spreadsheet" | "image" | "audio" | "video"; blob: Blob } | { kind: "unsupported" };
+export type AttachmentPreview = { kind: "text" | "markdown" | "html"; text: string; truncated: boolean } | { kind: "pdf" | "docx" | "spreadsheet" | "image" | "audio" | "video"; blob: Blob } | { kind: "unsupported" };
 export async function previewAttachment(blob: Blob, name: string): Promise<AttachmentPreview> {
   // Older Bot deliveries and some file pickers omit the media type. Recover
   // only allowlisted media into inert media elements; explicit HTML/text types
@@ -230,7 +231,8 @@ export async function previewAttachment(blob: Blob, name: string): Promise<Attac
   if (/\.(xlsx|xls|xlsm)$/i.test(name)) return { kind: "spreadsheet", blob };
   if (/\.docx$/i.test(name)) return { kind: "docx", blob };
   if (/\.(md|markdown)$/i.test(name) || /^text\/(markdown|x-markdown)(;|$)/i.test(blob.type)) return { kind: "markdown", text: await blob.slice(0, 256 * 1024).text(), truncated: blob.size > 256 * 1024 };
-  // Render even HTML/SVG/code as escaped text, never as same-origin executable HTML.
+  if (isHtmlFilename(name)) return { kind: "html", text: await blob.slice(0, CHUNK).text(), truncated: blob.size > CHUNK };
+  // HTML files preview in an opaque-origin sandboxed iframe; SVG/code/other text render as escaped text.
   if (blob.type.startsWith("text/") || /\.(txt|md|csv|json|log|ya?ml|xml|html?|svg|[cm]?[jt]sx?|py|sh|css|toml|rs|go)$/i.test(name)) return { kind: "text", text: await blob.slice(0, CHUNK).text(), truncated: blob.size > CHUNK };
   return { kind: "unsupported" };
 }

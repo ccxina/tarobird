@@ -3,13 +3,13 @@ import type { NativeInputAction, NativeInputCapability, NativeInputControlResult
 import type { SteeringApplication } from "../client-protocol/steering-outcome.js";
 import type { RunScope } from "../client-protocol/run.js";
 import type { Locale } from "../runtime/locale.js";
-import type { EngineTaskSnapshot, EngineTaskControlResult } from "../client-protocol/engine-tasks.js";
+import type { EngineTaskDetail, EngineTaskSnapshot, EngineTaskControlResult } from "../client-protocol/engine-tasks.js";
 import type { SpeedError, SpeedReasonCode, SpeedTierId } from "../client-protocol/speed.js";
 import type { EngineOverride } from "../state/instance-config.js";
 import type { ClaudeNativeGoalReceipt, ClaudeNativeGoalUpdate } from "./claude-native-goal.js";
 import type { EngineQuotaReadOptions, EngineQuotaReadResult } from "./adapter-account-quota.js";
 export type { EngineQuotaReadOptions, EngineQuotaReadResult } from "./adapter-account-quota.js";
-export type { EngineTask, EngineTaskSnapshot, EngineTaskControlResult } from "../client-protocol/engine-tasks.js";
+export type { EngineTask, EngineTaskDetail, EngineTaskSnapshot, EngineTaskControlResult } from "../client-protocol/engine-tasks.js";
 
 /** A terminal frame arrived without a complete answer. Never blindly replay tools. */
 export class EngineIncompleteResponseError extends Error {
@@ -315,7 +315,7 @@ export interface EngineApprovalScopes {
 }
 
 export interface EngineApprovalRequest {
-  engine: "claude" | "codex" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "custom-acp";
+  engine: "claude" | "codex" | "antigravity" | "kimi" | "deepseek" | "pi" | "omp" | "opencode" | "custom-acp";
   toolName: string;
   toolInput: unknown;
   /** Name of the worker / subagent requesting approval or asking a question (e.g. swarm worker). */
@@ -698,6 +698,8 @@ export interface CodexAdapter {
   stopBackgroundWork?(sessionId: string, input?: EngineBackgroundStopOptions): Promise<{ stopped: boolean; summary?: string }>;
   /** Native live tasks; absent means unsupported. Handles must be worker-scoped. */
   listTasks?(sessionId: string): Promise<EngineTaskSnapshot>;
+  /** On-demand read-only details for one opaque task handle from listTasks. */
+  getTaskDetail?(sessionId: string, taskId: string): Promise<EngineTaskDetail | null>;
   stopTask?(sessionId: string, input: { taskId: string; sourceInputId?: string }): Promise<EngineTaskControlResult>;
   /** Explicit recovery of one unconfirmed stop; token must bind the exact live fence. */
   recoverSession?(sessionId: string, input: { token: string }): Promise<EngineTaskControlResult>;

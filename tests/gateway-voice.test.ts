@@ -278,7 +278,7 @@ it.each([
   expect(stoppedCard.status).toBe("complete");
   expect(isActiveTranscriptionMessage(stoppedCard)).toBe(false);
   expect(blocksText(stoppedCard.blocks)).toContain(locale === "en" ? "Transcription stopped" : "已停止转写");
-  expect(finalSnap.some((m) => blocksText(m.blocks).includes("准备飞书消息时失败") || blocksText(m.blocks).includes("failed to prepare the Lark message"))).toBe(false);
+  expect(finalSnap.some((m) => blocksText(m.blocks).includes("准备这条消息时失败") || blocksText(m.blocks).includes("failed to prepare this message"))).toBe(false);
   expect(finalSnap.some((m) => m.status === "error" || blocksText(m.blocks).includes("未处理完成"))).toBe(false);
   expect(finalSnap.some((m) => blocksText(m.blocks) === "已停止。" || blocksText(m.blocks) === "Stopped.")).toBe(false);
   expect(engine).toHaveBeenCalledTimes(1);

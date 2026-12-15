@@ -1,4 +1,13 @@
 .workbench-open-chart,.workbench-add-image{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);background:transparent;border:1px solid var(--border);border-radius:6px;padding:4px 8px;margin-top:6px}
 .workbench-open-chart:hover,.workbench-add-image:hover{color:var(--accent);border-color:var(--accent)}
 .workbench-chart-entry>small[role=alert]{display:block;color:var(--danger)}
-.workbench-draft-notice{display:flex;align-items:center;gap:8px;padding:6px 12px;font-size:12px;color:var(--muted);border-top:1px solid var(--border)}.workbench-draft-notice>span{flex:1}
+.workbench-draft-notice{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-bottom:8px;padding:8px 12px;font-size:12px;line-height:1.45;color:var(--muted);border:1px solid var(--border);border-radius:var(--radius-lg,10px);background:var(--surface)}
+.workbench-draft-notice.is-attention{color:var(--text);border-color:color-mix(in srgb,var(--accent) 28%,var(--border));background:color-mix(in srgb,var(--accent) 6%,var(--surface))}
+.workbench-draft-notice:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.workbench-draft-notice>span{flex:1 1 200px;min-width:0}
+.workbench-draft-actions{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;flex:none}
+.workbench-draft-action{display:inline-flex;align-items:center;gap:4px;min-height:26px;padding:3px 9px;border:1px solid var(--border-strong,var(--border));border-radius:6px;background:var(--bg);color:var(--text);font-size:12px;line-height:1.3;cursor:pointer;white-space:nowrap}
+.workbench-draft-action:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.workbench-draft-action:disabled{opacity:.45;cursor:default}
+.workbench-draft-action.is-primary{background:var(--primary-bg,var(--accent));border-color:var(--primary-bg,var(--accent));color:var(--on-primary,#fff);font-weight:500}
+.workbench-draft-action.is-primary:hover:not(:disabled){background:var(--primary-hover,var(--accent));border-color:var(--primary-hover,var(--accent));color:var(--on-primary,#fff)}

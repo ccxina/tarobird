@@ -154,13 +154,13 @@ test("cancel and invalid images preserve the avatar, cached pictures survive off
     await expect(page.getByRole("alert")).toContainText("PNG"); await expect(page.getByRole("button", { name: "保存头像", exact: true })).toBeDisabled();
     await picture(page); await page.getByRole("button", { name: "取消", exact: true }).click(); expect(await new HubAvatars(hub.store).list("owner")).toEqual([]);
     await page.getByRole("button", { name: "设置Bot 头像", exact: true }).click(); await picture(page); await save(page); await closeBotSettings(page); await rendered(page, "bot:alpha");
-    await page.reload(); await expect(page.locator(".connection-pill.online")).toBeVisible(); await rendered(page, "bot:alpha");
+    await page.reload(); await expect(page.locator(".connection-pill.online")).toBeAttached(); await rendered(page, "bot:alpha");
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
     const port = Number(new URL(hub.url).port); await hub.close(); await page.reload({ waitUntil: "domcontentloaded" }); await expect(page.locator(".app-shell")).toBeVisible(); await rendered(page, "bot:alpha");
     // A cold offline reload has cached portraits but no live Bot configuration.
     await page.getByRole("button", { name: "查看对话详情", exact: true }).click();
     await expect(page.getByRole("button", { name: "Bot 设置", exact: true })).toBeDisabled();
-    hub = await HubServer.start({ stateDir: root, port, clientDir: path.resolve("dist") }); await expect(page.locator(".connection-pill.online")).toBeVisible(); await openBotSettings(page); await expect(page.getByRole("button", { name: "设置Bot 头像", exact: true })).toBeEnabled();
+    hub = await HubServer.start({ stateDir: root, port, clientDir: path.resolve("dist") }); await expect(page.locator(".connection-pill.online")).toBeAttached(); await openBotSettings(page); await expect(page.getByRole("button", { name: "设置Bot 头像", exact: true })).toBeEnabled();
     await closeBotSettings(page); await clickAppAction(page, "运行状态", page.getByRole("button", { name: "运行状态", exact: true }));
     await page.getByRole("button", { name: "设置Bot 头像", exact: true }).click(); await picture(page, 100); await page.keyboard.press("Escape");
     await expect(page.getByRole("button", { name: "关闭头像编辑" })).toHaveCount(0); await expect(page.getByRole("dialog", { name: "运行状态", exact: true })).toBeVisible();

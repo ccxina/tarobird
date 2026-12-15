@@ -106,7 +106,7 @@ test("phone Back respects nested dialogs, unsaved settings, busy effort saves an
     expect(await back(page)).toBe(false); // Locked app cannot mutate underlying navigation.
     await page.evaluate(() => { delete document.documentElement.dataset.mobileLocked; });
     await page.setViewportSize({ width: 1360, height: 900 });
-    await expect(page.getByRole("button", { name: "打开连接设置", exact: true })).toBeVisible();
+    await expect(page.locator(".host-workspace:not([hidden]) .conversation-header .header-actions")).toBeVisible();
     // CSS responds before React handles the media-query event. Wait for the
     // desktop-only sidebar to mount before testing its Back policy.
     await expect(page.locator(".host-workspace:not([hidden]) .sidebar")).toBeVisible();

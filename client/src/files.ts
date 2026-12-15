@@ -5,6 +5,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { CHUNK_BYTES, MAX_FILE_BYTES } from "../../src/client-protocol/index.js";
 import type { HubConnection } from "./connection.js";
 import { HubHttpError, transientUploadError } from "./http-error.js";
+import { isElectron } from "./desktop-bridge.js";
 import { isRecordedVoiceFile } from "./voice-recording-marker.js";
 
 export type UploadSource = Pick<File, "name" | "size" | "type"> & {
@@ -72,7 +73,14 @@ function chunkLength(fileSize: number, chunkBytes: number, index: number): numbe
 export async function uploadFile(connection: UploadConnection, conversationId: string, file: File | UploadSource, progress: (fraction: number) => void, options: UploadOptions = {}): Promise<string> {
   if (!Number.isSafeInteger(file.size) || file.size <= 0) throw new Error(t("文件不能为空，且大小必须有效。"));
   const rawConcurrency = options.concurrency ?? UPLOAD_CONCURRENCY;
-  let concurrency = Math.max(1, Math.min(4, Math.floor(Number.isFinite(rawConcurrency) ? rawConcurrency : UPLOAD_CONCURRENCY)));
+  // Electron encodes each 8 MiB chunk as ~10.7 MiB of base64. Three
+  // writes can overflow the helper's 24 MiB pipe budget before it drains.
+  const desktop = isElectron();
+  let concurrency = Math.max(1, Math.min(desktop ? 2 : 4, Math.floor(Number.isFinite(rawConcurrency) ? rawConcurrency : UPLOAD_CONCURRENCY)));
+  // Other transfers can still fill that pipe. Only retry the local refusal
+  // here, within the upload's existing receipt, deadline and cancellation loop.
+  const retryable = (error: unknown) => transientUploadError(error)
+    || (desktop && error instanceof Error && !(error instanceof HubHttpError) && error.message === "native_helper_busy");
   const release = connection.beginFileTransfer();
   try {
     // Wait for the authenticated Hub policy before hashing potentially large
@@ -157,7 +165,7 @@ export async function uploadFile(connection: UploadConnection, conversationId: s
             // Requests on a shared slow link can exhaust their individual
             // deadlines together. Reconcile receipts and give each remaining
             // chunk the full uplink on the next attempt.
-            if (count > 1 && transientUploadError(firstError)) concurrency = 1;
+            if (count > 1 && retryable(firstError)) concurrency = 1;
             throw firstError;
           }
           checkUpload(connection, options.signal);
@@ -165,7 +173,7 @@ export async function uploadFile(connection: UploadConnection, conversationId: s
         await connection.http(`/api/uploads/${id}/complete`, { method: "POST", signal: options.signal }); rememberUploadedAttachment(connection, id, file); return id;
       } catch (error) {
         checkUpload(connection, options.signal);
-        if (!transientUploadError(error)) throw error;
+        if (!retryable(error)) throw error;
         failedSince ??= Date.now(); if (Date.now() - failedSince >= 300_000) throw new Error(t("连接恢复超时，请重试上传。"));
         options.recovering?.(true);
         if (error instanceof HubHttpError && error.status === 401) connection.resume(true);

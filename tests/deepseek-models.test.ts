@@ -74,10 +74,13 @@ async function rereadFixture() {
 }
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
+// These tests need the synthetic child to start before its deliberately unanswered query times out.
+const HANG_DEADLINE_MS = 1500;
+
 it.each([false, true])("a reload right after a timed-out read really reads again once the old child is reclaimed (refresh=%s)", async fresh => {
   const f = await rereadFixture();
   await f.setMode("hang");
-  expect(await f.read(false, { deadlineMs: 300 })).toEqual({ status: "unavailable", models: [], failureReason: "timeout" });
+  expect(await f.read(false, { deadlineMs: HANG_DEADLINE_MS })).toEqual({ status: "unavailable", models: [], failureReason: "timeout" });
   await f.setMode("");
   // Immediately, while the timed-out child may still be stopping: no reuse of the failure, no overlap.
   expect((await f.read(fresh)).status).toBe("ready");
@@ -87,7 +90,7 @@ it.each([false, true])("a reload right after a timed-out read really reads again
 
 it("concurrent reloads after a failure join one new read", async () => {
   const f = await rereadFixture();
-  await f.setMode("hang"); await f.read(false, { deadlineMs: 300 }); await f.setMode("delay-200");
+  await f.setMode("hang"); await f.read(false, { deadlineMs: HANG_DEADLINE_MS }); await f.setMode("delay-200");
   const results = await Promise.all([f.read(), f.read(true), f.read()]);
   expect(results.map(result => result.status)).toEqual(["ready", "ready", "ready"]);
   expect(await f.starts()).toHaveLength(2);
@@ -104,7 +107,7 @@ it("an explicit refresh joins an unanswered read instead of starting a second ch
 
 it("does not start another child while the old one is still exiting past the bounded wait", async () => {
   const f = await rereadFixture();
-  await f.setMode("hang slow-exit"); await f.read(false, { deadlineMs: 300 }); await f.setMode("");
+  await f.setMode("hang slow-exit"); await f.read(false, { deadlineMs: HANG_DEADLINE_MS }); await f.setMode("");
   // The old child ignores SIGTERM until the kill grace ends; a 20 ms wait cannot see it reclaimed.
   expect(await f.read(true, { reclaimWaitMs: 20 })).toEqual({ status: "unavailable", models: [], failureReason: "timeout" });
   expect(await f.starts()).toHaveLength(1);
@@ -122,15 +125,30 @@ it("gives an explicit refresh, and a reload after a failure, the longer startup 
   expect((await f.read(true, timing)).status).toBe("ready");
 }, 20_000);
 
+it("returns a slow catalog on the first opted-in picker read", async () => {
+  const f = await rereadFixture();
+  // The fixture exceeds the former 20-second interactive deadline.
+  await f.setMode("delay-23000");
+  const result = await readModelCatalog("deepseek", f.env, f.workspace, false, { interactiveDeepSeek: true });
+  expect(result).toMatchObject({ status: "ready", choices: [{ id: "" }, { id: "alpha/family/model" }, { id: "beta/family/model" }] });
+  expect(await f.starts()).toHaveLength(1);
+}, 35_000);
+
+it.each(["darwin", "linux"] as const)("uses one bounded interactive deadline on %s", async platform => {
+  const { deepSeekInteractiveCatalogTiming } = await import("../src/runtime/deepseek-model-discovery.js");
+  const { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS, DEEPSEEK_CATALOG_QUERY_MS, DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS } = await import("../src/client-protocol/deepseek-catalog-timing.js");
+  expect(deepSeekInteractiveCatalogTiming(platform)).toEqual({ deadlineMs: DEEPSEEK_CATALOG_QUERY_MS, refreshDeadlineMs: DEEPSEEK_CATALOG_QUERY_MS });
+  expect(DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS).toBeGreaterThan(DEEPSEEK_CATALOG_REFRESH_DEADLINE_MS + DEEPSEEK_CATALOG_QUERY_MS);
+});
+
 it("lets Windows New Bot finish a cold CLI launch after spending its preparation budget on the mirror lock", async () => {
-  const { windowsDeepSeekCreationTiming } = await import("../src/runtime/deepseek-model-discovery.js");
+  const { deepSeekInteractiveCatalogTiming } = await import("../src/runtime/deepseek-model-discovery.js");
   const { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS } = await import("../src/client-protocol/deepseek-catalog-timing.js");
   const { withFileMutex } = await import("../src/state/file-mutex.js");
-  const budgets = windowsDeepSeekCreationTiming("win32");
+  const budgets = deepSeekInteractiveCatalogTiming("win32");
   expect(budgets.deadlineMs).toBeGreaterThanOrEqual(25_000);
   expect(budgets.refreshDeadlineMs).toBeGreaterThanOrEqual(30_000);
   expect(DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS).toBeGreaterThan(budgets.preparationDeadlineMs! + budgets.refreshDeadlineMs!);
-  expect(windowsDeepSeekCreationTiming("darwin")).toEqual({});
   const f = await rereadFixture(), catalogHome = path.join(f.workspace, "mirror");
   await mkdir(catalogHome);
   await f.setMode("delay-600");
@@ -183,3 +201,27 @@ it("keeps Web and Desktop catalogs separate and refuses an uninitialized Desktop
   expect(new Set(starts.map(event => event.home)).size).toBe(3);
   expect(await readFile(path.join(fallbackDesktop, "profiles/desktop/cordis.patch.yml"), "utf8")).toBe("desktop");
 });
+
+it("upgrades a joined background timeout once for concurrent settings readers", async () => {
+  const f = await rereadFixture();
+  await f.setMode("delay-1200");
+  const passive = f.read(false, { deadlineMs: 800 });
+  await expect.poll(async () => (await f.starts()).length).toBe(1);
+  const settings = { deadlineMs: 5000, refreshDeadlineMs: 5000, interactive: true };
+  const [short, model, effort] = await Promise.all([passive, f.read(false, settings), f.read(true, settings)]);
+  expect(short.failureReason).toBe("timeout");
+  expect(model.status).toBe("ready");
+  expect(effort).toEqual(model);
+  expect(await f.starts()).toHaveLength(2);
+}, 15_000);
+
+it("preserves a separate query budget for two Bots sharing the same private mirror", async () => {
+  const f = await rereadFixture();
+  await f.setMode("delay-1800");
+  const other = path.join(f.workspace, "second");
+  await mkdir(other);
+  const timing = { interactive: true, deadlineMs: 3200, catalogHome: path.join(f.workspace, "mirror") };
+  const answers = await Promise.all([f.read(false, timing), discoverDeepSeekModels(f.env, other, false, timing)]);
+  expect(answers.map(answer => answer.status)).toEqual(["ready", "ready"]);
+  expect(await f.starts()).toHaveLength(2);
+}, 15_000);

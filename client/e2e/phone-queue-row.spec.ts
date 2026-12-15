@@ -26,7 +26,7 @@ for (const platform of ['ios', 'android']) test(`${platform}: queued count and s
     const input = await open(page, f);
     await page.evaluate(platform => { document.documentElement.dataset.platform = platform; }, platform);
     const choice = page.locator('.claude-send-choice');
-    await expect(choice.locator('[data-mode=next]')).toBeChecked();
+    await expect(choice.locator('[data-mode=current]')).toBeChecked();
     await expect(page.locator('.send-choice-summary')).toHaveCount(0);
     const help = choice.getByRole('button', { name: '说明发送方式', exact: true });
     await expect(help).toBeVisible();

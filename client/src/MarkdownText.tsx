@@ -1,4 +1,6 @@
 import "./reply-typography.css";
+import "./reply-colors.css";
+import { isMarkdownFileLabel } from "./markdown-file-label.js";
 import { WorkbenchLink } from "./WorkbenchEntry.js";
 import { useBotLabels } from "./BotReferences.js";
 import { annotateBotReferences } from "./bot-references.js";
@@ -24,7 +26,7 @@ const components: Components = {
     }
     // Relative destinations belong to the Bot's workspace, not this App's
     // origin. Avoid opening a blank App copy for anchors or rejected URLs.
-    if (!href || !/^(?:https?:\/\/|mailto:|ircs?:|xmpp:)/i.test(href)) return <span>{children}</span>;
+    if (!href || !/^(?:https?:\/\/|mailto:|ircs?:|xmpp:)/i.test(href)) return <span className={href && isMarkdownFileLabel(href) ? "reply-file" : undefined}>{children}</span>;
     return <WorkbenchLink href={href} target="_blank" rel="noopener noreferrer">{children}</WorkbenchLink>;
   },
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,

@@ -1,12 +1,12 @@
 {
-  "sourceRevision": "ab614c9aa83999e8b099613677169f3e3533db22",
+  "sourceRevision": "f6e49f62ff214760b8336b2a770b9f7e62501db5",
   "sourceDirty": true,
   "clientEntry": {
-    "file": "assets/index-BLj2BQIV.js",
-    "sha256": "17cf59c7b51a809eb6710d5f608eaf47d44896168471a281137926735890d981",
-    "indexSha256": "d48e005287c2cca05654d3881ac582efd8700a0f7b9f1b6c1ff62ef992150c23"
+    "file": "assets/index-DnyN24TW.js",
+    "sha256": "f0abf6b963e61c1042b2ebafada7d90cf630690f51718263a086f4aabff70733",
+    "indexSha256": "8a424f4e5332d659efb95f3c9f0ec993bdde015b9493339b21fdafbff49ebbf3"
   },
-  "captured": "2026-12-06T23:15:19.778Z",
+  "captured": "2026-12-13T09:13:40.011Z",
   "source": "Production RemoteScreenPanel rendered in a documentation fixture; simulated transport with the synthetic ADHD capture as its frame. No native screen capture, network connection or keyboard/mouse input.",
   "images": [
     {
@@ -17,7 +17,7 @@
         "height": 540
       },
       "capture": "Complete viewer dialog, excluding the browser backdrop",
-      "sha256": "9c4d8b19a2e180724c671ce06947ef16b38dd285adbc7aa543c3a2da41e8a9fe"
+      "sha256": "cc48e9e58f7a52982f81c3f3b711f2e85919e15192fda8b6763613fe8bacd1b3"
     },
     {
       "file": "remote-screen-zh.png",
@@ -27,7 +27,7 @@
         "height": 540
       },
       "capture": "Complete viewer dialog, excluding the browser backdrop",
-      "sha256": "b76010872a329020d2a6146a9d09c27f74ce233d886055ac2d2b65a11a517f57"
+      "sha256": "1e2078aeed485389094c492d85e5b8bef1d84a128eabb957aac4d90d8dc620e7"
     },
     {
       "file": "remote-screen-ja.png",
@@ -37,16 +37,16 @@
         "height": 540
       },
       "capture": "Complete viewer dialog, excluding the browser backdrop",
-      "sha256": "a52bebd918bb45e69deece54104363169e2778279059d879f82b37de91b17772"
+      "sha256": "e5a474951bc4827332ea8d6ac499c9127e036f16dbacf6b866e06e4046a86b06"
     }
   ],
   "animations": [
     {
       "file": "screen-demo-en.gif",
       "frames": 21,
-      "duration": 4.228,
-      "bytes": 156447,
-      "sha256": "d259e9593dd05d1e6cf4913563ae45d1e2275610a0b7f0aa0fd15493b470ff5f",
+      "duration": 4.256,
+      "bytes": 163052,
+      "sha256": "a5ea97697cdc61b02a2670a160b969836369b1d1a8de5881ec2a7e0745cf2be8",
       "locale": "en",
       "actions": [
         "View screen",
@@ -58,9 +58,9 @@
     {
       "file": "screen-demo-zh.gif",
       "frames": 21,
-      "duration": 4.292,
-      "bytes": 146232,
-      "sha256": "398a3f79e103bd1c4d3c28c11d2140b33cfcb0f01341028e259bdd3232b9f171",
+      "duration": 4.206,
+      "bytes": 153614,
+      "sha256": "6d444656ad96ce1bbea3bf07defa7758140b77f0fc5e8c5c9638665c47b0acde",
       "locale": "zh",
       "actions": [
         "View screen",
@@ -72,9 +72,9 @@
     {
       "file": "screen-demo-ja.gif",
       "frames": 21,
-      "duration": 4.255,
-      "bytes": 167428,
-      "sha256": "e4295540367ba9dba1b8c0bd06c39397ea7062ff24640df250f120755ce8eb6a",
+      "duration": 4.247,
+      "bytes": 173670,
+      "sha256": "45a17e63f8806513baab8db5a7aba09aa8e5c98917103919c8eba2ecf42e9c20",
       "locale": "ja",
       "actions": [
         "View screen",

@@ -2,11 +2,12 @@ import { DEFAULT_MONO_ACCENT, DEFAULT_PALETTE, DEFAULT_THEME, isColorPalette, is
 import type { Preferences } from "./storage.js";
 import { setAvatarMotion } from "./avatar-motion.js";
 import { normalizeLayoutDensity } from "./layout-density.js";
+import { DEFAULT_REPLY_COLORS, normalizeReplyColors } from "./reply-colors.js";
 import { Capacitor, registerPlugin, SystemBars, SystemBarsStyle } from "@capacitor/core";
 import { Keyboard, KeyboardStyle } from "@capacitor/keyboard";
 
 const key = "tarocub-appearance";
-type Appearance = Pick<Preferences, "theme" | "palette" | "monoAccent" | "showModelIcons" | "layoutDensity" | "animations" | "animatedAvatars">;
+type Appearance = Pick<Preferences, "theme" | "palette" | "monoAccent" | "replyColors" | "showModelIcons" | "layoutDensity" | "animations" | "animatedAvatars">;
 const nativeAppearance = registerPlugin<{
   setCanvas(options: { color: string; darkIcons: boolean }): Promise<void>;
   setReaderCanvas(options: { color?: string; darkIcons?: boolean }): Promise<void>;
@@ -70,6 +71,7 @@ function setAppearance(value: Appearance): void {
   document.documentElement.dataset.theme = palette === "cli" ? "dark" : value.theme;
   document.documentElement.dataset.palette = palette;
   document.documentElement.dataset.monoAccent = isMonoAccent(value.monoAccent) ? value.monoAccent : DEFAULT_MONO_ACCENT;
+  document.documentElement.dataset.replyColors = value.replyColors;
   document.documentElement.dataset.modelIcons = value.showModelIcons === false ? "hidden" : "visible";
   document.documentElement.dataset.density = normalizeLayoutDensity(value.layoutDensity);
   syncThemeColor();
@@ -84,17 +86,39 @@ export function restoreAppearance(): void {
   document.documentElement.dataset.theme = DEFAULT_THEME;
   document.documentElement.dataset.palette = DEFAULT_PALETTE;
   document.documentElement.dataset.monoAccent = DEFAULT_MONO_ACCENT;
+  document.documentElement.dataset.replyColors = DEFAULT_REPLY_COLORS;
   document.documentElement.dataset.density = normalizeLayoutDensity(undefined);
   try {
     const value: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
     if (value && typeof value === "object" && "theme" in value && ["system", "light", "dark"].includes(String(value.theme))) {
-      setAppearance({ animations: true, animatedAvatars: !("animatedAvatars" in value) || value.animatedAvatars !== false, theme: value.theme as Appearance["theme"], palette: "palette" in value && isColorPalette(value.palette) ? value.palette : DEFAULT_PALETTE, monoAccent: "monoAccent" in value && isMonoAccent(value.monoAccent) ? value.monoAccent : DEFAULT_MONO_ACCENT, showModelIcons: !("showModelIcons" in value) || value.showModelIcons !== false, layoutDensity: normalizeLayoutDensity("layoutDensity" in value ? value.layoutDensity : undefined) });
+      setAppearance({
+        animations: true,
+        animatedAvatars: !("animatedAvatars" in value) || value.animatedAvatars !== false,
+        theme: value.theme as Appearance["theme"],
+        palette: "palette" in value && isColorPalette(value.palette) ? value.palette : DEFAULT_PALETTE,
+        monoAccent: "monoAccent" in value && isMonoAccent(value.monoAccent) ? value.monoAccent : DEFAULT_MONO_ACCENT,
+        replyColors: normalizeReplyColors("replyColors" in value ? value.replyColors : undefined),
+        showModelIcons: !("showModelIcons" in value) || value.showModelIcons !== false,
+        layoutDensity: normalizeLayoutDensity("layoutDensity" in value ? value.layoutDensity : undefined),
+      });
     }
   } catch { /* Private browsing or an invalid mirror: retain first-run defaults. */ }
   syncThemeColor();
 }
 
 export function applyAppearance(value: Appearance): void {
-  setAppearance(value);
-  try { localStorage.setItem(key, JSON.stringify({ animations: true, animatedAvatars: value.animatedAvatars !== false, theme: value.theme, palette: isColorPalette(value.palette) ? value.palette : DEFAULT_PALETTE, monoAccent: value.monoAccent ?? DEFAULT_MONO_ACCENT, showModelIcons: value.showModelIcons !== false, layoutDensity: normalizeLayoutDensity(value.layoutDensity) })); } catch { /* IndexedDB still persists the preference. */ }
+  const replyColors = normalizeReplyColors(value.replyColors);
+  setAppearance({ ...value, replyColors });
+  try {
+    localStorage.setItem(key, JSON.stringify({
+      animations: true,
+      animatedAvatars: value.animatedAvatars !== false,
+      theme: value.theme,
+      palette: isColorPalette(value.palette) ? value.palette : DEFAULT_PALETTE,
+      monoAccent: value.monoAccent ?? DEFAULT_MONO_ACCENT,
+      replyColors,
+      showModelIcons: value.showModelIcons !== false,
+      layoutDensity: normalizeLayoutDensity(value.layoutDensity),
+    }));
+  } catch { /* IndexedDB still persists the preference. */ }
 }

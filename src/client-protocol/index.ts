@@ -12,6 +12,7 @@ import { WORKBENCH_HOST_COPY_CAPABILITY } from "./workbench-host-copy.js";
 import { WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, workbenchContextSchema, workbenchRegisterFrameSchema, workbenchUnregisterFrameSchema, workbenchReceiptFrameSchema } from "./workbench.js";
 export * from "./workbench.js";
 import { CANVAS_AGENT_HOST_CAPABILITY, canvasAgentAttachFrameSchema, canvasAgentDetachFrameSchema } from "./infinite-canvas.js";
+import { PLUGIN_AGENT_HOST_CAPABILITY, pluginAgentAttachFrameSchema, pluginAgentDetachFrameSchema } from "./plugin-agent.js";
 import { nativeInputProgressSchema } from "./native-input.js";
 import { steeringApplicationSchema, STEERING_WORKBENCH_CAPABILITY } from "./steering-outcome.js";
 import { botSourceSchema } from "./bot-messages.js";
@@ -22,7 +23,7 @@ import { PI_SESSION_CAPABILITY } from "./pi-session.js";
 import { PAIRING_INVITES_CAPABILITY } from "./pairing-invites.js";
 import { ATTACHMENT_ADMIN_CAPABILITY } from "./attachment-admin.js";
 import { HOST_RESOURCES_CAPABILITY } from "./host-resources.js";
-import { SWARM_TASKS_CAPABILITY } from "./engine-tasks.js";
+import { ENGINE_TASK_DETAILS_CAPABILITY, SWARM_TASKS_CAPABILITY } from "./engine-tasks.js";
 import { CROSS_HOST_GROUPS_CAPABILITY, GROUP_REMOTE_SPEAKERS_CAPABILITY, GROUP_ROOM_IDEMPOTENCY_CAPABILITY, GROUP_ROOM_ACTIVITY_CAPABILITY, GROUP_REMOTE_WAIT_STOP_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY, GROUP_WORK_ITEMS_ATTENTION_CAPABILITY, GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_REVIEW_RESUME_CAPABILITY, GROUP_ATTENTION_CAPABILITY, GROUP_AVATAR_LIMIT, remoteGroupAvatarMemberSchema } from "./group-members.js";
 import { SAVED_WORKSPACES_CAPABILITY } from "./saved-workspaces.js";
 import { GROUP_HANDOFFS_CAPABILITY } from "./group-handoff.js";
@@ -35,10 +36,14 @@ import { CONVERSATION_MODEL_CAPABILITY, modelValueSchema } from "./model.js";
 import { CUSTOM_ACP_AGENTS_CAPABILITY } from "./custom-agents.js";
 export * from "./custom-agents.js";
 import { SPEED_SETTINGS_CAPABILITY } from "./speed.js";
+import { devicePlatformSchema } from "./device-platform.js";
 import { LOCAL_PLUGIN_PROOF_CAPABILITY } from "./local-plugin-package.js";
 import { OFFICIAL_PLUGIN_CATALOG_CAPABILITY } from "./plugin-catalog.js";
 import { CROSS_HOST_FORWARD_CAPABILITY } from "./forwarding.js";
 export { CROSS_HOST_FORWARD_CAPABILITY } from "./forwarding.js";
+import { HOST_ROUTE_SELF_CHECK_CAPABILITY } from "./host-routes.js";
+import { RELAY_CERT_ALERTS_CAPABILITY } from "./relay-cert-alerts.js";
+export * from "./relay-cert-alerts.js";
 
 export const PROTOCOL_VERSION = 1 as const;
 export const MAX_FRAME_BYTES = 1024 * 1024;
@@ -60,7 +65,7 @@ export const REQUEST_LOCALES_CAPABILITY = "locales.requests.v1";
 export const CAPABILITIES = [ GROUP_REMOTE_SPEAKERS_CAPABILITY, CROSS_HOST_GROUPS_CAPABILITY, WORKBENCH_DESIGN_SHARE_CAPABILITY, DESIGN_SHARE_CLIENT_CAPABILITY,"desktop.screen.v1", "desktop.screen.quality.v1", DISPATCH_CAPABILITY,WORKBENCH_CAPABILITY, WORKBENCH_MARKDOWN_CAPABILITY, WORKBENCH_DESIGN_CAPABILITY, WORKBENCH_DESIGN_OPEN_CAPABILITY, WORKBENCH_DESIGN_COMMENTS_CAPABILITY, WORKBENCH_DESIGN_HISTORY_CAPABILITY, WORKBENCH_SLIDES_CAPABILITY, PAIRING_INVITES_CAPABILITY, "markdown", "katex", "cards.v1", "runs.v1", "runs.scopes.v1", "runs.tail.v1", "runs.scope-groups.v1", "forms.v1", "streaming.v1", "streaming.card-extra.v1", "snapshot.v1", "snapshot.delta.v1", "sync.conversations.v1", "sync.lineage.v1", "fragments.v1", "auth-status.v1", "conversation-folders.reorder.v1", "conversation-folders.pin.v1", "conversations.batch.v1", "conversations.restore.v1", "conversation-avatars.v1", "bots.delete.v1", "messages.delete.v1", "messages.clear.v1", "prompt-queue.v1", "workspace.diff.v1", "runs.changes.v1", "integrations.asr.v1", "integrations.voice.v2", "widgets.settings.v1", "engines.settings.v1", "bot-messages.v1", "groups.discussion.v1", "groups.discussion.composer.v1", "groups.discussion.recovery.v1", "groups.reply-guard.v1", "groups.parallel.v1", "conversations.side.v1", "conversations.tasks.v1", "claude.native-input.v1", "private-network.v2", "host-routes.v1", "host-routes.select-lan.v1", "voice", "push.apns", "push.fcm", "push.webpush", "push.unifiedpush"] as const;
 export const RENAME_UNFILED_CAPABILITY = "conversation-folders.rename-unfiled.v1";
 /** Host-only features need no client hello advertisement (legacy hosts cap it at 64). */
-export const SERVER_CAPABILITIES = [...CAPABILITIES, "backups.settings.v1", RENAME_UNFILED_CAPABILITY, GROUP_ROOM_IDEMPOTENCY_CAPABILITY, GROUP_HANDOFFS_CAPABILITY, GROUP_ROOM_ACTIVITY_CAPABILITY, GROUP_REMOTE_WAIT_STOP_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY, GROUP_WORK_ITEMS_ATTENTION_CAPABILITY, GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_REVIEW_RESUME_CAPABILITY, GROUP_ATTENTION_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, WORKBENCH_HOST_COPY_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, GROUP_RECIPIENT_KEYS_CAPABILITY, GROUP_RECIPIENT_RETRY_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, OFFICIAL_PLUGIN_CATALOG_CAPABILITY, LOCAL_PLUGIN_PROOF_CAPABILITY, DISPATCH_CROSS_HOST_CAPABILITY, ATTACHMENT_ADMIN_CAPABILITY, AUDIO_RECORDING_CAPABILITY, REQUEST_LOCALES_CAPABILITY,ENGINE_QUOTA_CAPABILITY, ENGINE_QUOTA_CURRENCY_CAPABILITY, PI_SESSION_CAPABILITY, CONVERSATION_HISTORY_CAPABILITY, CONVERSATION_PINS_CAPABILITY, CROSS_HOST_FOLDER_ORDER_CAPABILITY, CONTEXT_USAGE_CAPABILITY, CONVERSATION_BOT_COMMS_CAPABILITY, CONVERSATION_EFFORT_CAPABILITY, CONVERSATION_MODEL_CAPABILITY, WORKSPACE_FILES_CAPABILITY, WORKSPACE_FILES_DISPLAY_PATH_CAPABILITY, WORKSPACE_FILES_DOWNLOAD_CAPABILITY, SAVED_WORKSPACES_CAPABILITY, HOST_BALANCE_RESOURCES_CAPABILITY, SWARM_TASKS_CAPABILITY, HOST_RESOURCES_CAPABILITY, HOST_TERMINAL_CAPABILITY, "private-network.recovery.v1", "host-routes.share-direct.v1", "desktop.screen.flight.v1", HOST_CLOUDFLARE_CAPABILITY, "desktop.screen.udp-boost.v1", "desktop.screen.qhd.v1", CUSTOM_ACP_AGENTS_CAPABILITY, "desktop.screen.adaptive.v1", SPEED_SETTINGS_CAPABILITY, CROSS_HOST_FORWARD_CAPABILITY] as const;
+export const SERVER_CAPABILITIES = [...CAPABILITIES, "engines.updates.v1", "backups.settings.v1", RENAME_UNFILED_CAPABILITY, GROUP_ROOM_IDEMPOTENCY_CAPABILITY, GROUP_HANDOFFS_CAPABILITY, GROUP_ROOM_ACTIVITY_CAPABILITY, GROUP_REMOTE_WAIT_STOP_CAPABILITY, GROUP_WORK_ITEMS_CAPABILITY, GROUP_WORK_ITEMS_NEEDS_YOU_CAPABILITY, GROUP_WORK_ITEMS_ATTENTION_CAPABILITY, GROUP_PROJECT_ITEMS_CAPABILITY, GROUP_REVIEW_RESUME_CAPABILITY, GROUP_ATTENTION_CAPABILITY, CODEX_PICKER_CATALOG_CAPABILITY, WORKBENCH_HOST_COPY_CAPABILITY, STEERING_WORKBENCH_CAPABILITY, GROUP_RECIPIENT_KEYS_CAPABILITY, GROUP_RECIPIENT_RETRY_CAPABILITY, CANVAS_AGENT_HOST_CAPABILITY, PLUGIN_AGENT_HOST_CAPABILITY, OFFICIAL_PLUGIN_CATALOG_CAPABILITY, LOCAL_PLUGIN_PROOF_CAPABILITY, DISPATCH_CROSS_HOST_CAPABILITY, ATTACHMENT_ADMIN_CAPABILITY, AUDIO_RECORDING_CAPABILITY, REQUEST_LOCALES_CAPABILITY,ENGINE_QUOTA_CAPABILITY, ENGINE_QUOTA_CURRENCY_CAPABILITY, PI_SESSION_CAPABILITY, CONVERSATION_HISTORY_CAPABILITY, CONVERSATION_PINS_CAPABILITY, CROSS_HOST_FOLDER_ORDER_CAPABILITY, CONTEXT_USAGE_CAPABILITY, CONVERSATION_BOT_COMMS_CAPABILITY, CONVERSATION_EFFORT_CAPABILITY, CONVERSATION_MODEL_CAPABILITY, WORKSPACE_FILES_CAPABILITY, WORKSPACE_FILES_DISPLAY_PATH_CAPABILITY, WORKSPACE_FILES_DOWNLOAD_CAPABILITY, SAVED_WORKSPACES_CAPABILITY, HOST_BALANCE_RESOURCES_CAPABILITY, SWARM_TASKS_CAPABILITY, ENGINE_TASK_DETAILS_CAPABILITY, HOST_RESOURCES_CAPABILITY, HOST_TERMINAL_CAPABILITY, "private-network.recovery.v1", "host-routes.share-direct.v1", HOST_ROUTE_SELF_CHECK_CAPABILITY, "desktop.screen.flight.v1", HOST_CLOUDFLARE_CAPABILITY, "desktop.screen.udp-boost.v1", "desktop.screen.qhd.v1", CUSTOM_ACP_AGENTS_CAPABILITY, "desktop.screen.adaptive.v1", "desktop.screen.audio.v1", SPEED_SETTINGS_CAPABILITY, CROSS_HOST_FORWARD_CAPABILITY, RELAY_CERT_ALERTS_CAPABILITY] as const;
 export const idSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 export const textSchema = z.string().refine((s) => new TextEncoder().encode(s).length <= MAX_TEXT_BYTES, "Text exceeds 200 KiB");
 export const jsonSchema = z.json();
@@ -96,7 +101,7 @@ export const blockSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("audio"), attachmentId: idSchema, name: z.string().optional(), recording: z.boolean().optional() }),
   z.object({ type: z.literal("card"), title: z.string().optional(), summary: z.string().optional(), template: z.string().optional(), elements: z.array(cardElementSchema), layout: extraSchema.optional(), extra: extraSchema.optional() }),
   z.object({ type: z.literal("run"), phase: z.string(), elapsedMs: z.number().nonnegative(), thinking: z.string().optional(), tools: z.array(z.object({ id: z.string(), name: z.string(), status: z.string(), detail: z.string().optional() })), todos: z.array(z.object({ text: z.string(), done: z.boolean() })) }),
-  z.object({ type: z.literal("steering"), botId: idSchema, targetId: idSchema, outcome: z.enum(["pending", "accepted", "rejected", "unknown"]), reason: z.string().optional(), sourceMessageId: idSchema.optional(), application: steeringApplicationSchema.optional(), mode: z.literal("message").optional(), nativeInput: nativeInputProgressSchema.optional() }),
+  z.object({ type: z.literal("steering"), fromQueue: z.literal(true).optional(), botId: idSchema, targetId: idSchema, outcome: z.enum(["pending", "accepted", "rejected", "unknown"]), reason: z.string().optional(), sourceMessageId: idSchema.optional(), application: steeringApplicationSchema.optional(), mode: z.literal("message").optional(), nativeInput: nativeInputProgressSchema.optional() }),
   z.object({ type: z.literal("usage"), model: z.string().optional(), effort: z.string().optional(), contextPercent: z.number().optional(), inputTokens: z.number().optional(), outputTokens: z.number().optional() }),
 ]);
 export type Block = z.infer<typeof blockSchema>;
@@ -161,6 +166,7 @@ export type GroupReplyGuard = z.infer<typeof groupReplyGuardSchema>;
 export const clientFrameSchema = z.discriminatedUnion("type", [
   designShareRequestFrameSchema, workbenchRegisterFrameSchema, workbenchUnregisterFrameSchema, workbenchReceiptFrameSchema,
   canvasAgentAttachFrameSchema, canvasAgentDetachFrameSchema,
+  pluginAgentAttachFrameSchema, pluginAgentDetachFrameSchema,
   z.object({ ...envelope, type: z.literal("hello"), deviceId: idSchema, protocolVersions: z.array(z.number().int()).min(1).max(16), capabilities: z.array(z.string().max(64)).max(64), cursors: z.record(idSchema, z.number().int().nonnegative()), syncLineages: z.record(idSchema, z.string().uuid()).optional(), preferredConversationId: idSchema.optional(), nonce: z.string().min(32).max(128) }),
   z.object({ ...envelope, type: z.literal("auth"), signature: z.string().max(256) }),
   z.object({ ...envelope, type: z.literal("snapshot.ack"), id: idSchema, count: z.number().int().nonnegative().safe() }),
@@ -188,7 +194,7 @@ export function parseClientFrame(raw: string): { frame: ClientFrame } | { ignore
   if (!knownTypes.has(head.type as ClientFrame["type"])) return { ignored: head.type };
   return { frame: clientFrameSchema.parse(value) };
 }
-export const pairingSchema = z.object({ deviceId: idSchema, name: z.string().min(1).max(100), platform: z.enum(["web", "macos", "windows", "ios", "android"]), publicKey: z.string().min(32).max(256) }).strict();
+export const pairingSchema = z.object({ deviceId: idSchema, name: z.string().min(1).max(100), platform: devicePlatformSchema, publicKey: z.string().min(32).max(256) }).strict();
 export const uploadFieldsSchema = z.object({ conversationId: idSchema, name: z.string().min(1).max(255).refine((s) => !/[\\/\x00-\x1f]/.test(s) && s !== "." && s !== "..", "Invalid filename"), size: fileSizeSchema, mime: z.string().max(128).regex(/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/), sha256: z.string().regex(/^[a-f0-9]{64}$/), recording: z.boolean().optional() }).strict();
 export const uploadSchema = uploadFieldsSchema.refine((u) => !u.recording || /^audio\//i.test(u.mime), "recording_requires_audio_mime");
 export type Upload = z.infer<typeof uploadSchema>;

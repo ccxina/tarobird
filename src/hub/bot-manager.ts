@@ -3,12 +3,15 @@ import type { DeepSeekConfigSource } from "../state/deepseek-config-source.js";
 import { deepseekSourceSettings } from "../runtime/deepseek-source-settings.js";
 import { resolvePiExecutable } from "../runtime/pi-executable.js";
 import { resolveOmpExecutable } from "../runtime/omp-executable.js";
+import { resolveOpenCodeExecutable } from "../runtime/opencode-executable.js";
+import { isValidOpenCodeModelId } from "../runtime/opencode-model-discovery.js";
 import { HubEngineSettings } from "./engine-settings.js";
 import { HubCustomAgents } from "./custom-agents.js";
 import { refreshWindowsRegistryPath } from "../runtime/windows-registry-path.js";
 import { assignNewBotAvatar } from "./bot-avatar-default.js";
 import { publishExclusive } from "../state/publish-exclusive.js";
 import { resolveEngineExecutable } from "../runtime/engine-process.js";
+import { enginePlatformSupport } from "../runtime/engine-platform-support.js";
 import { resolveDeepSeekExecutable } from "../runtime/deepseek-executable.js";
 import { killProcessTree } from "../codex/process-tree.js";
 import { applyPermission, currentPermission, defaultPermission, permissionOptions } from "../state/permission-options.js";
@@ -44,7 +47,8 @@ import { HubError, type Bot, type HubStore, type TransactionGuard } from "./stor
 import { DEFAULT_UNCLEAN_BOOT_WINDOW_MS } from "../runtime/restart-loop-guard.js";
 import { appendServiceLifecycleEventSync } from "../runtime/service-lifecycle-log.js";
 import { GatewayReceipts } from "../gateway/receipts.js";
-import { drainCancelledSchema, drainStatusReceiptSchema, restartQueuedSchema, workerCliBindingSchema, workerCliNotReadySchema, type DrainBlocker } from "../gateway/control.js";
+import { drainCancelledSchema, drainStatusReceiptSchema, manualRestartCapabilitySchema, manualRestartReceiptSchema, restartQueuedSchema, workerCliBindingSchema, workerCliNotReadySchema, type DrainBlocker, type ManualRestartReceipt, type ManualRestartRequest } from "../gateway/control.js";
+import type { BotRestartStatus } from "../client-protocol/bot-restart.js";
 
 export { createBotSchema, type CreateBotInput, type BotCatalog } from "../client-protocol/bots.js";
 type Managed = { bot_id: string; owner_id: string; request_id: string; specification_json: string };
@@ -58,7 +62,7 @@ export interface BotManagerOptions {
   env?: NodeJS.ProcessEnv;
   engineSettings?: HubEngineSettings;
   customAgents?: HubCustomAgents;
-  /** Called if a pending idle restart fails to confirm so the Hub resumes withheld dispatch. */
+  /** Replay dispatch after this Bot’s restart admission fence is released. */
   onRestartAdmissionResumed?: (botId: string) => void;
   cliWatch?: {
     enabled?: boolean;
@@ -71,6 +75,21 @@ const restartResultSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(false), error: z.enum(["hub_stopping", "bot_worker_stopping", "restart_send_failed", "restart_confirmation_unavailable", "operation_failed", "operation_interrupted", "engine_settings_unavailable"]) }),
 ]);
 type RestartResult = z.infer<typeof restartResultSchema>;
+type RestartAttempt = {
+  child: ChildProcess;
+  generation: string;
+  startedAt: number;
+  finishedAt?: number;
+  phase: Exclude<BotRestartStatus["phase"], "none">;
+  blockers: BotRestartStatus["blockers"];
+  manualControl: boolean;
+  workerRequired?: boolean;
+  cancelRequested?: boolean;
+  cancellation?: Promise<void>;
+};
+const restartScheduled = { ok: true, result: { text: "已安排空闲后重启" } } as const;
+const restartWaitingForCli = { ok: true, result: { text: "正在等待引擎 CLI 安装完成后自动重启。" } } as const;
+
 function readBotEngineAndEnvSync(stateDir: string, hostEnv: NodeJS.ProcessEnv): { engine: InstanceEngine; env: NodeJS.ProcessEnv } {
   let engine: InstanceEngine = "codex";
   try {
@@ -127,6 +146,8 @@ export class BotManager {
   private restartPending = new Map<string, Promise<RestartResult>>();
   private restartAdmissionPaused = new WeakSet<ChildProcess>();
   private restartQueued = new WeakSet<ChildProcess>();
+  private manualRestartWorkers = new WeakSet<ChildProcess>();
+  private restartAttempts = new Map<string, RestartAttempt>();
   private cliUpdateRestartChildren = new WeakMap<ChildProcess, string | null>();
   private cliNotReadyChildren = new WeakSet<ChildProcess>();
   private cliRespawnUnconfirmed = new WeakSet<ChildProcess>();
@@ -186,10 +207,11 @@ export class BotManager {
   private refreshEnvironment(force = false): Promise<string[]> { return refreshWindowsRegistryPath(this.baseEnv, { force }); }
   async capabilities(engine: Exclude<InstanceEngine, "custom-acp">) { await this.refreshEnvironment(); return readEngineCapabilities(engine, { env: this.env }); }
   private engineBinaries(env = this.env): Record<Exclude<InstanceEngine, "custom-acp">, string> {
-    return { codex: env.CODEX_EXECUTABLE || "codex", claude: env.CLAUDE_EXECUTABLE || "claude", kimi: env.KIMI_EXECUTABLE || "kimi", deepseek: resolveDeepSeekExecutable(env), antigravity: env.ANTIGRAVITY_EXECUTABLE || "agy", pi: resolvePiExecutable(env), omp: resolveOmpExecutable(env) };
+    return { codex: env.CODEX_EXECUTABLE || "codex", claude: env.CLAUDE_EXECUTABLE || "claude", kimi: env.KIMI_EXECUTABLE || "kimi", deepseek: resolveDeepSeekExecutable(env), antigravity: env.ANTIGRAVITY_EXECUTABLE || "agy", pi: resolvePiExecutable(env), omp: resolveOmpExecutable(env), opencode: resolveOpenCodeExecutable(env) };
   }
   engineAvailable(engine: InstanceEngine): boolean {
     if (engine === "custom-acp") return this.customAgents.list().agents.some(agent => agent.available);
+    if (!enginePlatformSupport(engine).supported) return false;
     const env = this.env;
     return !!resolveEngineExecutable(this.engineBinaries(env)[engine], env);
   }
@@ -202,21 +224,24 @@ export class BotManager {
     if (this.agyAcp?.executable !== resolved || now - this.agyAcp.at >= 60_000) this.agyAcp = { executable: resolved, at: now, supported: antigravitySupportsAcp(resolved, env) };
     return this.agyAcp.supported;
   }
-  private engineEntry(id: InstanceEngine, available: boolean, catalog: Pick<ModelCatalogRead, "choices" | "status" | "deepseekSourceUnavailable" | "failureReason">, runtime?: "acp"): CatalogEngine {
+  private engineEntry(id: InstanceEngine, available: boolean, catalog: Pick<ModelCatalogRead, "choices" | "status" | "deepseekSourceUnavailable" | "failureReason">, runtime?: "acp", platformUnsupported = false): CatalogEngine {
     const models = catalog.choices;
     const defaults: Record<string, unknown> = {}; applyEngineSelection(defaults, id);
     if (id === "antigravity") defaults.model = preferredAntigravityModel(models);
-    return { id, available, models, ...(catalog.deepseekSourceUnavailable ? { deepseekSourceUnavailable: true } : {}), ...(catalog.status ? { catalogStatus: catalog.status } : {}), ...(catalog.failureReason ? { catalogFailureReason: catalog.failureReason } : {}), permissions: { defaultChoice: defaultPermission(id), choices: permissionOptions(id, runtime) }, defaultModel: String(defaults.model ?? (id === "codex" ? CODEX_MODEL_CHOICES[0] : "")), defaultEffort: String(defaults.effort ?? "") };
+    return { id, available: !platformUnsupported && available, ...(platformUnsupported ? { platformUnsupported: true as const } : {}), models, ...(catalog.deepseekSourceUnavailable ? { deepseekSourceUnavailable: true } : {}), ...(catalog.status ? { catalogStatus: catalog.status } : {}), ...(catalog.failureReason ? { catalogFailureReason: catalog.failureReason } : {}), permissions: { defaultChoice: defaultPermission(id), choices: permissionOptions(id, runtime) }, defaultModel: String(defaults.model ?? (id === "codex" ? CODEX_MODEL_CHOICES[0] : "")), defaultEffort: String(defaults.effort ?? "") };
   }
   /** One engine's catalog entry, read through the Hub cache. */
   async engineCatalog(id: Exclude<InstanceEngine, "custom-acp">, workspace?: string, request: ModelCatalogRequest = {}, discoveryReady = false): Promise<EngineRead> {
     await this.refreshEnvironment(!!request.refresh);
     void this.env;
     if (!discoveryReady) await this.ensureDiscovery({ allowStale: true });
-    const env = this.env, bins = this.engineBinaries(env), available = !!resolveEngineExecutable(bins[id], env);
+    const env = this.env, bins = this.engineBinaries(env);
+    const support = enginePlatformSupport(id);
+    const available = support.supported && !!resolveEngineExecutable(bins[id], env);
     const placeholder: Pick<ModelCatalogRead, "choices"> = { choices: [{ id: "", efforts: [""] }] }, now = Date.now();
-    if ((id === "pi" || id === "omp") && workspace && !(path.isAbsolute(workspace) && await stat(workspace).then(s => s.isDirectory(), () => false))) return { ...this.engineEntry(id, available, { ...placeholder, status: "unavailable" }), readAt: now };
-    if ((id === "antigravity" || id === "pi" || id === "omp" || id === "deepseek") && !available) return { ...this.engineEntry(id, available, placeholder), readAt: now };
+    if (!support.supported) return { ...this.engineEntry(id, false, placeholder, undefined, true), readAt: now };
+    if ((id === "pi" || id === "omp" || id === "opencode") && workspace && !(path.isAbsolute(workspace) && await stat(workspace).then(s => s.isDirectory(), () => false))) return { ...this.engineEntry(id, available, { ...placeholder, status: "unavailable" }), readAt: now };
+    if ((id === "antigravity" || id === "pi" || id === "omp" || id === "opencode" || id === "deepseek") && !available) return { ...this.engineEntry(id, available, placeholder), readAt: now };
     // A missing CLI cannot answer; its built-in list is what a failed read gives.
     if ((id === "claude" || id === "codex") && !available) return { ...this.engineEntry(id, available, fallbackModelCatalog(id)), readAt: now };
     const result = await this.catalogs.get(id, env, bins[id], workspace, {
@@ -244,8 +269,9 @@ export class BotManager {
     const deepseekConfigSource = options.deepseekConfigSource ?? "web";
     const engines = await Promise.all(ids.map(async id => {
       if (id === "deepseek" && options.deferDeepseek && freshEngine !== id) {
-        const available = this.engineAvailable(id);
-        const entry = this.engineEntry(id, available, { choices: [{ id: "", efforts: [""] }] });
+        const support = enginePlatformSupport(id);
+        const available = support.supported && this.engineAvailable(id);
+        const entry = this.engineEntry(id, available, { choices: [{ id: "", efforts: [""] }] }, undefined, !support.supported);
         return available ? { ...entry, catalogDeferred: true as const } : entry;
       }
       const { readAt: _readAt, stale: _stale, catalogFailureReason, ...entry } = await this.engineCatalog(id, workspace, { refresh: freshEngine === id, deepseekConfigSource: options.deepseekConfigSource, interactiveDeepSeek: options.interactiveDeepSeek, beforeDeepSeekRetry: options.beforeDeepSeekRetry }, true);
@@ -294,6 +320,7 @@ export class BotManager {
       const incompatible = getEngineEffortValidationError(spec.engine, spec.effort || undefined, spec.model || undefined);
       if (incompatible) throw new HubError("bot_effort_incompatible");
       if ((spec.engine === "pi" || spec.engine === "omp") && spec.model && !decodePiModel(spec.model)) throw new HubError("model_id_invalid");
+      if (spec.engine === "opencode" && spec.model && !isValidOpenCodeModelId(spec.model)) throw new HubError("model_id_invalid");
       const botId = `client_${createHash("sha256").update(`${userId}:${spec.requestId}`).digest("hex").slice(0, 24)}`;
       if (await this.store.db.serial(() => this.store.db.get("SELECT 1 FROM bots WHERE id=? AND deleted_at IS NOT NULL", [botId]))) throw new HubError("bot_deleted", 410);
       let row = await this.store.db.serial(() => this.store.db.get<Managed>("SELECT * FROM managed_bots WHERE bot_id=?", [botId]));
@@ -307,6 +334,7 @@ export class BotManager {
           const customAgent = spec.customAgentId ? this.customAgents.find(spec.customAgentId) : undefined;
           if (!customAgent || !customAgent.available) throw new HubError("bot_engine_unavailable", 409);
         } else {
+          if (!enginePlatformSupport(spec.engine).supported) throw new HubError("bot_engine_unsupported", 409);
           await this.ensureDiscovery({ allowStale: this.engineAvailable(spec.engine) });
           if (!this.engineAvailable(spec.engine)) throw new HubError("bot_engine_unavailable", 409);
         }
@@ -340,14 +368,14 @@ export class BotManager {
           const selected = catalog.status === "ready" ? findDeepSeekModel(catalog.choices, spec.model) : undefined;
           if (!selected?.provider || !selected.modelId) throw new HubError("model_unavailable", 409);
           if (!selected.efforts.includes(spec.effort)) throw new HubError("bot_effort_incompatible");
-        } else if (spec.engine !== "custom-acp" && ((spec.engine === "pi" || spec.engine === "omp") && spec.model || spec.effort && (spec.engine === "kimi" || spec.engine === "pi" || spec.engine === "omp" || spec.engine === "antigravity"))) {
-          const workspace = spec.engine === "pi" || spec.engine === "omp" ? spec.workspace || undefined : undefined;
+        } else if (spec.engine !== "custom-acp" && ((spec.engine === "pi" || spec.engine === "omp" || spec.engine === "opencode") && spec.model || spec.effort && (spec.engine === "kimi" || spec.engine === "pi" || spec.engine === "omp" || spec.engine === "opencode" || spec.engine === "antigravity"))) {
+          const workspace = spec.engine === "pi" || spec.engine === "omp" || spec.engine === "opencode" ? spec.workspace || undefined : undefined;
           let engine = await this.engineCatalog(spec.engine, workspace, {}, true);
           // A stale list is fine to show, not to validate against: wait for its replacement.
           if (engine.stale) engine = await this.engineCatalog(spec.engine, workspace, { after: engine.readAt }, true);
           if (!engine.available) throw new HubError("bot_engine_unavailable", 409);
           if (spec.engine === "kimi" && engine.models.find(model => model.id === spec.model)?.efforts.includes(spec.effort) === false) throw new HubError("bot_effort_incompatible");
-          if (spec.engine === "pi" || spec.engine === "omp") {
+          if (spec.engine === "pi" || spec.engine === "omp" || spec.engine === "opencode") {
             const listed = engine.models.find(model => model.id === spec.model);
             // A model a complete list leaves out is the problem, not the effort; an incomplete list cannot refuse a model.
             if (spec.model && !listed && engine.catalogStatus === "ready") throw new HubError("model_unavailable", 409);
@@ -415,7 +443,7 @@ export class BotManager {
     // explicit bypass/manual; otherwise fall back to manual rather than widen.
     const permission = config.engine === engine || selected === "bypass" || selected === "normal" ? selected : "normal";
     const workspace = resolveInstanceWorkspacePath({ workspacePath: config.workspacePath, resume: config.resume }) ?? "";
-    const label = { codex: "Codex", claude: "Claude", kimi: "Kimi", deepseek: "DeepSeek", antigravity: "Antigravity", pi: "Pi", omp: "oh-my-pi", "custom-acp": "Custom ACP" }[engine];
+    const label = { codex: "Codex", claude: "Claude", kimi: "Kimi", deepseek: "DeepSeek", antigravity: "Antigravity", pi: "Pi", omp: "oh-my-pi", opencode: "OpenCode", "custom-acp": "Custom ACP" }[engine];
     const guard = async () => {
       await validate?.();
       if (!await this.store.db.get("SELECT 1 FROM bots WHERE id=? AND role='dispatcher' AND deleted_at IS NULL", [dispatcherId])) throw new HubError("dispatcher_required", 409);
@@ -484,7 +512,7 @@ export class BotManager {
       return botId;
     };
     if (existing && existing.deleted_at === null) return requireManual(existing);
-    const label = { codex: "Codex", claude: "Claude", kimi: "Kimi", deepseek: "DeepSeek", antigravity: "Antigravity", pi: "Pi", omp: "Oh My Pi", "custom-acp": "Custom ACP" }[engine];
+    const label = { codex: "Codex", claude: "Claude", kimi: "Kimi", deepseek: "DeepSeek", antigravity: "Antigravity", pi: "Pi", omp: "Oh My Pi", opencode: "OpenCode", "custom-acp": "Custom ACP" }[engine];
     const workspace = path.join(this.directory, "remote-dispatch", sourceHostId);
     await mkdir(workspace, { recursive: true, mode: 0o700 });
     const permission = "normal";
@@ -586,7 +614,18 @@ export class BotManager {
     if (isCliUpdateRespawn) this.cliRespawnUnconfirmed.add(child);
     this.children.set(botId, child);
     this.cliWatcher.track(botId, child, botEngine, botLaunchEnv, launchSnapshot);
+    const replacing = this.restartAttempts.get(botId);
+    if (replacing?.phase === "replacing" && replacing.child !== child) {
+      child.once("spawn", () => {
+        if (this.children.get(botId) !== child || this.restartAttempts.get(botId) !== replacing) return;
+        replacing.phase = "replaced";
+        replacing.finishedAt = Date.now();
+      });
+    }
     const onWorkerCli = (value: unknown) => {
+      const capability = manualRestartCapabilitySchema.safeParse(value);
+      if (capability.success && capability.data.pid === child.pid) this.manualRestartWorkers.add(child);
+
       const notReady = workerCliNotReadySchema.safeParse(value);
       if (notReady.success && notReady.data.pid === child.pid) {
         this.cliNotReadyChildren.add(child);
@@ -620,6 +659,11 @@ export class BotManager {
       if (finished) return; finished = true;
       child.off("message", onWorkerCli);
       this.cliWatcher.untrack(botId, child);
+      const attempt = this.restartAttempts.get(botId);
+      if (attempt?.child === child && this.restartAdmissionPaused.has(child)) {
+        attempt.phase = "replacing";
+        attempt.blockers = null;
+      }
       this.restartAdmissionPaused.delete(child);
       this.children.delete(botId);
       if (this.stopping || this.deleted.has(botId)) return;
@@ -746,6 +790,115 @@ export class BotManager {
     const child = this.children.get(botId);
     return (!!child && (this.restartAdmissionPaused.has(child) || this.restartQueued.has(child))) || this.cliRespawnWait.has(botId);
   }
+  private restartSnapshot(botId: string): BotRestartStatus {
+    const attempt = this.restartAttempts.get(botId);
+    if (!attempt) return { phase: "none", blockers: null, canCancel: false };
+    const waiting = !["replaced", "cancelled"].includes(attempt.phase);
+    const maintenance = this.draining ? "host_drain" : waiting && this.hasRequiredRestart(attempt) ? "cli_update" : undefined;
+    return {
+      phase: attempt.phase, generation: attempt.generation, ...(maintenance ? { maintenance } : {}),
+      waitedSeconds: Math.max(0, Math.floor(((attempt.finishedAt ?? Date.now()) - attempt.startedAt) / 1000)),
+      blockers: attempt.blockers, canCancel: this.canCancelRestart(botId, attempt) && !attempt.cancellation,
+    };
+  }
+  async restartStatus(botId: string): Promise<BotRestartStatus> {
+    const attempt = this.restartAttempts.get(botId);
+    if (attempt?.manualControl && this.isCurrentRestart(botId, attempt)
+      && !attempt.cancellation && ["unconfirmed", "waiting", "retiring"].includes(attempt.phase)) {
+      const result = await this.manualRestartControl(attempt, "restart.manual.status");
+      if (this.isCurrentRestart(botId, attempt) && !attempt.cancellation) {
+        if (result.ok) this.applyRestartReceipt(botId, attempt, result.receipt);
+        else attempt.blockers = null;
+      }
+    }
+    return this.restartSnapshot(botId);
+  }
+  async cancelRestart(botId: string, generation: string, authorize: () => Promise<void>): Promise<BotRestartStatus> {
+    await authorize();
+    const attempt = this.restartAttempts.get(botId);
+    if (!attempt || attempt.generation !== generation) throw new HubError("restart_cancel_stale", 409);
+    if (attempt.phase === "cancelled" && !this.stopping && !this.draining) return this.restartSnapshot(botId);
+    if (!this.canCancelRestart(botId, attempt)) throw new HubError("restart_cancel_unavailable", 409);
+    if (!attempt.cancellation) {
+      attempt.cancelRequested = true;
+      attempt.cancellation = (async () => {
+        const result = await this.manualRestartControl(attempt, "restart.manual.cancel");
+        if (!this.isCurrentRestart(botId, attempt)) throw new HubError("restart_cancel_stale", 409);
+        if (!result.ok) throw new HubError("restart_cancel_unconfirmed", 503);
+        this.applyRestartReceipt(botId, attempt, result.receipt);
+        if (attempt.phase !== "cancelled" || this.draining) throw new HubError("restart_cancel_unavailable", 409);
+      })().finally(() => { attempt.cancellation = undefined; });
+    }
+    await attempt.cancellation;
+    return this.restartSnapshot(botId);
+  }
+  private isCurrentRestart(botId: string, attempt: RestartAttempt): boolean {
+    return !this.deleted.has(botId) && this.restartAttempts.get(botId) === attempt && this.children.get(botId) === attempt.child;
+  }
+  private canCancelRestart(botId: string, attempt: RestartAttempt): boolean {
+    return attempt.manualControl && (attempt.phase === "waiting" || attempt.phase === "unconfirmed")
+      && this.isCurrentRestart(botId, attempt) && attempt.child.connected
+      && !this.stopping && !this.draining && !this.hasRequiredRestart(attempt);
+  }
+  private hasRequiredRestart(attempt: RestartAttempt): boolean {
+    return !!attempt.workerRequired || this.cliUpdateRestartChildren.has(attempt.child) || this.cliNotReadyChildren.has(attempt.child);
+  }
+  private applyRestartReceipt(botId: string, attempt: RestartAttempt, receipt: ManualRestartReceipt): void {
+    if (attempt.phase === "cancelled" || attempt.phase === "replaced") return;
+    attempt.blockers = receipt.blockers ?? null;
+    if (receipt.phase === "waiting" || receipt.phase === "required") {
+      this.restartQueued.add(attempt.child);
+      attempt.phase = "waiting";
+      if (receipt.phase === "required") attempt.workerRequired = true;
+    } else if (receipt.phase === "retiring") {
+      attempt.phase = "retiring";
+    } else if ((receipt.phase === "cancelled" || receipt.phase === "absent") && !this.stopping && !this.hasRequiredRestart(attempt)) {
+      if (receipt.phase === "cancelled" || attempt.cancelRequested) {
+        attempt.phase = "cancelled";
+        attempt.finishedAt = Date.now();
+      } else {
+        this.restartAttempts.delete(botId);
+      }
+      this.resumeRestartAdmission(botId, attempt.child);
+    }
+  }
+  private resumeRestartAdmission(botId: string, child: ChildProcess): void {
+    this.restartAdmissionPaused.delete(child);
+    this.restartQueued.delete(child);
+    if (this.children.get(botId) === child && child.exitCode === null && child.signalCode === null) {
+      this.options.onRestartAdmissionResumed?.(botId);
+    }
+  }
+  private manualRestartControl(attempt: RestartAttempt, type: ManualRestartRequest["type"]) {
+    const requestId = `ipc_${randomUUID()}`, generation = attempt.generation, child = attempt.child;
+    return this.sendRestartControl(child, { type, requestId, generation }, value => {
+      const parsed = manualRestartReceiptSchema.safeParse(value);
+      if (parsed.success && parsed.data.pid === child.pid && parsed.data.requestId === requestId && parsed.data.generation === generation) return parsed.data;
+    });
+  }
+  private sendRestartControl<T>(child: ChildProcess, body: object, match: (value: unknown) => T | undefined):
+    Promise<{ ok: true; receipt: T } | { ok: false; error: "restart_confirmation_unavailable" | "restart_send_failed" }> {
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = (result: { ok: true; receipt: T } | { ok: false; error: "restart_confirmation_unavailable" | "restart_send_failed" }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.off("message", receive); child.off("exit", unavailable); child.off("disconnect", unavailable);
+        resolve(result);
+      };
+      const unavailable = () => finish({ ok: false, error: "restart_confirmation_unavailable" });
+      const failed = () => finish({ ok: false, error: "restart_send_failed" });
+      const receive = (value: unknown) => {
+        const receipt = match(value);
+        if (receipt !== undefined) finish({ ok: true, receipt });
+      };
+      const timer = setTimeout(unavailable, 3000);
+      timer.unref();
+      child.on("message", receive); child.once("exit", unavailable); child.once("disconnect", unavailable);
+      try { child.send(body, error => { if (error) failed(); }); } catch { failed(); }
+    });
+  }
   /** Triggers an immediate check of tracked engine CLI installations. */
   checkCliUpdates(): void {
     this.cliWatcher.checkNow();
@@ -755,14 +908,18 @@ export class BotManager {
     const previousTarget = this.cliUpdateRestartChildren.get(child);
     const hadPreviousTarget = this.cliUpdateRestartChildren.has(child);
     this.cliUpdateRestartChildren.set(child, targetFingerprint);
-    if (this.restartQueued.has(child)) {
-      return true;
-    }
-    let task = this.restartPending.get(botId);
+    const attempt = this.restartAttempts.get(botId);
+    const cancellationMayHaveReachedWorker = attempt?.child === child && attempt.cancelRequested && !attempt.workerRequired;
+    if (this.restartQueued.has(child) && !cancellationMayHaveReachedWorker) return true;
+    // A manual receipt can finish without sending any new IPC. When a cancel
+    // may already be on the worker, send the required restart independently.
+    let task = cancellationMayHaveReachedWorker ? undefined : this.restartPending.get(botId);
     if (!task) {
       task = this.performRestart(botId, false, child);
-      this.restartPending.set(botId, task);
-      void task.finally(() => { if (this.restartPending.get(botId) === task) this.restartPending.delete(botId); }).catch(() => undefined);
+      if (!cancellationMayHaveReachedWorker) {
+        this.restartPending.set(botId, task);
+        void task.finally(() => { if (this.restartPending.get(botId) === task) this.restartPending.delete(botId); }).catch(() => undefined);
+      }
     }
     this.restartTasks.add(task);
     void task.finally(() => this.restartTasks.delete(task)).catch(() => undefined);
@@ -802,53 +959,89 @@ export class BotManager {
   }
   private async restartOnce(botId: string, receiptId: string, authorize?: () => Promise<void>): Promise<RestartResult> {
     idSchema.parse(botId); idSchema.parse(receiptId);
+    const last = this.restartAttempts.get(botId);
+    const observed = this.isRestartPending(botId) || last?.phase === "replacing" ? last : undefined;
     if (!await this.owns(botId)) throw new HubError("bot_forbidden", 403);
     let receipts = this.restartReceipts.get(botId);
     if (!receipts) { receipts = new GatewayReceipts(path.join(this.directory, "bot-operations", botId)); this.restartReceipts.set(botId, receipts); }
     const receipt = await receipts.run(`restart:${receiptId}`, async () => {
+      const existing = this.repeatedRestartResult(botId, observed);
+      if (existing) return existing;
       let task = this.restartPending.get(botId);
       if (!task) {
-        task = this.performRestart(botId); this.restartPending.set(botId, task);
+        task = this.performRestart(botId, false, undefined, observed); this.restartPending.set(botId, task);
         void task.finally(() => this.restartPending.delete(botId)).catch(() => undefined);
       }
       return task;
     }, 0, authorize);
     return restartResultSchema.parse(receipt.ok ? receipt.result : receipt);
   }
-  private async performRestart(botId: string, drain: false | string = false, expectedChild?: ChildProcess): Promise<RestartResult> {
+  /** A click that arrived during a wait belongs to that generation, even if
+   * cancellation or replacement overtakes the durable receipt or ownership read. */
+  private repeatedRestartResult(botId: string, observed?: RestartAttempt): RestartResult | undefined {
+    if (!observed) return;
+    if (this.cliRespawnWait.has(botId)) return restartWaitingForCli;
+    if (observed.phase === "cancelled") return { ok: true, result: { text: "已取消本次重启等待。" } };
+    if (observed.phase === "replaced") return { ok: true, result: { text: "旧进程已退出，新进程已启动。" } };
+    if (observed.phase === "replacing") return { ok: true, result: { text: "旧进程已退出，正在等待新进程。" } };
+    if (this.restartAttempts.get(botId) !== observed) return { ok: false, error: "restart_confirmation_unavailable" };
+  }
+  private async performRestart(botId: string, drain: false | string = false, expectedChild?: ChildProcess, observed?: RestartAttempt): Promise<RestartResult> {
     if (this.deleted.has(botId) || !await this.owns(botId)) throw new HubError("bot_deleted", 410);
-    if (this.stopping) return { ok: false, error: "hub_stopping" };
+    const existing = this.repeatedRestartResult(botId, observed);
+    if (existing) return existing;
+    if (this.stopping || (!drain && this.draining)) return { ok: false, error: "hub_stopping" };
     const child = this.children.get(botId);
     if (expectedChild && child !== expectedChild) return { ok: false, error: "bot_worker_stopping" };
     if (child) {
-      if (!drain && this.restartQueued.has(child)) return { ok: true, result: { text: "已安排空闲后重启" } };
+      const current = this.restartAttempts.get(botId);
+      const active = !drain && current?.child === child && this.restartAdmissionPaused.has(child) ? current : undefined;
+      const requireAfterCancel = !!expectedChild && active?.cancelRequested && !active.workerRequired;
+      if (!drain && this.restartQueued.has(child) && !requireAfterCancel) return restartScheduled;
       if (!child.connected) return { ok: false, error: "bot_worker_stopping" };
+      if (!expectedChild && active?.manualControl) return { ok: false, error: "restart_confirmation_unavailable" };
+
       const requestId = drain || `ipc_${randomUUID()}`;
-      if (!drain) this.restartAdmissionPaused.add(child);
-      return new Promise<RestartResult>((resolve) => {
-        let settled = false;
-        const finish = (result: RestartResult) => {
-          if (settled) return; settled = true;
-          clearTimeout(timer); child.off("message", message); child.off("exit", exit);
-          if (!drain && !result.ok && !this.restartQueued.has(child)) {
-            this.restartAdmissionPaused.delete(child);
-            if (this.children.get(botId) === child && child.exitCode === null && child.signalCode === null) {
-              this.options.onRestartAdmissionResumed?.(botId);
-            }
+      const attempt: RestartAttempt | undefined = drain ? undefined : active ?? {
+        child, generation: requestId, startedAt: Date.now(), phase: "requesting", blockers: null,
+        manualControl: !expectedChild && this.manualRestartWorkers.has(child),
+      };
+      if (attempt) {
+        this.restartAttempts.set(botId, attempt);
+        this.restartAdmissionPaused.add(child);
+      }
+      if (attempt?.manualControl && !expectedChild) {
+        const result = await this.manualRestartControl(attempt, "restart.manual.start");
+        if (this.isCurrentRestart(botId, attempt)) {
+          if (result.ok) this.applyRestartReceipt(botId, attempt, result.receipt);
+          if (attempt.phase === "requesting") attempt.phase = "unconfirmed";
+          // A failed send can mean either the start or its acknowledgement
+          // was lost. Read back this generation once, without sending a second
+          // start. Only a matching receipt may reopen delivery.
+          if (!result.ok && attempt.phase === "unconfirmed" && child.connected && !this.stopping && !this.draining) {
+            const status = await this.restartStatus(botId);
+            if (!this.stopping && !this.draining && status.generation === attempt.generation && (status.phase === "waiting" || status.phase === "retiring")) return restartScheduled;
           }
-          resolve(result);
-        };
-        const exit = () => finish({ ok: false, error: "restart_confirmation_unavailable" });
-        const message = (value: unknown) => {
-          const receipt = restartQueuedSchema.safeParse(value);
-          if (receipt.success && receipt.data.requestId === requestId && receipt.data.pid === child.pid) {
-            if (!drain) this.restartQueued.add(child); finish({ ok: true, result: { text: "已安排空闲后重启" } });
-          }
-        };
-        const timer = setTimeout(exit, 3000); timer.unref(); child.on("message", message); child.once("exit", exit);
-        try { child.send({ type: drain ? "drain.whenIdle" : "restart.whenIdle", requestId }, (error) => { if (error) finish({ ok: false, error: "restart_send_failed" }); }); }
-        catch { finish({ ok: false, error: "restart_send_failed" }); }
+        }
+        return result.ok && !this.stopping && !this.draining && ["waiting", "retiring", "required"].includes(result.receipt.phase)
+          ? restartScheduled : { ok: false, error: result.ok ? "restart_confirmation_unavailable" : result.error };
+      }
+
+      const result = await this.sendRestartControl(child, { type: drain ? "drain.whenIdle" : "restart.whenIdle", requestId }, value => {
+        const parsed = restartQueuedSchema.safeParse(value);
+        if (parsed.success && parsed.data.requestId === requestId && parsed.data.pid === child.pid) return parsed.data;
       });
+      if (attempt && this.isCurrentRestart(botId, attempt)) {
+        if (result.ok) {
+          this.restartQueued.add(child);
+          attempt.phase = "waiting";
+          if (expectedChild) attempt.workerRequired = true;
+        } else if (!active) {
+          this.restartAttempts.delete(botId);
+          this.resumeRestartAdmission(botId, child);
+        }
+      }
+      return result.ok ? restartScheduled : result;
     }
     await this.refreshEnvironment();
     if (this.deleted.has(botId) || !await this.owns(botId)) throw new HubError("bot_deleted", 410);
@@ -859,9 +1052,7 @@ export class BotManager {
     // settings file is the owner's to repair; a missing/unsettled CLI waits
     // automatically until installation finishes without consuming queued turns.
     if (!launched) {
-      if (this.cliRespawnWait.has(botId)) {
-        return { ok: true, result: { text: "正在等待引擎 CLI 安装完成后自动重启。" } };
-      }
+      if (this.cliRespawnWait.has(botId)) return restartWaitingForCli;
       return { ok: false, error: !this.stopping && !this.draining && this.settingsBlocked.has(botId) ? "engine_settings_unavailable" : "hub_stopping" };
     }
     return new Promise((resolve) => {
@@ -875,7 +1066,7 @@ export class BotManager {
     const work = this.tail.then(async () => {
       if (this.stopping) throw new HubError("hub_stopping", 503);
       const conversations = await this.store.deleteBot(userId, botId, expectedName, validate);
-      this.deleted.add(botId); this.settingsBlocked.delete(botId);
+      this.deleted.add(botId); this.settingsBlocked.delete(botId); this.restartAttempts.delete(botId);
       this.cliUpdateRespawn.delete(botId); this.cliRespawnWait.delete(botId); this.knownCliBots.delete(botId);
       const timer = this.timers.get(botId); if (timer) clearTimeout(timer); this.timers.delete(botId);
       this.failures.delete(botId);

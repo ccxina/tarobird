@@ -29,6 +29,23 @@ async function phonePage(dialog: Locator, viewport: { width: number; height: num
   })).toEqual({ x: 0, y: 0, ...viewport, radius: "0px" });
 }
 
+test("the desktop welcome pairing button clears the action card and keeps its left edge", async ({ page }) => {
+  const fixture = await noviceNetworkFixture();
+  try {
+    await page.goto(fixture.origin + "__novice");
+    await page.getByRole("button", { name: "将这台电脑设为主机", exact: true }).click();
+    await waitForClientOnline(page);
+    const button = page.getByRole("button", { name: "添加设备 · 显示二维码", exact: true });
+    await expect(button).toBeVisible();
+    const card = (await page.locator(".welcome-actions").boundingBox())!;
+    const box = (await button.boundingBox())!;
+    expect(box.y - (card.y + card.height)).toBeCloseTo(12, 0);
+    expect(box.x).toBeCloseTo(card.x, 0);
+    await button.click();
+    await expect(wizard(page)).toBeVisible();
+  } finally { await page.close(); await fixture.close(); }
+});
+
 test("the add-device page leads with one QR, its actions and validity at 320, 390 and desktop widths", async ({ page }, info) => {
   test.setTimeout(90_000);
   // Real disposable HTTPS Hubs, so the host offers a shareable route and a live invitation.

@@ -1,3 +1,4 @@
+import { readTeamworkConfirmation } from "./teamwork-confirmation.js";
 import { emptyTeamworkCancellation, TEAMWORK_PEER_STOP_PATH, TEAMWORK_PEER_STOP_TARGET, teamworkCancellationSchema, teamworkWorkBindingSchema, type TeamworkWorkBinding, type TeamworkCancellation } from "../client-protocol/teamwork-stop.js";
 import { forwardedTeamworkScope, registerTeamworkParticipant, requireTeamworkWorkOpen, teamworkInputBinding } from "./teamwork-stop.js";
 import { createHash, randomUUID, verify } from "node:crypto";
@@ -5,7 +6,7 @@ import { open } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { CHUNK_BYTES, idSchema, textSchema, uploadSchema, blocksText, type Block, type Conversation } from "../client-protocol/index.js";
-import { AUTO_ENGINE_PROBE_TARGET_BOT, BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botSourceSchema, isBotControl, parseAutoEngineTarget, parseStoredDeliveryTurnOutcome, resolveBotTarget, signedBotPassportSchema, type BotMessageTurnOutcome, type BotPassport, type BotSource, type BotMessageTarget, type SignedBotPassport } from "../client-protocol/bot-messages.js";
+import { AUTO_ENGINE_PROBE_TARGET_BOT, BOT_PASSPORT_TTL_MS, BOT_PASSPORT_CLOCK_SKEW_MS, TargetResolutionError, botLocalRequestSchema, botMessageTargetSchema, botPassportProof, botPairNonce, botPairScope, botSourceSchema, isBotControl, parseAutoEngineTarget, parseStoredDeliveryTurnOutcome, resolveBotTarget, signedBotPassportSchema, type BotMessageTurnOutcome, type BotPassport, type BotSource, type BotMessageTarget, type SignedBotPassport } from "../client-protocol/bot-messages.js";
 import { createBotSchema } from "../client-protocol/bots.js";
 import type { QuotaDirectory } from "../client-protocol/engine-quota.js";
 import { hostBalanceResourcesSchema, type HostBalanceResources } from "../client-protocol/host-balance-resources.js";
@@ -19,12 +20,12 @@ import type { HubAttachments } from "./attachments.js";
 import type { PrivateNetwork } from "./private-network.js";
 import { TEAMWORK_HANDOFF_PATH, teamworkAttestSchema, teamworkDispatchSchema, teamworkHandoffSchema } from "../client-protocol/teamwork-handoff.js";
 import { exchangeBotMessage } from "./bot-message-transport.js";
-import { botMessageGrantsCommandSchema, crossHostMessageGrantsCommandSchema, messageHostIdSchema, type BotMessageGrantsSnapshot, type CrossHostMessageGrantsSnapshot } from "../client-protocol/bot-message-grants.js";
+import { botMessageGrantsCommandSchema, crossHostMessageGrantsCommandSchema, crossHostPairGrantCommandSchema, messageHostIdSchema, type BotMessageGrantsSnapshot, type CrossHostMessageGrantsSnapshot } from "../client-protocol/bot-message-grants.js";
 import { botMessageCapabilitiesSchema, botMessageSendSchema, botMessageSteeringCommandSchema, botSteerRejectionReason, supportsBotMessageSteerEngine,
   type BotMessageDelivery, type BotMessageDeliveryReceipt, type BotMessageSteeringSnapshot, type BotSteerFallbackReason } from "../client-protocol/bot-message-delivery.js";
 import { botSteerCallSchema, botSteerStatusSchema, steerResultSchema, type SteerResult } from "../client-protocol/steering.js";
 import { teamworkReplyContent, type TeamworkInputStatus } from "../client-protocol/teamwork-progress.js";
-import { teamworkReplyText } from "../client-protocol/teamwork-reply.js";
+import { teamworkFinalReply, teamworkReplyText } from "../client-protocol/teamwork-reply.js";
 import type { TeamworkPendingApproval } from "../client-protocol/teamwork.js";
 import { hasPendingCardAction } from "../client-protocol/message-clear.js";
 import { BOT_COMMS_LIMIT, botCommDeliverySchema, botCommItemSchema, conversationBotCommsSchema, type BotCommDelivery, type BotCommItem, type BotCommPendingApproval, type BotCommStatus, type ConversationBotComms } from "../client-protocol/workspace-comms.js";
@@ -118,6 +119,9 @@ const openSteerKey = (botId: string, messageId: string) => `${OPEN_STEER}${botId
 /** `sourceKey` lets attach-time reconciliation recheck the source's current grant (review V3). */
 type OpenSteer = { key: string; conversationId: string; sourceKey?: string };
 type Guard = () => Promise<unknown>;
+// A pair policy covers direct collaboration only. Never enumerate group titles,
+// subtopics, or dispatch tickets by virtue of joining a pair.
+const pairConversation = "c.type='direct' AND c.parent_id IS NULL AND c.ticket_json IS NULL AND (SELECT COUNT(*) FROM conversation_members cm WHERE cm.conversation_id=c.id AND cm.member_type='bot')=1";
 type Grant = { sourceKey: string; sourceBot: string; targetBot: string; revoked: boolean };
 const grantSchema = z.object({ sourceHost: z.string().min(1).max(256), sourceBot: idSchema, targetBot: z.string().min(1).max(256), revoke: z.boolean().default(false) }).strict();
 const LOCAL_GRANTS_EPOCH = "bot-messages:local-grants-revision", CROSS_HOST_GRANTS_EPOCH = "bot-messages:cross-host-grants-revision";
@@ -144,6 +148,7 @@ type ReplyState = {
   pendingApproval?: TeamworkPendingApproval;
   teamworkText?: string;
   teamworkFailed?: boolean;
+  teamworkConfirmation?: true;
   teamworkProgress?: z.infer<typeof teamworkProgressSchema>;
   teamworkInputStatus?: TeamworkInputStatus;
   replyReceived: boolean;
@@ -336,6 +341,7 @@ export class BotMessages {
     const own = this.auth.publicKey, ownId = messageHostId(own);
     const row = await this.store.db.get<{ value: string }>("SELECT value FROM meta WHERE key='private-network:v1'");
     const manifest = row ? storedMembershipHostsSchema.parse(JSON.parse(row.value)).membership?.manifest : undefined;
+    const scopes = new Map<string, string>(), sources: string[] = [];
     const names = new Map<string, string>(), keys = new Map<string, string>(), available = new Set<string>();
     for (const host of manifest?.hosts ?? []) {
       if (host.publicKey === own) continue;
@@ -343,10 +349,14 @@ export class BotMessages {
       names.set(id, host.name); keys.set(id, host.publicKey);
       // Each check reloads network state; only active entries (at most 32) can pass.
       if (host.state !== "active" || host.revoked) continue;
-      try { await this.network.requireMessagePeerInTransaction(host.publicKey); available.add(id); }
-      catch (error) { if (!(error instanceof HubError)) throw error; }
+      try {
+        const scope = await this.network.messagePairScopeInTransaction(host.publicKey);
+        available.add(id);
+        scopes.set(id, scope);
+        if (await this.memo<string>(memoKey("pair", host.publicKey)) === scope) sources.push(id);
+      } catch (error) { if (!(error instanceof HubError)) throw error; }
     }
-    const bots = await this.store.db.all<{ id: string; name: string; online: number; deleted_at: number | null }>("SELECT id,name,online,deleted_at FROM bots WHERE role!='worker' ORDER BY id");
+    const bots = await this.store.db.all<{ id: string; name: string; online: number; role: string; deleted_at: number | null }>("SELECT id,name,online,role,deleted_at FROM bots WHERE role!='worker' ORDER BY id");
     const byId = new Map(bots.map(bot => [bot.id, bot]));
     const grants: CrossHostMessageGrantsSnapshot["grants"] = [];
     for (const row of await this.store.db.all<{ key: string; value: string }>("SELECT key,value FROM meta WHERE key LIKE 'bot-messages:grant:%' ORDER BY key")) {
@@ -362,12 +372,13 @@ export class BotMessages {
     const targets = new Set(grants.map(grant => grant.targetBot)), live = new Set(bots.filter(bot => bot.deleted_at === null).map(bot => bot.id));
     const listed = bots.filter(bot => bot.deleted_at === null || targets.has(bot.id));
     const residual = new Set(grants.map(grant => grant.sourceHost));
-    const hosts = [...new Set([...available, ...residual])].sort(order).map(id => ({ id, name: names.get(id) ?? id, available: available.has(id) }));
+    const hosts = [...new Set([...available, ...residual])].sort(order).map(id => ({ id, name: names.get(id) ?? id, available: available.has(id), ...(scopes.has(id) ? { pairScope: scopes.get(id)! } : {}) }));
     // Names and online state are excluded so they never invalidate a draft.
     const epoch = await this.memo<string>(CROSS_HOST_GRANTS_EPOCH) ?? "legacy";
-    const revision = hashSecret(networkCanonical({ kind: "cross-host", epoch, network: manifest?.id ?? null, available: [...available].sort(order), live: [...live], grants }));
+    const revision = hashSecret(networkCanonical({ kind: "cross-host", epoch, network: manifest?.id ?? null, peers: hosts.map(h => [h.id, h.pairScope ?? null]), sources: sources.sort(order), live: [...live], grants }));
     return { keys, live, listed: new Set(listed.map(bot => bot.id)), snapshot: { revision, host: { id: ownId, name: hostName }, hosts, grants,
-      bots: listed.map(bot => bot.deleted_at === null ? { id: bot.id, name: bot.name, online: !!bot.online } : { id: bot.id, name: bot.name, online: false, deleted: true as const }) } };
+      ...(manifest ? { mutual: { networkId: manifest.id, sources } } : {}),
+      bots: listed.map(bot => bot.deleted_at === null ? { id: bot.id, name: bot.name, online: !!bot.online, ...(bot.role ? { pairExcluded: true as const } : {}) } : { id: bot.id, name: bot.name, online: false, deleted: true as const }) } };
   }
   async readCrossHostGrants(userId: string, guard: Guard): Promise<CrossHostMessageGrantsSnapshot> {
     const check = async () => { await guard(); await this.store.requireOwner(userId); };
@@ -379,7 +390,7 @@ export class BotMessages {
    * a current message peer rejects its revocations too. Revocation needs an
    * existing visible edge, which keeps removed/offline sources revocable. */
   async updateCrossHostGrants(userId: string, actor: string, raw: unknown, guard: Guard, admit: Guard): Promise<CrossHostMessageGrantsSnapshot> {
-    const command = crossHostMessageGrantsCommandSchema.parse(raw);
+    const command = z.union([crossHostMessageGrantsCommandSchema, crossHostPairGrantCommandSchema]).parse(raw);
     const check = async () => { await guard(); await this.store.requireOwner(userId); };
     const { host } = await this.network.view(check);
     return this.store.db.transaction(async () => {
@@ -390,6 +401,17 @@ export class BotMessages {
       if (command.sourceHost === before.snapshot.host.id) throw new HubError("bot_message_grant_local_source", 400);
       const sourceKey = before.keys.get(command.sourceHost);
       if (!sourceKey) throw new HubError("bot_message_host_not_found", 404);
+      if (command.operation === "cross-host-pair-grant") {
+        const peer = before.snapshot.hosts.find(h => h.id === command.sourceHost);
+        if (!peer?.pairScope || command.networkId !== before.snapshot.mutual?.networkId) throw new HubError("bot_message_grants_changed", 409);
+        const key = memoKey("pair", sourceKey);
+        if (command.enabled) await this.put(key, peer.pairScope);
+        else await this.store.db.run("DELETE FROM meta WHERE key=?", [key]);
+        await this.put(CROSS_HOST_GRANTS_EPOCH, randomUUID());
+        await this.store.db.run("INSERT INTO audit_log(at,actor,kind,detail_json) VALUES(?,?,?,?)", [Date.now(), actor,
+          "bot-message.cross-host-pair-updated", JSON.stringify({ sourceHost: command.sourceHost, enabled: command.enabled })]);
+        return (await this.crossHostInTransaction(host.name)).snapshot;
+      }
       const existing = new Set(before.snapshot.grants.filter(grant => grant.sourceHost === command.sourceHost && grant.sourceBot === command.sourceBot).map(grant => grant.targetBot));
       if (command.changes.some(change => change.allowed)) await this.network.requireMessagePeerInTransaction(sourceKey);
       for (const change of command.changes) {
@@ -404,12 +426,45 @@ export class BotMessages {
       return (await this.crossHostInTransaction(host.name)).snapshot;
     });
   }
-  private async allowed(p: BotPassport, botId: string): Promise<void> {
+  /** Never infer pair consent from a directory entry or an individual grant.
+   * All three helpers run inside the caller's database serial guard. */
+  private async regularBot(botId: string): Promise<boolean> {
+    return !!await this.store.db.get("SELECT 1 FROM bots WHERE id=? AND deleted_at IS NULL AND role=''", [botId]);
+  }
+  private async messageNonce(peer: string, botId: string): Promise<string> {
+    const uuid = randomUUID();
+    if (peer === this.auth.publicKey) return uuid;
+    const scope = await this.memo<string>(memoKey("pair", peer));
+    if (!scope || scope !== await this.network.messagePairScopeInTransaction(peer) || !await this.regularBot(botId)) return uuid;
+    return botPairNonce(scope, uuid);
+  }
+  private async pairEnabled(peer: string, scope?: string): Promise<boolean> {
+    return !!scope && peer !== this.auth.publicKey && scope === await this.memo<string>(memoKey("pair", peer))
+      && scope === await this.network.messagePairScopeInTransaction(peer);
+  }
+  /** Route pacing can take longer than a permission edit. Recheck before writing. */
+  private exchangeMessage(host: NetworkHost, passport: BotPassport, body: Buffer, signature = this.auth.signBotPassport(passport)) {
+    const scope = botPairScope(passport);
+    return this.exchange(host, { passport, signature }, body, scope
+      ? () => this.store.db.serial(async () => {
+        if (!await this.pairEnabled(host.publicKey, scope) || !await this.regularBot(passport.source.botId)) throw new HubError("bot_message_grant_revoked", 403);
+      }) : undefined);
+  }
+  private async allowed(p: BotPassport, botId: string, conversationId?: string): Promise<"pair" | "individual"> {
     if (p.expiresAt <= Date.now() - BOT_PASSPORT_CLOCK_SKEW_MS || p.expiresAt > Date.now() + BOT_PASSPORT_TTL_MS + BOT_PASSPORT_CLOCK_SKEW_MS) throw new HubError("bot_message_passport_expired", 401);
     await this.network.requireMessagePeerInTransaction(p.sourceKey);
     const grant = await this.memo<Grant>(memoKey("grant", p.sourceKey, p.source.botId, botId));
-    if (!grant || grant.revoked) throw new HubError(grant ? "bot_message_grant_revoked" : "bot_message_not_authorized", 403);
-    if (!await this.store.db.get("SELECT 1 FROM bots WHERE id=? AND deleted_at IS NULL", [botId])) throw new HubError("bot_deleted", 410);
+    if (grant && !grant.revoked) {
+      if (!await this.store.db.get("SELECT 1 FROM bots WHERE id=? AND deleted_at IS NULL", [botId])) throw new HubError("bot_deleted", 410);
+      return "individual";
+    }
+    if (!await this.pairEnabled(p.sourceKey, botPairScope(p)) || !await this.regularBot(botId)) {
+      throw new HubError(grant ? "bot_message_grant_revoked" : "bot_message_not_authorized", 403);
+    }
+    if (conversationId && !await this.store.db.get(`SELECT 1 FROM conversations c WHERE c.id=? AND ${pairConversation}`, [conversationId])) {
+      throw new HubError("bot_message_not_authorized", 403);
+    }
+    return "pair";
   }
   /** Owner-managed per-Host load-balancing preferences stored on this Hub for Bot-to-Bot delegation (#88). */
   async readHostBalancePreferences(userId: string, guard?: Guard): Promise<{ hostPreferences: Record<string, HostBalancePreference> }> {
@@ -431,7 +486,7 @@ export class BotMessages {
       return parsed;
     });
   }
-  private async probeOwnAutoEngine(sourceKey: string, sourceBotId: string, engine: z.infer<typeof createBotSchema.shape.engine>, model: string | undefined, guard?: Guard): Promise<AutoEngineProbeResponse> {
+  private async probeOwnAutoEngine(sourceKey: string, sourceBotId: string, engine: z.infer<typeof createBotSchema.shape.engine>, model: string | undefined, guard?: Guard, pairScope?: string): Promise<AutoEngineProbeResponse> {
     const grantedBots = await this.store.db.serial(async () => {
       await guard?.();
       await this.network.requireMessagePeerInTransaction(sourceKey);
@@ -439,9 +494,10 @@ export class BotMessages {
         "SELECT id,name,engine,model,online,role FROM bots WHERE deleted_at IS NULL AND online=1 AND (role IS NULL OR role NOT IN ('worker','dispatcher')) ORDER BY name,id",
       );
       const allowed: Array<{ id: string; name: string; engine: string; model: string; online: boolean }> = [];
+      const paired = await this.pairEnabled(sourceKey, pairScope);
       for (const bot of rows) {
         const grant = await this.memo<Grant>(memoKey("grant", sourceKey, sourceBotId, bot.id));
-        if (grant && !grant.revoked) {
+        if ((grant && !grant.revoked) || (paired && bot.role === "")) {
           allowed.push({ id: bot.id, name: bot.name, engine: bot.engine, model: bot.model, online: true });
         }
       }
@@ -468,7 +524,7 @@ export class BotMessages {
       await guard?.();
       await this.network.requireMessagePeerInTransaction(sourceKey);
       const grant = await this.memo<Grant>(memoKey("grant", sourceKey, sourceBotId, evaluated.matchingBot!.id));
-      if (!grant || grant.revoked) return null;
+      if ((!grant || grant.revoked) && !(await this.pairEnabled(sourceKey, pairScope) && await this.regularBot(evaluated.matchingBot!.id))) return null;
       return this.store.db.get<{ id: string; name: string }>(
         "SELECT id,name FROM bots WHERE id=? AND deleted_at IS NULL AND online=1 AND (role IS NULL OR role NOT IN ('worker','dispatcher'))",
         [evaluated.matchingBot!.id],
@@ -505,7 +561,7 @@ export class BotMessages {
         source: { ...own, botId: request.sourceBot, botName: bot.name, hops: 1, requestId: request.clientMsgId },
         targetBot: request.targetBot, conversation: request.conversationId,
         method: "POST", path: TEAMWORK_HANDOFF_PATH, digest: request.digest,
-        expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: randomUUID(),
+        expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: await this.messageNonce(request.targetKey, request.sourceBot),
       };
       return { passport, signature: this.auth.signBotPassport(passport) };
     });
@@ -550,6 +606,13 @@ export class BotMessages {
     });
   }
 
+  /** Recheck the exact edge inside the transaction admitting the prepared step.
+   * The signature is verified by authorizePassport before the transaction. */
+  async requireParticipantGrant(proof: BotPassport, botId: string, conversationId: string) {
+    await this.allowed(proof, botId, conversationId);
+    await this.requireTeamworkRecipient(conversationId, botId);
+  }
+
   async admitTeamworkHandoff(userId: string, raw: unknown, guard: Guard): Promise<{ messageId: string }> {
     const { intent, proofs } = teamworkHandoffSchema.parse(raw);
     if (intent.targetKey !== this.auth.publicKey || proofs.length !== intent.sources.length || isBotControl(intent.text)) {
@@ -570,12 +633,13 @@ export class BotMessages {
       conversationId: intent.conversationId, clientMsgId: intent.clientMsgId, mentions: [intent.targetBot],
       attachments: intent.attachments, text: intent.text, botSource: passports[0]!.source, previewUrl: null,
       ...(intent.waitForBackground ? { teamworkBackground: true as const } : {}),
+      teamworkHandoff: true,
       teamworkWork: intent.teamworkWork,
     }, async () => {
       await guard();
       await this.store.requireOwner(userId);
       // Recheck every edge inside the same transaction that creates the delivery.
-      for (const p of passports) await this.allowed(p, intent.targetBot);
+      for (const p of passports) await this.allowed(p, intent.targetBot, intent.conversationId);
       await this.requireTeamworkRecipient(intent.conversationId, intent.targetBot);
     });
     return { messageId: result.message.id };
@@ -664,9 +728,9 @@ export class BotMessages {
                   path: "/api/bot-messages/engine-probe",
                   digest: probeDigest,
                   expiresAt: Date.now() + BOT_PASSPORT_TTL_MS,
-                  nonce: randomUUID(),
+                  nonce: await this.store.db.serial(() => this.messageNonce(candidateHost.publicKey, sourceBot)),
                 };
-                rawProbe = await this.exchange(candidateHost as NetworkHost, { passport: probePassport, signature: this.auth.signBotPassport(probePassport) }, probeBody);
+                rawProbe = await this.exchangeMessage(candidateHost as NetworkHost, probePassport, probeBody);
               }
               const parsedProbe = autoEngineProbeResponseSchema.safeParse(rawProbe);
               if (!parsedProbe.success || !parsedProbe.data.eligible) {
@@ -735,7 +799,14 @@ export class BotMessages {
       }
       const work = input.operation === "send" ? runnerWork ?? (input.contextMessage
         ? await this.store.db.serial(() => teamworkInputBinding(this.store.db, sourceBot, input.contextMessage!)) : undefined) : undefined;
+      // Only direct HubTeamworkRunner cross-Host handoffs (`runnerWork`) qualify;
+      // ordinary Bot CLI sub-delegations (`--context-message`) stay delegated Bot turns.
+      const directTeamworkHandoff = input.operation === "send" && !!runnerWork;
       let data = input.data, downgraded = false, queueRequested = false;
+      if (input.operation === "send" && "teamworkHandoff" in data) {
+        const { teamworkHandoff: _ignored, ...rest } = data;
+        data = rest;
+      }
       let remoteScope: string | undefined;
       if (work) {
         // A merged turn belongs to its original input. Joining it would give
@@ -743,7 +814,9 @@ export class BotMessages {
         if (data.delivery === "steer" || data.followUpTo) throw new HubError("teamwork_scoped_steering_unsupported", 409);
         if (host.publicKey !== this.auth.publicKey) {
           remoteScope = forwardedTeamworkScope(work);
-          data = { ...data, teamworkScope: remoteScope };
+          const peerTeamworkHandoff = directTeamworkHandoff
+            && await this.peerSupportsTeamworkHandoff(host as NetworkHost, source, targetBotValue, admit);
+          data = { ...data, teamworkScope: remoteScope, ...(peerTeamworkHandoff ? { teamworkHandoff: true as const } : {}) };
         }
       }
 
@@ -770,7 +843,7 @@ export class BotMessages {
       if (input.operation === "send") {
         const key = memoKey("outgoing", sourceBot, input.requestId);
         // Bind the retry to the intended task even if an older peer needs a plain queued message.
-        const { delivery: _delivery, ...sent } = input.data;
+        const { delivery: _delivery, teamworkHandoff: _teamworkHandoff, ...sent } = input.data;
         const content = hashSecret(networkCanonical({ target: host.publicKey, bot: targetBotValue, conversation: input.conversation, data: sent }));
         const memo = await this.store.db.transaction(async () => {
           await admit(); await this.network.requireMessagePeerInTransaction(host.publicKey);
@@ -790,12 +863,15 @@ export class BotMessages {
           });
         }
       }
+      if (host.publicKey !== this.auth.publicKey) {
+        passport.nonce = await this.store.db.serial(() => this.messageNonce(host.publicKey, sourceBot));
+      }
       const signed = { passport, signature: this.auth.signBotPassport(passport) };
       await this.store.db.serial(admit);
       // Local delivery can recheck the source in the same target transaction.
       // Remote delivery checks before exchange; a sent request is uncertain,
       // not automatically cancelled or retransmitted when its source ends.
-      let result = host.publicKey === this.auth.publicKey ? await this.receive(signed, passport.method, passport.path, body, admit, work) : await this.exchange(host as NetworkHost, signed, body);
+      let result = host.publicKey === this.auth.publicKey ? await this.receive(signed, passport.method, passport.path, body, admit, work, directTeamworkHandoff) : await this.exchangeMessage(host as NetworkHost, passport, body, signed.signature);
       if (input.operation === "resolve") {
         const parsed = botMessageTargetSchema.safeParse(result);
         if (!parsed.success) throw new HubError("bot_message_reply_invalid", 502);
@@ -856,9 +932,13 @@ export class BotMessages {
       }
       const bots = await this.store.db.serial(async () => {
         await this.network.requireMessagePeerInTransaction(passport.sourceKey);
-        const rows = await this.store.db.all<{ id: string; name: string }>("SELECT id,name FROM bots WHERE deleted_at IS NULL ORDER BY name,id");
+        const rows = await this.store.db.all<{ id: string; name: string; role: string }>("SELECT id,name,role FROM bots WHERE deleted_at IS NULL ORDER BY name,id");
         const allowed = [];
-        for (const bot of rows) { const grant = await this.memo<Grant>(memoKey("grant", passport.sourceKey, passport.source.botId, bot.id)); if (grant && !grant.revoked) allowed.push(bot); }
+        const paired = await this.pairEnabled(passport.sourceKey, botPairScope(passport));
+        for (const bot of rows) {
+          const grant = await this.memo<Grant>(memoKey("grant", passport.sourceKey, passport.source.botId, bot.id));
+          if ((grant && !grant.revoked) || (paired && bot.role === "")) allowed.push({ id: bot.id, name: bot.name });
+        }
         return allowed;
       });
       // Do not disclose a private Bot directory to an unauthorized source.
@@ -867,7 +947,7 @@ export class BotMessages {
       await this.store.db.serial(() => this.allowed(passport, bot.id));
       return { signed, bot };
   }
-  async receive(raw: unknown, method: string, path: string, body: Buffer, localAdmission?: Guard, localWork?: TeamworkWorkBinding): Promise<unknown> {
+  async receive(raw: unknown, method: string, path: string, body: Buffer, localAdmission?: Guard, localWork?: TeamworkWorkBinding, localTeamworkHandoff = false): Promise<unknown> {
     let p: BotPassport | undefined;
     try {
       const { signed, bot } = await this.authorizePassport(raw, method, path);
@@ -884,29 +964,40 @@ export class BotMessages {
       }
       if (method === "POST" && path === "/api/bot-messages/engine-probe" && passport.targetBot === AUTO_ENGINE_PROBE_TARGET_BOT) {
         const probeReq = autoEngineProbeRequestSchema.parse(data);
-        return await this.probeOwnAutoEngine(passport.sourceKey, passport.source.botId, probeReq.engine, probeReq.model, localAdmission);
+        return await this.probeOwnAutoEngine(passport.sourceKey, passport.source.botId, probeReq.engine, probeReq.model, localAdmission, botPairScope(passport));
       }
-      const guard = () => this.allowed(passport, bot.id), validate = () => this.store.db.serial(guard);
+      let resolvedId: string | undefined;
+      let usedIndividual = false;
+      const guard = async () => {
+        const admission = await this.allowed(passport, bot.id, resolvedId);
+        // A snapshot read under an explicit grant might contain non-direct rows.
+        if (usedIndividual && admission === "pair") throw new HubError("bot_message_grant_revoked", 403);
+        if (admission === "individual") usedIndividual = true;
+        return admission;
+      };
+      const validate = () => this.store.db.serial(guard);
       await validate();
       const conversations = () => this.store.db.serial(async () => {
-        await guard(); return this.store.db.all<{ id: string; name: string; lastActivityAt: number }>(`SELECT c.id,c.title AS name,COALESCE(MAX(m.created_at),c.created_at) AS lastActivityAt FROM conversations c
+        const directOnly = await guard() === "pair";
+        return this.store.db.all<{ id: string; name: string; lastActivityAt: number }>(`SELECT c.id,c.title AS name,COALESCE(MAX(m.created_at),c.created_at) AS lastActivityAt FROM conversations c
           JOIN conversation_members b ON b.conversation_id=c.id AND b.member_type='bot' AND b.member_id=?
           JOIN conversation_members u ON u.conversation_id=c.id AND u.member_type='user' AND u.member_id='owner'
-          LEFT JOIN messages m ON m.conversation_id=c.id WHERE c.archived=0 GROUP BY c.id ORDER BY lastActivityAt DESC,c.id`, [bot.id]);
+          LEFT JOIN messages m ON m.conversation_id=c.id WHERE c.archived=0 ${directOnly ? "AND " + pairConversation : ""} GROUP BY c.id ORDER BY lastActivityAt DESC,c.id`, [bot.id]);
       });
       // Archiving removes a chat from the list and name resolution. Its exact ID
       // still reaches results of requests accepted there; the store refuses new input.
       const exactConversation = (id: string) => this.store.db.serial(async () => {
-        await guard(); return this.store.db.get<{ id: string; name: string; archived: number }>(`SELECT c.id,c.title AS name,c.archived FROM conversations c
+        const directOnly = await guard() === "pair";
+        return this.store.db.get<{ id: string; name: string; archived: number }>(`SELECT c.id,c.title AS name,c.archived FROM conversations c
           JOIN conversation_members b ON b.conversation_id=c.id AND b.member_type='bot' AND b.member_id=?
-          JOIN conversation_members u ON u.conversation_id=c.id AND u.member_type='user' AND u.member_id='owner' WHERE c.id=?`, [bot.id, id]);
+          JOIN conversation_members u ON u.conversation_id=c.id AND u.member_type='user' AND u.member_id='owner' WHERE c.id=? ${directOnly ? "AND " + pairConversation : ""}`, [bot.id, id]);
       });
       const profile = await this.network.view(guard);
       const base = { hostId: messageHostId(this.auth.publicKey), hostName: profile.host.name, botId: bot.id, botName: bot.name };
       if (path === "/api/bot-messages/conversations" && method === "POST") { const result = { ...base, conversations: await conversations() }; await validate(); return result; }
       if (path === "/api/bot-messages/capabilities" && method === "POST") {
         // Older senders have a strict response schema. Only advertise an extension they asked about.
-        const result = botMessageCapabilitiesSchema.parse({ hostId: base.hostId, deliveries: ["queue", "steer"], ...(data.followUpTo === true ? { followUpTo: true } : {}) });
+        const result = botMessageCapabilitiesSchema.parse({ hostId: base.hostId, deliveries: ["queue", "steer"], ...(data.followUpTo === true ? { followUpTo: true } : {}), ...(data.teamworkHandoff === true ? { teamworkHandoff: true } : {}) });
         await validate(); return result;
       }
       let conversation;
@@ -953,6 +1044,7 @@ export class BotMessages {
         conversation = { id: c.id, name: c.title };
         archived = c.archived;
       } else throw new HubError("bot_message_conversation_required", 400);
+      resolvedId = conversation.id;
       const target: BotMessageTarget = { ...base, conversationId: conversation.id, conversationName: conversation.name };
       const scope = async (admitting = true) => {
         await guard(); if (admitting) await localAdmission?.(); await this.store.requireMember("owner", target.conversationId); await this.store.requireBot(bot.id, target.conversationId);
@@ -993,13 +1085,14 @@ export class BotMessages {
         if (method === "PUT" && upload[2] !== "complete") { await this.attachments.putChunk("owner", upload[1]!, Number(upload[2]), body, check); await receipt(); return { ok: true }; }
       }
       if (path === "/api/bot-messages/send" && method === "POST") {
-        const { delivery, followUpTo, teamworkScope, ...input } = botMessageSendSchema.parse(data);
+        const { delivery, followUpTo, teamworkScope, teamworkHandoff, ...input } = botMessageSendSchema.parse(data);
         const teamworkWork = localWork ?? (teamworkScope ? teamworkWorkBindingSchema.parse({ sourceKey: p.sourceKey, scopeId: teamworkScope }) : undefined);
+        const directTeamworkHandoff = (localTeamworkHandoff || teamworkHandoff === true) && !!teamworkWork;
         if (teamworkWork && (delivery === "steer" || followUpTo)) throw new HubError("teamwork_scoped_steering_unsupported", 409);
         if (followUpTo && !p.conversation) throw new HubError("bot_message_invalid_follow_up", 400);
         if (isBotControl(input.text)) throw new HubError("bot_message_control_forbidden", 400);
         const key = memoKey("incoming", p.sourceKey, p.source.botId, p.source.requestId);
-        const content = hashSecret(networkCanonical({ bot: bot.id, conversation: target.conversationId, ...input, ...(teamworkWork ? { teamworkWork } : {}) }));
+        const content = hashSecret(networkCanonical({ bot: bot.id, conversation: target.conversationId, ...input, ...(teamworkWork ? { teamworkWork } : {}), ...(directTeamworkHandoff ? { teamworkHandoff: true } : {}) }));
         // Without `delivery` this stays the legacy path below, unless this
         // request ID already asked to steer: its replay reports that outcome.
         const clientMsgId = botMessageInputClientId(p.sourceKey, p.source.botId, p.source.requestId);
@@ -1007,7 +1100,7 @@ export class BotMessages {
         // A failed lookup keeps the legacy path; it only adds replay of a steer request.
         if (!teamworkWork && (delivery || await this.priorSteerRequest(key).catch(() => false))) return await this.deliver(context);
         try {
-        const result = await this.store.sendMessage("owner", { ...input, conversationId: target.conversationId, clientMsgId, mentions: [bot.id], botSource: p.source, previewUrl: null, teamworkWork }, async () => {
+        const result = await this.store.sendMessage("owner", { ...input, conversationId: target.conversationId, clientMsgId, mentions: [bot.id], botSource: p.source, previewUrl: null, teamworkWork, ...(directTeamworkHandoff ? { teamworkHandoff: true as const } : {}) }, async () => {
           await scope();
           const old = await this.memo<{ content: string }>(key);
           if (old && old.content !== content) throw new HubError("bot_message_request_conflict", 409);
@@ -1032,19 +1125,20 @@ export class BotMessages {
         const messageId = idSchema.parse(data.messageId);
         const isWait = path.endsWith("/wait");
         const waitMs = isWait ? z.number().int().min(0).max(8_000).optional().parse(data.waitMs) ?? 0 : 0;
-        const teamwork = isWait && data.teamworkReply === true;
+        const teamwork = data.teamworkReply === true;
         const includeProgress = teamwork && data.teamworkProgress === true;
         const checkExecution = teamwork && data.teamworkExecution === true;
         if (isWait) await this.reconcileSteer(p, bot.id, target, messageId);
         const readReply = (withProgress = false) => this.store.db.serial(async (): Promise<WaitResult> => {
           await scope();
-          const row = await this.store.db.get<{ bot_source_json: string; status: string }>("SELECT m.bot_source_json,d.status FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.id=? AND m.conversation_id=? AND d.bot_id=?", [messageId, target.conversationId, bot.id]);
+          const row = await this.store.db.get<{ bot_source_json: string; status: string; teamwork_handoff: number | null }>("SELECT m.bot_source_json,m.teamwork_handoff,d.status FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.id=? AND m.conversation_id=? AND d.bot_id=?", [messageId, target.conversationId, bot.id]);
           // A steered message has no delivery of its own: it reports the turn it joined.
           if (!row) { const steered = await this.steeredWaitInTransaction(passport, bot.id, target, messageId); if (steered) return steered; }
           const origin = row?.bot_source_json ? botSourceSchema.parse(JSON.parse(row.bot_source_json)) : undefined;
           if (!row || !origin || origin.hostId !== passport.source.hostId || origin.botId !== passport.source.botId) throw new HubError("bot_message_reply_forbidden", 403);
           const reason = (await this.memo<IncomingMemo>(memoKey("incoming", passport.sourceKey, passport.source.botId, origin.requestId)))?.steer?.reason;
-          return { ...target, messageId, ...await this.replyStateInTransaction(bot.id, target.conversationId, messageId, row.status, teamwork, withProgress),
+          return { ...target, messageId, ...await this.replyStateInTransaction(bot.id, target.conversationId, messageId, row.status, teamwork, withProgress,
+            row.teamwork_handoff === 1),
             ...(reason ? { delivery: { requested: "steer" as const, actual: "fell_back_to_queue" as const, reason } } : {}) };
         });
         let result = await readReply(includeProgress && waitMs === 0);
@@ -1088,7 +1182,7 @@ export class BotMessages {
   }
 
   /** The replies to one input message, as `messages wait` reports them. */
-  private async replyStateInTransaction(botId: string, conversationId: string, inputId: string, deliveryStatus: string, teamwork = false, includeProgress = false): Promise<ReplyState> {
+  private async replyStateInTransaction(botId: string, conversationId: string, inputId: string, deliveryStatus: string, teamwork = false, includeProgress = false, boundTeamwork = false): Promise<ReplyState> {
     const messages = await this.store.db.all<{ id: string; blocks_json: string; status: string }>("SELECT id,blocks_json,status FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status!='deleted' ORDER BY created_at,id LIMIT 201", [conversationId, botId, inputId]);
     const files = await this.store.db.all<{ id: string; name: string; size: number; mime: string; sha256: string }>(`SELECT DISTINCT a.id,a.name,a.size,a.mime,a.sha256 FROM attachments a JOIN message_attachments ma ON ma.attachment_id=a.id JOIN messages m ON m.id=ma.message_id WHERE m.reply_to=? AND m.author_type='bot' AND m.author_id=? AND m.conversation_id=? AND m.status!='deleted' AND a.complete=1`, [inputId, botId, conversationId]);
     // An accepted delivery only ends the foreground turn. Bound background
@@ -1235,6 +1329,43 @@ export class BotMessages {
       truncated: messages.length > 200,
     };
     if (!teamwork) return result;
+
+    // Teamwork may outlive the foreground ACK when the owner answers a
+    // separate card. Ordinary message waits still return the original receipt.
+    const turnFailed = errorCount > 0 || status !== "pending" && turnOutcome !== "completed" ||
+      deliveryStatus === "cancelled" || deliveryStatus === "failed" || !!deliveryOutcome && deliveryOutcome.outcome !== "completed";
+    if (!turnFailed && (status === "pending" || status === "completed")) {
+      const { confirmation } = await readTeamworkConfirmation(this.store, conversationId, botId, inputId);
+      if (confirmation.state !== "ordinary") {
+        result.teamworkConfirmation = true;
+        result.text = "";
+        result.teamworkText = "";
+        result.files = [];
+        if (confirmation.state === "pending") result.pendingApproval = confirmation.approval;
+        if (confirmation.state === "failed") {
+          result.status = "failed";
+          result.turnOutcome = "failed";
+          result.teamworkFailed = true;
+        } else if (confirmation.state === "ready" && status === "completed" && boundTeamwork) {
+          result.teamworkText = teamworkFinalReply(confirmation.replies)?.text ?? "";
+          result.files = await this.store.db.all<ReplyState["files"][number]>(`
+            SELECT DISTINCT a.id,a.name,a.size,a.mime,a.sha256 FROM attachments a
+            JOIN message_attachments ma ON ma.attachment_id=a.id
+            WHERE a.complete=1 AND ma.message_id IN (SELECT value FROM json_each(?))
+          `, [JSON.stringify(confirmation.replies.map(reply => reply.id))]);
+          if (!result.teamworkText && !result.files.length) {
+            result.status = "failed";
+            result.turnOutcome = "failed";
+            result.teamworkFailed = true;
+          }
+        } else {
+          result.status = "pending";
+          result.replyReceived = false;
+          result.turnOutcome = "pending";
+        }
+        return result;
+      }
+    }
 
     if (includeProgress && status === "pending") {
       // The answer preview is capped at the first 200 messages. Track the
@@ -1567,6 +1698,7 @@ export class BotMessages {
     const recheck = sender ? undefined : async (): Promise<string | undefined> => {
       if (!found.sourceKey) return "grant_revoked";
       const grant = await this.memo<Grant>(memoKey("grant", found.sourceKey, found.origin.botId, botId));
+      // A stored pair assertion cannot authorize a new queue entry on reconnect.
       if (!grant || grant.revoked) return "grant_revoked";
       try { await this.network.requireMessagePeerInTransaction(found.sourceKey); } catch (error) { if (error instanceof HubError) return "source_not_peer"; throw error; }
       if (!await this.store.db.get("SELECT 1 FROM bots WHERE id=? AND deleted_at IS NULL", [botId])) return "bot_deleted";
@@ -1613,9 +1745,9 @@ export class BotMessages {
    * sender, Bot and chat before we disclose the correction text to that destination. */
   private async verifyLegacyAssignment(host: NetworkHost, send: BotPassport, messageId: string): Promise<void> {
     const body = Buffer.from(JSON.stringify({ messageId, waitMs: 0 }));
-    const passport: BotPassport = { ...send, path: "/api/bot-messages/wait", digest: digest(body), nonce: randomUUID() };
+    const passport: BotPassport = { ...send, path: "/api/bot-messages/wait", digest: digest(body), nonce: await this.store.db.serial(() => this.messageNonce(host.publicKey, send.source.botId)) };
     try {
-      const raw = await this.exchange(host, { passport, signature: this.auth.signBotPassport(passport) }, body);
+      const raw = await this.exchangeMessage(host, passport, body);
       const reply = z.object({ hostId: idSchema, botId: idSchema, conversationId: idSchema, messageId: idSchema,
         delivery: z.object({ actual: z.enum(["queued", "fell_back_to_queue"]) }).optional() }).safeParse(raw);
       if (!reply.success || reply.data.hostId !== messageHostId(host.publicKey) || reply.data.botId !== send.targetBot
@@ -1630,11 +1762,32 @@ export class BotMessages {
   private async peerSteers(host: NetworkHost, source: BotSource, targetBot: string, admit: Guard, boundFollowUp: boolean): Promise<boolean> {
     const body = Buffer.from(JSON.stringify(boundFollowUp ? { followUpTo: true } : {}));
     const passport: BotPassport = { v: 1, sourceKey: this.auth.publicKey, targetKey: host.publicKey, source, targetBot, method: "POST", path: "/api/bot-messages/capabilities", digest: digest(body), expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: randomUUID() };
-    await this.store.db.serial(admit);
+    await this.store.db.serial(async () => {
+      await admit();
+      passport.nonce = await this.messageNonce(host.publicKey, source.botId);
+    });
     try {
-      const reply = botMessageCapabilitiesSchema.parse(await this.exchange(host, { passport, signature: this.auth.signBotPassport(passport) }, body));
+      const reply = botMessageCapabilitiesSchema.parse(await this.exchangeMessage(host, passport, body));
       if (reply.hostId !== messageHostId(host.publicKey)) throw new HubError("bot_message_reply_target_mismatch", 502);
       return reply.deliveries.includes("steer") && (!boundFollowUp || reply.followUpTo === true);
+    } catch (error) {
+      if (error instanceof HubError && error.code === "bot_message_operation_forbidden") return false;
+      throw error;
+    }
+  }
+  /** Signed probe of whether a remote receiving Host accepts `teamworkHandoff` on `/api/bot-messages/send`.
+   * Older peers either omit `teamworkHandoff` from capabilities or refuse the unknown route. */
+  private async peerSupportsTeamworkHandoff(host: NetworkHost, source: BotSource, targetBot: string, admit: Guard): Promise<boolean> {
+    const body = Buffer.from(JSON.stringify({ teamworkHandoff: true }));
+    const passport: BotPassport = { v: 1, sourceKey: this.auth.publicKey, targetKey: host.publicKey, source, targetBot, method: "POST", path: "/api/bot-messages/capabilities", digest: digest(body), expiresAt: Date.now() + BOT_PASSPORT_TTL_MS, nonce: randomUUID() };
+    await this.store.db.serial(async () => {
+      await admit();
+      passport.nonce = await this.messageNonce(host.publicKey, source.botId);
+    });
+    try {
+      const reply = botMessageCapabilitiesSchema.parse(await this.exchangeMessage(host, passport, body));
+      if (reply.hostId !== messageHostId(host.publicKey)) throw new HubError("bot_message_reply_target_mismatch", 502);
+      return reply.teamworkHandoff === true;
     } catch (error) {
       if (error instanceof HubError && error.code === "bot_message_operation_forbidden") return false;
       throw error;

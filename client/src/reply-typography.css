@@ -2,8 +2,6 @@
    user messages or document readers. The selected reading size is unchanged.
    Terminal families retain their more-specific 1em heading rules and markers. */
 .markdown.reply-prose :is(h1,h2,h3,h4,h5,h6){font-size:1em;font-weight:600;line-height:1.45}
-.markdown.reply-prose h1{font-size:1.12em}
-.markdown.reply-prose h2{font-size:1.06em}
 .markdown.reply-prose :is(strong,b){font-weight:600}
 .markdown.reply-prose :is(h1,h2,h3,h4,h5,h6) :is(strong,b){font-weight:inherit}
 /* Keep structure visible with breathing room rather than large type. Existing

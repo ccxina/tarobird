@@ -8,7 +8,7 @@ test('desktop adds the selected original to a whiteboard through the image conte
     const image=page.getByRole('button',{name:'第二张',exact:true});
     await image.click({button:'right'});
     const menu=page.getByRole('menu',{name:'图片操作',exact:true});
-    await expect(menu.getByRole('menuitem')).toHaveText(['复制图片','另存为','放到白板']);
+    await expect(menu.getByRole('menuitem')).toHaveText(['复制图片','另存为','引用图片','放到白板']);
     await page.screenshot({path:info.outputPath('image-whiteboard-menu.png')});
     await page.keyboard.press('Escape'); await expect(menu).toHaveCount(0);
     await expect(image).toBeFocused(); await image.press('Shift+F10');

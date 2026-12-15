@@ -38,7 +38,7 @@ test("5000-line streamed answer stays complete and responsive with ten tables an
   try {
     await hub.store.db.run("INSERT INTO bots(id,name,secret_hash) VALUES('alpha','长文助手',?)", [hashSecret(secret)]); await hub.store.createConversation("owner", ["alpha"], "长文性能", "create");
     gateway = await attachGateway({ stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", secret, botId: "alpha", engine: "codex", runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: async (input) => { for (const text of chunks) { await input.onEngineEvent?.({ type: "assistant_text", text, delta: true }); await new Promise((resolve) => setTimeout(resolve, 50)); } return { text: answer }; } } });
-    await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click(); await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner"); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeVisible();
+    await page.goto(hub.url); await preparePairing(page, hub); await page.getByRole("button", { name: "配对此设备", exact: true }).click(); await hub.auth.approve(await page.getByLabel("配对码", { exact: true }).innerText(), "local-owner"); await page.getByLabel("配对码", { exact: true }).waitFor({ state: "hidden" }); await expect(page.locator(".host-workspace:not([hidden]) .connection-pill.online")).toBeAttached();
     const profiler = process.env.TAROCUB_RENDER_PROFILE ? await page.context().newCDPSession(page) : undefined;
     if (profiler) {
       // CPU samples alone label native style/layout as "program". The optional

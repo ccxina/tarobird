@@ -10,10 +10,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createDeepSeekHarnessProtocolOptions,
   DeepSeekHarnessHost,
+  DeepSeekHarnessStartupTimeoutError,
   prepareDeepSeekHarnessHome,
   type DeepSeekHarnessChildProcess,
   type SpawnDeepSeekHarness,
 } from "../src/codex/deepseek-harness-host.js";
+import { renderCoreUserFacingError, renderedEngineFailure } from "../src/core/errors.js";
 import type {
   DeepSeekHarnessProtocolHandlers,
   DeepSeekHarnessServerRequest,
@@ -380,12 +382,15 @@ describe("prepareDeepSeekHarnessHome", () => {
     await mkdir(path.join(sharedHome, "profiles"), { recursive: true });
     await writeFile(path.join(sharedHome, "settings.yaml"), "{}\n");
     await writeFile(path.join(sharedHome, ".credentials.yaml"), "{}\n");
-    const sharedPatch = "- id: web-runtime\n  config:\n    surfaceContext: true\n";
+    const sharedPatch = "- id: connection\n  config:\n    trustedHosts: []\n    maxRequestBodyBytes: 67108864\n- id: web-runtime\n  config:\n    surfaceContext: true\n";
     await writeFile(path.join(sharedHome, "cordis.patch.yml"), sharedPatch);
     for (let start = 0; start < 2; start++) {
       const prepared = await prepareDeepSeekHarnessHome({ sharedHome, stateDir });
       const patch = await readFile(prepared.patchPath, "utf8");
-      expect(patch).toMatch(/- id: web-runtime\s+config:\s+openBrowser: false\s+printUrl: true\s+surfaceContext: false\s+trustedHosts: \[\]/);
+      expect(patch).toMatch(/- id: web-runtime\s+config:\s+openBrowser: false\s+printUrl: true\s+surfaceContext: false/);
+      expect(patch.startsWith(sharedPatch)).toBe(true);
+      expect(patch.match(/trustedHosts:/g)).toHaveLength(1);
+      expect(patch.match(/- id: connection/g)).toHaveLength(1);
       expect(patch.lastIndexOf("surfaceContext: false")).toBeGreaterThan(patch.indexOf("surfaceContext: true"));
       expect(patch.match(/surfaceContext: false/g)).toHaveLength(1);
       expect(await readFile(path.join(sharedHome, "cordis.patch.yml"), "utf8")).toBe(sharedPatch);
@@ -1284,4 +1289,314 @@ it.runIf(process.platform !== "win32")("stops a real private Host's tool descend
     await host.close(); processChild?.kill("SIGKILL");
     if (descendant) { try { process.kill(descendant, "SIGKILL"); } catch { /* Already reaped. */ } }
   }
+});
+
+describe("MCP connector storage sync & startup timeout (#727)", () => {
+  async function createSourceHome(root: string, source: "web" | "desktop", mcpDoc?: unknown): Promise<string> {
+    const sharedHome = path.join(root, `shared-${source}`);
+    const profile = path.join(sharedHome, "profiles", source);
+    await mkdir(profile, { recursive: true });
+    await writeFile(path.join(profile, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["@deepseek-ai/dsh-web-app"] } } }), "utf8");
+    await writeFile(path.join(profile, "cordis.patch.yml"), "[]\n", "utf8");
+    await writeFile(path.join(sharedHome, ".credentials.yaml"), "fixture: synthetic\n", "utf8");
+    await mkdir(path.join(sharedHome, "storages"), { recursive: true });
+    await writeFile(path.join(sharedHome, "storages", "provider-cache"), `${source}-private-cache`, "utf8");
+    if (mcpDoc !== undefined) {
+      await writeFile(
+        path.join(sharedHome, "storages", "mcp_connector.json"),
+        typeof mcpDoc === "string" ? mcpDoc : `${JSON.stringify(mcpDoc, null, 2)}\n`,
+        "utf8",
+      );
+    }
+    return sharedHome;
+  }
+
+  const connectorPath = (home: string) => path.join(home, "storages", "mcp_connector.json");
+  const unit = { name: "mcp_connector", version: 1 };
+  const botConnection = { transport: "stdio", command: "node", args: ["fixture.js"], enabled: true };
+
+  it.each([false, true])("projects only the DSH unit header and connections into the private file (legacy link: %s)", async linked => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-mcp-unit-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const sharedHome = await createSourceHome(root, "web", {
+      unit: { ...unit, extra: "fixture-header-value" },
+      global: { value: "fixture-global-value" },
+      metadata: "fixture-root-value",
+      tables: {
+        connections: { fixture: botConnection },
+        oauth_tokens: { fixture: "fixture-other-table-value" },
+      },
+    });
+    const sharedBefore = await readFile(connectorPath(sharedHome), "utf8");
+    const privateFile = connectorPath(path.join(stateDir, "dsh-home"));
+    if (linked) {
+      await mkdir(path.dirname(privateFile), { recursive: true });
+      await symlink(connectorPath(sharedHome), privateFile);
+    }
+    const onDiagnostic = vi.fn();
+    await prepareDeepSeekHarnessHome({ sharedHome, stateDir, onDiagnostic });
+    expect(JSON.parse(await readFile(privateFile, "utf8"))).toEqual({ unit, tables: { connections: { fixture: botConnection } } });
+    expect((await lstat(privateFile)).isSymbolicLink()).toBe(false);
+    expect(await readFile(connectorPath(sharedHome), "utf8")).toBe(sharedBefore);
+    expect(onDiagnostic.mock.calls.map(String).join("\n")).not.toMatch(/fixture-(header|global|root|other-table)-value/);
+  });
+
+  it("repairs an old headerless private file from an empty standard source and preserves private data", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-mcp-repair-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const sharedHome = await createSourceHome(root, "desktop", { unit, global: null, tables: { connections: {} } });
+    const prepared = await prepareDeepSeekHarnessHome({ sharedHome, stateDir, source: "desktop" });
+    const privateFile = connectorPath(prepared.home);
+    const legacy = {
+      global: { local: true },
+      tables: { connections: { bot: botConnection }, private_table: { fixture: "local-only" } },
+    };
+    await writeFile(privateFile, JSON.stringify(legacy));
+    const sharedBefore = await readFile(connectorPath(sharedHome), "utf8");
+
+    await prepareDeepSeekHarnessHome({ sharedHome, stateDir, source: "desktop" });
+    expect(JSON.parse(await readFile(privateFile, "utf8"))).toEqual({ ...legacy, unit });
+    const beforeRestart = await lstat(privateFile);
+    await prepareDeepSeekHarnessHome({ sharedHome, stateDir, source: "desktop" });
+    expect((await lstat(privateFile)).ino).toBe(beforeRestart.ino);
+    expect((await lstat(privateFile)).mtimeMs).toBe(beforeRestart.mtimeMs);
+    expect(await readFile(connectorPath(sharedHome), "utf8")).toBe(sharedBefore);
+  });
+
+  it("retains a standard header while carrying only Bot-owned connections between sources without a connector file", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-mcp-bot-unit-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const web = { sharedHome: await createSourceHome(root, "web"), stateDir, source: "web" as const };
+    const desktop = { sharedHome: await createSourceHome(root, "desktop"), stateDir, source: "desktop" as const };
+    const webPrepared = await prepareDeepSeekHarnessHome(web);
+    const webFile = connectorPath(webPrepared.home);
+    const webData = { unit, global: null, tables: { connections: { bot: botConnection }, private_table: { fixture: "local-only" } } };
+    await mkdir(path.dirname(webFile), { recursive: true });
+    await writeFile(webFile, JSON.stringify(webData));
+
+    const desktopPrepared = await prepareDeepSeekHarnessHome(desktop);
+    const desktopFile = connectorPath(desktopPrepared.home);
+    const desktopData = { unit, tables: { connections: { bot: botConnection } } };
+    expect(JSON.parse(await readFile(desktopFile, "utf8"))).toEqual(desktopData);
+    expect(await readFile(webFile, "utf8")).toBe(JSON.stringify(webData));
+    await prepareDeepSeekHarnessHome(desktop);
+    expect(JSON.parse(await readFile(desktopFile, "utf8"))).toEqual(desktopData);
+
+    desktopData.tables.connections.bot = { ...botConnection, args: ["edited.js"] };
+    await writeFile(desktopFile, JSON.stringify(desktopData));
+    await prepareDeepSeekHarnessHome(web);
+    expect(JSON.parse(await readFile(webFile, "utf8"))).toEqual({
+      ...webData, tables: { ...webData.tables, connections: desktopData.tables.connections },
+    });
+
+    const desktopBefore = await readFile(desktopFile, "utf8");
+    const newerWeb = JSON.stringify({ ...webData, unit: { ...unit, version: 2 } });
+    const marker = path.join(stateDir, "dsh-mcp-last-home.json");
+    const markerBefore = await readFile(marker, "utf8");
+    await writeFile(webFile, newerWeb);
+    await prepareDeepSeekHarnessHome(desktop);
+    expect(await readFile(desktopFile, "utf8")).toBe(desktopBefore);
+    expect(await readFile(webFile, "utf8")).toBe(newerWeb);
+    expect(await readFile(marker, "utf8")).toBe(markerBefore);
+    for (const { sharedHome } of [web, desktop]) {
+      await expect(lstat(connectorPath(sharedHome))).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
+
+  it.each([
+    ["another unit version", { unit: { ...unit, version: 2 } }],
+    ["another legacy version", { version: 2 }],
+    ["a foreign unit", { unit: { ...unit, name: "foreign" } }],
+    ["an invalid version", { unit: { ...unit, version: -1 } }],
+  ])("leaves a private MCP file with %s byte-identical", async (_label, header) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-mcp-unit-conflict-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const sharedHome = await createSourceHome(root, "web", { unit, global: null, tables: { connections: { shared: botConnection } } });
+    const privateFile = connectorPath(path.join(stateDir, "dsh-home"));
+    await mkdir(path.dirname(privateFile), { recursive: true });
+    const original = JSON.stringify({ ...header, tables: { connections: { bot: botConnection } } });
+    await writeFile(privateFile, original);
+    await prepareDeepSeekHarnessHome({ sharedHome, stateDir });
+    expect(await readFile(privateFile, "utf8")).toBe(original);
+  });
+
+  it("syncs shared MCP connections into Desktop/Web private homes, tracks updates and deletions, preserves Bot-owned entries, and keeps other storages private", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-mcp-sync-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const desktopShared = await createSourceHome(root, "desktop", {
+      version: 1,
+      tables: {
+        connections: {
+          playwright: { transport: "stdio", command: "npx", args: ["-y", "@playwright/mcp@latest"], enabled: true, env: { SYNTHETIC_TOKEN: "fixture-tok-1" } },
+          "chrome-devtools": { transport: "stdio", command: "npx", args: ["-y", "chrome-devtools-mcp@latest"], enabled: true },
+        },
+        oauth_tokens: {
+          synthetic: "never-copy-other-tables",
+        },
+      },
+    });
+
+    const first = await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop" });
+    const botMcpFile = path.join(first.home, "storages", "mcp_connector.json");
+    const botMcp = JSON.parse(await readFile(botMcpFile, "utf8"));
+    expect(botMcp.version).toBe(1);
+    expect(Object.keys(botMcp.tables.connections).sort()).toEqual(["chrome-devtools", "playwright"]);
+    expect(botMcp.tables.oauth_tokens).toBeUndefined();
+    expect(botMcp.tables.connections.playwright.env.SYNTHETIC_TOKEN).toBe("fixture-tok-1");
+    expect((await lstat(botMcpFile)).isSymbolicLink()).toBe(false);
+    if (process.platform !== "win32") {
+      expect((await lstat(botMcpFile)).mode & 0o777).toBe(0o600);
+      expect((await lstat(path.join(first.home, "storages"))).mode & 0o777).toBe(0o700);
+    }
+    // Unrelated storages/ files remain isolated.
+    await expect(lstat(path.join(first.home, "storages", "provider-cache"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Bot adds its own connection and locally edits a shared key; shared file is untouched.
+    botMcp.tables.connections["bot-local"] = { transport: "stdio", command: "node", args: ["local.js"], enabled: true };
+    botMcp.tables.connections.playwright = { transport: "stdio", command: "npx", args: ["bot-override"], enabled: false };
+    await writeFile(botMcpFile, `${JSON.stringify(botMcp, null, 2)}\n`, "utf8");
+    const sharedBefore = JSON.parse(await readFile(path.join(desktopShared, "storages", "mcp_connector.json"), "utf8"));
+    expect(sharedBefore.tables.connections["bot-local"]).toBeUndefined();
+
+    // Shared updates playwright and deletes chrome-devtools; next start updates playwright, removes chrome-devtools, keeps bot-local.
+    await writeFile(path.join(desktopShared, "storages", "mcp_connector.json"), `${JSON.stringify({
+      version: 1,
+      tables: {
+        connections: {
+          playwright: { transport: "stdio", command: "npx", args: ["-y", "@playwright/mcp@next"], enabled: true },
+        },
+      },
+    }, null, 2)}\n`, "utf8");
+    await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop" });
+    const afterUpdate = JSON.parse(await readFile(botMcpFile, "utf8"));
+    expect(Object.keys(afterUpdate.tables.connections).sort()).toEqual(["bot-local", "playwright"]);
+    expect(afterUpdate.tables.connections.playwright.args).toEqual(["-y", "@playwright/mcp@next"]);
+    expect(afterUpdate.tables.connections["bot-local"].args).toEqual(["local.js"]);
+
+    // No-op rerun does not rewrite the file when nothing changed.
+    const statBefore = await lstat(botMcpFile);
+    await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop" });
+    const statAfter = await lstat(botMcpFile);
+    expect(statAfter.ino).toBe(statBefore.ino);
+    expect(statAfter.mtimeMs).toBe(statBefore.mtimeMs);
+  });
+
+  it("carries Bot-owned MCP connections across web <-> desktop source switches without leaking old shared connections or caches", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-mcp-switch-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const webShared = await createSourceHome(root, "web", {
+      tables: { connections: { "web-shared": { transport: "stdio", command: "npx", args: ["web-mcp"], enabled: true } } },
+    });
+    const desktopShared = await createSourceHome(root, "desktop", {
+      tables: { connections: { "desktop-shared": { transport: "stdio", command: "npx", args: ["desktop-mcp"], enabled: true } } },
+    });
+
+    const webPrep = await prepareDeepSeekHarnessHome({ sharedHome: webShared, stateDir, source: "web" });
+    const webMcpFile = path.join(webPrep.home, "storages", "mcp_connector.json");
+    const webMcp = JSON.parse(await readFile(webMcpFile, "utf8"));
+    expect(Object.keys(webMcp.tables.connections)).toEqual(["web-shared"]);
+    webMcp.tables.connections["bot-custom"] = { transport: "stdio", command: "node", args: ["custom.js"], enabled: true };
+    await writeFile(webMcpFile, `${JSON.stringify(webMcp, null, 2)}\n`, "utf8");
+    await writeFile(path.join(webPrep.home, "storages", "provider-cache"), "web-cache", "utf8");
+
+    // Switch web -> desktop: bot-custom moves over, desktop-shared appears, web-shared and provider-cache stay behind.
+    const desktopPrep = await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop" });
+    const desktopMcp = JSON.parse(await readFile(path.join(desktopPrep.home, "storages", "mcp_connector.json"), "utf8"));
+    expect(Object.keys(desktopMcp.tables.connections).sort()).toEqual(["bot-custom", "desktop-shared"]);
+    await expect(lstat(path.join(desktopPrep.home, "storages", "provider-cache"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Bot adds another custom connection while on desktop, then switches desktop -> web.
+    desktopMcp.tables.connections["bot-desktop-added"] = { transport: "stdio", command: "node", args: ["added.js"], enabled: true };
+    await writeFile(path.join(desktopPrep.home, "storages", "mcp_connector.json"), `${JSON.stringify(desktopMcp, null, 2)}\n`, "utf8");
+    await prepareDeepSeekHarnessHome({ sharedHome: webShared, stateDir, source: "web" });
+    const backToWeb = JSON.parse(await readFile(webMcpFile, "utf8"));
+    expect(Object.keys(backToWeb.tables.connections).sort()).toEqual(["bot-custom", "bot-desktop-added", "web-shared"]);
+
+    // Bot deletes bot-custom while on web, switches web -> desktop, then desktop -> web:
+    // bot-custom must NOT resurrect from the older copy in desktop or web.
+    delete backToWeb.tables.connections["bot-custom"];
+    backToWeb.tables.connections["bot-desktop-added"] = { transport: "stdio", command: "node", args: ["edited-on-web.js"], enabled: true };
+    await writeFile(webMcpFile, `${JSON.stringify(backToWeb, null, 2)}\n`, "utf8");
+    await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop" });
+    const desktopAfterDelete = JSON.parse(await readFile(path.join(desktopPrep.home, "storages", "mcp_connector.json"), "utf8"));
+    expect(Object.keys(desktopAfterDelete.tables.connections).sort()).toEqual(["bot-desktop-added", "desktop-shared"]);
+    expect(desktopAfterDelete.tables.connections["bot-desktop-added"].args).toEqual(["edited-on-web.js"]);
+    await prepareDeepSeekHarnessHome({ sharedHome: webShared, stateDir, source: "web" });
+    const webAfterRoundTrip = JSON.parse(await readFile(webMcpFile, "utf8"));
+    expect(Object.keys(webAfterRoundTrip.tables.connections).sort()).toEqual(["bot-desktop-added", "web-shared"]);
+  });
+
+  it("carries Bot-owned web connections into Desktop when the source switch happened before connector sync existed", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-mcp-legacy-switch-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const desktopShared = await createSourceHome(root, "desktop", {
+      tables: { connections: { "desktop-shared": { transport: "stdio", command: "npx", args: ["desktop-mcp"], enabled: true } } },
+    });
+    // An older release: the Bot made a connection while on web, then switched to
+    // desktop. No marker or tracked-key files exist yet.
+    await mkdir(path.join(stateDir, "dsh-home", "storages"), { recursive: true });
+    await writeFile(path.join(stateDir, "dsh-home", "storages", "mcp_connector.json"),
+      `${JSON.stringify({ tables: { connections: { "bot-custom": { transport: "stdio", command: "node", args: ["custom.js"], enabled: true } } } })}\n`, "utf8");
+
+    const prepared = await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop" });
+    const doc = JSON.parse(await readFile(path.join(prepared.home, "storages", "mcp_connector.json"), "utf8"));
+    expect(Object.keys(doc.tables.connections).sort()).toEqual(["bot-custom", "desktop-shared"]);
+
+    // The marker now exists, so a connection the Bot deletes is not carried back.
+    delete doc.tables.connections["bot-custom"];
+    await writeFile(path.join(prepared.home, "storages", "mcp_connector.json"), `${JSON.stringify(doc)}\n`, "utf8");
+    await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop" });
+    const again = JSON.parse(await readFile(path.join(prepared.home, "storages", "mcp_connector.json"), "utf8"));
+    expect(Object.keys(again.tables.connections)).toEqual(["desktop-shared"]);
+
+    // Shared entries present in the desktop source are tracked on first sync so
+    // later Desktop deletions still remove them.
+    await writeFile(path.join(desktopShared, "storages", "mcp_connector.json"), `${JSON.stringify({ tables: { connections: {} } })}\n`, "utf8");
+    await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop" });
+    const afterSharedDelete = JSON.parse(await readFile(path.join(prepared.home, "storages", "mcp_connector.json"), "utf8"));
+    expect(Object.keys(afterSharedDelete.tables.connections)).toEqual([]);
+  });
+
+  it("does not treat a legacy symlinked mcp_connector.json as Bot-owned during one-time migration", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-mcp-legacy-symlink-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const webShared = await createSourceHome(root, "web", {
+      tables: { connections: { "web-only-shared": { transport: "stdio", command: "npx", args: ["web-mcp"], enabled: true } } },
+    });
+    const desktopShared = await createSourceHome(root, "desktop", {
+      tables: { connections: { "desktop-shared": { transport: "stdio", command: "npx", args: ["desktop-mcp"], enabled: true } } },
+    });
+    await mkdir(path.join(stateDir, "dsh-home", "storages"), { recursive: true });
+    await symlink(
+      path.join(webShared, "storages", "mcp_connector.json"),
+      path.join(stateDir, "dsh-home", "storages", "mcp_connector.json"),
+    );
+
+    const prepared = await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop" });
+    const doc = JSON.parse(await readFile(path.join(prepared.home, "storages", "mcp_connector.json"), "utf8"));
+    expect(Object.keys(doc.tables.connections)).toEqual(["desktop-shared"]);
+  });
+
+  it("fails quietly without leaking secrets when shared mcp_connector.json is malformed JSON", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "dsh-mcp-corrupt-")); roots.push(root);
+    const stateDir = path.join(root, "bot");
+    const desktopShared = await createSourceHome(root, "desktop", "{ broken SECRET_HEADER_VALUE");
+    const onDiagnostic = vi.fn();
+
+    const prepared = await prepareDeepSeekHarnessHome({ sharedHome: desktopShared, stateDir, source: "desktop", onDiagnostic });
+    await expect(lstat(path.join(prepared.home, "storages", "mcp_connector.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(onDiagnostic.mock.calls.map(String).join("\n")).not.toContain("SECRET_HEADER_VALUE");
+  });
+
+  it("renders a clear localized startup-timeout message (direct and via { cause }) while retaining engine-cli classification", () => {
+    const directErr = new DeepSeekHarnessStartupTimeoutError(45_000);
+    const wrappedErr = new Error("DeepSeek Harness runtime error: timed out", { cause: directErr });
+    for (const err of [directErr, wrappedErr]) {
+      for (const locale of ["zh", "en", "ja"] as const) {
+        const text = renderCoreUserFacingError(err, "engine", locale);
+        expect(text).toContain("45");
+        expect(renderedEngineFailure(text)?.category).toBe("engine-cli");
+      }
+    }
+  });
 });

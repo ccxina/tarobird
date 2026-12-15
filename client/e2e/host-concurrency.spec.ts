@@ -1,3 +1,4 @@
+import { deferred } from "../../tests/helpers/deferred.js";
 import { pairFixtureHost } from "./fixtures/pair-registered-host.js";
 import { test, expect } from "@playwright/test";
 import type { ViteDevServer } from "vite";
@@ -257,6 +258,38 @@ test("clock skew cannot create a one-second renewal loop, and online wakes a bac
     await expect.poll(() => page.evaluate((id) => window.multipleHosts.connections.get(id)?.state.status, paired.host.id)).toBe("offline");
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     await expect.poll(() => page.evaluate((id) => window.multipleHosts.connections.get(id)?.state.status, paired.host.id), { timeout: 2000 }).toBe("online");
+  } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("a busy Host database keeps the loopback socket alive across multiple heartbeat intervals", async ({ page }) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "host-busy-db-"));
+  const hub = await HubServer.start({ stateDir: root, origins: [new URL(url).origin] });
+  let sockets = 0, closed = 0, pongs = 0;
+  page.on("websocket", ws => {
+    if (new URL(ws.url()).pathname !== "/ws") return;
+    sockets++;
+    ws.on("close", () => closed++);
+    ws.on("framereceived", ({ payload }) => {
+      if (typeof payload === "string" && JSON.parse(payload).type === "pong") pongs++;
+    });
+  });
+  const entered = deferred<void>(), gate = deferred<void>();
+  try {
+    const paired = await pairFixtureHost(page, hub, "busy database");
+    await hub.auth.approve(paired.code, "local-owner");
+    await page.evaluate(id => window.multipleHosts.start(id), paired.host.id);
+    await expect.poll(() => pongs).toBeGreaterThan(0);
+    // The loopback client probes every 350 ms and retires silent sockets
+    // after 1.1 s. Hold the writer until the same connection sees six replies.
+    const writer = hub.store.db.transaction(() => { entered.resolve(); return gate.promise; });
+    try {
+      await Promise.race([entered.promise, writer]);
+      const initial = pongs;
+      await expect.poll(() => pongs - initial, { timeout: 6000 }).toBeGreaterThanOrEqual(6);
+      expect(await page.evaluate(id => window.multipleHosts.connections.get(id)?.state.status, paired.host.id)).toBe("online");
+      expect({ sockets, closed }).toEqual({ sockets: 1, closed: 0 });
+    } finally { gate.resolve(); await writer; }
+    await page.evaluate(id => window.multipleHosts.connections.get(id)!.http("/api/notifications"), paired.host.id);
   } finally { await page.close(); await hub.close(); await rm(root, { recursive: true, force: true }); }
 });
 

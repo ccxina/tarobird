@@ -14,7 +14,8 @@ import { HostManagement } from "../src/host-cli/management.js";
 import { initializeHost } from "../src/host-cli/setup.js";
 import { LocalHostClient } from "../src/host-cli/client.js";
 import { startHubControl } from "../src/hub/service.js";
-import { HubServer } from "../src/hub/server.js";
+import { BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS, HubServer } from "../src/hub/server.js";
+import { DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS, DEEPSEEK_CATALOG_PREPARATION_MS, DEEPSEEK_CATALOG_QUERY_MS } from "../src/client-protocol/deepseek-catalog-timing.js";
 import { GatewayTransport } from "../src/gateway/transport.js";
 import { hashSecret } from "../src/hub/auth.js";
 import { instanceFrameSchema, botRuntimeStatusSchema } from "../src/client-protocol/instance.js";
@@ -67,7 +68,10 @@ it("negotiates explicit model reloads with the connected Gateway", async () => {
   const hub = await HubServer.start({ stateDir: path.join(root, "hub") });
   const stateDir = path.join(root, "bot"), secret = randomBytes(32).toString("base64url");
   const device = testDevice("model_reload_owner");
-  const read = vi.spyOn(catalog, "readModelCatalog").mockResolvedValue({ choices: [{ id: "", efforts: [""] }], status: "ready" });
+  const read = vi.spyOn(catalog, "readModelCatalog").mockImplementation(async (...args) => {
+    args[4]?.onDeepSeekRead?.(async () => true);
+    return { choices: [{ id: "", efforts: [""] }], status: "ready" };
+  });
   let legacy: WebSocket | undefined;
   let gateway: Awaited<ReturnType<typeof attachGateway>> | undefined;
   try {
@@ -101,15 +105,44 @@ it("negotiates explicit model reloads with the connected Gateway", async () => {
 
     gateway = await attachGateway({ stateDir, url, secret, botId: "bot", engine: "deepseek", runtime: createCoreServiceRuntime(),
       bridge: { handleAuthorizedMessage: async () => { throw new Error("unexpected_prompt"); } } });
+    // attachGateway starts the socket. Wait for its handshake so the Hub
+    // cannot inspect the previous, strictly legacy connection on this read.
+    await expect.poll(() => gateway?.transport.capabilities.length ?? 0).toBeGreaterThan(0);
     expect((await reload(false)).status).toBe(200);
     expect(read.mock.calls.at(-1)?.[3]).toBe(false);
+    expect(read.mock.calls.at(-1)?.[4]?.interactiveDeepSeek).toBe(true);
     expect((await reload()).status).toBe(200);
     expect(read.mock.calls.at(-1)?.[3]).toBe(true);
+    expect(read.mock.calls.at(-1)?.[4]?.interactiveDeepSeek).toBe(true);
     read.mockResolvedValueOnce({ choices: [{ id: "", efforts: [""] }], status: "unavailable" });
     const failed = await reload();
     expect(failed.status).toBe(200);
     expect(await failed.json()).toMatchObject({ catalogStatus: "unavailable" });
     expect(read).toHaveBeenCalledTimes(3);
+
+    // Disconnect after the prepare read starts but before it returns. Never
+    // forward the mutation to the Gateway once the HTTP caller has left.
+    const before = await (await reload(false)).json() as { revision: string };
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const listeners = (hub as unknown as { listeners: { server: import("node:http").Server }[] }).listeners;
+    for (const { server } of listeners) server.once("request", (_req, res) => res.once("close", closed.resolve));
+    read.mockImplementationOnce(async (...args) => {
+      args[4]?.onDeepSeekRead?.(async () => true);
+      started.resolve(); await release.promise;
+      return { status: "ready", choices: [{ id: "a/first", provider: "a", modelId: "first", efforts: [""] }] };
+    });
+    const abort = new AbortController();
+    const pending = fetch(hub.url + "/api/bots/bot/model", {
+      method: "PUT", signal: abort.signal, body: JSON.stringify({ revision: before.revision, model: "a/first" }),
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    }).catch(() => undefined);
+    await started.promise;
+    abort.abort();
+    await Promise.all([pending, closed.promise]);
+    release.resolve();
+    await expect.poll(async () => (hub as unknown as { pendingRpc: Map<string, unknown> }).pendingRpc.size).toBe(0);
+    expect(await readFile(path.join(stateDir, "config.json"), "utf8")).toBe(JSON.stringify({ engine: "deepseek" }));
     await gateway.disconnect(); gateway = undefined;
     const offline = await reload();
     expect(offline.status).toBe(503);
@@ -158,3 +191,66 @@ it("uses the owner-authorized CLI and Gateway settings route for a separately ru
     vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true });
   }
 });
+
+it("budgets existing DeepSeek model and effort requests through the CLI, Hub and Gateway", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "catalog-interactive-"));
+  const stateDir = path.join(root, "worker");
+  await mkdir(stateDir);
+  await writeFile(path.join(stateDir, "config.json"), JSON.stringify({ engine: "deepseek", model: "a/first" }));
+  await initializeHost(root, "Model settings fixture");
+  const hub = await HubServer.start({ stateDir: root });
+  const secret = randomBytes(32).toString("base64url");
+  await hub.store.db.run("INSERT INTO bots(id,name,secret_hash,engine) VALUES('bot','Fixture',?,'deepseek')", [hashSecret(secret)]);
+  const gateway = await attachGateway({ stateDir, url: hub.instanceUrl.replace("http", "ws") + "/instance", secret, botId: "bot", engine: "deepseek",
+    runtime: createCoreServiceRuntime(), bridge: { handleAuthorizedMessage: async () => { throw new Error("unexpected_prompt"); } } });
+  const control = await startHubControl(root, { running: true, pid: process.pid, url: hub.url, instanceUrl: hub.instanceUrl, publicKey: hub.auth.publicKey },
+    () => {}, { enrollController: value => hub.enrollLocalController(value) });
+  const local = await LocalHostClient.connect(root, { enroll: true }), management = new HostManagement(local);
+  const exchange = vi.spyOn(local as unknown as { exchange: (...args: unknown[]) => Promise<unknown> }, "exchange");
+  const send = vi.spyOn(hub as unknown as { send: (ws: unknown, frame: { method?: string; timeoutMs?: number }) => void }, "send");
+  const read = vi.spyOn(catalog, "readModelCatalog").mockImplementation(async (...args) => {
+    args[4]?.onDeepSeekRead?.(async () => true);
+    return { status: "ready", choices: ["first", "second"].map(modelId =>
+      ({ id: "a/" + modelId, provider: "a", modelId, efforts: ["", "medium"] })) };
+  });
+  try {
+    const entered = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+    read.mockImplementationOnce(async (...args) => {
+      args[4]?.onDeepSeekRead?.(async () => true);
+      entered.resolve(); await gate.promise;
+      return { status: "ready", choices: [{ id: "a/first", provider: "a", modelId: "first", efforts: [""] }] };
+    });
+    const pending = management.botModel("bot");
+    await entered.promise;
+    try {
+      const release = await (hub as unknown as { acquireBotDispatch(id: string): Promise<() => void> }).acquireBotDispatch("bot");
+      release();
+    } finally { gate.resolve(); }
+    const first = await pending;
+    const second = await management.botModel("bot", { revision: first.revision, model: "a/second" });
+    expect(second.model).toBe("a/second");
+    const levels = await local.request<{revision: string}>("/api/bots/bot/effort");
+    expect(await local.request("/api/bots/bot/effort", "PUT", { revision: levels.revision, effort: "medium" })).toMatchObject({ effort: "medium" });
+    const conv = await hub.store.createConversation("owner", ["bot"], "Model settings", "one");
+    await local.request("/api/conversations/" + conv.id + "/model", "PUT", { botId: "bot", model: "a/first" });
+    await local.request("/api/conversations/" + conv.id + "/effort", "PUT", { botId: "bot", effort: "medium" });
+    const calls = send.mock.calls.map(([, frame]) => frame).filter(frame => /^(model|effort)\.(get|set)$/.test(frame.method ?? ""));
+    expect(calls.map(frame => frame.method)).toEqual(["model.get", "model.set", "effort.get", "effort.set", "model.get", "model.get"]);
+    const budget = DEEPSEEK_CATALOG_QUERY_MS + (process.platform === "win32" ? DEEPSEEK_CATALOG_PREPARATION_MS : 0);
+    for (const frame of calls) expect(frame.timeoutMs).toBe(BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS);
+    const prepares = send.mock.calls.map(([, frame]) => frame).filter(frame => frame.method === "model.deepseek.prepare");
+    expect(prepares).toHaveLength(6);
+    for (const frame of prepares) {
+      expect(frame.timeoutMs).toBeGreaterThanOrEqual(budget + 4_000);
+      expect(frame.timeoutMs).toBeLessThan(DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS);
+    }
+    expect(BOT_MODEL_SETTINGS_RPC_TIMEOUT_MS).toBe(18_000);
+    expect(read.mock.calls.map(call => call[3])).toEqual([false, true, false, true, false, false]);
+    expect(read.mock.calls.every(call => call[4]?.interactiveDeepSeek)).toBe(true);
+    expect(exchange.mock.calls.slice(0, 2).map(call => call[4])).toEqual([DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS, DEEPSEEK_CATALOG_CLIENT_TIMEOUT_MS]);
+  } finally {
+    exchange.mockRestore(); send.mockRestore(); read.mockRestore();
+    local.close(); await gateway.disconnect(); await control(); await hub.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+}, 20_000);

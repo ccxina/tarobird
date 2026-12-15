@@ -7,6 +7,7 @@ from pathlib import Path
 import plistlib
 import re
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -26,6 +27,66 @@ ELECTRON_BUILD = re.compile(r"(?:^|[/\s])(?:electron-(?:build|dev|package|macos-
 EXCLUDE = {".git", "node_modules", "incremental", "deps", ".Trash", ".venv", "venv", "site-packages", "registry", "npm-cache", ".gradle", "SourcePackages", "ModuleCache", "bots", "android", "ios", "src", "tests", "e2e", "docs", ".swiftpm", "_cacache"}
 IDENTITY = re.compile(r"^com\.(?:tarobot|tarocub)(?:\.|$)")
 VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+BACKUP_DIR_NAMES = {"macos-ready", "macos-ready-arm64", "macos-ready-x64"}
+VALID_ARCHES = ("arm64", "x64")
+CPU_TYPE_X86_64 = 0x01000007
+CPU_TYPE_ARM64 = 0x0100000C
+MACHO_ARCH_BY_CPU = {CPU_TYPE_ARM64: "arm64", CPU_TYPE_X86_64: "x64"}
+
+def _parse_macho_arch(header):
+    if len(header) < 8:
+        return "unknown"
+    magic_le = struct.unpack("<I", header[:4])[0]
+    magic_be = struct.unpack(">I", header[:4])[0]
+    if magic_le == 0xFEEDFACF:
+        return MACHO_ARCH_BY_CPU.get(struct.unpack("<I", header[4:8])[0], "unknown")
+    if magic_be == 0xFEEDFACF:
+        return MACHO_ARCH_BY_CPU.get(struct.unpack(">I", header[4:8])[0], "unknown")
+    if magic_be in (0xCAFEBABE, 0xCAFEBABF):
+        count = struct.unpack(">I", header[4:8])[0]
+        entry_size = 20 if magic_be == 0xCAFEBABE else 32
+        if 1 <= count <= 16 and len(header) >= 8 + count * entry_size:
+            arches = set()
+            for index in range(count):
+                offset = 8 + index * entry_size
+                arch = MACHO_ARCH_BY_CPU.get(struct.unpack(">I", header[offset:offset + 4])[0])
+                if arch:
+                    arches.add(arch)
+            if arches == {"arm64"}:
+                return "arm64"
+            if arches == {"x64"}:
+                return "x64"
+            if arches == {"arm64", "x64"}:
+                return "universal"
+    return "unknown"
+
+def detect_bundle_arch(app, metadata):
+    macos_dir = app / "Contents" / "MacOS"
+    if macos_dir.is_symlink() or not macos_dir.is_dir():
+        return "unknown"
+    candidates = []
+    executable = metadata.get("CFBundleExecutable")
+    if isinstance(executable, str) and executable and "/" not in executable and "\\" not in executable:
+        candidates.append(macos_dir / executable)
+    else:
+        try:
+            with os.scandir(macos_dir) as entries:
+                for entry in sorted(entries, key=lambda e: e.name):
+                    if entry.is_file(follow_symlinks=False):
+                        candidates.append(Path(entry.path))
+        except OSError:
+            return "unknown"
+    for binary in candidates:
+        try:
+            if binary.is_symlink() or not binary.is_file():
+                continue
+            with binary.open("rb") as handle:
+                arch = _parse_macho_arch(handle.read(4096))
+            if arch != "unknown":
+                return arch
+        except OSError:
+            continue
+    return "unknown"
 def below(item, parent):
     return item == parent or parent in item.parents
 
@@ -109,7 +170,8 @@ def collect(roots):
             task = root / relative.parts[0] if len(relative.parts) > 1 else root
             result.append({"path": p, "task": task, "root": root,
                            "version": str(metadata.get("CFBundleShortVersionString", "")),
-                           "backup": p.parent.name == "macos-ready" and p.name in ("TaroBird.app", "TaroBot.app") and metadata.get("CFBundleIdentifier") in ("com.tarobot.client", "com.tarocub.client")})
+                           "arch": detect_bundle_arch(p, metadata),
+                           "backup": p.parent.name in BACKUP_DIR_NAMES and p.name in ("TaroBird.app", "TaroBot.app") and metadata.get("CFBundleIdentifier") in ("com.tarobot.client", "com.tarocub.client")})
             return
         if p.name in EXCLUDE or p.suffix == ".xcarchive" or (p.name == "build" and p.parent.name in ("debug", "release")):
             return
@@ -149,21 +211,36 @@ def task_pending(task):
             return True
     return False
 
-def plan_cleanup(roots, snapshot, now=None, keep_version=None, own_modified=None):
+def plan_cleanup(roots, snapshot, now=None, keep_version=None, own_modified=None, keep_arch=None):
+    if keep_arch is not None and keep_arch not in VALID_ARCHES:
+        raise ValueError(f"Unsupported keep_arch: {keep_arch}")
     own_modified = own_modified or {}
     now = time.time() if now is None else now
     candidates = collect(roots)
     backups = [c for c in candidates if c["backup"] and VERSION.fullmatch(c["version"])]
-    # Publication of an older version must never retire a newer backup.
-    newest = max(backups, key=lambda c: (tuple(map(int, c["version"].split("."))), c["path"].stat().st_mtime), default=None)
+    # Publication of an older version or another architecture must never retire
+    # a newer backup or another architecture's latest rollback backup.
+    newest_by_arch = {}
+    for c in backups:
+        key = (tuple(map(int, c["version"].split("."))), c["path"].stat().st_mtime)
+        prev = newest_by_arch.get(c["arch"])
+        if prev is None or key > prev[0]:
+            newest_by_arch[c["arch"]] = (key, c)
+    kept_bundles = {arch: entry[1] for arch, entry in newest_by_arch.items()}
+    if keep_arch is not None:
+        newest = kept_bundles.get(keep_arch)
+        version_backups = [c for c in backups if c["arch"] == keep_arch]
+    else:
+        newest = max(kept_bundles.values(), key=lambda c: (tuple(map(int, c["version"].split("."))), c["path"].stat().st_mtime), default=None)
+        version_backups = backups
     blocked = bool(snapshot["builders"]) or newest is None or (
-        keep_version is not None and not any(c["version"] == keep_version for c in backups))
+        keep_version is not None and not any(c["version"] == keep_version for c in version_backups))
     items = []
     for c in candidates:
         app, task = c["path"], c["task"]
         artifact_parents = [p for p in app.parents if below(p, task)]
         reason = None
-        if newest and app.samefile(newest["path"]):
+        if any(app.samefile(kept["path"]) for kept in kept_bundles.values()):
             reason = "latest-macos-ready"
         elif blocked:
             reason = "build-active" if snapshot["builders"] else "verified-version-backup-missing"
@@ -180,11 +257,16 @@ def plan_cleanup(roots, snapshot, now=None, keep_version=None, own_modified=None
             reason = "activation-not-fully-accepted"
         elif recent_tree(app, now - HOURS):
             reason = "bundle-modified-within-six-hours"
-        items.append({"path": str(app), "task": str(task), "version": c["version"],
+        items.append({"path": str(app), "task": str(task), "version": c["version"], "arch": c["arch"],
                       "action": "skip" if reason else "trash", "reason": reason,
                       "identity": [app.stat().st_dev, app.stat().st_ino]})
-    return {"mode": "dry-run", "blocked": blocked, "builders": snapshot["builders"],
-            "keep": str(newest["path"]) if newest else None, "items": items}
+    result = {"mode": "dry-run", "blocked": blocked, "builders": snapshot["builders"],
+              "keep": str(newest["path"]) if newest else None,
+              "kept": {arch: str(bundle["path"]) for arch, bundle in sorted(kept_bundles.items())},
+              "items": items}
+    if keep_arch is not None:
+        result["keepArch"] = keep_arch
+    return result
 
 def trash_bundle(app, expected_identity, trash=None, envelope_parent=None):
     if app.is_symlink() or app.resolve() != app or active_below(app, Path("/Applications")) or app.suffix != ".app":
@@ -219,36 +301,42 @@ def trash_bundle(app, expected_identity, trash=None, envelope_parent=None):
         raise
     return envelope.name
 
-def perform_cleanup(roots, apply=False, keep_version=None, get_activity=activity, now=None, trash=None, verify_backup=None, checkpoint=lambda report: None):
+def perform_cleanup(roots, apply=False, keep_version=None, get_activity=activity, now=None, trash=None, verify_backup=None, checkpoint=lambda report: None, keep_arch=None):
     snapshot = get_activity()
-    report = plan_cleanup(roots, snapshot, now, keep_version)
+    report = plan_cleanup(roots, snapshot, now, keep_version, keep_arch=keep_arch)
     report["mode"] = "apply" if apply else "dry-run"
     report["trashed"] = []
     checkpoint(report)
     if not apply or report["blocked"]:
         return report
-    keep = Path(report["keep"])
+    kept_paths = []
+    for raw_path in [report["keep"], *report.get("kept", {}).values()]:
+        if raw_path and raw_path not in kept_paths:
+            kept_paths.append(raw_path)
     def identity(path):
         try:
             st = path.stat()
             return [st.st_dev, st.st_ino]
         except FileNotFoundError:
             return None
-    verified = identity(keep)
-    if verify_backup:
-        verify_backup(keep)
-    else:
-        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", report["keep"]], check=True, timeout=45, capture_output=True)
+    verified = {}
+    for raw_path in kept_paths:
+        keep_path = Path(raw_path)
+        verified[keep_path] = identity(keep_path)
+        if verify_backup:
+            verify_backup(keep_path)
+        else:
+            subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", raw_path], check=True, timeout=45, capture_output=True)
     own_modified = {}
     # Recheck active processes, freshness and backup selection for EVERY item.
     for item in list(report["items"]):
         if item["action"] != "trash":
             continue
-        fresh = plan_cleanup(roots, get_activity(), now, keep_version, own_modified)
-        # The verified backup must still be the same bundle; a moved or replaced
+        fresh = plan_cleanup(roots, get_activity(), now, keep_version, own_modified, keep_arch=keep_arch)
+        # Every verified backup must still be the same bundle; a moved or replaced
         # (unverified) backup cannot justify further retirement in this run.
         # A newer backup appearing mid-run is not in the original trash set.
-        if fresh["blocked"] or verified is None or identity(keep) != verified:
+        if fresh["blocked"] or any(expected is None or identity(path) != expected for path, expected in verified.items()):
             report["deferred"] = "activity-or-backup-changed"
             break
         current = next((c for c in fresh["items"] if c["path"] == item["path"]), None)
@@ -313,6 +401,7 @@ def main():
     parser.add_argument("--legacy-trash-app", action="append", help="Limit legacy Trash normalization to exact known indexed backup paths; no Trash enumeration")
     parser.add_argument("--apply", action="store_true", help="Use /usr/bin/trash; the default is read-only")
     parser.add_argument("--keep-version", help="Require a macos-ready backup for this published version before cleanup")
+    parser.add_argument("--keep-arch", choices=VALID_ARCHES, help="Require the verified macos-ready backup to match this macOS architecture (arm64 or x64); latest backups for other architectures are still retained")
     parser.add_argument("--receipt", required=True)
     args = parser.parse_args()
     roots = [checked_root(p) for p in args.root or DEFAULT_ROOTS]
@@ -344,14 +433,14 @@ def main():
             raise TimeoutError("Artifact cleanup exceeded its bounded scan deadline")
         signal.signal(signal.SIGALRM, timed_out)
         signal.alarm(150)
-        report = perform_cleanup(roots, args.apply, args.keep_version, checkpoint=checkpoint)
+        report = perform_cleanup(roots, args.apply, args.keep_version, checkpoint=checkpoint, keep_arch=args.keep_arch)
         if args.normalize_legacy_trash or args.legacy_trash_app:
             report["legacyTrash"] = normalize_legacy_trash(args.apply, candidates=args.legacy_trash_app, checkpoint=trash_checkpoint)
         report["status"] = "deferred" if report["blocked"] or report.get("deferred") else "complete"
         checkpoint(report)
         print(json.dumps({"receipt": str(receipt), "mode": report["mode"], "blocked": report["blocked"],
                           "status": report["status"],
-                          "keep": report["keep"], "trashed": len(report["trashed"]),
+                          "keep": report["keep"], "kept": report.get("kept", {}), "trashed": len(report["trashed"]),
                           "skipped": sum(i["action"] == "skip" for i in report["items"])}))
     except BaseException as error:
         report.update(status="failed", error=f"{type(error).__name__}: {error}")

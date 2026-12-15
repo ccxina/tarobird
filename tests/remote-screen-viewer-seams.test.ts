@@ -312,7 +312,7 @@ it("paces DataChannel input at 8 ms / 10 ms while keeping TCP move + wheel withi
       send: (text: string) => void; close: () => void;
     } = {
       label: SCREEN_RTC_INPUT_CHANNEL, readyState: "connecting", bufferedAmount: 0,
-      send: text => { dcMessages.push(JSON.parse(text)); },
+      send: text => { const msg = JSON.parse(text); if (msg?.type !== "ping") dcMessages.push(msg); },
       close: () => { dc.readyState = "closed"; },
     };
     let rVfc!: VideoFrameRequestCallback;
@@ -414,7 +414,7 @@ it("pins a DataChannel control lease to one ordered transport so high bufferedAm
       send: (text: string) => void; close: () => void;
     } = {
       label: SCREEN_RTC_INPUT_CHANNEL, readyState: "connecting", bufferedAmount: 0,
-      send: text => { dcMessages.push(JSON.parse(text)); },
+      send: text => { const msg = JSON.parse(text); if (msg?.type !== "ping") dcMessages.push(msg); },
       close: () => { dc.readyState = "closed"; },
     };
     let rVfc!: VideoFrameRequestCallback;
@@ -456,7 +456,7 @@ it("pins a DataChannel control lease to one ordered transport so high bufferedAm
 
     const nonce = "n".repeat(43);
     const f = fakeTransport();
-    const rtcJoin: ScreenJoin = { ...join, rtc: true, rtcInput: true };
+    const rtcJoin: ScreenJoin = { ...join, rtc: true, rtcInput: true, rtcHandover: true };
     const surface = { width: 1280, height: 720, focus: vi.fn(), getContext: () => ({ drawImage: vi.fn() }) } as unknown as HTMLCanvasElement;
     const viewer = new RemoteScreenViewer(rtcJoin, surface, () => {}, {
       transport: f.transport,
@@ -526,11 +526,15 @@ it("pins a DataChannel control lease to one ordered transport so high bufferedAm
     }
     expect(nativeKeys.map(([, down]) => down)).toEqual([true, false, true, false]);
 
-    // 4. Closing DC mid-lease immediately emits TCP release to settle held keys before any TCP lease begins.
+    // 4. Closing DC mid-lease hands input back to TCP WITHOUT dropping control.
     dc.readyState = "closed";
     dc.onclose?.();
-    expect(f.posted.some(m => m.type === "release")).toBe(true);
-    expect(viewer.state.controlling).toBe(false);
+    expect(f.posted.some(m => m.type === "release")).toBe(false);
+    expect(viewer.state).toMatchObject({ controlling: true, rtcVideoActive: true, inputTransport: "tcp" });
+    expect(viewer.input({ kind: "key", code: "KeyB", down: true })).toBe(true);
+    const tcpAfterClose = f.posted.filter(m => m.type === "input");
+    expect(tcpAfterClose).toHaveLength(1);
+    expect(targetInput.apply(tcpAfterClose[0])).toBeNull();
     viewer.dispose();
   } finally {
     vi.useRealTimers();
@@ -554,7 +558,8 @@ it("retires a failed DataChannel on send() error or onerror even if readyState s
         label: SCREEN_RTC_INPUT_CHANNEL, readyState: "connecting", bufferedAmount: 0,
         send: text => {
           if (throwOnSend) throw new Error("OperationError");
-          dcMessages.push(JSON.parse(text));
+          const msg = JSON.parse(text);
+          if (msg?.type !== "ping") dcMessages.push(msg);
         },
         // Deliberately leave readyState === "open" to reproduce browsers where a broken SCTP channel
         // still reports readyState === "open" across the synchronous error boundary.
@@ -600,7 +605,7 @@ it("retires a failed DataChannel on send() error or onerror even if readyState s
       const nonce = (mode === "send-throw" ? "e" : "f").repeat(43);
       const f = fakeTransport();
       const surface = { width: 1280, height: 720, focus: vi.fn(), getContext: () => ({ drawImage: vi.fn() }) } as unknown as HTMLCanvasElement;
-      const viewer = new RemoteScreenViewer({ ...join, rtc: true, rtcInput: true }, surface, () => {}, {
+      const viewer = new RemoteScreenViewer({ ...join, rtc: true, rtcInput: true, rtcHandover: true }, surface, () => {}, {
         transport: f.transport, inputActive: () => true, videoElement: video,
         rtcSignaling: {
           request: async req => req.type === "prepare" ? { nonce, mode: req.mode } : req.type === "offer" ? { sdp: validSdp("sendonly"), signature: "A".repeat(86) + "==" } : { ok: true },
@@ -633,17 +638,19 @@ it("retires a failed DataChannel on send() error or onerror even if readyState s
       const releasesBefore = f.posted.filter(m => m.type === "release").length;
       if (mode === "send-throw") {
         throwOnSend = true;
-        expect(viewer.input({ kind: "key", code: "ShiftLeft", down: false })).toBe(false);
+        // send() fault retires the broken DC and immediately hands ShiftLeft up over to TCP keeping control alive.
+        expect(viewer.input({ kind: "key", code: "ShiftLeft", down: false })).toBe(true);
       } else {
         dc.onerror?.();
       }
-      // Lease 1 is settled with exactly one TCP release, and the faulty DC is closed/retired while UDP video stays active.
-      expect(f.posted.filter(m => m.type === "release").length - releasesBefore).toBe(1);
+      // Control stays alive (zero release sent), the faulty DC is closed/retired, and input moves to TCP while UDP video stays active.
+      expect(f.posted.filter(m => m.type === "release").length - releasesBefore).toBe(0);
       expect(closeCalls).toBe(1);
-      expect(viewer.state.controlling).toBe(false);
-      expect(viewer.state.rtcVideoActive).toBe(true);
+      expect(viewer.state).toMatchObject({ controlling: true, rtcVideoActive: true, inputTransport: "tcp" });
 
-      // Re-acquire Lease 2 on the SAME active UDP video session: must pin to TCP, never the retired DC!
+      // Release Lease 1 and re-acquire Lease 2 on the SAME active UDP video session: must pin to TCP, never the retired DC!
+      const tcpBeforeLease2 = f.posted.filter(m => m.type === "input").length;
+      viewer.release();
       viewer.control();
       f.deliver({ type: "state", session: { ...session, state: "viewing" }, serverTime: nowWall, streamGeneration: 3, controlPending: true });
       const seq3 = SCREEN_RTC_SEQUENCE_START + 2;
@@ -666,7 +673,7 @@ it("retires a failed DataChannel on send() error or onerror even if readyState s
       expect(viewer.input({ kind: "key", code: "KeyA", down: false })).toBe(true);
       expect(viewer.state.controlling).toBe(true);
       expect(dcMessages).toHaveLength(1); // Nothing sent on the retired DC.
-      const tcpInputs = f.posted.filter(m => m.type === "input");
+      const tcpInputs = f.posted.filter(m => m.type === "input").slice(tcpBeforeLease2);
       expect(tcpInputs).toHaveLength(2);
       for (const msg of tcpInputs) expect(targetInput.apply(msg)).toBeNull();
       expect(nativeKeys.map(([, down]) => down)).toEqual([true, false]);

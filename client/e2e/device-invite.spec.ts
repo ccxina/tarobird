@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ViteDevServer } from "vite";
 import { desktopTls } from "../../src/hub/desktop-tls.js";
-import { HOST_ROUTES_PATH } from "../../src/client-protocol/host-routes.js";
+import { HOST_ROUTES_PATH, HOST_ROUTE_SELF_CHECK_PATH, type HostRouteSelfCheckEntry } from "../../src/client-protocol/host-routes.js";
 import { isLoopbackOrUnspecified } from "../../src/client-protocol/loopback-address.js";
 import { parsePairingLink, type PairingPayload } from "../src/pairing-link.js";
 import type { HostSpec } from "./fixtures/device-invite.js";
@@ -16,18 +16,18 @@ import { createServer } from "./fixtures/vite.js";
 // restart the host or change shared network routes.
 type Calls = { http: { host: string; path: string; method: string }[]; network: { host: string; operation: string }[]; ipc: string[]; busy: boolean };
 declare global { interface Window { inviteFixture: {
-  configure(ca: string): void; preparation(addresses: string[], omitted?: number): void; add(label: string, spec: HostSpec): void; show(label: string, localHost?: boolean): void;
+  configure(ca: string): void; preparation(addresses: string[], omitted?: number, options?: { routeConflicts?: HostRouteSelfCheckEntry[]; failError?: string; tailscaleAddresses?: string[] }): void; add(label: string, spec: HostSpec): void; show(label: string, localHost?: boolean): void;
   decodeAll(): Promise<string[]>; release(label: string): void; update(label: string, patch: Record<string, unknown>): void;
   calls(): Calls; copied(): string;
 } } }
 
 const keyA = `MCowBQYDK2VwAyEA${"a".repeat(44)}`, keyB = `MCowBQYDK2VwAyEA${"b".repeat(44)}`, keyC = `MCowBQYDK2VwAyEA${"c".repeat(44)}`;
-const lan = "https://192.168.10.20:8788", tailnet = "https://100.101.102.103:8788", relay = "https://relay.example.com", relay2 = "https://relay2.example.com";
+const lan = "https://192.168.10.20:8788", tailnet = "https://100.64.0.1:8788", relay = "https://relay.example.com", relay2 = "https://relay2.example.com";
 let server: ViteDevServer, directory: string, ca: string;
 
 test.beforeAll(async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), "device-invite-"));
-  ({ certificateAuthority: ca } = await desktopTls(directory, ["192.168.10.20", "100.101.102.103"]));
+  ({ certificateAuthority: ca } = await desktopTls(directory, ["192.168.10.20", "100.64.0.1"]));
   server = await createServer({ server: { host: "127.0.0.1", port: 0 } }); await server.listen();
 });
 test.afterAll(async () => { await server?.close(); await rm(directory, { recursive: true, force: true }); });
@@ -576,4 +576,207 @@ test("LAN, Tailscale, and VPS invites exclude Cloudflare for v1.6.0 compatibilit
   const cfPayload = await decodeFor(cfUrl, cfUrl);
   expect(cfPayload.routes).toEqual([{ name: "Cloudflare", url: cfUrl }]);
   expect(vpsPayload.routes).not.toEqual(cfPayload.routes);
+});
+
+test("pre-QR TLS self-check conflict hides QR without minting an invite, and retry unblocks after resolution", async ({ page }) => {
+  await add(page, "TS", {
+    key: keyA,
+    hostRouteSelfCheckAvailable: true,
+    view: {
+      routes: [managed({ name: "Tailscale", url: tailnet, certificateAuthority: ca })],
+      tailscale: { enabled: true, listening: true },
+    },
+    selfCheck: {
+      results: [{
+        url: tailnet,
+        name: "Tailscale",
+        port: 8788,
+        ok: false,
+        reason: "tailscale_serve_conflict",
+        conflict: true,
+      }],
+    },
+  });
+  await show(page, "TS", true);
+  const warning = page.locator(".device-invite-tls-warning");
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText("8788");
+  await expect(warning).toContainText("Tailscale Serve");
+  await expect(qr(page)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "复制连接信息", exact: true })).toHaveCount(0);
+  const blockedLog = await calls(page);
+  expect(blockedLog.http.some(call => call.path === HOST_ROUTE_SELF_CHECK_PATH)).toBe(true);
+  expect(blockedLog.http.filter(call => call.path === PAIRING_INVITES_PATH && call.method === "POST")).toEqual([]);
+
+  // Resolve the conflict on the host and click "重新检查" -> QR appears and invite is minted once.
+  await page.evaluate((url) => window.inviteFixture.update("TS", {
+    selfCheck: { results: [{ url, name: "Tailscale", port: 8788, ok: true, reason: "ok", conflict: false }] },
+  }), tailnet);
+  await page.getByRole("button", { name: "重新检查", exact: true }).click();
+  await expect(warning).toHaveCount(0);
+  const payload = await scanned(page);
+  expect(payload.routes).toEqual([{ name: "Tailscale", url: tailnet, certificateAuthority: ca }]);
+  const recoveredLog = await calls(page);
+  expect(recoveredLog.http.filter(call => call.path === PAIRING_INVITES_PATH && call.method === "POST")).toHaveLength(1);
+});
+
+test("pre-QR TLS self-check timeout or unreachable shows caution without blocking QR", async ({ page }) => {
+  for (const reason of ["timeout", "unreachable"] as const) {
+    const label = `caution-${reason}`;
+    await add(page, label, {
+      key: keyA,
+      hostRouteSelfCheckAvailable: true,
+      view: {
+        routes: [managed({ name: "Tailscale", url: tailnet, certificateAuthority: ca })],
+        tailscale: { enabled: true, listening: true },
+      },
+      selfCheck: {
+        results: [{
+          url: tailnet,
+          name: "Tailscale",
+          port: 8788,
+          ok: false,
+          reason,
+          conflict: false,
+        }],
+      },
+    });
+    await show(page, label);
+    const payload = await scanned(page);
+    expect(payload.routes).toEqual([{ name: "Tailscale", url: tailnet, certificateAuthority: ca }]);
+    await expect(page.getByRole("status").filter({ hasText: "8788" })).toContainText("Tailscale Serve");
+    await expect(page.locator(".device-invite-tls-warning")).toHaveCount(0);
+  }
+});
+
+test("conflicted direct routes are excluded from multi-address v2 QR payloads", async ({ page }) => {
+  const lan2 = "https://192.168.10.21:8788";
+  // 2 direct routes where 1 is conflicted -> multi-address option is not offered.
+  await add(page, "ONE_HEALTHY", {
+    key: keyA,
+    hostRouteSelfCheckAvailable: true,
+    view: {
+      routes: [
+        managed({ name: "Direct", url: lan, certificateAuthority: ca }),
+        managed({ name: "Tailscale", url: tailnet, certificateAuthority: ca }),
+      ],
+      lan: { enabled: true, listening: true },
+      tailscale: { enabled: true, listening: true },
+    },
+    selfCheck: {
+      results: [
+        { url: lan, name: "Direct", port: 8788, ok: true, reason: "ok", conflict: false },
+        { url: tailnet, name: "Tailscale", port: 8788, ok: false, reason: "tailscale_serve_conflict", conflict: true },
+      ],
+    },
+  });
+  await show(page, "ONE_HEALTHY", true);
+  await scanned(page);
+  await expect(page.getByLabel("加入多个候选地址（仅适用于高于 1.6.0 的 App）")).toHaveCount(0);
+
+  // 3 direct routes (2 healthy + 1 conflicted) -> v2 payload includes only the 2 healthy direct routes.
+  await add(page, "TWO_HEALTHY", {
+    key: keyB,
+    hostRouteSelfCheckAvailable: true,
+    view: {
+      routes: [
+        managed({ name: "Direct", url: lan, certificateAuthority: ca }),
+        managed({ name: "Direct", url: lan2, certificateAuthority: ca }),
+        managed({ name: "Tailscale", url: tailnet, certificateAuthority: ca }),
+        shared({ name: "VPS", url: relay }),
+      ],
+      lan: { enabled: true, listening: true },
+      tailscale: { enabled: true, listening: true },
+    },
+    selfCheck: {
+      results: [
+        { url: lan, name: "Direct", port: 8788, ok: true, reason: "ok", conflict: false },
+        { url: lan2, name: "Direct", port: 8788, ok: true, reason: "ok", conflict: false },
+        { url: tailnet, name: "Tailscale", port: 8788, ok: false, reason: "tailscale_serve_conflict", conflict: true },
+      ],
+    },
+  });
+  await show(page, "TWO_HEALTHY", true);
+  await scanned(page);
+  const several = page.getByLabel("加入多个候选地址（仅适用于高于 1.6.0 的 App）");
+  await expect(several).toBeVisible();
+  await several.check();
+  await expect.poll(async () => {
+    const links = await page.evaluate(() => window.inviteFixture.decodeAll());
+    if (links.length !== 1) return undefined;
+    const p = parsePairingLink(links[0]!);
+    return p.kind === "connect" ? { v: p.v, directs: p.routes.filter(r => r.name !== "VPS").map(r => r.url) } : undefined;
+  }).toEqual({ v: 2, directs: [lan, lan2] });
+});
+
+test("useDesktopHostAccess surfaces conflict with port recovery and preserves partial routeConflicts across onReady handoff", async ({ page }) => {
+  const tsIpv6 = "fd7a:115c:a1e0::1";
+  const tsIpv6Url = `https://[${tsIpv6}]:8788`;
+  const conflictOn24567: HostRouteSelfCheckEntry = {
+    url: "https://100.64.0.1:24567",
+    name: "Tailscale",
+    port: 24567,
+    ok: false,
+    reason: "tailscale_serve_conflict",
+    conflict: true,
+  };
+  const partialConflict: HostRouteSelfCheckEntry = {
+    url: tailnet,
+    name: "Tailscale",
+    port: 8788,
+    ok: false,
+    reason: "tailscale_serve_conflict",
+    conflict: true,
+  };
+
+  await page.evaluate(() => window.inviteFixture.preparation(["192.168.10.20"], 0, {
+    failError: "desktop_host_operation_failed|exit=1|reason=tailscale_serve_conflict",
+  }));
+  await add(page, "LOCAL_TS", {
+    key: keyA,
+    hostRouteSelfCheckAvailable: true,
+    identityRoutes: [{ name: "Direct", url: "http://127.0.0.1:8787" }, { name: "VPS", url: relay }],
+    view: { routes: [] },
+    selfCheck: { results: [conflictOn24567] },
+  });
+  await show(page, "LOCAL_TS", true);
+  await page.getByText("其他连接方式", { exact: true }).click();
+  await page.getByRole("button", { name: "设置其他连接方式", exact: true }).click();
+  await page.getByRole("button", { name: "Tailscale 异地连接", exact: true }).click();
+
+  // 1. Full conflict during desktop_host("tailscale") recovers exact port 24567 from self-check endpoint.
+  await page.getByRole("button", { name: "生成 Tailscale 二维码", exact: true }).click();
+  const conflictAlert = page.getByRole("alert");
+  await expect(conflictAlert).toBeVisible();
+  await expect(conflictAlert).toContainText("24567");
+  await expect(conflictAlert).toContainText("Tailscale Serve");
+  await expect(qr(page)).toHaveCount(0);
+
+  // 2. Retry succeeds on IPv6 while IPv4 still conflicts -> onReady hands off to DeviceInviteCode AND preserves routeConflicts alert!
+  await page.evaluate(([ipv6, conflict]) => {
+    window.inviteFixture.preparation(["192.168.10.20"], 1, {
+      tailscaleAddresses: [ipv6],
+      routeConflicts: [conflict],
+    });
+    window.inviteFixture.update("LOCAL_TS", {
+      selfCheck: { results: [{ url: `https://[${ipv6}]:8788`, name: "Tailscale", port: 8788, ok: true, reason: "ok", conflict: false }] },
+    });
+  }, [tsIpv6, partialConflict] as const);
+  await page.getByRole("button", { name: "生成 Tailscale 二维码", exact: true }).click();
+  await expect(page.getByText("其他连接方式", { exact: true })).toBeVisible();
+  const handedOff = await scanned(page);
+  expect(handedOff.routes[0]?.url).toBe(tsIpv6Url);
+  const partialAlert = page.getByRole("alert");
+  await expect(partialAlert).toBeVisible();
+  await expect(partialAlert).toContainText("8788");
+  await expect(partialAlert).toContainText("Tailscale Serve");
+  await expect(page.getByText("1 个地址暂未就绪，已显示可用地址。", { exact: true })).toBeVisible();
+
+  // 3. Switching away to VPS relay hides the partial Tailscale conflict alert; switching back restores it.
+  const selector = page.getByRole("combobox", { name: /^新设备通过什么网络连接/ });
+  await selector.selectOption(relay);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect((await scanned(page)).routes).toEqual([{ name: "VPS", url: relay }]);
+  await selector.selectOption(tsIpv6Url);
+  await expect(page.getByRole("alert")).toContainText("8788");
 });

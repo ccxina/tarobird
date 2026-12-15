@@ -20,6 +20,7 @@ export function platformName(platform: string): string {
     case "web": return t("浏览器或其他客户端");
     case "macos": return "Mac";
     case "windows": return "Windows";
+    case "linux": return "Linux";
     case "ios": return "iPhone / iPad";
     case "android": return "Android";
     default: return t("其他设备");

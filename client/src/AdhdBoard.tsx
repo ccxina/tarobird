@@ -30,7 +30,6 @@ const AdhdBrowserDock = lazy(() => import("./AdhdBrowserDock.js").then(module =>
 
 export type AdhdSidebarOptions = {
   query: string; focused?: AdhdPaneRef; visible: boolean;
-  renderGroups: (hosts: AdhdHost[]) => ReactNode;
   selection: (hostId: string, registrationId: string) => ConversationSelection;
   select: (pane: AdhdPaneRef) => void;
 };
@@ -346,7 +345,7 @@ export function AdhdBoard({ navigationRejected, busNavigation, obscured = false,
         <SidebarLayoutSwitch value={preferences.sidebarLayout} change={layout => leave(layout)} adhd={{ active: true, open: () => {}, disabled: locked || saving || !!pendingLeave, reason: locked ? blockedTip : undefined }}/>
       </SidebarOverviewContext.Provider>
       <div className="adhd-picker-list">{renderConversations({ query: searchText, visible: !compact,
-        renderGroups: scopedHosts => <AgentBusList hosts={scopedHosts} visible={!compact} selected={busSelection} open={selectBus} create={() => { const target = scopedHosts.find(host => host.host.id === toolHost?.host.id) ?? scopedHosts.find(host => host.connection && !host.blocked && host.host.state === "ready"); if (target) { if (busSelection?.registrationId === target.host.registrationId && !busSelection.workspaceId) setBusOpen(true); else selectBus(target); } }}/>, focused: board.panes.find(pane => adhdPaneKey(pane) === focused), select: pane => ready && add(pane), selection: (hostId, registrationId) => ({
+        focused: board.panes.find(pane => adhdPaneKey(pane) === focused), select: pane => ready && add(pane), selection: (hostId, registrationId) => ({
         selected: new Set(board.panes.filter(pane => pane.hostId === hostId && pane.registrationId === registrationId).map(pane => pane.conversationId)), ready,
         key: conversationId => adhdPaneKey({ hostId, registrationId, conversationId }),
         topics: {
@@ -394,6 +393,8 @@ export function AdhdBoard({ navigationRejected, busNavigation, obscured = false,
     </main>
     {browserOpened && <Suspense fallback={null}><AdhdBrowserDock visible={browserOpen && !compact && !obscured && browserLayout !== "pending"} close={closeBrowser}/></Suspense>}
     <div ref={busDock} className={`agent-bus-dock ${busOpen ? "is-open" : ""}`} aria-hidden={!busOpen} inert={!busOpen}>
+      {/* Team work's 旧版 Agent Bus is the only way in, so saved Buses are listed here rather than in the sidebar. */}
+      {busHost && busSelection && <AgentBusList hosts={hosts} visible={busOpen && !compact} selected={busSelection} open={selectBus} create={toolHost && (() => { if (busSelection.registrationId === toolHost.host.registrationId && !busSelection.workspaceId) setBusOpen(true); else selectBus(toolHost); })}/>}
       {busHost && busSelection && <AgentBusPanel key={`${busSelection.registrationId}/${busSelection.workspaceId ?? "new"}`} host={busHost} hosts={toolHosts} workspaceId={busSelection.workspaceId} visible={busOpen && !compact} close={closeBus} selectHost={host => selectBus(host)} guard={busGuardChanged} changed={busChanged} reveal={revealBus} focusMember={conversationId => {
         const memberHost = hosts.find(item => item.host.registrationId === busSelection.registrationId);
         if (!memberHost || memberHost.blocked) return;

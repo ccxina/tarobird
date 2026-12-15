@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUp, Check, Folder, FolderOpen, FolderPlus, Home, LoaderCircle, Plus, Search, Trash2, X } from "lucide-react";
 import {
   addSavedWorkspaceResultSchema,
@@ -8,6 +8,8 @@ import {
   type SavedWorkspace,
   type WorkspaceBrowseResult,
 } from "../../src/client-protocol/saved-workspaces.js";
+import { LocalHostKeyContext } from "./bot-message-hosts.js";
+import { invoke, isElectron } from "./desktop-bridge.js";
 import type { HubConnection } from "./connection.js";
 import { HubHttpError } from "./http-error.js";
 import { formatList, t, useLocale } from "./i18n.js";
@@ -68,6 +70,50 @@ export function useSavedWorkspaces(connection: HubConnection, enabled: boolean) 
     }
   }, [connection]);
   return { items, loading, error, reload, add, remove };
+}
+
+/** A native folder belongs to the desktop running this window, never to a paired remote Host. */
+export function useWorkspaceFolderPicker(connection: HubConnection, disabled: boolean, path: string, onPick: (folder: string) => void) {
+  const localKey = useContext(LocalHostKeyContext);
+  const native = isElectron() && !!localKey && connection.identity.hubPublicKey === localKey;
+  const [seed, setSeed] = useState<{ connection: HubConnection; path?: string }>();
+  const browse = seed?.connection === connection ? seed : undefined;
+  const [choosing, setChoosing] = useState(false);
+  const pending = useRef<symbol | null>(null);
+
+  // A sheet can outlive its form, a Host change, a permission change or a newer path edit.
+  useLayoutEffect(() => {
+    setChoosing(false);
+    return () => { pending.current = null; };
+  }, [connection, localKey, disabled, path]);
+
+  const close = () => setSeed(undefined);
+  const toggle = async () => {
+    if (disabled || pending.current) return;
+    if (browse) return close();
+    const browseHost = () => setSeed({ connection, path: path.trim() || undefined });
+    if (!native) return browseHost();
+    const epoch = connection.sessionEpoch;
+    const request = Symbol();
+    pending.current = request;
+    setChoosing(true);
+    // Cancel returns null. Only a failed/older desktop bridge should open the Host browser instead.
+    const picked = await invoke<string | null>("desktop_pick_workspace").catch(() => undefined);
+    if (pending.current !== request) return;
+    pending.current = null;
+    setChoosing(false);
+    if (connection.sessionEpoch !== epoch || connection.isClosed || connection.isReadOnly
+      || connection.identity.hubPublicKey !== localKey || connection.state.status !== "online"
+      || connection.state.user?.role !== "owner" || !connection.state.savedWorkspacesAvailable) return;
+    if (picked === undefined) browseHost();
+    else if (picked) onPick(picked);
+  };
+  const buttonProps = {
+    onClick: toggle,
+    "aria-haspopup": native && !browse ? "dialog" as const : undefined,
+    "aria-expanded": native && !browse ? undefined : !!browse,
+  };
+  return { browse, choosing, buttonProps, close };
 }
 
 /** Shared Host-side folder browser powered by `/api/workspaces/browse`.
@@ -232,17 +278,10 @@ export function WorkspaceAddForm({
   const [alias, setAlias] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [browsing, setBrowsing] = useState(false);
-  const [browseSeed, setBrowseSeed] = useState<{ key: number; path?: string }>({ key: 0 });
-
-  const toggleBrowse = () => {
-    if (browsing) {
-      setBrowsing(false);
-      return;
-    }
-    setBrowseSeed(old => ({ key: old.key + 1, path: folderPath.trim() || undefined }));
-    setBrowsing(true);
-  };
+  const picker = useWorkspaceFolderPicker(connection, disabled || saving, folderPath, picked => {
+    setFolderPath(picked);
+    setError("");
+  });
 
   const savePath = async (targetPath: string, targetName?: string) => {
     const cleaned = targetPath.trim();
@@ -256,7 +295,7 @@ export function WorkspaceAddForm({
       }));
       setFolderPath("");
       setAlias("");
-      setBrowsing(false);
+      picker.close();
       await onAdded(res.workspace);
     } catch (e) {
       setError(savedWorkspaceAddError(e));
@@ -280,9 +319,9 @@ export function WorkspaceAddForm({
           onChange={e => setFolderPath(e.target.value)}
           onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void savePath(folderPath, alias); } }}
         />
-        <button type="button" className="workspace-browse-toggle" disabled={disabled || saving} onClick={toggleBrowse}>
+        <button type="button" className="workspace-browse-toggle" disabled={disabled || saving || picker.choosing} {...picker.buttonProps}>
           <FolderOpen size={15} aria-hidden="true" />
-          <span>{browsing ? t("收起目录") : t("浏览目录")}</span>
+          <span>{picker.browse ? t("收起目录") : t("浏览目录")}</span>
         </button>
       </div>
       <div className="workspace-add-meta">
@@ -308,11 +347,10 @@ export function WorkspaceAddForm({
           </button>
         </div>
       </div>
-      {browsing && (
+      {picker.browse && (
         <HostFolderBrowser
-          key={browseSeed.key}
           connection={connection}
-          initialPath={browseSeed.path}
+          initialPath={picker.browse.path}
           disabled={disabled || saving}
           actionLabel={t("添加")}
           onPick={(picked) => savePath(picked, alias)}

@@ -50,7 +50,7 @@ import { DEFAULT_APPROVAL_MODE, normalizeApprovalMode } from "../state/approval-
 import { readValidatedConfigFile, resolveEngineOverride, type EngineOverride } from "../state/instance-config.js";
 import { detectImageMediaTypeFromFile, normalizeImageFileName } from "../runtime/image-media.js";
 import { renderPrivateTurnInstructions } from "./turn-instructions.js";
-import { DeepSeekHarnessRunFailure } from "./deepseek-harness-failure.js";
+import { DeepSeekHarnessRunFailure, safeDeepSeekFailureMessage } from "./deepseek-harness-failure.js";
 import type { DeepSeekAppToolBinding } from "./deepseek-app-tools.js";
 
 export const DEEPSEEK_HARNESS_TURN_TIMEOUT_MS = 6 * 60 * 60_000;
@@ -2546,9 +2546,10 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
       // settles), and error/structured-only diagnostics arrive only on the
       // parent's authoritative `subagent-settled` notice.
       const reason = asRecord(data.reason);
-      const errorDetail = stringValue(asRecord(reason?.error)?.message)?.trim();
+      const failure = asRecord(reason?.error);
+      const errorDetail = stringValue(failure?.message)?.trim();
       if (errorDetail && !sub.finalText) {
-        sub.progress = errorDetail.slice(0, 500);
+        sub.progress = safeDeepSeekFailureMessage(errorDetail, failure?.code).slice(0, 500);
       }
     }
   }
@@ -3465,7 +3466,10 @@ export class DeepSeekHarnessAdapter implements CodexAdapter {
   private armOfficeToolTimeout(pending: PendingTurn, callId: string, name: string): void {
     const limit = this.gateway.officeToolTimeoutMs;
     if (pending.settled || pending.settling || pending.timeoutsDisabled || pending.officeToolTimers.has(callId) || pending.officeApprovalWaits.has(callId)
-      || !["office_render", "office_convert", "office_recalculate"].includes(name)
+      || ![
+        "office_render", "office_convert", "office_recalculate",
+        "document_render", "document_convert", "document_recalculate",
+      ].includes(name)
       || typeof limit !== "number" || !Number.isSafeInteger(limit) || limit <= 0 || limit > 2_147_483_647) return;
     const timer = setTimeout(() => {
       if (pending.officeToolTimers.get(callId) !== timer) return;

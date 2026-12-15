@@ -7,3 +7,7 @@ export const WorkbenchContext = createContext<{
   openBrowser(url: string): Promise<void>;
   openImage(file: File, attachmentId?: string): Promise<void>;
 } | undefined>(undefined);
+
+/** Attaches a single chat image directly to the active conversation's composer draft.
+ * Returns undefined on success, or a localized error message if rejected. */
+export const ImageQuoteContext = createContext<((file: File) => string | undefined) | undefined>(undefined);

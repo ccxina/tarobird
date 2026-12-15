@@ -254,8 +254,10 @@ describe("classifyFailure auth detection", () => {
 });
 
 describe("classifyFailure specificity", () => {
-  it("explains malformed DeepSeek tool input without claiming a crash or inviting automatic replay", () => {
-    const error = new Error("DeepSeek Harness agent failed: DeepSeek Messages stream: tool input is invalid JSON\nprivate-tool-arguments-must-not-render");
+  it.each([
+    ["legacy diagnostic", new Error("DeepSeek Harness agent failed: DeepSeek Messages stream: tool input is invalid JSON\nprivate-tool-arguments-must-not-render")],
+    ["native failure code", new DeepSeekHarnessRunFailure("Tool call \"write\": invalid JSON with 401\n\nReceived arguments:\nprivate-tool-arguments-must-not-render", "turn-end", "error", { code: "INVALID_TOOL_ARGUMENTS" })],
+  ] as const)("explains malformed DeepSeek tool input without inviting automatic replay (%s)", (_case, error) => {
     const category = classifyFailure(error);
     expect(category).toBe("engine-tool-input");
     expect(getBusErrorSemantics(category)).toEqual({ code: "engine_tool_input", retryable: false });
@@ -266,7 +268,7 @@ describe("classifyFailure specificity", () => {
       expect(text).toContain(locale === "zh" ? "核对已执行操作" : "Review completed operations");
       expect(text).toContain(locale === "zh" ? "无需重启实例" : "No instance restart is needed");
       expect(text).not.toContain("private-tool-arguments");
-      expect(text).toBe(renderCategorizedErrorMessage(category, error.message, locale, "deepseek"));
+      expect(text).toContain(renderCategorizedErrorMessage(category, error.message, locale, "deepseek"));
       // Invalid output does not establish an unhealthy CLI or exhaust its quota.
       expect(renderedEngineFailure(text)).toBeUndefined();
     }
@@ -274,9 +276,23 @@ describe("classifyFailure specificity", () => {
 
   it("limits malformed-tool classification to the specific DeepSeek provider diagnostic", () => {
     expect(classifyFailure("DeepSeek Messages stream: tool input is invalid JSON")).toBe("engine-tool-input");
-    for (const message of ["tool input is invalid JSON", "Invalid JSON in config.json", "DeepSeek Harness agent failed: other failure", "Tool echoed: DeepSeek Messages stream: tool input is invalid JSON"]) {
+    for (const message of ["tool input is invalid JSON", "Invalid JSON in config.json", "DeepSeek Harness agent failed: other failure", "Tool echoed: DeepSeek Messages stream: tool input is invalid JSON", "Provider returned INVALID_TOOL_ARGUMENTS"]) {
       expect(classifyFailure(new Error(message))).not.toBe("engine-tool-input");
     }
+    const replyStream = new DeepSeekHarnessRunFailure("Follow lost", "reply-stream", "error", { code: "INVALID_TOOL_ARGUMENTS" });
+    expect(replyStream.code).toBeUndefined();
+    expect(classifyFailure(replyStream)).not.toBe("engine-tool-input");
+  });
+
+  it("redacts malformed tool arguments from an unconfirmed DeepSeek agent error", () => {
+    const error = new DeepSeekHarnessRunFailure(
+      "DeepSeek Harness agent failed: Tool call \"write\": Tool arguments must be a JSON object\n\nReceived arguments:\nsynthetic private argument 401",
+      "agent-error", "unconfirmed",
+    );
+    expect(error.message).not.toContain("synthetic private argument");
+    expect(error.code).toBeUndefined();
+    expect(classifyFailure(error)).toBe("unknown");
+    expect(renderCoreUserFacingError(error, "engine", "en")).toContain("turn outcome is unconfirmed");
   });
 
   it("classifies named DeepSeek Harness backend failures as engine-cli", () => {
@@ -453,8 +469,11 @@ describe("classifyFailure specificity", () => {
     expect(getBusErrorSemantics("engine-busy")).toEqual({ code: "engine_busy", retryable: true });
   });
 
-  it.each(["zh", "en"] as const)("explains an Office stall in %s without advising timeout opt-out", locale => {
-    const error = new Error("DeepSeek Harness turn timed out after 10 minutes waiting for office_render; check the host for a permission prompt");
+  it.each([
+    ["office_render", "zh"], ["office_render", "en"],
+    ["document_convert", "zh"], ["document_recalculate", "en"],
+  ] as const)("explains a %s stall in %s without advising timeout opt-out", (tool, locale) => {
+    const error = new Error(`DeepSeek Harness turn timed out after 10 minutes waiting for ${tool}; check the host for a permission prompt`);
     expect(classifyFailure(error)).toBe("engine-timeout");
     for (const text of [renderCoreUserFacingError(error, "engine", locale), renderCategorizedErrorMessage("engine-timeout", error.message, locale)]) {
       expect(text).toContain("10");

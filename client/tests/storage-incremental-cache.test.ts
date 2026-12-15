@@ -240,7 +240,7 @@ vi.mock("../src/attachment-disk-cache.js", () => ({
 }));
 
 import { ClientCache } from "../src/storage.js";
-import { unreadTargetId } from "../src/conversation-inbox.js";
+import { buildRecentRows, unreadTargetId, type InboxHost } from "../src/conversation-inbox.js";
 
 function userMessage(id: string, conversationId: string, createdAt: number, text: string, version = 1): Message {
   return {
@@ -312,6 +312,28 @@ describe("ClientCache incremental history cache & fail-closed invalidations", ()
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("ranks a completed reply by its content event without promoting drafts or turn state", async () => {
+    const cache = new ClientCache("db-recent-content");
+    const old: Conversation = { id: "old", title: "Old", type: "direct", ownerId: "owner", botIds: ["bot_1"], archived: false, createdAt: 1 };
+    const newer = { ...old, id: "new", title: "New", createdAt: 2 };
+    const rank = async () => buildRecentRows([{
+      id: "host", name: "Host", connection: {} as InboxHost["connection"],
+      conversations: [old, newer], activity: await cache.activity(), pins: [], bots: [],
+    }]).map(row => [row.conversation.id, row.sortAt]);
+    try {
+      const reply = botMessage("reply", old.id, 10, "In progress");
+      await cache.apply(messageEvent(old.id, 1, "message.created", reply));
+      await cache.apply(messageEvent(newer.id, 1, "message.created", userMessage("sent", newer.id, 20, "Newer message")));
+      await cache.saveDraft(old.id, "Unsent draft");
+      await cache.apply({ v: 1, type: "event", kind: "turn.state", conversationId: old.id, seq: 2, at: 30, payload: { phase: "thinking" } }, "owner");
+      expect(await rank()).toEqual([["new", 20], ["old", 10]]);
+
+      await cache.apply(messageEvent(old.id, 3, "message.updated", { ...reply, status: "complete", version: 2 }, 40));
+      expect((await cache.activity()).old).toMatchObject({ lastMessageAt: 10, at: 40 });
+      expect(await rank()).toEqual([["old", 40], ["new", 20]]);
+    } finally { cache.close(); }
   });
 
   it("opens the newest unread topic even after a newer user message or stream elsewhere", async () => {

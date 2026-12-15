@@ -6,6 +6,7 @@ import { HubServer } from "../../src/hub/server.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
 import { openSettings, closeSettings } from "./fixtures/settings.js";
+import { openWebPageFromStart } from "./fixtures/side-panel.js";
 
 test.use({ serviceWorkers: "block" });
 async function fixture(page: Page, english = false, legacy = false, options: { recoveredPreview?: boolean; settingsUnavailable?: boolean } = {}) {
@@ -55,10 +56,10 @@ async function fixture(page: Page, english = false, legacy = false, options: { r
     }});
   }, { legacy, options });
   if (english) { await openSettings(page,"general"); await page.locator("#language").selectOption("en"); await closeSettings(page,true); }
-  await page.getByRole("button", { name: english ? "Workbench" : "工作台", exact: true }).click();
+  await page.getByRole("button", { name: english ? "Side panel" : "侧边栏", exact: true }).click();
   const wb=page.getByRole("complementary",{name:english?"Workbench":"工作台",exact:true});
   if (options.recoveredPreview) await wb.getByRole("tab",{name:"已恢复网页",exact:true}).click();
-  else { await wb.getByRole("button", {name:english?"Webpage":"网页",exact:true}).click(); await expect(wb.getByRole("tab",{name:"示例网页 1",exact:true})).toBeVisible(); }
+  else { await openWebPageFromStart(page); await expect(wb.getByRole("tab",{name:"示例网页 1",exact:true})).toBeVisible({timeout:10_000}); }
   return {wb, conversationId:conversation.id, close:async()=>{await page.close();await hub.close();await rm(directory,{recursive:true,force:true});}};
 }
 const current = (page:Page,name="示例网页 1") => page.getByRole("tabpanel",{name,exact:true});
@@ -87,7 +88,7 @@ test("page menu exposes tools without password import; find keeps the page targe
 test("zoom and device preview apply only to their split page and can be reset",async({page},info)=>{
   const f=await fixture(page);
   try{
-    await f.wb.getByRole("button",{name:"新建内容",exact:true}).click();await f.wb.getByRole("button",{name:"新建网页",exact:true}).click();
+    await openWebPageFromStart(page);
     await f.wb.getByRole("button",{name:"分屏",exact:true}).click();
     // Splitting first asks which tabs to show (3e597a0); the new page is preselected.
     const picker=page.getByRole("dialog",{name:"选择分屏标签",exact:true});await picker.getByRole("checkbox",{name:"示例网页 1",exact:true}).check();await picker.getByRole("button",{name:"应用分屏",exact:true}).click();
@@ -156,7 +157,7 @@ test("PDF saving, cancellation and late screenshot completion do not claim succe
     await page.evaluate(()=>{(window as any).pageToolsFixture.cancelSave=false;(window as any).pageToolsFixture.holdSave=true;});
     menu=await tools(page);await menu.getByRole("button",{name:"保存网页截图…",exact:true}).click();
     await expect.poll(()=>page.evaluate(()=>typeof (window as any).pageToolsFixture.releaseSave)).toBe("function");
-    await f.wb.getByRole("button",{name:"新建内容",exact:true}).click();await f.wb.getByRole("button",{name:"新建网页",exact:true}).click();await expect(current(page)).toBeHidden();
+    await openWebPageFromStart(page);await expect(current(page)).toBeHidden();
     await page.evaluate(()=>(window as any).pageToolsFixture.releaseSave());await expect(current(page,"示例网页 2").getByText("截图已保存",{exact:true})).toHaveCount(0);
     await f.wb.getByRole("tab",{name:"示例网页 1",exact:true}).click();await expect(current(page).getByText("截图已保存",{exact:true})).toHaveCount(0);
   }finally{await f.close();}
@@ -231,4 +232,36 @@ test("settings broadcasts sync untouched fields without re-enabling history or l
     await expect(dialog.getByRole("combobox",{name:"地址栏搜索引擎",exact:true})).toHaveValue("duckduckgo");await expect(dialog.getByRole("combobox",{name:"新网页的默认缩放",exact:true})).toHaveValue("1.5");await expect(dialog.getByText(/设置已在其他位置更新/)).toBeVisible();
     await dialog.getByRole("button",{name:"保存",exact:true}).click();expect(await page.evaluate(()=>(window as any).pageToolsFixture.calls.findLast((c:any)=>c.action==='settings_set').settings)).toEqual({searchEngine:"duckduckgo",defaultZoom:1.5,recordHistory:false});
   }finally{await f.close();}
+});
+
+test("side panel address bar only navigates and the file button uses the pinned file tab", async ({ page }) => {
+  const f = await fixture(page);
+  try {
+    await f.wb.getByRole("button", { name: "新标签页", exact: true }).click();
+    const home = f.wb.locator(".side-panel-start");
+    const address = home.getByRole("textbox", { name: "输入网址" });
+    const opened = () => page.evaluate(() => (window as any).pageToolsFixture.calls.filter((call: any) => call.action === "open").map((call: any) => call.url));
+    const before = await opened();
+    await address.click();
+    await expect(home.locator(".side-panel-search")).toHaveCSS("box-shadow", "none");
+    await address.fill("project notes");
+    await address.press("Enter");
+    await expect(home.getByRole("alert")).toBeVisible();
+    expect(await opened()).toEqual(before);
+    await address.fill("youtube.com");
+    await expect(address).toHaveCSS("outline-style", "none");
+    await expect(address).toHaveCSS("box-shadow", "none");
+    await expect(home.locator(".side-panel-search")).toHaveCSS("box-shadow", "none");
+    await address.press("Enter");
+    await expect.poll(opened).toEqual([...before, "https://youtube.com/"]);
+    await expect(home).toBeHidden();
+    await f.wb.getByRole("button", { name: "新标签页", exact: true }).click();
+    await expect(home.locator(".side-recents")).toHaveCount(0);
+    await home.getByRole("button", { name: "搜索文件", exact: true }).click();
+    const filter = page.getByRole("searchbox", { name: "筛选文件" });
+    await expect(filter).toBeFocused();
+    await expect(filter).toHaveCSS("outline-style", "none");
+    await expect(page.locator(".wf-search:visible")).toHaveCSS("box-shadow", "none");
+    expect(await opened()).toEqual([...before, "https://youtube.com/"]);
+  } finally { await f.close(); }
 });

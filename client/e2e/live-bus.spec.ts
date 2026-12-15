@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { HubServer } from "../../src/hub/server.js";
 import { readRegistry } from "../../src/bus/bus-registry.js";
+import { readCollaboration, saveCollaboration } from "../../src/hub/collaboration.js";
 import { blocksText } from "../../src/client-protocol/index.js";
 
 test("real configured Bus peers answer group ask, fan, chain, verify and obey phone stop", async ({ page, browser }, info) => {
@@ -47,23 +48,13 @@ child.on('error', () => process.exit(1)); child.on('exit', (code) => process.exi
     const [main, beta, gamma] = bots;
     await expect.poll(async () => (await hub.store.bots("owner")).filter((bot) => bot.online).length).toBe(3);
     await pair(page);
-    // Enable the native Bus through the same owner UI used on desktop/phone.
-    // Only isolated fixture Bots are selected, then their idle workers restart.
+    // 运行状态 no longer offers 协作设置 (#847), so the native Bus is enabled on
+    // the Host for the isolated fixture Bots only, then their idle workers restart.
     for (const bot of bots) {
-      await clickAppAction(page, "运行状态", page.getByRole("button", { name: "运行状态", exact: true }));
-      await page.locator(".operation-bot").filter({ hasText: bot.name }).getByRole("button", { name: "协作设置", exact: true }).click();
-      await page.getByLabel("启用多 Bot 协作", { exact: true }).check();
-      for (const peer of bots.filter((peer) => peer.id !== bot.id)) await page.getByRole("checkbox", { name: peer.name, exact: true }).check();
-      if (bot.id === main!.id) {
-        for (const peer of [beta!, gamma!]) {
-          await page.getByRole("combobox", { name: "添加到并行询问", exact: true }).selectOption(peer.id);
-          await page.getByRole("combobox", { name: "添加到串联步骤", exact: true }).selectOption(peer.id);
-        }
-        await page.getByRole("combobox", { name: "复核 Bot", exact: true }).selectOption(gamma!.id);
-      }
-      await page.getByRole("button", { name: "保存协作设置", exact: true }).click(); await expect(page.getByRole("status")).toContainText("协作设置已保存");
-      await page.getByRole("button", { name: "空闲后重启并应用", exact: true }).click(); await expect(page.getByRole("status")).toContainText("已安排空闲后重启");
-      await page.getByRole("button", { name: "关闭运行状态", exact: true }).click();
+      const current = await readCollaboration(hub.botManager!, "owner", bot.id), coordinator = bot.id === main!.id;
+      await saveCollaboration(hub.botManager!, "owner", bot.id, { revision: current.revision, settings: { ...current.settings, enabled: true, peers: bots.filter((peer) => peer.id !== bot.id).map((peer) => peer.id),
+        ...(coordinator ? { parallel: [beta!.id, gamma!.id], chain: [beta!.id, gamma!.id], verifier: gamma!.id } : {}) } });
+      expect((await hub.botManager!.restart(bot.id)).ok).toBe(true);
     }
     await expect.poll(async () => Object.keys((await readRegistry(path.join(root, "hub", "bots"))).instances).length, { timeout: 20_000 }).toBe(3);
     await clickAppAction(page, "新建群组", page.getByRole("button", { name: "新建群组", exact: true }));
@@ -74,17 +65,11 @@ child.on('error', () => process.exit(1)); child.on('exit', (code) => process.exi
     await pair(phone);
     const conversation = (await hub.store.conversations("owner"))[0]!;
     await selectConversation(phone, conversation.title);
+    // The composer button now assigns through Bot messages; Bus commands are
+    // still typed by hand, so send the exact command to the initiating Bot.
     const send = async (text: string) => {
-      const match = text.match(/^\/(ask|fan|chain|verify)\s+([\s\S]+)$/); if (!match) throw new Error("fixture_command_invalid");
-      const mode = match[1]!, input = match[2]!, split = input.indexOf(" ");
-      const target = mode === "ask" ? input.slice(0, split) : undefined, prompt = mode === "ask" ? input.slice(split + 1) : input;
-      await page.getByRole("button", { name: "发起 Bot 协作", exact: true }).click();
-      const dialog = page.getByRole("dialog", { name: "发起 Bot 协作", exact: true });
-      await dialog.getByRole("combobox", { name: "发起 Bot", exact: true }).selectOption(main!.id);
-      await dialog.getByRole("combobox", { name: "协作方式", exact: true }).selectOption(mode);
-      if (target) await dialog.getByRole("combobox", { name: "协作对象", exact: true }).selectOption(target);
-      await dialog.getByRole("textbox", { name: "协作任务", exact: true }).fill(prompt);
-      await dialog.getByRole("button", { name: "发送协作任务", exact: true }).click();
+      if (!/^\/(ask|fan|chain|verify)\s+[\s\S]+$/.test(text)) throw new Error("fixture_command_invalid");
+      await hub.store.sendMessage("owner", { conversationId: conversation.id, clientMsgId: `client_${crypto.randomUUID()}`, text, attachments: [], mentions: [main!.id] });
     };
     const idle = async () => { await expect.poll(async () => (await hub.store.pendingForBot(main!.id)).length).toBe(0); };
     const command = async (text: string, marker: string) => {

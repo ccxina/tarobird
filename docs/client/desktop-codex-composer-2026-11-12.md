@@ -16,9 +16,10 @@ narrow. Paused/offline status and the help control retain their space. The CLI
 visual theme keeps square corners.
 
 The existing `PromptQueue` and `ClaudeSendChoice` remain mounted in the same
-parent and order. Queue remains Codex's default; supplement, stop, draft, focus,
-receipt identity, attachments and keyboard handlers are unchanged. This work
-does not change a dependency, protocol or native bridge.
+parent and order. This layout change preserved the default at the time.
+[Codex direct chats](../entrypoint-map.md#main-entrypoints) now default to
+supplementing a confirmed running task. Users can choose Queue for that task.
+The layout work did not change dependencies, the protocol or the native bridge.
 
 CLI impact: not applicable. This is App presentation only; the Host queue and
 steering APIs and the corresponding CLI commands are unchanged. No release or

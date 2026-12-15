@@ -2,7 +2,7 @@ import { CAPTURE_ORIGIN } from './screen-capture-contract.mjs';
 import { captureAsset } from './screen-capture-host.mjs';
 import { resolveElectronLocale } from './locale.mjs';
 
-const WIDTH = 330, HEIGHT = 26;
+const WIDTH = 330, AUDIO_WIDTH = 390, HEIGHT = 26;
 /** Persistent "being shared" badge on every display that is being viewed or
  * controlled. Never takes focus or mouse input (inactive, click-through panel)
  * and is deliberately capturable: its once-per-second clock is a controlled
@@ -19,7 +19,7 @@ export class ScreenIndicator {
     ses.setPermissionCheckHandler(() => false);
     return (this.#session = ses);
   }
-  /** `items`: [{ deviceName, displayId(nativeId), controlling }] from the service. */
+  /** `items`: [{ deviceName, displayId(nativeId), controlling, audio }] from the service. */
   update(items) {
     const byDisplay = new Map();
     for (const item of items) { const list = byDisplay.get(item.nativeId) ?? []; list.push(item); byDisplay.set(item.nativeId, list); }
@@ -30,10 +30,12 @@ export class ScreenIndicator {
       const display = displays.find(d => String(d.id) === id);
       if (!display) continue;
       if (!this.#since.has(id)) this.#since.set(id, Date.now());
-      const area = display.workArea, x = Math.round(area.x + area.width - WIDTH - 12), y = Math.round(area.y + 6);
+      const audio = list.some(item => item.audio);
+      const width = audio ? AUDIO_WIDTH : WIDTH;
+      const area = display.workArea, x = Math.round(area.x + area.width - width - 12), y = Math.round(area.y + 6);
       let window = this.#windows.get(id);
       if (!window || window.isDestroyed()) {
-        window = new this.electron.BrowserWindow({ x, y, width: WIDTH, height: HEIGHT, show: false, frame: false, transparent: true, resizable: false, movable: false,
+        window = new this.electron.BrowserWindow({ x, y, width, height: HEIGHT, show: false, frame: false, transparent: true, resizable: false, movable: false,
           minimizable: false, maximizable: false, fullscreenable: false, focusable: false, skipTaskbar: true, hasShadow: false, alwaysOnTop: true, type: 'panel',
           webPreferences: { session: this.#ses(), sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: false, spellcheck: false, backgroundThrottling: false } });
         window.setIgnoreMouseEvents(true);
@@ -43,9 +45,10 @@ export class ScreenIndicator {
         window.webContents.on('will-navigate', event => event.preventDefault());
         window.once('ready-to-show', () => { if (!window.isDestroyed()) window.showInactive(); });
         this.#windows.set(id, window);
-      } else window.setBounds({ x, y, width: WIDTH, height: HEIGHT });
+      } else window.setBounds({ x, y, width, height: HEIGHT });
       const hash = new URLSearchParams({ lang: loc, since: String(this.#since.get(id)),
-        names: list.map(item => String(item.deviceName || '').slice(0, 64)).join('\n'), control: list.some(item => item.controlling) ? '1' : '0' });
+        names: list.map(item => String(item.deviceName || '').slice(0, 64)).join('\n'), control: list.some(item => item.controlling) ? '1' : '0',
+        ...(audio ? { audio: '1' } : {}) });
       void window.loadURL(`${CAPTURE_ORIGIN}/indicator.html#${hash}`).catch(() => {});
     }
   }

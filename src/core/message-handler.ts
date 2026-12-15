@@ -8,7 +8,7 @@ import { backgroundTaskBody, backgroundTaskContext, backgroundTaskReplyTo } from
 import { createRunRecord, recordRunEvent } from "./run-record.js";
 import { createSteerSplitCoordinator } from "./steer-split.js";
 import { createScopedRunPresentation, finishScopedRunPresentation } from "./scoped-run-presentation.js";
-import { channelProfile, withChannelProfile } from "./channel-profile.js";
+import { channelProfile, withChannelProfile, withFinalDelivery } from "./channel-profile.js";
 import { hostT } from "../locales/index.js";
 import { workspaceArtifactRoot } from "./artifact-paths.js";
 import { applyGatewayGroupMode, gatewayNativeCommandHelp } from "./platform-policy.js";
@@ -21,12 +21,12 @@ import path from "node:path";
 import type { EngineStreamEvent } from "../codex/adapter.js";
 import { renderCodexWebCitations } from "../runtime/codex-web-citations.js";
 import type { ClaudeNativeGoalReceipt, ClaudeNativeGoalUpdate } from "../codex/claude-native-goal.js";
-import { EngineCancellationUnconfirmedError, EngineSteeringRejectedError, EngineStopTooLateError, EngineTurnCancelledError, EngineNativeInputUnsentError, failedTurnUsage } from "../codex/adapter.js";
+import { EngineCancellationUnconfirmedError, EngineSteeringRejectedError, EngineNativeInputUnsentError, failedTurnUsage } from "../codex/adapter.js";
 import { checkBudgetAvailability, recordBridgeTurnUsage, recordFailedTurnUsage } from "../runtime/bridge-turn.js";
 import type { ChatQueueWaitEvent } from "../runtime/chat-queue.js";
 import type { BridgeTurnLockWaitEvent } from "../runtime/turn-lock.js";
-import { EngineRecoveryTimeoutError } from "../runtime/engine-recovery.js";
 import type { TurnPoolWaitEvent } from "../runtime/turn-pool.js";
+import { classifyCoreTurnTermination, type CoreTurnTermination } from "./turn-termination.js";
 import { engineEventTimelineMetadata, shouldPersistEngineTimelineEvent } from "../runtime/timeline-events.js";
 import { FileWorkflowStore } from "../state/file-workflow-store.js";
 import {
@@ -246,44 +246,7 @@ function isWholeResponseFileBlockText(text: string): boolean {
   );
 }
 
-type CoreTurnTermination =
-  | { kind: "interrupted" }
-  | { kind: "idle_timeout"; minutes: number }
-  | { kind: "runtime_limit"; minutes: number }
-  | { kind: "error" };
-
-/**
- * Classify why an engine turn ended in error so the run card can show the
- * right terminal marker: user/stop interruption, an idle-timeout auto-stop
- * (the adapter kills a turn that goes silent for N minutes), a configured
- * elapsed runtime-limit stop, or a real error.
- */
-// Exported for focused testing: this predicate is what feeds the reaction layer's
-// `isFailure` gate. A turn ended by the user (/stop, abort), the idle watchdog,
-// or an elapsed runtime limit must not classify as a crash ("error").
-export function classifyCoreTurnTermination(error: unknown, signal: AbortSignal | undefined): CoreTurnTermination {
-  if (error instanceof EngineCancellationUnconfirmedError || error instanceof EngineStopTooLateError || error instanceof EngineRecoveryTimeoutError) return { kind: "error" };
-  if (error instanceof EngineTurnCancelledError) return { kind: "interrupted" };
-  const text = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
-  const idleMatch = text.match(/inactive after (\d+(?:\.\d+)?)\s*minute/);
-  if (idleMatch) {
-    return { kind: "idle_timeout", minutes: Math.max(0, Math.round(Number.parseFloat(idleMatch[1] ?? "0")) || 0) };
-  }
-  const runtimeLimitMatch = !/waiting for office_(?:render|convert|recalculate);/i.test(text)
-    ? text.match(/\b(?:turn|swarm) timed out after\s+(\d+(?:\.\d+)?)\s*minute/)
-    : null;
-  if (runtimeLimitMatch) {
-    return { kind: "runtime_limit", minutes: Math.max(0, Math.round(Number.parseFloat(runtimeLimitMatch[1] ?? "0")) || 0) };
-  }
-  // "stopped by user" / "task was stopped" are our adapters' explicit user-stop
-  // messages. A bare "aborted" also appears in engine-INTERNAL AbortErrors (e.g.
-  // reconnect exhaustion), so it only counts as a user interruption when the
-  // caller's abort signal actually fired — which `signal?.aborted` covers.
-  if (signal?.aborted || /\b(stopped by user|task was stopped)\b/.test(text)) {
-    return { kind: "interrupted" };
-  }
-  return { kind: "error" };
-}
+export { classifyCoreTurnTermination, type CoreTurnTermination };
 
 function isAwaitedUnmentionedCoreAttachment(
   runtime: CoreServiceRuntime,
@@ -1754,6 +1717,7 @@ async function runNormalizedCoreMessage(
   normalized: CoreNormalizedBridgeMessage,
 ): Promise<boolean> {
   const taskController = normalized.groupTask?.controller ?? normalized.teamworkController;
+  const teamworkInput = Boolean(normalized.teamworkController || normalized.teamworkTurn || normalized.teamworkBackground);
   const cancelBeforeRun = () => {
     if (!taskController?.signal.aborted) return false;
     input.channel.recordTurnOutcome?.({ outcome: "cancelled" });
@@ -2320,6 +2284,7 @@ async function runNormalizedCoreMessage(
         conversationKey: normalized.conversationKey,
         bridgeChatType: normalized.bridgeChatType,
         groupDiscussion: Boolean(normalized.groupDiscussion),
+        teamworkInput,
         replyTo: normalized.messageId,
         replyInThread: Boolean(normalized.threadId),
         locale,
@@ -2707,6 +2672,14 @@ async function runNormalizedCoreMessage(
         // Keep confirmed side effects outside an engine result: an engine can
         // fail after publishing, and repair attempts share the same user turn.
         const appDeliveries = new Map<string, AppDeliveryReceipt>();
+        // The native tool can publish before the engine returns. Keep those
+        // receipts across repair attempts, but never reuse a draft on replay.
+        let confirmedFiles: Set<string> | undefined;
+        const onAppDelivery = (receipt: AppDeliveryReceipt) => {
+          const key = JSON.stringify([receipt.messageId, receipt.path, receipt.sha256]);
+          if (!appDeliveries.has(key)) confirmedFiles?.add(receipt.messageId);
+          appDeliveries.set(key, receipt);
+        };
         const appDeliveryCache: AppDeliveryCache = new Map();
         const cleanAppDeliveryText = async (text: string): Promise<string> => {
           const cleaned = await stripAlreadyDeliveredAppArtifacts(text, [...appDeliveries.values()]);
@@ -2733,7 +2706,7 @@ async function runNormalizedCoreMessage(
           allowPreEngineDefer: true,
           ...(normalized.engineOverride ? { engineOverride: normalized.engineOverride } : {}),
           // One native batch message can contain several distinct file versions.
-          ...(channelProfile() === "gateway" ? { onAppDelivery: (receipt: AppDeliveryReceipt) => { appDeliveries.set(JSON.stringify([receipt.messageId, receipt.path, receipt.sha256]), receipt); } } : {}),
+          ...(channelProfile() === "gateway" ? { onAppDelivery } : {}),
           ...(channelProfile() === "gateway" ? { appDeliveryReplyTo: normalized.messageId, appDeliveryCache } : {}),
           abortSignal: runController.signal,
           disableRuntimeTimeout: cfg.disableRuntimeTimeout === true,
@@ -2756,6 +2729,7 @@ async function runNormalizedCoreMessage(
                 abortSignal: AbortSignal.any([runController.signal, ...(request.abortSignal ? [request.abortSignal] : [])]),
               });
               if (request.toolName === "AskUserQuestion" && !runController.signal.aborted && !request.abortSignal?.aborted) {
+                if (teamworkInput && answerReceiptId) confirmedFiles = new Set();
                 await runCard?.splitContinuation?.(answerReceiptId ? { afterActionId: answerReceiptId } : undefined);
               }
               return decision;
@@ -3074,7 +3048,7 @@ async function runNormalizedCoreMessage(
         const deliveryCardResult = runCard
           ? await (requiresVisibleDeliveryPhase
               ? runCard.beginDelivery(runCardAnswerText)
-              : runCard.finish(runCardAnswerText, { goalTurnEnded: nativeGoalTurnEnded }))
+              : runCard.finish(runCardAnswerText, { goalTurnEnded: nativeGoalTurnEnded, fileMessageIds: Array.from(confirmedFiles ?? []) }))
           : undefined;
         runCardFinished = Boolean(runCard) && !requiresVisibleDeliveryPhase;
         const answerShownInCard = deliveryCardResult?.shown ?? false;
@@ -3133,7 +3107,10 @@ async function runNormalizedCoreMessage(
             });
           }
         }
-        const deliveryResult = await deliverCoreResponse({
+        const fileMessageIds = Array.from(confirmedFiles ?? []);
+        const deliveryResult = await withFinalDelivery(confirmedFiles ? {
+          conversationId: normalized.chatId, replyTo: normalized.messageId, files: fileMessageIds,
+        } : undefined, () => deliverCoreResponse({
           channel: input.channel,
           runtime: input.runtime,
           chatId: normalized.chatId,
@@ -3159,7 +3136,7 @@ async function runNormalizedCoreMessage(
           larkThreadId: normalized.threadId,
           larkMessageId: normalized.messageId,
           instanceName: input.instanceName,
-        });
+        }));
         obligationRequiresRecovery = !deliveryResult.ok;
         answerVisibleToUser = answerVisibleToUser || deliveryResult.textDelivered;
         if (obligationId) {
@@ -3203,7 +3180,7 @@ async function runNormalizedCoreMessage(
                     runCardAnswerText,
                     renderCoreUserFacingError(recoveredEngineError, "engine", locale),
                   )
-              : await runCard.finish(runCardAnswerText, { goalTurnEnded: nativeGoalTurnEnded })
+              : await runCard.finish(runCardAnswerText, { goalTurnEnded: nativeGoalTurnEnded, fileMessageIds })
             : deliveryCardResult
           : undefined;
         runCardFinished = Boolean(runCard);
@@ -3445,7 +3422,7 @@ export interface CoreRunCardController {
   /** Show the final answer while its files/cards are still being delivered. */
   beginDelivery(text: string): Promise<CoreRunFinishResult>;
   /** Finalize with the answer; resolves to whether/how the answer was shown in a card. */
-  finish(text: string, options?: { goalTurnEnded?: boolean }): Promise<CoreRunFinishResult>;
+  finish(text: string, options?: { goalTurnEnded?: boolean; fileMessageIds?: string[] }): Promise<CoreRunFinishResult>;
   /** Preserve the generated answer while surfacing a post-engine delivery failure. */
   failDelivery(text: string, errorText: string): Promise<CoreRunFinishResult>;
   /** Preserve and label a verified partial answer when the engine terminates after producing it. */
@@ -3464,6 +3441,7 @@ export async function createCoreRunCardController(input: {
   conversationKey: string;
   bridgeChatType: "private" | "group";
   groupDiscussion?: boolean;
+  teamworkInput?: boolean;
   /** Optional: a scheduled (cron) run card has no originating message to reply to → send fresh. */
   replyTo?: string;
   replyInThread?: boolean;
@@ -3497,6 +3475,7 @@ export async function createCoreRunCardController(input: {
   let handle: ManagedCardHandle | undefined;
   let sent: { messageId: string; fallback: boolean } = { messageId: "", fallback: true };
 
+  let finalFiles: string[] = [];
   const serializeAnchor = (anchor: CoreContinuationAnchor): Record<string, unknown> => ({
     ...(anchor.afterMessageId ? { afterMessageId: anchor.afterMessageId } : {}),
     ...(anchor.afterActionId ? { afterActionId: anchor.afterActionId } : {}),
@@ -3512,6 +3491,8 @@ export async function createCoreRunCardController(input: {
       ...card,
       appRunSegment: {
         index: segment.id,
+        ...(finalFiles.length && (segment.anchor?.afterActionId || priorAnchors?.some(anchor => anchor.afterActionId))
+          ? { fileMessageIds: finalFiles } : {}),
         ...(segment.anchor ? serializeAnchor(segment.anchor) : {}),
         ...(priorAnchors && priorAnchors.length > 0 ? { priorAnchors } : {}),
       },
@@ -4276,6 +4257,8 @@ export async function createCoreRunCardController(input: {
     if (
       nativeApp
       && getPublishedRawTexts().length > 0
+      // The card is the proof for separate file-only publications on retry.
+      && !finalFiles.length
       && state.status === "done"
       && !hasVisibleSegmentContent(state)
       && !(text && cleanCardText(text, input.locale, { sources: state.webSources }).trim())
@@ -4650,7 +4633,11 @@ export async function createCoreRunCardController(input: {
     // attempts in this run. Resolve before callers clean or split the answer.
     resolveFinalText: (text, scope) => {
       resolvedFinalTextSegment = segmentId;
-      const stripped = stripPublishedTextPrefix(text, scope, true);
+      // Whole-turn adapters can replay the draft's file directives. Once
+      // Teamwork has an answer, only the continuation can deliver new files.
+      const answered = input.teamworkInput && (activeSegment.anchor?.afterActionId
+        || activeSegment.priorAnchors?.some(anchor => anchor.afterActionId));
+      const stripped = stripPublishedTextPrefix(text, scope, !answered);
       if (scope !== "segment") {
         // When an earlier frozen segment still failed to create on Hub and its
         // content is preserved inside this cumulative final answer, retire the
@@ -4683,6 +4670,7 @@ export async function createCoreRunCardController(input: {
       return await enqueuePatch(() => finalize(finalText));
     },
     finish: async (text, options): Promise<CoreRunFinishResult> => {
+      finalFiles = options?.fileMessageIds?.slice() ?? [];
       const scopedText = resolvedFinalTextSegment === segmentId ? text : stripPublishedTextPrefix(text);
       const finalText = resolveCoreFinalAnswerText(state, scopedText, answerAttemptStartBlock);
       state = { ...state, finalAnswerBlockStart: answerAttemptStartBlock };

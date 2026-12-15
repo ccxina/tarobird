@@ -8,8 +8,22 @@ use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Target {
     pub host_id: String,
-    pub conversation_id: String,
-    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub teamwork: Option<TeamworkTarget>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TeamworkTarget {
+    pub owner_id: String,
+    pub workflow_id: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 fn valid_id(value: &str) -> bool {
@@ -22,7 +36,13 @@ pub fn valid_host(value: &str) -> bool {
 }
 impl Target {
     pub fn validate(&self) -> Result<(), String> {
-        if valid_host(&self.host_id) && valid_id(&self.conversation_id) && valid_id(&self.message_id) {
+        let route_valid = match (&self.conversation_id, &self.message_id, &self.teamwork) {
+            (Some(conversation), Some(message), None) => valid_id(conversation) && valid_id(message),
+            (None, None, Some(target)) => valid_id(&target.owner_id) && valid_id(&target.workflow_id)
+                && valid_id(&target.run_id) && target.node_id.as_deref().is_none_or(valid_id),
+            _ => false,
+        };
+        if valid_host(&self.host_id) && route_valid {
             Ok(())
         } else { Err("invalid_notification_target".into()) }
     }
@@ -39,8 +59,9 @@ impl Target {
 pub struct Notice {
     pub id: String,
     pub host_id: String,
-    pub conversation_id: String,
-    pub message_id: String,
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub teamwork: Option<TeamworkTarget>,
     pub title: String,
     pub body: String,
     pub kind: String,
@@ -48,7 +69,10 @@ pub struct Notice {
 }
 impl Notice {
     pub fn target(&self) -> Target {
-        Target { host_id: self.host_id.clone(), conversation_id: self.conversation_id.clone(), message_id: self.message_id.clone() }
+        Target {
+            host_id: self.host_id.clone(), conversation_id: self.conversation_id.clone(),
+            message_id: self.message_id.clone(), teamwork: self.teamwork.clone(),
+        }
     }
     pub fn validate(&self) -> Result<(), String> {
         self.target().validate()?;
@@ -174,7 +198,7 @@ impl Operations {
 mod tests {
     use super::*;
     fn target(host: char, message: &str) -> Target {
-        Target { host_id: format!("hub_{}", host.to_string().repeat(64)), conversation_id: "conversation".into(), message_id: message.into() }
+        Target { host_id: format!("hub_{}", host.to_string().repeat(64)), conversation_id: Some("conversation".into()), message_id: Some(message.into()), teamwork: None }
     }
     #[test]
     fn notification_targets_survive_serialization_without_body() {
@@ -187,12 +211,28 @@ mod tests {
     fn rejects_unscoped_malformed_and_extra_targets() {
         assert!(Target::decode(r#"{"conversationId":"a","messageId":"b"}"#).is_none());
         for bad in ["", "../secret", "a?host=other", &"a".repeat(129)] {
-            let mut item = target('a', "message"); item.conversation_id = bad.into();
+            let mut item = target('a', "message"); item.conversation_id = Some(bad.into());
             assert!(item.validate().is_err());
         }
         let mut extra = serde_json::to_value(target('a', "message")).unwrap(); extra["url"] = "https://example.com".into();
         assert!(Target::decode(&extra.to_string()).is_none());
         assert!(!valid_host(&format!("hub_{}", "g".repeat(64))));
+    }
+    #[test]
+    fn teamwork_notice_keeps_one_authorized_route_without_body() {
+        let notice: Notice = serde_json::from_value(serde_json::json!({
+            "id":"teamwork_notice", "hostId":target('a', "").host_id, "title":"TaroCub", "body":"Needs attention", "kind":"action", "at":1,
+            "teamwork":{"ownerId":"owner","workflowId":"workflow","runId":"run","nodeId":"node"}
+        })).unwrap();
+        notice.validate().unwrap();
+        let target = notice.target();
+        let json = serde_json::to_string(&target).unwrap();
+        assert_eq!(Target::decode(&json), Some(target.clone()));
+        for private in ["body", "conversationId", "messageId"] { assert!(!json.contains(private)); }
+        let mut mixed = target;
+        mixed.message_id = Some("message".into());
+        assert!(mixed.validate().is_err());
+        assert!(Target::decode(&json.replace("\"owner\"", "\"../owner\"")).is_none());
     }
     #[test]
     fn late_ack_preserves_newest_click_and_duplicate_ack_is_safe() {

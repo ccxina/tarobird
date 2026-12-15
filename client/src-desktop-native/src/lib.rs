@@ -37,10 +37,19 @@ mod screen_macos;
 
 #[cfg(all(target_os = "macos", feature = "addon"))]
 mod cursor_macos;
+#[cfg(all(feature = "addon", any(target_os = "macos", target_os = "windows")))]
+mod screen_surface;
+#[cfg(all(target_os = "windows", any(feature = "addon", test)))]
+mod surface_d3d11;
 // Built for tests on every host: everything except its `os` half is plain logic.
 #[cfg(any(target_os = "windows", test))]
 #[cfg_attr(any(not(target_os = "windows"), not(feature = "addon")), allow(dead_code))]
 mod screen_windows;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(any(not(target_os = "linux"), not(feature = "addon")), allow(dead_code))]
+mod screen_linux;
+#[cfg_attr(not(feature = "addon"), allow(dead_code))]
+mod screen_shortcuts;
 use state::{Inbox, Notice, Operations, Submissions, Target};
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 
@@ -216,43 +225,55 @@ mod bindings {
         { let _ = enabled; Err(error("autostart_unavailable".into())) }
     }
 
-    // Remote screen (#99, #48). macOS and Windows; every other platform reports unavailable.
+    // Remote screen (#99, #48, #753). macOS, Windows, and Linux X11; every other platform reports unavailable.
     #[napi(object)]
     pub struct ScreenPoint { pub x: f64, pub y: f64 }
     #[napi(object)]
     pub struct ScreenRect { pub x: i32, pub y: i32, pub width: i32, pub height: i32 }
-    /// The platform this addon controls as a remote-screen target. Windows is
-    /// named only by the real backend: an older addon whose screen functions
-    /// are stubs has no such function, and must not be taken for a target.
+    /// The platform this addon controls as a remote-screen target. Windows and
+    /// Linux X11 are named only by the real backend: an older addon whose
+    /// screen functions are stubs has no such function, and Linux Wayland
+    /// returns `None` until Wayland support is added.
     #[napi]
     pub fn screen_target_platform() -> Option<String> {
         #[cfg(target_os = "macos")] { Some("macos".into()) }
         #[cfg(target_os = "windows")] { Some("windows".into()) }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { None }
+        #[cfg(target_os = "linux")] { screen_linux::target_platform() }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { None }
     }
-    /// Windows: the physical bounds of every monitor, as Windows lists them.
+    /// Bounded reason code explaining why `screen_target_platform()` returned
+    /// `None` (e.g. `screen_linux_wayland_unsupported` on a Linux Wayland session).
+    #[napi]
+    pub fn screen_unsupported_reason() -> Option<String> {
+        #[cfg(target_os = "linux")] { screen_linux::unsupported_reason() }
+        #[cfg(not(target_os = "linux"))] { None }
+    }
+    /// Windows and Linux X11: the physical bounds of every monitor.
     #[napi]
     pub fn screen_monitors() -> napi::Result<Vec<ScreenRect>> {
         #[cfg(target_os = "windows")] { Ok(screen_windows::monitors().map_err(error)?.into_iter().map(|r| ScreenRect { x: r.x, y: r.y, width: r.width, height: r.height }).collect()) }
-        #[cfg(not(target_os = "windows"))] { Ok(Vec::new()) }
+        #[cfg(target_os = "linux")] { Ok(screen_linux::monitors().map_err(error)?.into_iter().map(|r| ScreenRect { x: r.x, y: r.y, width: r.width, height: r.height }).collect()) }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))] { Ok(Vec::new()) }
     }
-    /// Windows: the physical button ("left" | "right" | "other") that Windows
-    /// takes for `button` by meaning, as the left/right swap setting is now.
-    /// The caller records the answer before pressing it with `screenMouse`.
+    /// Windows and Linux X11: the physical button ("left" | "right" | "other")
+    /// that the OS takes for `button` by meaning under its current pointer
+    /// mapping. The caller records the answer before pressing it with `screenMouse`.
     #[napi]
     pub fn screen_physical_button(button: String) -> napi::Result<String> {
         #[cfg(target_os = "windows")] { Ok(screen_windows::physical_button_now(screen_windows::Button::parse(&button).map_err(error)?).name().into()) }
-        #[cfg(not(target_os = "windows"))] { let _ = button; Err(error("screen_unavailable".into())) }
+        #[cfg(target_os = "linux")] { Ok(screen_linux::physical_button_now(screen_linux::Button::parse(&button).map_err(error)?).map_err(error)?.name().into()) }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))] { let _ = button; Err(error("screen_unavailable".into())) }
     }
-    /// Windows: how many keys and buttons this process pressed and could not release yet.
+    /// Windows and Linux X11: how many keys and buttons this process pressed and could not release yet.
     #[napi]
     pub fn screen_release_pending() -> u32 {
         #[cfg(target_os = "windows")] { screen_windows::held() }
-        #[cfg(not(target_os = "windows"))] { 0 }
+        #[cfg(target_os = "linux")] { screen_linux::held() }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))] { 0 }
     }
     #[napi(object)]
     pub struct ScreenSession { pub available: bool, pub on_console: bool, pub locked: bool, pub user: Option<i64>, pub audit: Option<i64>, pub unique: Option<String>, pub login_done: bool }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     fn screen_unavailable<T>() -> napi::Result<T> { Err(error("screen_unavailable".into())) }
     fn flags(value: f64) -> napi::Result<u64> {
         if value.is_finite() && value >= 0.0 && value <= u32::MAX as f64 && value.fract() == 0.0 { Ok(value as u64) } else { Err(error("screen_input_invalid".into())) }
@@ -266,7 +287,8 @@ mod bindings {
     pub fn screen_session() -> ScreenSession {
         #[cfg(target_os = "macos")] { let s = screen_macos::session_state(); ScreenSession { available: s.available, on_console: s.on_console, locked: s.locked, user: s.user, audit: s.audit, unique: s.unique, login_done: s.login_done } }
         #[cfg(target_os = "windows")] { let s = screen_windows::session_state(); ScreenSession { available: s.available, on_console: s.on_console, locked: s.locked, user: None, audit: None, unique: s.unique, login_done: s.available } }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { ScreenSession { available: false, on_console: false, locked: false, user: None, audit: None, unique: None, login_done: false } }
+        #[cfg(target_os = "linux")] { let s = screen_linux::session_state(); ScreenSession { available: s.available, on_console: s.on_console, locked: s.locked, user: None, audit: None, unique: s.unique, login_done: s.available } }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { ScreenSession { available: false, on_console: false, locked: false, user: None, audit: None, unique: None, login_done: false } }
     }
     #[napi]
     pub fn screen_mouse(action: String, button: String, x: f64, y: f64, clicks: i64, modifiers: f64) -> napi::Result<()> {
@@ -276,14 +298,19 @@ mod bindings {
         // Modifier state is the system's own; `modifiers` is only validated.
         #[cfg(target_os = "windows")] { flags(modifiers)?;
           screen_windows::post_mouse(screen_windows::Mouse::parse(&action).map_err(error)?, screen_windows::Button::parse(&button).map_err(error)?, x, y, clicks).map_err(error) }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { let _ = (action, button, x, y, clicks, flags(modifiers)); screen_unavailable() }
+        // Linux X11: `x`/`y` are root-window physical pixels and `button` is a physical button.
+        #[cfg(target_os = "linux")] { flags(modifiers)?;
+          screen_linux::post_mouse(screen_linux::Mouse::parse(&action).map_err(error)?, screen_linux::Button::parse(&button).map_err(error)?, x, y, clicks).map_err(error) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { let _ = (action, button, x, y, clicks, flags(modifiers)); screen_unavailable() }
     }
     #[napi]
     pub fn screen_scroll(x: f64, y: f64, wheel1: i32, wheel2: i32, modifiers: f64) -> napi::Result<()> {
         #[cfg(target_os = "macos")] { screen_macos::post_scroll(screen_macos::CGPoint { x, y }, wheel1, wheel2, flags(modifiers)?).map_err(error) }
         // Windows: `wheel1` is the vertical and `wheel2` the horizontal amount in WHEEL_DELTA units.
         #[cfg(target_os = "windows")] { flags(modifiers)?; screen_windows::post_scroll(x, y, wheel1, wheel2).map_err(error) }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { let _ = (x, y, wheel1, wheel2, flags(modifiers)); screen_unavailable() }
+        // Linux X11: `wheel1` (vertical) and `wheel2` (horizontal) are discrete X11 wheel click counts.
+        #[cfg(target_os = "linux")] { flags(modifiers)?; screen_linux::post_scroll(x, y, wheel1, wheel2).map_err(error) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { let _ = (x, y, wheel1, wheel2, flags(modifiers)); screen_unavailable() }
     }
     #[napi]
     pub fn screen_key(keycode: u32, down: bool, modifiers: f64, modifier: bool, repeat: bool) -> napi::Result<()> {
@@ -291,19 +318,23 @@ mod bindings {
         #[cfg(target_os = "macos")] { screen_macos::post_key(keycode, down, flags(modifiers)?, modifier, repeat).map_err(error) }
         // Windows: `keycode` is a scan code, `| 0x100` for an extended key. A repeat is another down.
         #[cfg(target_os = "windows")] { flags(modifiers)?; let _ = repeat; screen_windows::post_key(keycode, down, modifier).map_err(error) }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { let _ = (keycode, down, flags(modifiers), modifier, repeat); screen_unavailable() }
+        // Linux X11: `keycode` is an XKB/evdev keycode (evdev + 8).
+        #[cfg(target_os = "linux")] { flags(modifiers)?; let _ = repeat; screen_linux::post_key(keycode, down, modifier).map_err(error) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { let _ = (keycode, down, flags(modifiers), modifier, repeat); screen_unavailable() }
     }
     #[napi]
     pub fn screen_text(text: String) -> napi::Result<()> {
         #[cfg(target_os = "macos")] { screen_macos::post_text(&text).map_err(error) }
         #[cfg(target_os = "windows")] { screen_windows::post_text(&text).map_err(error) }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { let _ = text; screen_unavailable() }
+        #[cfg(target_os = "linux")] { screen_linux::post_text(&text).map_err(error) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { let _ = text; screen_unavailable() }
     }
     #[napi]
     pub fn screen_cursor() -> napi::Result<ScreenPoint> {
         #[cfg(target_os = "macos")] { let p = screen_macos::cursor(); Ok(ScreenPoint { x: p.x, y: p.y }) }
         #[cfg(target_os = "windows")] { let (x, y) = screen_windows::cursor().map_err(error)?; Ok(ScreenPoint { x: x as f64, y: y as f64 }) }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { screen_unavailable() }
+        #[cfg(target_os = "linux")] { let (x, y) = screen_linux::cursor().map_err(error)?; Ok(ScreenPoint { x: x as f64, y: y as f64 }) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { screen_unavailable() }
     }
     #[napi]
     pub fn screen_cursor_shape() -> &'static str {
@@ -311,14 +342,17 @@ mod bindings {
         { cursor_macos::cursor_shape() }
         #[cfg(target_os = "windows")]
         { screen_windows::cursor_shape() }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
+        { screen_linux::cursor_shape() }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         { "unknown" }
     }
     #[napi]
     pub fn screen_release_all() -> napi::Result<u32> {
         #[cfg(target_os = "macos")] { screen_macos::release_all().map_err(error) }
         #[cfg(target_os = "windows")] { screen_windows::release_all().map_err(error) }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { screen_unavailable() }
+        #[cfg(target_os = "linux")] { screen_linux::release_all().map_err(error) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { screen_unavailable() }
     }
     #[napi(object)]
     pub struct ScreenMonitor { pub alive: bool, pub failed: bool, pub foreign: u32, pub interrupted: u32 }
@@ -328,26 +362,79 @@ mod bindings {
     pub fn screen_monitor_start() -> napi::Result<()> {
         #[cfg(target_os = "macos")] { screen_macos::monitor_start().map_err(error) }
         #[cfg(target_os = "windows")] { screen_windows::monitor_start().map_err(error) }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { screen_unavailable() }
+        #[cfg(target_os = "linux")] { screen_linux::monitor_start().map_err(error) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { screen_unavailable() }
     }
     /// Input Monitoring access for the takeover monitor; `request` only on an explicit user gesture.
-    /// Windows asks no permission for its hooks, so there is nothing to grant or request.
+    /// Windows and Linux X11 ask no OS permission for their monitors.
     #[napi]
     pub fn screen_monitor_access(request: bool) -> bool {
         #[cfg(target_os = "macos")] { screen_macos::listen_access(request) }
         #[cfg(target_os = "windows")] { let _ = request; true }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { let _ = request; false }
+        #[cfg(target_os = "linux")] { let _ = request; screen_linux::target_platform().is_some() }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { let _ = request; false }
     }
     #[napi]
     pub fn screen_monitor_poll() -> ScreenMonitor {
         #[cfg(target_os = "macos")] { let p = screen_macos::monitor_poll(); ScreenMonitor { alive: p.alive, failed: p.failed, foreign: p.foreign.min(u32::MAX as u64) as u32, interrupted: p.interrupted.min(u32::MAX as u64) as u32 } }
         #[cfg(target_os = "windows")] { let p = screen_windows::monitor_poll(); ScreenMonitor { alive: p.alive, failed: p.failed, foreign: p.foreign.min(u32::MAX as u64) as u32, interrupted: p.interrupted.min(u32::MAX as u64) as u32 } }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { ScreenMonitor { alive: false, failed: false, foreign: 0, interrupted: 0 } }
+        #[cfg(target_os = "linux")] { let p = screen_linux::monitor_poll(); ScreenMonitor { alive: p.alive, failed: p.failed, foreign: p.foreign.min(u32::MAX as u64) as u32, interrupted: p.interrupted.min(u32::MAX as u64) as u32 } }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { ScreenMonitor { alive: false, failed: false, foreign: 0, interrupted: 0 } }
     }
     #[napi]
     pub fn screen_monitor_stop() {
         #[cfg(target_os = "macos")] { screen_macos::monitor_stop() }
         #[cfg(target_os = "windows")] { screen_windows::monitor_stop() }
+        #[cfg(target_os = "linux")] { screen_linux::monitor_stop() }
+    }
+    #[napi(object)]
+    pub struct ScreenShortcutStatus {
+        pub supported: bool,
+        pub active: bool,
+        pub failed: bool,
+        pub accessibility: bool,
+        pub input_monitoring: bool,
+    }
+    #[napi(object)]
+    pub struct ScreenShortcutKey {
+        pub code: String,
+        pub down: bool,
+        pub repeat: bool,
+        pub modifiers: u32,
+        pub escape_hatch: bool,
+    }
+    #[napi]
+    pub fn screen_shortcut_capture_status() -> ScreenShortcutStatus {
+        let s = screen_shortcuts::status();
+        ScreenShortcutStatus {
+            supported: s.supported,
+            active: s.active,
+            failed: s.failed,
+            accessibility: s.accessibility,
+            input_monitoring: s.input_monitoring,
+        }
+    }
+    #[napi]
+    pub fn screen_shortcut_capture_start(window_handle: Option<String>) -> napi::Result<u32> {
+        screen_shortcuts::start(window_handle.as_deref()).map_err(error)
+    }
+    #[napi]
+    pub async fn screen_shortcut_capture_next(generation: u32) -> napi::Result<Vec<ScreenShortcutKey>> {
+        Ok(screen_shortcuts::next_events(generation)
+            .await
+            .into_iter()
+            .map(|item| ScreenShortcutKey {
+                code: item.code,
+                down: item.down,
+                repeat: item.repeat,
+                modifiers: item.modifiers as u32,
+                escape_hatch: item.escape_hatch,
+            })
+            .collect())
+    }
+    #[napi]
+    pub fn screen_shortcut_capture_stop() {
+        screen_shortcuts::stop();
     }
     #[napi]
     pub fn screen_release_stale() -> napi::Result<()> {
@@ -367,7 +454,13 @@ mod bindings {
             let buttons = buttons.iter().map(|button| screen_windows::Button::parse(button)).collect::<Result<Vec<_>, _>>().map_err(error)?;
             screen_windows::release_candidates(&keys, &buttons).map_err(error)
         }
-        #[cfg(not(target_os = "windows"))] { let _ = (keys, buttons); Err(error("screen_unavailable".into())) }
+        #[cfg(target_os = "linux")]
+        {
+            let keys = keys.into_iter().map(u16::try_from).collect::<Result<Vec<u16>, _>>().map_err(|_| error("screen_input_invalid".into()))?;
+            let buttons = buttons.iter().map(|button| screen_linux::Button::parse(button)).collect::<Result<Vec<_>, _>>().map_err(error)?;
+            screen_linux::release_candidates(&keys, &buttons).map_err(error)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))] { let _ = (keys, buttons); Err(error("screen_unavailable".into())) }
     }
     #[napi]
     pub fn screen_capture_access(request: bool) -> bool {

@@ -16,9 +16,27 @@ import "../../src/bot-name.css";
 const params = new URLSearchParams(location.search);
 const subscribers = new Set<() => void>();
 const configured = params.get("configured") !== "false";
-const state = { customization: params.get("customization") !== "false", preferences: { enabled: params.get("enabled") !== "false", quietStart: "", quietEnd: "", timeZone: "Asia/Shanghai" }, providers: { apns: configured, fcm: configured, unifiedpush: configured, webpush: false }, ...(configured && params.get("apnsTopics") !== "none" ? { apnsTopics: params.get("apnsTopics")?.split(",") ?? ["com.tarobot.client"] } : {}) };
-const fixture = { holdSystem: false, systemReleases: [] as (() => void)[], holdPreferences: false, rejectPreferences: false, preferenceReleases: [] as (() => void)[], fail: false, failSettings: false, hold: false, holdLocal: false, holdPatch: false, patchReleases: [] as (() => void)[], localReleases: [] as (() => void)[], releases: [] as (() => void)[], writes: [] as any[], binding: { provider: nativeState.platform === "ios" ? "apns" : "fcm", revision: "fixture-1", enabled: true, subscribed: params.get("subscribed") !== "false" } as any };
-const connection = { cache: { databaseName: "fixture" }, state: { status: "online", notifications: state }, identity: { hubPublicKey: "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deviceId: "phone" },
+const customization = params.get("customization") !== "false";
+const botFilter = params.get("botFilter") === null ? customization : params.get("botFilter") !== "false";
+const botsParam = params.get("bots");
+const sampleBots = botsParam === "none" ? [] : botsParam === "many"
+  ? Array.from({ length: 9 }, (_, i) => ({
+      id: `bot_${i + 1}`,
+      name: `Bot ${i + 1}`,
+      engine: i % 3 === 0 ? "claude" : i % 3 === 1 ? "codex" : "gemini",
+      model: i % 3 === 0 ? "claude-sonnet-4-6" : i % 3 === 1 ? "gpt-5.4" : "gemini-2.5-pro",
+      effort: "",
+      online: 1,
+    }))
+  : [
+      { id: "bot_atlas", name: "Atlas", engine: "claude", model: "claude-sonnet-4-6", effort: "", online: 1 },
+      { id: "bot_codex", name: "Codex Runner", engine: "codex", model: "gpt-5.4", effort: "", online: 1 },
+      { id: "bot_research", name: "Research", engine: "gemini", model: "", effort: "", online: 0 },
+    ];
+const initialMutedBots = params.get("mutedBots")?.split(",").filter(Boolean) ?? [];
+const state = { customization, ...(botFilter ? { botFilter: true, mutedBots: initialMutedBots } : {}), preferences: { enabled: params.get("enabled") !== "false", quietStart: "", quietEnd: "", timeZone: "Asia/Shanghai" }, providers: { apns: configured, fcm: configured, unifiedpush: configured, webpush: false }, ...(configured && params.get("apnsTopics") !== "none" ? { apnsTopics: params.get("apnsTopics")?.split(",") ?? ["com.tarobot.client"] } : {}) };
+const fixture = { holdSystem: false, systemReleases: [] as (() => void)[], holdPreferences: false, rejectPreferences: false, preferenceReleases: [] as (() => void)[], holdBots: false, rejectBots: false, botReleases: [] as (() => void)[], fail: false, failSettings: false, hold: false, holdLocal: false, holdPatch: false, patchReleases: [] as (() => void)[], localReleases: [] as (() => void)[], releases: [] as (() => void)[], writes: [] as any[], binding: { provider: nativeState.platform === "ios" ? "apns" : "fcm", revision: "fixture-1", enabled: true, subscribed: params.get("subscribed") !== "false" } as any };
+const connection = { cache: { databaseName: "fixture" }, state: { status: "online", bots: sampleBots, notifications: state }, identity: { hubPublicKey: "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deviceId: "phone" },
   subscribe(listener: () => void) { subscribers.add(listener); return () => subscribers.delete(listener); },
   async refreshNotificationPreferences() { this.state = { ...this.state, notifications: { ...this.state.notifications } }; subscribers.forEach(f => f()); return this.state.notifications; },
   async http(route: string, init: RequestInit = {}) {
@@ -32,11 +50,19 @@ const connection = { cache: { databaseName: "fixture" }, state: { status: "onlin
       if (fixture.hold) await new Promise<void>(resolve => fixture.releases.push(resolve));
       return snapshot;
     }
+    if (route === "/api/notifications/bots" && method === "PUT") {
+      if (fixture.holdBots) await new Promise<void>(resolve => fixture.botReleases.push(resolve));
+      if (fixture.rejectBots) throw new Error("bots_write_failed");
+      const nextMuted = [...new Set<string>(JSON.parse(String(init.body)).mutedBotIds ?? [])].sort();
+      this.acceptNotificationMutedBots(nextMuted);
+      return { ok: true, mutedBots: nextMuted };
+    }
     if (method === "PUT") { if (fixture.holdPreferences) await new Promise<void>(resolve => fixture.preferenceReleases.push(resolve)); if (fixture.rejectPreferences) throw new Error("preferences_write_failed"); fixture.binding.enabled = JSON.parse(String(init.body)).enabled; this.acceptNotificationPreferences(JSON.parse(String(init.body))); }
     if (fixture.failSettings) throw new Error("settings_failure");
     return this.state.notifications;
   },
   acceptNotificationPreferences(value: typeof state.preferences) { this.state = { ...this.state, notifications: { ...this.state.notifications, preferences: value } }; subscribers.forEach(f => f()); },
+  acceptNotificationMutedBots(mutedBots: string[]) { this.state = { ...this.state, notifications: { ...this.state.notifications, mutedBots: [...new Set(mutedBots)].sort() } }; subscribers.forEach(f => f()); },
 };
 let local: any = { ...pushScopeFor(connection as any), schemaVersion: 2 };
 const openSystemSettings = async () => { nativeState.calls.push("settings"); if (fixture.holdSystem) await new Promise<void>(resolve => fixture.systemReleases.push(resolve)); if (nativeState.settingsFail) throw new Error("settings_unavailable"); };

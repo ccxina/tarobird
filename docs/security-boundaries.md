@@ -1129,9 +1129,52 @@ unsigned HTML receives no execution frame.
 
 Calls to the App use a capability-checked message bridge. Its hello reply
 contains the plugin ID, theme, language, and granted capabilities and domains.
-The registry and storage remain scoped to the device, full Host identity and
-user. Clipboard and export requests need individual trusted App confirmations.
-The action runs in the accepting click and the same request cannot be replayed.
+The installed plugin set and new plugin data belong to the device: they stay
+the same whichever Host is selected. Installations that earlier versions kept
+per Host (device, full Host identity and user) are combined on first start;
+for a plugin installed under several Hosts the newest installation wins. Each
+carried-over installation keeps its saved data, including Infinite Canvas
+secrets, under its original per-Host scope; nothing is copied. A plugin can
+therefore use the same saved data while another Host is selected, and its
+Host calls go to the selected Host. Clipboard and export requests need
+individual trusted App confirmations. The action runs in the accepting click
+and the same request cannot be replayed.
+
+Open desktop side-panel tabs keep their sandbox in memory when another
+conversation is selected. Each guest stays bound to the Host, user and
+conversation that opened it. The hidden panel is inert. It can receive replies
+to previously approved Bot turns, but its live agent tools are detached and
+it cannot open a clipboard, export, send or domain approval prompt. Returning
+to the tab restores live tools only in the original conversation. Closing the
+plugin tab, removing the conversation, disabling or uninstalling the plugin,
+or losing the original identity releases the guest. This does not persist
+a guest across an App restart or change the device-wide plugin data scope.
+
+A desktop window admits at most five live side-panel guests across its Host
+workspaces. Hidden guests receive a visibility notification and stop receiving
+animation frames. The panel adapter pauses playing media. This does not stop
+timers, granted network activity, or work already dispatched to a Bot.
+
+A guest can opt into hibernation by responding to a hidden
+`tarobird.plugin.v1` message of type `host.panel` containing a one-time
+`ticket`. It sends `panel.saved` with the matching ticket and a string
+`state` only after all work has settled. This commits to remaining unchanged
+until shown. The trusted renderer accepts the response only from the same
+hidden frame. Each checkpoint is limited to 65,536 UTF-16 code units, with
+a combined budget of 2,097,152 per window. Checkpoints stay in memory.
+After wake the first `host.panel` message carries `restore` for that tab.
+A plugin must listen before DOMContentLoaded and apply any restored state
+before offering a new checkpoint. The built-in Scratchpad uses an adapter
+for its exact bundle. Bot and live-tool bridges are excluded from eviction.
+
+Only acknowledged guests can be unloaded after ten minutes hidden, under
+local memory pressure, or oldest first when the window needs a slot.
+Guests without a safe checkpoint remain open until explicitly closed.
+When no slot is available the user chooses which panel to close and confirms
+the loss of unsaved work. A paired device revocation ends the session even
+if the plugin is still installed. No checkpoint crosses an installation or
+permission change. The memory probe exposes only a pressure flag to the
+trusted desktop UI. Plugins cannot query it.
 
 Infinite Canvas receives no network domains in its guest CSP. Trusted App
 code brokers the supported network operations and checks their destinations.

@@ -1,3 +1,4 @@
+import { isTeamworkConfirmationCard } from "../client-protocol/teamwork-confirmation.js";
 import { mayDeliverRoomHandoff, pendingProjectReviewResume, quotedProjectReview } from "./group-room-context.js";
 import { requireTeamworkWorkOpen, teamworkInputBinding } from "./teamwork-stop.js";
 import type { TeamworkWorkBinding } from "../client-protocol/teamwork-stop.js";
@@ -86,7 +87,7 @@ export const USER_CONVERSATION_ROWS = `FROM conversations c JOIN conversation_me
   WHERE m.member_type='user' AND m.member_id=?
   AND NOT EXISTS(SELECT 1 FROM history_operations h WHERE h.destination_conversation_id=c.id AND h.state!='applied')`;
 type ConversationCreateOptions = { type?: "direct" | "group"; parentId?: string; dispatchWorker?: true; workspacePath?: string; titleFromFirstPrompt?: true };
-type MessageRow = { auto_sealed_version?: number | null; teamwork_context_json?: string | null; teamwork_background?: number | null; group_recipient_keys_json?: string | null; history_json?: string | null; workbench_receipt_json?: string | null; discussion_json?: string | null; bot_source_json?: string | null; preview_style: string | null; preview_url: string | null; link_preview_json: string | null; forwarded_json: string | null; mentions_json: string; id: string; conversation_id: string; author_id: string; author_type: "user" | "bot" | "system"; blocks_json: string; status: Message["status"]; version: number; client_msg_id: string | null; reply_to: string | null; created_at: number };
+type MessageRow = { auto_sealed_version?: number | null; teamwork_context_json?: string | null; teamwork_background?: number | null; teamwork_handoff?: number | null; group_recipient_keys_json?: string | null; history_json?: string | null; workbench_receipt_json?: string | null; discussion_json?: string | null; bot_source_json?: string | null; preview_style: string | null; preview_url: string | null; link_preview_json: string | null; forwarded_json: string | null; mentions_json: string; id: string; conversation_id: string; author_id: string; author_type: "user" | "bot" | "system"; blocks_json: string; status: Message["status"]; version: number; client_msg_id: string | null; reply_to: string | null; created_at: number };
 type MessageHeader = Pick<MessageRow, "id" | "conversation_id" | "author_id" | "author_type" | "created_at" | "version" | "client_msg_id">;
 function deletedMessageRow(row: MessageHeader): Message {
   return deletedMessage({ id: row.id, conversationId: row.conversation_id, authorId: row.author_id, authorType: row.author_type,
@@ -105,7 +106,7 @@ type ActiveRemoteGroupMember = {
   member_key: string; host_id: string; host_name: string; host_public_key: string | null;
   bot_id: string; session_id: string; name_snapshot: string;
 };
-export type SendMessageInput = { teamworkWork?: TeamworkWorkBinding; teamworkTurn?: TeamworkTurn; teamworkBackground?: true; workbench?: WorkbenchContext; groupReplyGuard?: import("../client-protocol/index.js").GroupReplyGuard; parallelCapable?: boolean; designatedCapable?: boolean; groupDiscussion?: Message["groupDiscussion"]; botSource?: Message["botSource"]; conversationId: string; clientMsgId: string; text: string; attachments: string[]; replyTo?: string; retryOf?: string; mentions?: string[]; previewUrl?: string | null; previewStyle?: LinkPreviewStyle };
+export type SendMessageInput = { teamworkWork?: TeamworkWorkBinding; teamworkTurn?: TeamworkTurn; teamworkBackground?: true; teamworkHandoff?: true; workbench?: WorkbenchContext; groupReplyGuard?: import("../client-protocol/index.js").GroupReplyGuard; parallelCapable?: boolean; designatedCapable?: boolean; groupDiscussion?: Message["groupDiscussion"]; botSource?: Message["botSource"]; conversationId: string; clientMsgId: string; text: string; attachments: string[]; replyTo?: string; retryOf?: string; mentions?: string[]; previewUrl?: string | null; previewStyle?: LinkPreviewStyle };
 export type RemoteGroupDispatch = { userId: string; groupId: string; conversationId: string; message: Message; questionIds: string[] };
 /** Downgraded settings revision returned to pre-1.7 (1.6.0) clients that do not
  * understand `mode: "designated"` and parse discussion modes with a closed enum. */
@@ -899,7 +900,7 @@ export class HubStore {
       // Topics inherit membership, including archived topics when restored.
       // Never remove access while a queued/active delivery or working ticket still needs it.
       for (const row of rows) for (const bot of (await this.conversationRow(row.id)).botIds.filter(bot => !change.botIds.includes(bot))) {
-        if (await this.db.get("SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.conversation_id=? AND d.bot_id=? AND d.status='pending' UNION ALL SELECT 1 FROM action_deliveries WHERE conversation_id=? AND bot_id=? AND status='pending' UNION ALL SELECT 1 FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND status IN ('pending','streaming') UNION ALL SELECT 1 FROM dispatch_tickets WHERE conversation_id=? AND dispatcher_bot_id=? AND status='working' LIMIT 1", [row.id, bot, row.id, bot, row.id, bot, row.id, bot])) throw new HubError("group_bot_busy", 409);
+        if (await this.db.get("SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.conversation_id=? AND d.bot_id=? AND d.status IN ('pending','steering') UNION ALL SELECT 1 FROM action_deliveries WHERE conversation_id=? AND bot_id=? AND status='pending' UNION ALL SELECT 1 FROM messages WHERE conversation_id=? AND author_type='bot' AND author_id=? AND status IN ('pending','streaming') UNION ALL SELECT 1 FROM dispatch_tickets WHERE conversation_id=? AND dispatcher_bot_id=? AND status='working' LIMIT 1", [row.id, bot, row.id, bot, row.id, bot, row.id, bot])) throw new HubError("group_bot_busy", 409);
       }
       await this.db.run("UPDATE conversations SET title=? WHERE id=?", [change.title, id]);
       for (const row of rows) {
@@ -1006,12 +1007,12 @@ export class HubStore {
     if (notify) await enqueueEventPush(this.db, event);
     return event;
   }
-  private async saveMessage(message: Message, options?: { teamworkTurn?: TeamworkTurn; teamworkBackground?: true; autoSealed?: boolean }): Promise<void> {
+  private async saveMessage(message: Message, options?: { teamworkTurn?: TeamworkTurn; teamworkBackground?: true; teamworkHandoff?: true; autoSealed?: boolean }): Promise<void> {
     const m = messageSchema.parse(message);
     if (m.status === "deleted") {
       // A queued input may be recalled before claim. Once handed to a worker,
       // deletion cannot pretend to undo it or release the execution fence.
-      if (await this.db.get("SELECT 1 FROM deliveries WHERE message_id=? AND status='pending' AND dispatched=1", [m.id])) throw new HubError("queue_already_dispatched", 409);
+      if (await this.db.get("SELECT 1 FROM deliveries WHERE message_id=? AND status IN ('pending','steering') AND dispatched=1", [m.id])) throw new HubError("queue_already_dispatched", 409);
       await this.db.run("UPDATE deliveries SET status='cancelled' WHERE message_id=? AND status='pending' AND dispatched=0", [m.id]);
     }
     const recalled = m.status === "deleted" ? await this.db.all<{ attachment_id: string }>("SELECT attachment_id FROM message_attachments WHERE message_id=?", [m.id]) : [];
@@ -1022,8 +1023,8 @@ export class HubStore {
     await this.db.run(`INSERT INTO messages(
       id,conversation_id,author_id,author_type,blocks_json,status,version,client_msg_id,reply_to,created_at,
       mentions_json,forwarded_json,preview_url,link_preview_json,preview_style,bot_source_json,discussion_json,
-      group_recipient_keys_json,teamwork_context_json,teamwork_background,auto_sealed_version,group_attention_kind,group_attention_version
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+      group_recipient_keys_json,teamwork_context_json,teamwork_background,teamwork_handoff,auto_sealed_version,group_attention_kind,group_attention_version
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
       blocks_json=excluded.blocks_json,status=excluded.status,version=excluded.version,
       link_preview_json=excluded.link_preview_json,auto_sealed_version=excluded.auto_sealed_version,
       group_attention_kind=excluded.group_attention_kind,group_attention_version=excluded.group_attention_version`, [
@@ -1032,7 +1033,7 @@ export class HubStore {
       m.previewUrl === null ? "" : m.previewUrl ?? null, m.linkPreview ? JSON.stringify(m.linkPreview) : null, m.previewStyle ?? null,
       m.botSource ? JSON.stringify(m.botSource) : null, m.groupDiscussion ? JSON.stringify(m.groupDiscussion) : null,
       m.groupRecipientKeys ? JSON.stringify(m.groupRecipientKeys) : null,
-      options?.teamworkTurn ? JSON.stringify(teamworkTurnSchema.parse(options.teamworkTurn)) : null, options?.teamworkBackground ? 1 : null, options?.autoSealed ? m.version : null,
+      options?.teamworkTurn ? JSON.stringify(teamworkTurnSchema.parse(options.teamworkTurn)) : null, options?.teamworkBackground ? 1 : null, options?.teamworkHandoff ? 1 : null, options?.autoSealed ? m.version : null,
       attentionKind ?? null, m.authorType === "bot" ? m.version : null,
     ]);
     if (m.status === "deleted") {
@@ -1121,12 +1122,19 @@ export class HubStore {
       if ((receipt?.digest ?? (previous ? workbenchContextDigest(previous.value) : undefined)) !== digest) throw new HubError("idempotency_conflict", 409);
       if ((old.teamwork_context_json ?? null) !== (input.teamworkTurn ? JSON.stringify(input.teamworkTurn) : null)) throw new HubError("idempotency_conflict", 409);
       if ((old.teamwork_background === 1) !== (input.teamworkBackground === true)) throw new HubError("idempotency_conflict", 409);
+      if ((old.teamwork_handoff === 1) !== (input.teamworkHandoff === true)) throw new HubError("idempotency_conflict", 409);
       const workBot = input.mentions?.[0];
       const oldWork = workBot ? await teamworkInputBinding(this.db, workBot, old.id) : undefined;
-      if (oldWork?.scopeId !== work?.scopeId || oldWork?.sourceKey !== work?.sourceKey) throw new HubError("idempotency_conflict", 409);
+      // A regular owner message may have been adopted after its original send.
+      // It remains the same receipt; a replay cannot bind it to another run.
+      const adopted = oldWork && !work && !old.bot_source_json && !old.teamwork_context_json && !old.teamwork_handoff
+        && !/^(twmsg|twreply|twupq|gdnote)_/.test(input.clientMsgId);
+      if (!adopted && (oldWork?.scopeId !== work?.scopeId || oldWork?.sourceKey !== work?.sourceKey)) throw new HubError("idempotency_conflict", 409);
       const origin = old.bot_source_json ? JSON.parse(old.bot_source_json) as Message["botSource"] : undefined;
       if (!!origin !== !!input.botSource || origin && input.botSource && (origin.hostId !== input.botSource.hostId || origin.botId !== input.botSource.botId || origin.requestId !== input.botSource.requestId)) throw new HubError("idempotency_conflict", 409);
-      if (old.conversation_id !== input.conversationId || old.forwarded_json || this.decodeMessage(old).blocks.some((b) => b.type === "steering")) throw new HubError("idempotency_conflict", 409);
+      // Queue promotion preserves the original send identity. Ordinary send
+      // retries may read that record but must never admit another delivery.
+      if (old.conversation_id !== input.conversationId || old.forwarded_json || this.decodeMessage(old).blocks.some((b) => b.type === "steering" && !b.fromQueue)) throw new HubError("idempotency_conflict", 409);
       return { message: this.decodeMessage(old), duplicate: true, ...(receipt?.omitted ? { workbenchContextOmitted: receipt.omitted } : {}) };
     }
     await this.requireHistoryUnfencedInTransaction(input.conversationId);
@@ -1245,7 +1253,7 @@ export class HubStore {
     // Freeze the addressed recipients in the existing message contract. This
     // also makes default @-only workers and explicit retries use the same set.
     const message: Message = { ...(input.groupDiscussion ? { groupDiscussion: input.groupDiscussion } : {}), ...(input.botSource ? { botSource: input.botSource } : {}), id: newId("msg"), conversationId: conv.id, authorId: userId, authorType: "user", blocks, ...(previewUrl !== undefined ? { previewUrl } : {}), ...(previewUrl && previewStyle ? { previewStyle } : {}), status: "complete", version: 1, clientMsgId: input.clientMsgId, ...(mentions?.length ? { mentions } : {}), ...(groupRecipientKeys ? { groupRecipientKeys } : {}), ...(input.replyTo ? { replyTo: input.replyTo } : {}), createdAt: await this.nextMessageCreatedAtInTransaction(conv.id) };
-    await this.saveMessage(message, { teamworkTurn: input.teamworkTurn, teamworkBackground: input.teamworkBackground });
+    await this.saveMessage(message, { teamworkTurn: input.teamworkTurn, teamworkBackground: input.teamworkBackground, teamworkHandoff: input.teamworkHandoff });
     if (ordinaryHumanGroup && !activeDiscussion && !input.teamworkTurn && (policy?.mode === "mentions" || policy?.mode === "designated")) {
       await this.db.run("INSERT INTO group_room_posts(message_id) VALUES(?)", [message.id]);
       if (input.replyTo && groupRecipientKeys?.length === 1 && requestedMentions?.length === 1) {
@@ -1399,7 +1407,9 @@ export class HubStore {
         if (message.historyContext) throw new HubError("history_message_excluded", 409);
         // A Bot's steer record is owner-authored on this Host but is not the
         // owner's input: its own receipt (and reconciliation) is the only path.
-        if (message.botSource) throw new HubError("idempotency_conflict", 409);
+        // A promoted queue item has its own receipt. A concurrent ordinary
+        // /steer retry must not be able to inject it under a different key.
+        if (message.botSource || control?.fromQueue) throw new HubError("idempotency_conflict", 409);
         if (message.conversationId !== input.conversationId || !control || control.botId !== input.botId || control.targetId !== input.targetId || (input.mode !== undefined && control.mode !== input.mode) || blocksText(message.blocks) !== input.text) throw new HubError("idempotency_conflict", 409);
         const receipt = old.workbench_receipt_json ? JSON.parse(old.workbench_receipt_json) as SteeringInputReceipt : undefined;
         if (receipt?.digest !== (context ? workbenchContextDigest(JSON.stringify(context)) : undefined)) throw new HubError("idempotency_conflict", 409);
@@ -1645,13 +1655,43 @@ export class HubStore {
     await this.requireBot(control.botId, conversationId);
     return { botId: control.botId, inputId: message.clientMsgId, targetId: control.targetId };
   }
-  async finishSteering(id: string, result: SteerResult): Promise<Message> {
+  async finishSteering(id: string, result: SteerResult, queue?: { requestId: string; payload: string }): Promise<Message> {
     const update = await this.db.transaction(async () => {
       const row = await this.db.get<MessageRow>("SELECT * FROM messages WHERE id=?", [id]);
       if (!row) throw new HubError("message_not_found", 404);
       const old = this.decodeMessage(row), control = old.blocks.find((block) => block.type === "steering");
+      // A write can commit before its event listener throws. Replaying that
+      // receipt must not alter a later promotion of the same message.
+      if (queue && result.outcome === "rejected" && (!control || control.outcome === "pending")) {
+        const settled = await this.db.get("SELECT 1 FROM prompt_queue_mutations WHERE user_id=? AND request_id=? AND payload_hash=?",
+          [old.authorId, queue.requestId, `steer:${queue.payload}:rejected`]);
+        if (settled) return { message: old };
+      }
       if (!control) throw new HubError("not_steering");
-      const receipt = steerResultSchema.parse(result);
+      // Both direct and queued steers fold under the reply card, which can
+      // differ from the run input used by the Gateway to bind a workbench.
+      const { sourceMessageId, replyToMessageId, ...outcome } = steerResultSchema.parse(result);
+      const card = replyToMessageId ?? sourceMessageId;
+      const receipt: SteerResult = outcome.outcome === "accepted" && card && card !== id
+        ? { ...outcome, sourceMessageId: card } : outcome;
+      // A promotion and its original queue entry are one record. Only a
+      // definitive refusal may unblock normal delivery. Recovery has no
+      // positive receipt, so it must leave the input visible but never retry.
+      const restore = !!queue && receipt.outcome === "rejected";
+      if (control.fromQueue && control.outcome === "pending") {
+        const changed = await this.db.run("UPDATE deliveries SET status=?,dispatched=0 WHERE message_id=? AND bot_id=? AND status='steering'",
+          [restore ? "pending" : "cancelled", id, control.botId]);
+        if (queue) {
+          if (!changed.changes) throw new HubError("queue_changed", 409);
+          const saved = await this.db.run("UPDATE prompt_queue_mutations SET payload_hash=? WHERE user_id=? AND request_id=? AND payload_hash=?",
+            [`steer:${queue.payload}:${receipt.outcome}`, old.authorId, queue.requestId, `steer:${queue.payload}:unknown`]);
+          if (!saved.changes) throw new HubError("idempotency_conflict", 409);
+          const message: Message = { ...old, version: old.version + 1, blocks: restore ? old.blocks.filter(b => b.type !== "steering")
+            : old.blocks.map(b => b.type === "steering" ? { ...b, ...receipt } : b) };
+          const event = await this.updateQueuedMessageInTransaction(message);
+          return { message, event, queueEvent: await this.queueEventInTransaction(message.conversationId, control.botId) };
+        }
+      }
       // Native input progress can mark an input accepted before the steer call
       // returns. That record still learns which turn took it; nothing else changes.
       if (control.outcome === "accepted" && receipt.outcome === "accepted" && receipt.sourceMessageId && !control.sourceMessageId) {
@@ -1668,6 +1708,7 @@ export class HubStore {
       return { message, event: await this.append(message.conversationId, "message.updated", message) };
     });
     if (update.event) this.emit(update.event);
+    if ("queueEvent" in update && update.queueEvent) this.emit(update.queueEvent);
     return update.message;
   }
   /** Human sends and forwards share discussion addressing. A no-reply share
@@ -1968,6 +2009,7 @@ export class HubStore {
   }
   private extractNativeRunSegment(blocks: Block[]): {
     index: number;
+    fileMessageIds?: string[];
     afterMessageId?: string;
     afterActionId?: string;
     afterClientMsg?: { userId: string; requestId: string };
@@ -1989,6 +2031,8 @@ export class HubStore {
         : undefined;
       return {
         index: rec.index,
+        ...(Array.isArray(rec.fileMessageIds)
+          ? { fileMessageIds: rec.fileMessageIds.filter((id): id is string => typeof id === "string") } : {}),
         ...(own ?? {}),
         ...(priorAnchors && priorAnchors.length > 0 ? { priorAnchors } : {}),
       };
@@ -2231,6 +2275,47 @@ export class HubStore {
       throw new HubError("delivery_already_failed", 409);
     }
     const incomingSegment = this.extractNativeRunSegment(input.blocks);
+    const actionIds = [incomingSegment, ...(incomingSegment?.priorAnchors ?? [])]
+      .flatMap(anchor => anchor?.afterActionId ? [anchor.afterActionId] : []);
+    // Resolve private ordering anchors to the public message IDs of confirmation
+    // cards on this exact turn. Only Gateway continuation segments carry anchors.
+    const terminalRun = input.status === "complete" && input.blocks.some(block => block.type === "card" &&
+      nativeRun(block)?.phase === "done" && nativeRun(block)?.endedAt !== undefined);
+    const confirmedBy = terminalRun && replyTo && actionIds.length ? (await this.db.all<{ id: string; blocks_json: string }>(`
+      SELECT DISTINCT m.id,m.blocks_json FROM action_deliveries a JOIN messages m
+        ON m.id=json_extract(a.params_json,'$.messageId')
+      WHERE a.id IN (SELECT value FROM json_each(?)) AND a.bot_id=? AND a.conversation_id=?
+        AND m.author_type='bot' AND m.author_id=a.bot_id AND m.conversation_id=a.conversation_id AND m.reply_to=?
+        AND json_extract(a.params_json,'$.value.cctb_lark') IN ('ask_user_question','choice')
+    `, [JSON.stringify(actionIds), botId, input.conversationId, replyTo]))
+      .filter(row => (JSON.parse(row.blocks_json) as Block[]).some(block => block.type === "card" && isTeamworkConfirmationCard(block)))
+      .map(row => row.id) : [];
+    if (terminalRun && replyTo && !confirmedBy.length) {
+      // A queued answer turn replies to the card itself. A terminal native run
+      // published by the worker is stronger evidence than a local auto-seal.
+      const parent = await this.db.get<{ blocks_json: string }>(
+        "SELECT blocks_json FROM messages WHERE id=? AND conversation_id=? AND author_type='bot' AND author_id=? AND status='complete'",
+        [replyTo, input.conversationId, botId],
+      );
+      if (parent && (JSON.parse(parent.blocks_json) as Block[]).some(block => block.type === "card" && isTeamworkConfirmationCard(block))) {
+        confirmedBy.push(replyTo);
+      }
+    }
+    // The file and the run are separate publications. Only accept delivery
+    // receipts for completed attachments from this exact Bot, chat and input.
+    const fileMessageIds: string[] = [];
+    if (replyTo && confirmedBy.length && incomingSegment?.fileMessageIds?.length) {
+      const rows = await this.db.all<{ id: string; blocks_json: string }>(`
+        SELECT id,blocks_json FROM messages WHERE id IN (SELECT value FROM json_each(?))
+          AND conversation_id=? AND author_type='bot' AND author_id=? AND reply_to=? AND status='complete'
+      `, [JSON.stringify(incomingSegment.fileMessageIds), input.conversationId, botId, replyTo]);
+      const files = new Set(rows.filter(row => messageAttachmentIds(JSON.parse(row.blocks_json)).size).map(row => row.id));
+      for (const id of new Set(incomingSegment.fileMessageIds)) {
+        if (!files.has(id)) throw new HubError("invalid_run_attachment", 409);
+        fileMessageIds.push(id);
+      }
+    }
+    const wasConfirmation = old?.blocks.some(block => block.type === "card" && isTeamworkConfirmationCard(block));
     const createdAt = old?.createdAt ?? await this.resolveBotMessageCreatedAtInTransaction(botId, input.conversationId, replyTo, incomingSegment);
     const messageId = input.id ?? (incomingSegment && incomingSegment.index > 0
       ? newId(`msg_z${String(incomingSegment.index).padStart(6, "0")}`)
@@ -2239,11 +2324,22 @@ export class HubStore {
       if (block.type !== "card") return block;
       const hasPlanActivity = block.extra?.[RUN_PLAN_ACTIVITY] !== undefined;
       const seg = block.extra?.nativeRunSegment;
-      const hasSegAnchor = Boolean(seg && typeof seg === "object" && !Array.isArray(seg) && ("afterMessageId" in seg || "afterActionId" in seg || "afterClientMsg" in seg || "priorAnchors" in seg));
-      if (!hasPlanActivity && !hasSegAnchor) return block;
+      const hasSegAnchor = Boolean(seg && typeof seg === "object" && !Array.isArray(seg) && ("afterMessageId" in seg || "afterActionId" in seg || "afterClientMsg" in seg || "priorAnchors" in seg || "fileMessageIds" in seg));
+      const confirmation = wasConfirmation || isTeamworkConfirmationCard(block);
+      const hasConfirmationProof = block.extra?.teamworkConfirmedBy !== undefined;
+      if (!hasPlanActivity && !hasSegAnchor && !confirmation && !hasConfirmationProof && !confirmedBy.length) return block;
       const extra = { ...block.extra };
+      delete extra.teamworkConfirmedBy;
+      if (confirmation) extra.teamworkConfirmation = true;
+      if (confirmedBy.length && nativeRun(block)?.phase === "done") extra.teamworkConfirmedBy = confirmedBy;
       if (hasPlanActivity) delete extra[RUN_PLAN_ACTIVITY];
-      if (hasSegAnchor && incomingSegment !== undefined) extra.nativeRunSegment = { index: incomingSegment.index };
+      if (hasSegAnchor) {
+        if (incomingSegment) extra.nativeRunSegment = {
+          index: incomingSegment.index,
+          ...(fileMessageIds.length && nativeRun(block)?.phase === "done" ? { fileMessageIds } : {}),
+        };
+        else delete extra.nativeRunSegment;
+      }
       return { ...block, extra };
     })), status: input.status ?? "complete", version: supersedeAutoSeal ? old!.version + 1 : (input.version ?? ((old?.version ?? 0) + 1)), ...(replyTo ? { replyTo } : {}), createdAt });
     validatePublication?.(message.blocks, old?.blocks ?? []);
@@ -2360,11 +2456,11 @@ export class HubStore {
   }
   emitQueueEvents(events: HubEvent[]): void { for (const event of events) this.emit(event); }
   // Workflow authority belongs only to the selected Bot's claimed delivery.
-  workerDeliveryMessage(botId: string, message: Message): Promise<Message & { teamworkTurn?: TeamworkTurn; teamworkBackground?: true; teamworkScoped?: true }> {
+  workerDeliveryMessage(botId: string, message: Message): Promise<Message & { teamworkTurn?: TeamworkTurn; teamworkBackground?: true; teamworkHandoff?: true; teamworkScoped?: true }> {
     return this.db.serial(async () => {
-      const row = await this.db.get<{ teamwork_context_json: string | null; teamwork_background: number | null }>(
-        `SELECT m.teamwork_context_json, m.teamwork_background FROM messages m JOIN deliveries d ON d.message_id=m.id
-          WHERE m.id=? AND m.status!='deleted' AND (m.teamwork_context_json IS NOT NULL OR m.teamwork_background=1)
+      const row = await this.db.get<{ teamwork_context_json: string | null; teamwork_background: number | null; teamwork_handoff: number | null }>(
+        `SELECT m.teamwork_context_json, m.teamwork_background, m.teamwork_handoff FROM messages m JOIN deliveries d ON d.message_id=m.id
+          WHERE m.id=? AND m.status!='deleted' AND (m.teamwork_context_json IS NOT NULL OR m.teamwork_background=1 OR m.teamwork_handoff=1)
           AND d.bot_id=? AND d.status='pending' AND d.dispatched=1`,
         [message.id, botId],
       );
@@ -2375,6 +2471,7 @@ export class HubStore {
         ...(work ? { teamworkScoped: true as const } : {}),
         ...(row?.teamwork_context_json ? { teamworkTurn: teamworkTurnSchema.parse(JSON.parse(row.teamwork_context_json)) } : {}),
         ...(row?.teamwork_background === 1 ? { teamworkBackground: true } : {}),
+        ...(row?.teamwork_handoff === 1 ? { teamworkHandoff: true as const } : {}),
       };
     });
   }
@@ -2683,7 +2780,7 @@ export class HubStore {
     const inserted = await this.db.run("INSERT OR IGNORE INTO message_deletions VALUES(?,?,?)", [userId, messageId, Date.now()]);
     if (inserted.changes) {
       events.push(await this.append(conversationId, "message.deleted", { userId, message: tombstone() }, false));
-      for (const delivery of await this.db.all<{ bot_id: string }>("SELECT bot_id FROM deliveries WHERE message_id=? AND status='pending'", [messageId]))
+      for (const delivery of await this.db.all<{ bot_id: string }>("SELECT bot_id FROM deliveries WHERE message_id=? AND status IN ('pending','steering')", [messageId]))
         events.push(await this.queueEventInTransaction(conversationId, delivery.bot_id));
     }
     await this.db.run("UPDATE push_outbox SET status='cancelled' WHERE status='pending' AND device_id IN (SELECT id FROM devices WHERE user_id=?) AND json_extract(payload_json,'$.messageId')=?", [userId, messageId]);
@@ -2715,7 +2812,7 @@ export class HubStore {
       // pending inputs, active foreground/background runs and answer
       // follow-ups); `actions` is a superset prefilter for card actions.
       const rows = await this.db.all<Pick<MessageRow, "id" | "author_id" | "author_type" | "version" | "client_msg_id" | "created_at"> & { busy: number; actions: number }>(`SELECT id,author_id,author_type,version,client_msg_id,created_at,
-        (status IN ('pending','streaming') OR EXISTS(SELECT 1 FROM deliveries d WHERE d.message_id=messages.id AND d.status='pending')
+        (status IN ('pending','streaming') OR EXISTS(SELECT 1 FROM deliveries d WHERE d.message_id=messages.id AND d.status IN ('pending','steering'))
           OR (status='complete' AND author_type='bot' AND (instr(blocks_json,'"nativeRun"')>0 OR instr(blocks_json,'"scopedRun"')>0 OR instr(blocks_json,'"answerFollowup"')>0)
             AND CASE WHEN json_valid(blocks_json) THEN EXISTS(SELECT 1 FROM json_each(blocks_json) b WHERE json_extract(b.value,'$.extra.nativeRun.phase') IN (${activeRunPhaseParams})
               OR json_extract(b.value,'$.extra.scopedRun.phase') IN (${activeRunPhaseParams}) OR json_extract(b.value,'$.extra.answerFollowup.phase') IN ('queued','processing')) ELSE 0 END)) AS busy,

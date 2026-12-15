@@ -27,7 +27,7 @@ for (const phone of [false, true]) test(`settings and workbench entries reopen t
     await waitForClientOnline(page); await showDisconnectedBots(page);
     for (const [conversation, filename] of [[a, "Alpha.md"], [b, "Beta.md"]] as const) {
       await selectConversation(page, conversation.title);
-      const entry = page.getByRole("button", { name: "工作台", exact: true });
+      const entry = page.getByRole("button", { name: "侧边栏", exact: true });
       if (!await panel(page).isVisible()) await entry.click();
       await panel(page).locator('input[accept^=".md"]').setInputFiles({ name: filename, mimeType: "text/markdown", buffer: Buffer.from(`Saved ${filename}`) });
       await expect(panel(page).getByRole("tab", { name: filename, exact: true })).toHaveAttribute("aria-selected", "true");
@@ -38,7 +38,7 @@ for (const phone of [false, true]) test(`settings and workbench entries reopen t
     }
     const composer = page.getByRole("textbox", { name: "消息", exact: true });
     await composer.fill("Keep this unsent draft in B");
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("button", { name: "侧边栏", exact: true }).click();
     await panel(page).getByRole("button", { name: "全部标签和已关闭内容", exact: true }).click();
     await panel(page).getByRole("button", { name: "管理所有工作台文件", exact: true }).click();
     const library = page.locator(".workbench-library");

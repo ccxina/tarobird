@@ -61,3 +61,24 @@ it("keeps both generations of scratch data out of instance backups while preserv
   expect(archive.excludedDirectories.sort()).toEqual(names.map(name => `workspace/${name}`).sort());
   expect(archive.fileCount).toBe(1);
 });
+
+// #842: a Windows Host failed the whole turn with ENOENT because an iPhone
+// video named after its download link kept "?sign=…&t=…" in the file name.
+it.each([
+  ["01eb1be1922e343001037003a264ea5897_259.mp4?sign=a3b177d279a148d5e474d349acdde1d8&t=6b212ef0video.mp4", "01eb1be1922e343001037003a264ea5897_259.mp4"],
+  ["What?.txt", "What_.txt"],
+  ["v1.2?.txt", "v1.2_.txt"],
+  ["a<b>c:d\"e|f*g.png", "a_b_c_d_e_f_g.png"],
+  ["notes. ", "notes"],
+  ["CON.txt", "_CON.txt"],
+  ["nul", "_nul"],
+  ["..", "attachment"],
+])("stores attachment %j under a name every Host can write", async (name, stored) => {
+  const stateDir = await fixture();
+  const channel = { downloadResource: async () => Buffer.from("bytes") } as unknown as CoreChannelLike;
+  const files = await withChannelProfile("gateway", () => downloadCoreAttachments({
+    stateDir, channel, messageId: "m842", attachments: [{ kind: "file", fileKey: "file", fileName: name }],
+  }));
+  expect(path.basename(files[0]!.localPath)).toBe(stored);
+  expect(await readFile(files[0]!.localPath, "utf8")).toBe("bytes");
+});

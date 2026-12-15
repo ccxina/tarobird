@@ -28,7 +28,7 @@ import { CoreKnownChatStore } from "./known-chats.js";
 import { readRawCoreConfig } from "./locale.js";
 import { coreAccessChatIdFromConversationKey, stableCoreNumericId } from "./message-normalizer.js";
 
-const CORE_CONFIG_ENGINES: InstanceEngine[] = ["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp"];
+const CORE_CONFIG_ENGINES: InstanceEngine[] = ["codex", "claude", "kimi", "deepseek", "antigravity", "pi", "omp", "opencode"];
 
 export type CoreConfigActionName = "engine" | "fast" | "yolo" | "locale" | "group" | "refresh" | "submit";
 
@@ -139,6 +139,7 @@ export async function renderCoreConfigCard(input: CoreConfigCardContext): Promis
       button(optionLabel(labels.kimi, cfg.engine === "kimi", labels), "engine", "kimi", input, cfg.engine === "kimi" ? "primary" : "default"),
       button(optionLabel(labels.deepseek, cfg.engine === "deepseek", labels), "engine", "deepseek", input, cfg.engine === "deepseek" ? "primary" : "default"),
       button(optionLabel(labels.antigravity, cfg.engine === "antigravity", labels), "engine", "antigravity", input, cfg.engine === "antigravity" ? "primary" : "default"),
+      button(optionLabel(labels.opencode, cfg.engine === "opencode", labels), "engine", "opencode", input, cfg.engine === "opencode" ? "primary" : "default"),
       ...(cfg.role === "dispatcher" ? [] : [
         button(optionLabel(labels.pi, cfg.engine === "pi", labels), "engine", "pi", input, cfg.engine === "pi" ? "primary" : "default"),
         button(optionLabel(labels.omp, cfg.engine === "omp", labels), "engine", "omp", input, cfg.engine === "omp" ? "primary" : "default"),
@@ -149,7 +150,7 @@ export async function renderCoreConfigCard(input: CoreConfigCardContext): Promis
       button(optionLabel(labels.fastOff, !fastOn, labels), "fast", "off", input, !fastOn ? "primary" : "default"),
     ]),
     section(labels.approvalSection, [
-      ...(cfg.engine === "pi" || cfg.engine === "omp" ? [] : [button(optionLabel(labels.yoloOn, resolvedApprovalMode === "full-auto", labels), "yolo", "on", input, resolvedApprovalMode === "full-auto" ? "primary" : "default")]),
+      ...(cfg.engine === "pi" || cfg.engine === "omp" || cfg.engine === "opencode" ? [] : [button(optionLabel(labels.yoloOn, resolvedApprovalMode === "full-auto", labels), "yolo", "on", input, resolvedApprovalMode === "full-auto" ? "primary" : "default")]),
       button(optionLabel(labels.yoloOff, resolvedApprovalMode === "normal", labels), "yolo", "off", input, resolvedApprovalMode === "normal" ? "primary" : "default"),
       button(optionLabel(labels.yoloUnsafe, resolvedApprovalMode === "bypass", labels), "yolo", "unsafe", input, resolvedApprovalMode === "bypass" ? "danger" : "default"),
     ]),
@@ -391,6 +392,7 @@ async function applyYoloAction(stateDir: string, value: string | undefined, loca
     const currentEngine = (await loadInstanceConfig(stateDir)).engine;
     if (currentEngine === "pi") return hostT(locale, "Pi 不提供带沙箱的 full-auto，权限未更改；请选择普通审批或 unsafe bypass。");
     if (currentEngine === "omp") return hostT(locale, "omp 不提供带沙箱的 full-auto，权限未更改；请选择普通审批或 unsafe bypass。");
+    if (currentEngine === "opencode") return hostT(locale, "OpenCode 不提供带沙箱的 full-auto，权限未更改；请选择普通审批或 unsafe bypass。");
     await updateInstanceApprovalMode(stateDir, "full-auto");
     return hostT(locale, "YOLO/full-auto 已开启。");
   }
@@ -552,6 +554,7 @@ function configFormSection(
       ["kimi", "Kimi"],
       ["deepseek", "DeepSeek Harness"],
       ["antigravity", "Antigravity"],
+      ["opencode", "OpenCode"],
       ...(cfg.role === "dispatcher" ? [] : [["pi", "Pi"] as [string, string], ["omp", "omp"] as [string, string]]),
     ]),
     selectStatic("fast", "keep", [
@@ -560,7 +563,7 @@ function configFormSection(
       ["off", hostT(locale, "Fast 关")],
     ]),
     selectStatic("yolo", yoloValue, [
-      ...(cfg.engine === "pi" || cfg.engine === "omp" ? [] : [["on", hostT(locale, "YOLO 开")] as [string, string]]),
+      ...(cfg.engine === "pi" || cfg.engine === "omp" || cfg.engine === "opencode" ? [] : [["on", hostT(locale, "YOLO 开")] as [string, string]]),
       ["off", hostT(locale, "YOLO 关")],
       ["unsafe", "Unsafe bypass"],
     ]),
@@ -723,6 +726,7 @@ function coreConfigLabels(locale: Locale): {
   deepseek: string;
   pi: string;
   omp: string;
+  opencode: string;
   antigravity: string;
   speedSection: string;
   fastKeep: string;
@@ -773,6 +777,7 @@ function coreConfigLabels(locale: Locale): {
     deepseek: "DeepSeek Harness",
     pi: "Pi",
     omp: "omp",
+    opencode: "OpenCode",
     antigravity: "Antigravity",
     speedSection: hostT(locale, "速度"),
     fastKeep: hostT(locale, "保持当前速度设置"),

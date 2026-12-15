@@ -91,7 +91,8 @@ it("recognizes both generations of host session IDs without treating native IDs 
 
 it("recovers new App timeline entries while keeping the old routing identity unchanged", async () => {
   const root = await fixture();
-  const normalized = normalizeCoreMessage({ messageId: "msg_one", chatId: "gw_one", chatType: "p2p", senderId: "gwuser_one", text: "hi", resources: [] });
+  const normalized = normalizeCoreMessage({ messageId: "msg_one", chatId: "gw_one", chatType: "p2p", senderId: "gwuser_one", content: "hi", resources: [] });
+  if (!normalized) throw new Error("Expected a direct message");
   await withChannelProfile("gateway", () => appendCoreTimelineEvent(root, normalized, { type: "input.received" }));
   const file = path.join(root, "timeline.log.jsonl");
   expect(JSON.parse((await readFile(file, "utf8")).trim())).toMatchObject({ channel: "gateway", conversationKey: "lark:gw_one", metadata: { messageId: "msg_one", sourceChatId: "gw_one" } });
@@ -114,19 +115,23 @@ it("leaves genuine Feishu state filenames intact", async () => {
 });
 
 
-it("stages new App archives under tarobot names and resumes stored legacy archive paths unchanged", async () => withChannelProfile("gateway", async () => {
+it("passes new App ZIPs through and resumes stored legacy archive paths unchanged", async () => withChannelProfile("gateway", async () => {
   const root = await fixture(), archive = path.join(root, "notes.zip");
   const zip = new AdmZip(); zip.addFile("notes.txt", Buffer.from("archive content")); await zip.writeZipPromise(archive);
-  const normalized = normalizeCoreMessage({ messageId: "msg_zip", chatId: "gw_zip", chatType: "p2p", senderId: "gwuser_one", text: "read", resources: [] });
+  const normalized = normalizeCoreMessage({ messageId: "msg_zip", chatId: "gw_zip", chatType: "p2p", senderId: "gwuser_one", content: "read", resources: [] });
+  if (!normalized) throw new Error("Expected a direct message");
   const result = await prepareCoreFileWorkflow({ stateDir: root, normalized, commandText: "read", downloadedAttachments: [{ localPath: archive, attachment: { kind: "file", fileKey: "notes", fileName: "notes.zip" } }] });
-  expect(result?.workflowRecordId).toBeTruthy();
+  expect(result).toBeNull();
   const store = new FileWorkflowStore(root);
-  const record = (await store.list()).find(item => item.uploadId === result!.workflowRecordId)!;
-  expect(record.extractedPath).toContain(`${path.sep}.tarobot-files${path.sep}`);
-  expect(await readFile(path.join(record.extractedPath!, "notes.txt"), "utf8")).toBe("archive content");
+  expect(await store.list()).toEqual([]);
   const legacy = path.join(root, "workspace", ".telegram-files", "old", "extracted");
   await mkdir(legacy, { recursive: true }); await writeFile(path.join(legacy, "notes.txt"), "old archive content");
-  await store.update(record.uploadId, item => { item.extractedPath = legacy; });
+  const now = new Date().toISOString();
+  await store.append({
+    uploadId: "old", chatId: normalized.bridgeChatId, userId: normalized.bridgeUserId,
+    kind: "archive", status: "awaiting_continue", extractedPath: legacy,
+    sourceFiles: [archive], derivedFiles: [], summary: "Old archive", createdAt: now, updatedAt: now,
+  });
   const continued = await prepareCoreFileWorkflow({ stateDir: root, normalized, commandText: "/continue", downloadedAttachments: [] });
   expect(continued?.kind).toBe("direct"); expect(continued?.text).toContain(legacy);
   expect(await readFile(path.join(legacy, "notes.txt"), "utf8")).toBe("old archive content");

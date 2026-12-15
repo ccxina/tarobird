@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { EngineTasks } from "../../src/EngineTasks.js";
 import { RuntimeHostContext } from "../../src/RuntimeHost.js";
-import type { EngineTask, SwarmSnapshot } from "../../../src/client-protocol/engine-tasks.js";
+import type { EngineTask, EngineTaskDetail, SwarmSnapshot } from "../../../src/client-protocol/engine-tasks.js";
 import type { HubConnection } from "../../src/connection.js";
 import { setLocale } from "../../src/i18n.js";
 import "../../src/styles.css";
@@ -23,6 +23,8 @@ let fail = false, uncertain = false, rejectOnce = false, stopScope: "foreground"
 let recovery: { token: string; reason: "stop_unconfirmed" } | undefined;
 let swarm: SwarmSnapshot | undefined;
 let fetchDelayMs = Number(fixtureQuery.get("delay")) || 0;
+let detailFailCount = 0;
+let detailPollCount = 0;
 const unknownReceipts = new Set<string>(); let unknownOnce = false;
 const calls: Array<{ route: string; input?: { taskId: string; requestId: string } }> = [];
 const tasks: EngineTask[] = [
@@ -71,11 +73,85 @@ if (swarm && fixtureQuery.has("ended")) {
   delete tasks[3]!.swarmState;
   swarm.members[3]!.state = "unknown";
 }
-const count = ["kimi", "swarm"].includes(fixtureQuery.get("shape") ?? "") ? tasks.length : Math.min(30, Number(fixtureQuery.get("count")) || 3);
+if (fixtureQuery.get("shape") === "agy-detail") {
+  tasks.splice(0, tasks.length,
+    { id: "wf_1", label: "Parallel audit workflow", kind: "subagent", taskKind: "workflow", mode: "background", status: "running", canStop: false, startedAt: Date.now() - 25_000, updatedAt: Date.now(), phase: "Gather", progress: "Gather · 1/1 agents running", owner: "bound", inspectable: true },
+    { id: "wf_child_1", parentId: "wf_1", label: "Auth auditor", role: "Auth auditor", typeName: "research", model: "gemini-3.5-flash", phase: "Gather", kind: "subagent", taskKind: "subagent", mode: "background", status: "running", canStop: false, startedAt: Date.now() - 20_000, updatedAt: Date.now(), progress: "read_file: src/auth.ts", owner: "bound", inspectable: true },
+    { id: "sub_1", label: "Visual Designer", role: "Visual Designer", typeName: "research", model: "gemini-3.5-pro", kind: "subagent", taskKind: "subagent", mode: "background", status: "running", canStop: false, startedAt: Date.now() - 15_000, updatedAt: Date.now(), progress: "Checking responsive layout", owner: "bound", inspectable: true },
+  );
+}
+const count = ["kimi", "swarm", "agy-detail"].includes(fixtureQuery.get("shape") ?? "") ? tasks.length : Math.min(30, Number(fixtureQuery.get("count")) || 3);
 for (let i = tasks.length; i < count; i++) tasks.push({ ...tasks[0]!, id: `extra-${i + 1}`, label: `Kimi film 场景 ${i + 1} · 检查画面与字幕`, startedAt: Date.now() + i, progress: "检查画面、字幕与音频同步。" });
+const details = (taskId: string): EngineTaskDetail | null => {
+  detailPollCount++;
+  if (taskId === "wf_1") {
+    return {
+      id: "wf_1",
+      label: "Parallel audit workflow",
+      kind: "workflow",
+      status: "running",
+      phase: "Gather",
+      currentStep: `Workflow poll #${detailPollCount}`,
+      updatedAt: Date.now(),
+      phases: [{
+        name: "Gather",
+        status: "running",
+        agents: [{
+          taskId: "wf_child_1",
+          label: "Auth auditor",
+          role: "Auth auditor",
+          typeName: "research",
+          model: "gemini-3.5-flash",
+          status: "running",
+          currentStep: "read_file: src/auth.ts",
+          inspectable: true,
+        }],
+      }],
+    };
+  }
+  if (taskId === "wf_child_1") {
+    return {
+      id: "wf_child_1",
+      label: "Auth auditor",
+      role: "Auth auditor",
+      typeName: "research",
+      model: "gemini-3.5-flash",
+      phase: "Gather",
+      parentId: "wf_1",
+      kind: "subagent",
+      status: "running",
+      currentStep: `Child poll #${detailPollCount}`,
+      updatedAt: Date.now(),
+      entries: [{ id: "e1", kind: "thinking", title: "Thinking", text: `Inspecting auth routes (tick ${detailPollCount})`, status: "done" }],
+    };
+  }
+  if (taskId === "sub_1") {
+    return {
+      id: "sub_1",
+      label: "Visual Designer",
+      role: "Visual Designer",
+      typeName: "research",
+      model: "gemini-3.5-pro",
+      kind: "subagent",
+      status: "running",
+      currentStep: `Subagent poll #${detailPollCount}`,
+      updatedAt: Date.now(),
+      entries: [{ id: "s1", kind: "thinking", title: "Thinking", text: `Live update tick ${detailPollCount}`, status: "done" }],
+    };
+  }
+  return null;
+};
 const hub = { identity: { hubPublicKey: "host", deviceId: "device" }, http: async (route: string, init?: RequestInit) => {
   const input = init?.body ? JSON.parse(String(init.body)) : undefined; calls.push({ route, input });
   if (fetchDelayMs > 0) await new Promise(resolve => setTimeout(resolve, fetchDelayMs));
+  const detailMatch = route.match(/\/tasks\/([^?]+)/);
+  if (detailMatch && !input) {
+    if (fail || detailFailCount > 0) {
+      if (detailFailCount > 0) detailFailCount--;
+      throw new Error("transient_detail_error");
+    }
+    return { supported: true, detail: details(decodeURIComponent(detailMatch[1]!)) };
+  }
   if (fail) throw new Error("offline");
   if (input?.token) { recovery = undefined; return { outcome: "accepted" }; }
   if (input) { if (unknownOnce) { unknownOnce = false; unknownReceipts.add(input.requestId); } if (unknownReceipts.has(input.requestId)) return { outcome: "unknown", reason: "uncertain" }; if (rejectOnce) { rejectOnce = false; return { outcome: "rejected", reason: "not_ready" }; } if (uncertain) throw new Error("lost_reply"); const task = tasks.find(task => task.id === input.taskId); if (task) task.status = "stopped"; return { outcome: "accepted" }; }
@@ -87,7 +163,7 @@ function Fixture() {
   const [openTab, setOpenTab] = useState<"tasks" | "board" | undefined>((fixtureQuery.get("openTab") as "tasks" | "board" | null) ?? undefined);
   const [draft, setDraft] = useState("");
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  Object.assign(window, { taskFixture: { calls, tasks, unknownOnce: () => { unknownOnce = true; }, recovery: () => { recovery = { token: "fence", reason: "stop_unconfirmed" }; setActivity(String(Date.now())); }, child: () => { tasks[2]!.canStop = true; setActivity(String(Date.now())); }, idle: () => { for (const task of tasks) task.status = "done"; setActivity(""); }, rejectOnce: () => { rejectOnce = true; }, setActive, setOnline, setScope, setLocale, setFetchDelay: (ms: number) => { fetchDelayMs = ms; }, openBoard: () => { setOpenTab("board"); setOpenRequest(Date.now()); }, stopScope: () => { stopScope = "subagents"; setActivity("running"); }, fail: (value: boolean) => { fail = value; setActivity(String(Date.now())); }, uncertain: (value: boolean) => { uncertain = value; }, add: () => tasks.push({ ...tasks[0]!, id: "late", label: "Later task", status: "running" }) } });
+  Object.assign(window, { taskFixture: { calls, tasks, unknownOnce: () => { unknownOnce = true; }, recovery: () => { recovery = { token: "fence", reason: "stop_unconfirmed" }; setActivity(String(Date.now())); }, child: () => { tasks[2]!.canStop = true; setActivity(String(Date.now())); }, idle: () => { for (const task of tasks) task.status = "done"; setActivity(""); }, rejectOnce: () => { rejectOnce = true; }, setActive, setOnline, setScope, setLocale, setFetchDelay: (ms: number) => { fetchDelayMs = ms; }, failDetailOnce: () => { detailFailCount = 1; }, openBoard: () => { setOpenTab("board"); setOpenRequest(Date.now()); }, stopScope: () => { stopScope = "subagents"; setActivity("running"); }, fail: (value: boolean) => { fail = value; setActivity(String(Date.now())); }, uncertain: (value: boolean) => { uncertain = value; }, add: () => tasks.push({ ...tasks[0]!, id: "late", label: "Later task", status: "running" }) } });
   return <main style={{ display: "block", maxWidth: 600, padding: 20 }}>
     <button>其他输入</button>
     <EngineTasks key={scope} connection={hub} conversationId={scope} botId="bot" active={active} online={online} available activity={activity} openRequest={openRequest} openTab={openTab} onOpenRequestConsumed={() => setOpenRequest(0)} onMentionWorker={fixtureQuery.get("shape") === "swarm" ? (name) => { setDraft(`@${name} `); composerRef.current?.focus(); } : undefined}/>

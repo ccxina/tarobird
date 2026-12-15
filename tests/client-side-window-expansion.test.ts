@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createSideWindowExpansion, planSideWindow, type SideWindowFrame, type SideWindowPort, type SideWindowRequest } from "../client/src/side-window-expansion.js";
+import { createSideWindowExpansion, planSideWindow, sideWindowLivePanelWidth, sideWindowOpeningPanelWidth, type SideWindowFrame, type SideWindowPort, type SideWindowRequest } from "../client/src/side-window-expansion.js";
 const frame = (): SideWindowFrame => ({ x: 100, y: 60, width: 1000, height: 700, outerWidth: 1000, outerHeight: 728,
   scale: 1, maximized: false, fullscreen: false, resizable: true, work: { x: 0, y: 24, width: 1920, height: 1056 } });
 function fixture(initial = frame()) {
@@ -17,6 +17,17 @@ function fixture(initial = frame()) {
 function gate() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
 
 describe("side window planning", () => {
+  it("uses the same explicit width across viewport breakpoints and keeps reset defaults independent", () => {
+    expect(sideWindowOpeningPanelWidth(1200, 547)).toBe(547);
+    expect(sideWindowOpeningPanelWidth(1800, 547)).toBe(547);
+    expect(sideWindowOpeningPanelWidth(1200)).toBe(400);
+    expect(sideWindowOpeningPanelWidth(1800)).toBe(440);
+  });
+  it("calculates live native resizing from the rendered main and sidebar allocation", () => {
+    expect(sideWindowLivePanelWidth(1480, 992)).toBe(488);
+    expect(sideWindowLivePanelWidth(1311, 992)).toBe(320);
+    expect(sideWindowLivePanelWidth(1310, 992)).toBeUndefined();
+  });
   it("extends right without changing main content or height", () => {
     const plan = planSideWindow(frame(), 400, 1000)!;
     expect(plan).toMatchObject({ x: 100, y: 60, width: 1400, height: 700, outerWidth: 1400, outerHeight: 728 });
@@ -108,6 +119,29 @@ describe("window lease", () => {
     f.controller.acquire(b); await f.controller.settled();
     expect(f.current().width).toBe(1400);
     expect(f.states.at(-1)).toMatchObject({ expanded: true, viewport: 1000 });
+  });
+  it.each([1600, 1750])("reopening with a stale %dpx viewport keeps the original default", async previousViewport => {
+    const f = fixture({ ...frame(), width: 1200, outerWidth: 1200 });
+    const a = { ...f.request(), panel: undefined, viewport: 1200 };
+    const b = { ...f.request(), panel: undefined, viewport: previousViewport };
+    f.controller.acquire(a); await f.controller.settled();
+    f.change({ width: previousViewport, outerWidth: previousViewport });
+    await f.controller.release(a.owner);
+    f.controller.acquire(b); await f.controller.settled();
+    expect(f.calls).toEqual([["size", 1600, 700], ["size", 1200, 700], ["size", 1600, 700]]);
+    expect(f.states.at(-1)).toMatchObject({ expanded: true, viewport: 1200, panel: 400 });
+  });
+  it("uses the same chosen width after moving from split fallback to a wide enough display", async () => {
+    const f = fixture({ ...frame(), work: { x: 0, y: 24, width: 1450, height: 1056 } });
+    const a = { ...f.request(), panel: 600 };
+    f.controller.acquire(a); await f.controller.settled();
+    expect(f.states.at(-1)).toMatchObject({ expanded: false, panel: 600 });
+    expect(f.calls).toEqual([]);
+    await f.controller.release(a.owner);
+    f.change({ work: frame().work });
+    f.controller.acquire({ ...f.request(), panel: a.panel }); await f.controller.settled();
+    expect(f.states.at(-1)).toMatchObject({ expanded: true, panel: 600 });
+    expect(f.calls).toEqual([["size", 1600, 700]]);
   });
   it("close during module loading never grows the window", async () => {
     const f = fixture(), wait = gate(), a = f.request();

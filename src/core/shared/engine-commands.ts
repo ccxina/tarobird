@@ -11,7 +11,7 @@ import { applyEngineSelection } from "../../state/instance-config.js";
 import type { CommandMessage } from "../../runtime/command-message.js";
 import type { InstanceEngine } from "../../state/instance-config.js";
 
-const ENGINE_CHOICES: InstanceEngine[] = ["claude", "codex", "kimi", "deepseek", "antigravity", "pi", "omp"];
+const ENGINE_CHOICES: InstanceEngine[] = ["claude", "codex", "kimi", "deepseek", "antigravity", "pi", "omp", "opencode"];
 
 function isCompactCommand(text: string): boolean {
   return /^\/compact(?:@\w+)?(?:\s|$)/i.test(text.trim());
@@ -166,7 +166,7 @@ export async function handleLocalEngineCoreCommand(input: {
       engineMessage = hostT(locale, "当前引擎：{0}\n用 /engine <名称> 选择引擎：\n{1}\n切换后重启此实例以生效。", cfg.engine, options);
       await context.api.sendMessage(normalized.chatId, engineMessage);
     } else if (engineCmd.invalid || !ENGINE_CHOICES.includes(engineCmd.engine as InstanceEngine)) {
-      engineMessage = hostT(locale, "用法: /engine [claude|codex|kimi|deepseek|antigravity|pi|omp]");
+      engineMessage = hostT(locale, "用法: /engine [claude|codex|kimi|deepseek|antigravity|pi|omp|opencode]");
       await context.api.sendMessage(normalized.chatId, engineMessage);
     } else if ((engineCmd.engine === "pi" || engineCmd.engine === "omp") && cfg.role === "dispatcher") {
       engineMessage = engineCmd.engine === "omp"
@@ -234,8 +234,8 @@ export async function handleLocalEngineCoreCommand(input: {
     // Keep Pi/OMP's native command suffix, extension callbacks and turn scope.
     if (cfg.engine === "pi" || cfg.engine === "omp") return false;
     const agyAcp = cfg.engine === "antigravity" && cfg.antigravityRuntime === "acp";
-    if (cfg.engine !== "claude" && cfg.engine !== "kimi" && cfg.engine !== "deepseek" && !agyAcp) {
-      const msg = hostT(locale, "/compact 仅支持 Claude、Kimi 与 DeepSeek 引擎。当前引擎不会执行本地上下文压缩；如需清空当前会话，请使用 /reset。");
+    if (cfg.engine !== "claude" && cfg.engine !== "kimi" && cfg.engine !== "deepseek" && cfg.engine !== "opencode" && !agyAcp) {
+      const msg = hostT(locale, "/compact 仅支持 Claude、Kimi、DeepSeek 与 OpenCode 引擎。当前引擎不会执行本地上下文压缩；如需清空当前会话，请使用 /reset。");
       await context.api.sendMessage(normalized.chatId, msg);
       await appendCommandSuccessAuditEventBestEffort(stateDir, context, normalized, {
         startedAt,
@@ -344,14 +344,14 @@ export async function handleLocalEngineCoreCommand(input: {
   }
 
   if (isContextCommand(normalized.text)) {
-    if (cfg.engine === "deepseek" || cfg.engine === "pi" || cfg.engine === "omp" || cfg.engine === "antigravity" && cfg.antigravityRuntime === "acp") {
+    if (cfg.engine === "deepseek" || cfg.engine === "pi" || cfg.engine === "omp" || cfg.engine === "opencode" || cfg.engine === "antigravity" && cfg.antigravityRuntime === "acp") {
       const usage = await bridge.getContextUsage?.({
         chatId: normalized.chatId,
         messageThreadId: normalized.messageThreadId,
         conversationKey: normalized.conversationKey,
         workspaceOverride: cfg.engine === "pi" || cfg.engine === "omp" ? cfg.workspacePath ?? cfg.resume?.workspacePath : cfg.resume?.workspacePath ?? cfg.workspacePath,
       }) ?? null;
-      const msg = renderContextUsage(usage, locale, cfg.engine === "omp" ? "oh-my-pi (omp)" : cfg.engine === "pi" ? "Pi" : cfg.engine === "antigravity" ? "Antigravity" : "DeepSeek Harness");
+      const msg = renderContextUsage(usage, locale, cfg.engine === "omp" ? "oh-my-pi (omp)" : cfg.engine === "pi" ? "Pi" : cfg.engine === "opencode" ? "OpenCode" : cfg.engine === "antigravity" ? "Antigravity" : "DeepSeek Harness");
       await context.api.sendMessage(normalized.chatId, msg);
       await appendCommandSuccessAuditEventBestEffort(stateDir, context, normalized, {
         startedAt,

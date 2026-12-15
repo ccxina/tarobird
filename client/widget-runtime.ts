@@ -8,7 +8,7 @@ export function widgetRuntime(): Plugin {
     resolveId(id) { return id === 'virtual:widget-runtime' ? '\0virtual:widget-runtime' : undefined; },
     async load(id) {
       if (id !== '\0virtual:widget-runtime') return;
-      for (const name of ['worker', 'viewer']) this.addWatchFile(fileURLToPath(new URL(`./src/widget-runtime/${name}.js`, import.meta.url)));
+      for (const name of ['worker', 'viewer', 'snapshot']) this.addWatchFile(fileURLToPath(new URL(`./src/widget-runtime/${name}.js`, import.meta.url)));
       return `export default ${JSON.stringify(await buildWidgetRuntime())};`;
     },
   };

@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import AdmZip from "adm-zip";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { blocksText } from "../src/client-protocol/index.js";
 import { attachGateway } from "../src/gateway/service.js";
@@ -290,6 +291,42 @@ describe("Gateway shared-runtime contracts", () => {
     expect(input.text.match(/<\/lark_context>/g)).toHaveLength(1);
     expect(input.files).toHaveLength(1);
     expect(await readFile(input.files[0]!)).toEqual(png);
+  });
+  it.each([
+    { label: "captioned", text: "只计算校验和，不解压。", extra: false },
+    { label: "file only", text: "", extra: false },
+    { label: "mixed", text: "Keep both originals", extra: true },
+  ])("delivers ZIP uploads as ordinary attachments ($label)", async ({ text, extra }) => {
+    const engine = vi.fn<CoreBridgeLike["handleAuthorizedMessage"]>(async () => ({ text: "Received" }));
+    await attach({ handleAuthorizedMessage: engine });
+    const c = await hub.store.createConversation("owner", ["alpha"], "ZIP delivery", "zip-delivery");
+    const zip = new AdmZip();
+    zip.addFile("notes.txt", Buffer.from("original"));
+    zip.addFile("__MACOSX/._notes.txt", Buffer.from("metadata"));
+    const files = [{ name: "资料.ZIP", mime: "application/zip", bytes: zip.toBuffer() }];
+    if (extra) files.push({ name: "notes.txt", mime: "text/plain", bytes: Buffer.from("second") });
+    const attachments: string[] = [];
+    for (const { name, mime, bytes } of files) {
+      const upload = await hub.attachments.create("owner", {
+        conversationId: c.id, name, mime, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+      });
+      await hub.attachments.putChunk("owner", upload.id, 0, bytes);
+      await hub.attachments.complete("owner", upload.id);
+      attachments.push(upload.id);
+    }
+    await hub.store.sendMessage("owner", { conversationId: c.id, clientMsgId: "zip-input", text, attachments });
+    await until(async () => (await hub.store.pendingForBot("alpha")).length === 0 && !channel!.isBusy());
+    expect(engine).toHaveBeenCalledTimes(1);
+    const turn = engine.mock.calls[0]![0];
+    const references = files.map((file, i) => `[file:${attachments[i]} ${file.name}]`).join("\n");
+    const body = [text, ...files.map(file => file.name)].filter(Boolean).join("\n");
+    expect(turn.text).toBe(`${body}\n\n${references}`);
+    expect(turn.files.map(file => path.basename(file))).toEqual(files.map(file => file.name));
+    expect(turn.files[0]).toContain(`${path.sep}.tarobot-files${path.sep}`);
+    for (const [index, file] of files.entries()) expect(await readFile(turn.files[index]!)).toEqual(file.bytes);
+    await expect(readFile(path.join(stateDir, "file-workflow.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    const { messages } = await hub.store.snapshot("owner", c.id);
+    expect(JSON.stringify(messages)).not.toMatch(/continue_archive|Archive Summary|__MACOSX/);
   });
   it("keeps an App prompt's text and attachment together and does not merge independently submitted queued prompts", async () => {
     const engine = vi.fn<CoreBridgeLike["handleAuthorizedMessage"]>(async () => ({ text: "Read" }));

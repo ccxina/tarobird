@@ -166,6 +166,56 @@ describe("concurrent client uploads and parallel Hub chunk staging", () => {
     expect(accepted.size).toBe(5);
   });
 
+  test("Electron bounds concurrent PUTs and resumes a busy helper from confirmed receipts", async () => {
+    vi.stubGlobal("window", { tarobotDesktop: {} });
+    const accepted = new Set<number>();
+    const attempts: number[][] = [];
+    let inFlight = 0, peak = 0, retryPeak = 0, creates = 0, completes = 0;
+    const connection = {
+      state: { status: "online" }, isClosed: false, subscribe: () => () => undefined,
+      beginFileTransfer: () => () => undefined,
+      async http(url: string, init?: RequestInit) {
+        if (url === "/api/uploads") { creates++; return { id: "att_busy", chunkBytes: 1024 }; }
+        if (!init?.method) { attempts.push([]); return { complete: false, chunks: [...accepted] }; }
+        if (url.endsWith("/complete")) { completes++; return {}; }
+        const index = Number(url.split("/").at(-1));
+        attempts.at(-1)!.push(index);
+        inFlight++;
+        if (attempts.length === 1) peak = Math.max(peak, inFlight);
+        else retryPeak = Math.max(retryPeak, inFlight);
+        try {
+          // A sibling may commit while the worker handling this refusal is aborting.
+          if (attempts.length === 1 && index === 1) throw new Error("native_helper_busy");
+          await new Promise(resolve => setTimeout(resolve, 5));
+          accepted.add(index);
+          return {};
+        } finally { inFlight--; }
+      },
+    };
+    try {
+      const value = await uploadFile(connection as never, "conv_1", makeUploadSource(randomBytes(4096)), () => {}, { concurrency: 4 });
+      expect(value).toBe("att_busy");
+      expect({ creates, completes, peak, retryPeak }).toEqual({ creates: 1, completes: 1, peak: 2, retryPeak: 1 });
+      expect(attempts).toEqual([[0, 1], [1, 2, 3]]);
+      expect(accepted.size).toBe(4);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  test.each([new Error("native_request_too_large"), new HubHttpError(403, "native_helper_busy")])(
+    "a permanent error stays terminal during a desktop upload: %s", async error => {
+      vi.stubGlobal("window", { tarobotDesktop: {} });
+      const http = vi.fn().mockRejectedValueOnce(error).mockRejectedValue(new Error("unexpected retry"));
+      const connection = {
+        state: { status: "online" }, isClosed: false, subscribe: () => () => undefined,
+        beginFileTransfer: () => () => undefined, http,
+      };
+      try {
+        await expect(uploadFile(connection as never, "conv_1", makeUploadSource(randomBytes(12)), () => {})).rejects.toBe(error);
+        expect(http).toHaveBeenCalledOnce();
+      } finally { vi.unstubAllGlobals(); }
+    },
+  );
+
   test.each([64 * 1024, 0])("uploadFile falls back to one chunk on a shared %i B/s link and bounds outages", async bytesPerSecond => {
     vi.useFakeTimers();
     const accepted = new Set<number>();

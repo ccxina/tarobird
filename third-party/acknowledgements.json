@@ -196,7 +196,7 @@
       "version": "bcdb7c82792a854c2967f7328e11a30205ea584d",
       "license": "MIT",
       "licenseFile": "client/public/licenses/model-brand-icons.txt",
-      "usage": "Model provider brand icons (OpenAI, Claude, Gemini, DeepSeek, Kimi); trademarks belong to their respective owners",
+      "usage": "Brand icons for OpenAI, Claude, Antigravity, DeepSeek and Kimi. Trademarks belong to their respective owners.",
       "location": "client/src/assets/model-brands/"
     },
     {
@@ -207,8 +207,30 @@
       "version": "monochrome mark",
       "license": "Trademark notice",
       "licenseFile": "third-party/licenses/pi-mark.txt",
-      "usage": "Monochrome mark identifying the supported Pi engine in product documentation artwork",
-      "location": "assets/product/engines.png"
+      "usage": "Monochrome mark identifying the supported Pi engine in the App and product documentation artwork",
+      "location": "client/src/assets/model-brands/pi.svg, assets/product/engines.png"
+    },
+    {
+      "id": "omp-mark",
+      "name": "oh-my-pi Mark",
+      "category": "asset",
+      "repository": "https://github.com/can1357/oh-my-pi",
+      "version": "0bc4fde72f813bbefc64acde1da22ae4cbc36b25",
+      "license": "MIT",
+      "licenseFile": "third-party/licenses/omp-mark.txt",
+      "usage": "Color mark identifying the supported oh-my-pi engine",
+      "location": "client/src/assets/model-brands/omp-color.svg"
+    },
+    {
+      "id": "opencode-mark",
+      "name": "OpenCode Mark",
+      "category": "asset",
+      "repository": "https://github.com/anomalyco/opencode",
+      "version": "monochrome mark",
+      "license": "MIT",
+      "licenseFile": "third-party/licenses/opencode-mark.txt",
+      "usage": "Monochrome mark identifying the supported OpenCode engine in the App and product documentation artwork",
+      "location": "client/src/assets/model-brands/opencode.svg, client/src/assets/model-brands/opencode-dark.svg, assets/product/engines.png"
     },
     {
       "id": "bricolage-grotesque",
@@ -327,7 +349,7 @@
       "name": "Electron (and bundled Chromium / Node.js)",
       "category": "desktop",
       "repository": "https://github.com/electron/electron",
-      "version": "45.6.1",
+      "version": "45.7.0",
       "license": "MIT (Chromium BSD-3-Clause / Node.js MIT)",
       "licenseFile": "third-party/licenses/electron-mit.txt",
       "noticeFile": "third-party/licenses/electron-chromium-notice.txt",

@@ -36,6 +36,8 @@
 		AA1200000000000000000008 /* QrPhotoSaverPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1100000000000000000008 /* QrPhotoSaverPlugin.swift */; };
 		AA1200000000000000000009 /* CloudAccountPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1100000000000000000009 /* CloudAccountPlugin.swift */; };
 		AA1200000000000000000010 /* CloudStorePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1100000000000000000010 /* CloudStorePlugin.swift */; };
+		AA1200000000000000000012 /* HostWakeCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1100000000000000000012 /* HostWakeCore.swift */; };
+		AA1200000000000000000013 /* HostWakePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1100000000000000000013 /* HostWakePlugin.swift */; };
 		AA1200000000000000000011 /* RevenueCat in Frameworks */ = {isa = PBXBuildFile; productRef = AA1300000000000000000001 /* RevenueCat */; };
 		AA1200000000000000000005 /* WidgetMessageGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1100000000000000000005 /* WidgetMessageGuard.swift */; };
 		AA1200000000000000000006 /* KeyboardInsets.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1100000000000000000006 /* KeyboardInsets.swift */; };
@@ -74,6 +76,8 @@
 		AA1100000000000000000008 /* QrPhotoSaverPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QrPhotoSaverPlugin.swift; sourceTree = "<group>"; };
 		AA1100000000000000000009 /* CloudAccountPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudAccountPlugin.swift; sourceTree = "<group>"; };
 		AA1100000000000000000010 /* CloudStorePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudStorePlugin.swift; sourceTree = "<group>"; };
+		AA1100000000000000000012 /* HostWakeCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostWakeCore.swift; sourceTree = "<group>"; };
+		AA1100000000000000000013 /* HostWakePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostWakePlugin.swift; sourceTree = "<group>"; };
 		AA1100000000000000000005 /* WidgetMessageGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetMessageGuard.swift; sourceTree = "<group>"; };
 		AA1100000000000000000006 /* KeyboardInsets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardInsets.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -134,6 +138,8 @@
 				AA1100000000000000000008 /* QrPhotoSaverPlugin.swift */,
 				AA1100000000000000000009 /* CloudAccountPlugin.swift */,
 				AA1100000000000000000010 /* CloudStorePlugin.swift */,
+				AA1100000000000000000012 /* HostWakeCore.swift */,
+				AA1100000000000000000013 /* HostWakePlugin.swift */,
 				AA1100000000000000000004 /* AttachmentSaverPlugin.swift */,
 				AA1100000000000000000005 /* WidgetMessageGuard.swift */,
 				AA1100000000000000000006 /* KeyboardInsets.swift */,
@@ -274,6 +280,8 @@
 				AA1200000000000000000008 /* QrPhotoSaverPlugin.swift in Sources */,
 				AA1200000000000000000009 /* CloudAccountPlugin.swift in Sources */,
 				AA1200000000000000000010 /* CloudStorePlugin.swift in Sources */,
+				AA1200000000000000000012 /* HostWakeCore.swift in Sources */,
+				AA1200000000000000000013 /* HostWakePlugin.swift in Sources */,
 				AA1200000000000000000004 /* AttachmentSaverPlugin.swift in Sources */,
 				AA1200000000000000000005 /* WidgetMessageGuard.swift in Sources */,
 				AA1200000000000000000006 /* KeyboardInsets.swift in Sources */,
@@ -451,7 +459,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.3;
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" \"-DDEBUG\"";
 				PRODUCT_BUNDLE_IDENTIFIER = com.tarobot.client;
 				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
@@ -475,7 +483,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.tarobot.client;
 				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
 				APS_ENVIRONMENT = production;
@@ -503,7 +511,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.3;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -523,7 +531,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.3;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";

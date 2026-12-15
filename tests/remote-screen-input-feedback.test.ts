@@ -82,7 +82,7 @@ async function setupDcControlling() {
     send: (text: string) => void; close: () => void;
   } = {
     label: SCREEN_RTC_INPUT_CHANNEL, readyState: "connecting", bufferedAmount: 0,
-    send: text => { dcMessages.push(JSON.parse(text)); },
+    send: text => { const msg = JSON.parse(text); if (msg?.type !== "ping") dcMessages.push(msg); },
     close: () => { dc.readyState = "closed"; },
   };
   let rVfc!: VideoFrameRequestCallback;

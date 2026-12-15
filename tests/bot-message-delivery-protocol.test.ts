@@ -18,9 +18,16 @@ describe("bot-message delivery protocol (#62)", () => {
     expect(botMessageDeliverySchema.options).toEqual(["queue", "steer"]);
   });
 
-  it("opens steering only to Codex, Claude Code, omp, and Antigravity", () => {
-    expect(BOT_MESSAGE_STEER_ENGINES).toEqual(["codex", "claude", "omp", "antigravity"]);
-    for (const engine of ["codex", "claude", "omp", "antigravity"]) expect(supportsBotMessageSteerEngine(engine)).toBe(true);
+  it("allows teamworkHandoff only when paired with teamworkScope", () => {
+    expect(botMessageSendSchema.parse({ text: "Handoff", teamworkScope: "scope_1", teamworkHandoff: true })).toEqual({
+      text: "Handoff", attachments: [], teamworkScope: "scope_1", teamworkHandoff: true,
+    });
+    expect(() => botMessageSendSchema.parse({ text: "Handoff", teamworkHandoff: true })).toThrow(/teamwork_handoff_requires_scope/);
+  });
+
+  it("opens steering only to Codex, Claude Code, omp, Antigravity, and OpenCode", () => {
+    expect(BOT_MESSAGE_STEER_ENGINES).toEqual(["codex", "claude", "omp", "antigravity", "opencode"]);
+    for (const engine of ["codex", "claude", "omp", "antigravity", "opencode"]) expect(supportsBotMessageSteerEngine(engine)).toBe(true);
     for (const engine of ["pi", "kimi", "deepseek", ""]) expect(supportsBotMessageSteerEngine(engine)).toBe(false);
     expect(BOT_MESSAGE_STEER_CAPABILITY).toBe("bot-messages.steer.v1");
   });
@@ -35,6 +42,7 @@ describe("bot-message delivery protocol (#62)", () => {
 
   it("advertises receiving-host delivery support in a strict capability reply", () => {
     expect(botMessageCapabilitiesSchema.parse({ hostId: "hub_abc", deliveries: ["queue", "steer"] }).deliveries).toEqual(["queue", "steer"]);
+    expect(botMessageCapabilitiesSchema.parse({ hostId: "hub_abc", deliveries: ["queue", "steer"], teamworkHandoff: true }).teamworkHandoff).toBe(true);
     expect(() => botMessageCapabilitiesSchema.parse({ hostId: "hub_abc", deliveries: [] })).toThrow();
   });
 

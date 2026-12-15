@@ -23,7 +23,7 @@ test("the marketplace reviews local files and opens only a verified installed pl
     await expect(page.getByRole("heading", { name: "插件验收对话", exact: true, level: 1 })).toBeVisible({ timeout: 15_000 });
 
     await openWorkspacePage(page, "插件市场");
-    const modal = page.locator("dialog.plugins-modal-dialog[open]");
+    const modal = page.locator(".settings-content > section:not([hidden]):has(> .plugins-view)");
     const picker = modal.getByRole("button", { name: "从文件安装", exact: true });
     const consent = modal.locator(".plugin-consent-box");
     const installedTab = modal.getByRole("tab", { name: /^已安装/ });

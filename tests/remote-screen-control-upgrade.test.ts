@@ -14,7 +14,7 @@ import type { ScreenViewerPort, ScreenViewerTransport } from "../client/src/scre
 /** The longest a Start request may wait for the UDP attempt, counted from the attempt's start. */
 const BUDGET_MS = 2000;
 
-beforeEach(() => { vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] }); });
+beforeEach(() => { vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] }); });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 const display = { id: "display", nativeId: "1", name: "Display", revision: 1, x: 0, y: 0, width: 1280, height: 720, scale: 1, rotation: 0 as const };
@@ -30,7 +30,7 @@ type Options = { join?: Partial<ScreenJoin>; signaling?: boolean };
 /** A viewer with one painted, confirmed TCP picture. With `rtc` in the join its
  * first UDP attempt has just started and is held at the offer until the test
  * answers or refuses it. */
-async function rig({ join: extra = { rtc: true, rtcInput: true }, signaling = true }: Options = {}) {
+async function rig({ join: extra = { rtc: true, rtcInput: true, rtcHandover: true }, signaling = true }: Options = {}) {
   const join: ScreenJoin = { ...baseJoin, ...extra };
   // An HD quality is an H.264 stream at the display's own size.
   const hd = join.quality === "qhd", codec = hd ? "h264" as const : "vp8" as const, codecString = hd ? "avc1.640033" : "vp8", width = hd ? 2560 : 1280, height = hd ? 1440 : 720;
@@ -41,7 +41,7 @@ async function rig({ join: extra = { rtc: true, rtcInput: true }, signaling = tr
   const transport: ScreenViewerTransport = () => ({ open: async (_network, handlers) => { attach = () => handlers.attach(port); }, close: () => {} });
 
   const dc: { label: string; readyState: string; bufferedAmount: number; onopen?: () => void; onclose?: () => void; onerror?: () => void; send: (text: string) => void; close: () => void } = {
-    label: SCREEN_RTC_INPUT_CHANNEL, readyState: "connecting", bufferedAmount: 0, send: text => { dcMessages.push(JSON.parse(text)); }, close: () => { dc.readyState = "closed"; } };
+    label: SCREEN_RTC_INPUT_CHANNEL, readyState: "connecting", bufferedAmount: 0, send: text => { const msg = JSON.parse(text); if (msg?.type !== "ping") dcMessages.push(msg); }, close: () => { dc.readyState = "closed"; } };
   let created = 0;
   let presented: VideoFrameRequestCallback | undefined;
   const video = { style: {}, srcObject: null, muted: false, playsInline: false, autoplay: false, play: async () => {}, remove: () => {},
@@ -70,12 +70,12 @@ async function rig({ join: extra = { rtc: true, rtcInput: true }, signaling = tr
 
   // The attempt stays "in flight" at its offer until the test settles it.
   const offers: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
-  let refusing = false;
+  let refuseCode: string | undefined;
   const rtcSignaling = {
     request: async (request: Record<string, unknown>) => {
       requests.push(request);
       if (request.type === "close") return { ok: true };
-      if (refusing) throw new Error("screen_rtc_not_authorized");
+      if (refuseCode) throw new Error(refuseCode);
       if (request.type === "prepare") return { nonce, mode: request.mode };
       return new Promise((resolve, reject) => { offers.push({ resolve, reject }); });
     },
@@ -112,7 +112,8 @@ async function rig({ join: extra = { rtc: true, rtcInput: true }, signaling = tr
     /** The Host answers the held offer; the receiver then learns its route. */
     async answer() { for (const offer of offers.splice(0)) offer.resolve({ sdp: sdp("sendonly"), signature: "A".repeat(86) + "==" }); await vi.advanceTimersByTimeAsync(250); },
     /** Every route of the attempt is refused: the attempt ends as failed. */
-    async refuse() { refusing = true; for (const offer of offers.splice(0)) offer.reject(new Error("screen_rtc_answer_unavailable")); await vi.advanceTimersByTimeAsync(1); },
+    async refuse(code = "screen_rtc_not_authorized") { refuseCode = code; for (const offer of offers.splice(0)) offer.reject(new Error("screen_rtc_answer_unavailable")); await vi.advanceTimersByTimeAsync(1); },
+    allowRequests() { refuseCode = undefined; },
     /** The next stamped UDP picture is presented. Returns its frame sequence. */
     udp(generation = 1) {
       const frameSequence = SCREEN_RTC_SEQUENCE_START + udpIndex, rtpTimestamp = 100 * ++udpIndex;
@@ -207,7 +208,7 @@ it("a UDP attempt that fails within the budget hands the same click to TCP at on
   // No second click and no waiting for the deadline.
   expect(performance.now() - before).toBeLessThan(50);
   expect(r.posts("control")).toEqual([{ type: "control", frameSequence: 3, ...stamp }]);
-  expect(r.viewer.state).toMatchObject({ pending: true, controlling: false, rtcProgress: "waiting" });
+  expect(r.viewer.state).toMatchObject({ pending: true, controlling: false, rtcProgress: "signaling" });
   const lease = leaseOf("t");
   r.grant(lease, 2, "tcp");
   expect(r.viewer.state).toMatchObject({ controlling: true, pending: false });
@@ -221,7 +222,7 @@ it("a UDP attempt that fails within the budget hands the same click to TCP at on
   r.viewer.dispose();
 });
 
-it("an attempt still unresolved at the budget is stopped and the click proceeds on TCP at the deadline", async () => {
+it("an attempt still unresolved at the budget proceeds on TCP at the deadline and upgrades to UDP mid-lease without dropping control", async () => {
   const r = await rig();
   r.viewer.control();
   await r.live(BUDGET_MS - 250);
@@ -230,29 +231,35 @@ it("an attempt still unresolved at the budget is stopped and the click proceeds 
   expect(closed(r)).toBe(false);
   await vi.advanceTimersByTimeAsync(1);
   expect(r.posts("control")).toEqual([{ type: "control", frameSequence: 8, ...stamp }]);
-  expect(closed(r)).toBe(true);
-  expect(r.viewer.state).toMatchObject({ pending: true, rtcProgress: "waiting" });
-  // The stopped attempt cannot take the picture over in the middle of the lease.
+  expect(closed(r)).toBe(false);
+  expect(r.viewer.state).toMatchObject({ pending: true, rtcProgress: "trying" });
+  // TCP control is granted while the in-flight UDP attempt finishes, then UDP takes over without dropping control.
   const lease = leaseOf("t");
   r.grant(lease, 2, "tcp");
-  await r.answer();
-  r.udp(2);
   expect(r.viewer.state.controlling).toBe(true);
-  expect(r.viewer.state.rtcVideoActive).toBeFalsy();
+  expect(r.viewer.input({ kind: "key", code: "ShiftLeft", down: true })).toBe(true);
+  await r.answer();
+  r.openChannel();
+  const udpSeq = r.udp(2);
+  r.udpReady(udpSeq, 2);
+  expect(r.posts("release")).toHaveLength(0);
+  expect(r.viewer.state).toMatchObject({ controlling: true, rtcVideoActive: true, inputTransport: "udp_datachannel" });
+  // Held ShiftLeft was fenced over TCP before switching to DataChannel.
+  expect(r.posts("input").map(message => (message.event as { down: boolean }).down)).toEqual([true, false]);
   expect(r.viewer.input({ kind: "key", code: "KeyA", down: true })).toBe(true);
-  expect(r.posts("input")).toHaveLength(1);
-  expect(r.dcMessages).toEqual([]);
+  expect(r.dcMessages).toHaveLength(1);
+  expect((r.dcMessages[0]!.event as { code: string }).code).toBe("KeyA");
   r.viewer.dispose();
 });
 
-it("a click after the budget has passed is sent on TCP immediately, as before", async () => {
+it("a click after the budget has passed is sent on TCP immediately without cancelling the in-flight UDP attempt", async () => {
   const r = await rig();
   await r.live(BUDGET_MS);
   expect(r.viewer.state.rtcProgress).toBe("trying");
   r.viewer.control();
   expect(r.posts("control")).toEqual([{ type: "control", frameSequence: 9, ...stamp }]);
   await vi.advanceTimersByTimeAsync(1);
-  expect(closed(r)).toBe(true);
+  expect(closed(r)).toBe(false);
   r.viewer.dispose();
 });
 
@@ -313,7 +320,7 @@ it("a Host with UDP video but no DataChannel input sends the waited lease's inpu
   r.viewer.dispose();
 });
 
-it("a DataChannel that is not open when the waited lease arrives leaves that lease on TCP for its whole life", async () => {
+it("a DataChannel that opens mid-lease fences held TCP inputs and upgrades subsequent input to DataChannel", async () => {
   const r = await rig();
   r.viewer.control();
   await r.answer();
@@ -321,11 +328,15 @@ it("a DataChannel that is not open when the waited lease arrives leaves that lea
   r.udpReady(first);
   r.grant(leaseOf("t"), 2, "udp");
   expect(r.viewer.input({ kind: "key", code: "ShiftLeft", down: true })).toBe(true);
-  // The channel opens in the middle of the lease: the held key's release must not move to it.
+  // The channel opens mid-lease: the held ShiftLeft is cleanly released on TCP first (fence),
+  // and subsequent input upgrades onto the DataChannel without dropping control.
   r.openChannel();
-  expect(r.viewer.input({ kind: "key", code: "ShiftLeft", down: false })).toBe(true);
+  expect(r.posts("release")).toHaveLength(0);
+  expect(r.viewer.state).toMatchObject({ controlling: true, inputTransport: "udp_datachannel" });
   expect(r.posts("input").map(message => (message.event as { down: boolean }).down)).toEqual([true, false]);
-  expect(r.dcMessages).toEqual([]);
+  expect(r.viewer.input({ kind: "key", code: "KeyA", down: true })).toBe(true);
+  expect(r.viewer.input({ kind: "key", code: "KeyA", down: false })).toBe(true);
+  expect(r.dcMessages.map(message => (message.event as { code?: string; down?: boolean }).code + ":" + (message.event as { down?: boolean }).down)).toEqual(["KeyA:true", "KeyA:false"]);
   r.viewer.dispose();
 });
 
@@ -523,21 +534,22 @@ it("disposing while waiting leaves no timer behind and sends nothing", async () 
   expect(r.posted.slice(before).map(message => message.type)).toEqual(["disconnect"]);
 });
 
-it("after a TCP lease ends the next TCP picture starts a new UDP attempt", async () => {
+it("a failed UDP attempt retries on its timer during an active TCP lease without needing release or manual refresh", async () => {
   const r = await rig();
-  await r.live(BUDGET_MS);
+  await r.refuse("screen_rtc_answer_unavailable");
+  r.allowRequests();
+  r.tcp();
   r.viewer.control();
   r.grant(leaseOf("t"), 2, "tcp");
   const prepares = () => r.requests.filter(request => request.type === "prepare").length;
   const during = prepares();
-  r.tcp(); r.tcp();
-  await vi.advanceTimersByTimeAsync(1);
-  // Nothing new is attempted while the lease is held.
-  expect(prepares()).toBe(during);
-  r.viewer.release();
-  r.tcp();
-  await vi.advanceTimersByTimeAsync(1);
-  expect(prepares()).toBe(during + 1);
+  // Even without releasing control, keep TCP fresh while the retry timer schedules the next UDP attempt.
+  for (let i = 0; i < 6; i++) {
+    await vi.advanceTimersByTimeAsync(1_000);
+    r.tcp(2);
+  }
+  expect(r.viewer.state.controlling).toBe(true);
+  expect(prepares()).toBeGreaterThan(during);
   expect(r.viewer.state.rtcProgress).toBe("trying");
   r.viewer.dispose();
 });

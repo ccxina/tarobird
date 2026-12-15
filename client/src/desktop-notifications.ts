@@ -7,9 +7,18 @@ import type { ListenerScope } from "./listener-scope.js";
 import { t } from "./i18n.js";
 import { nativePlatform } from "./native.js";
 
-const targetSchema = z.object({ hostId: z.string().regex(/^hub_[0-9a-f]{64}$/), conversationId: idSchema, messageId: idSchema }).strict();
+const hostId = z.string().regex(/^hub_[0-9a-f]{64}$/);
+const messageTargetSchema = z.object({ hostId, conversationId: idSchema, messageId: idSchema }).strict();
+const teamworkTargetSchema = z.object({
+  hostId,
+  teamwork: z.object({ ownerId: idSchema, workflowId: idSchema, runId: idSchema, nodeId: idSchema.optional() }).strict(),
+}).strict();
+const targetSchema = z.union([messageTargetSchema, teamworkTargetSchema]);
 const actionSchema = z.object({ id: z.uuid(), ageMs: z.number().finite().nonnegative(), target: targetSchema }).strict();
 export type DesktopNotificationTarget = z.infer<typeof targetSchema>;
+export type TeamworkNotificationTarget = z.infer<typeof teamworkTargetSchema>;
+export type TeamworkDesktopNotice = TeamworkNotificationTarget & Omit<PushPayload, "hostId" | "conversationId" | "messageId">;
+type DesktopNotice = PushPayload | TeamworkDesktopNotice;
 export type DesktopNotificationIntent = { supersededAt: number; routing: boolean; changed?: () => void };
 const hresult = z.string().regex(/^0x[0-9A-F]{8}$/);
 const label = z.string().regex(/^[a-z0-9_]{1,48}$/);
@@ -112,7 +121,7 @@ function desktopOperation(hostId: string | undefined, action: () => Promise<void
 }
 let documentContext: Promise<string> | undefined;
 const desktopDocument = () => documentContext ??= invoke<string>("desktop_notification_context").catch((error) => { documentContext = undefined; throw error; });
-export const showDesktopNotification = (notice: PushPayload, resolve: () => PushPayload | undefined = () => notice) => desktopOperation(notice.hostId, async () => {
+export const showDesktopNotification = (notice: DesktopNotice, resolve: () => DesktopNotice | undefined = () => notice) => desktopOperation(notice.hostId, async () => {
   // Each WebView document gets its own cached native generation. A queued old
   // async command cannot become a new submission after the page has reloaded.
   const documentId = await desktopDocument();

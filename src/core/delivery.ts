@@ -905,7 +905,7 @@ async function executeCoreToolTag(input: {
     return true;
   }
   await input.channel.send(input.chatId, {
-    text: hostT(input.locale, "错误：不支持的飞书工具 {0}。", input.name),
+    text: hostT(input.locale, "错误：不支持的工具 {0}。", input.name),
   }, coreReplyOptions(input.replyTo, input.replyInThread));
   return false;
 }
@@ -956,15 +956,15 @@ function renderInvalidCoreToolPayload(
   field?: string,
 ): string {
   if (reason === "requires_path") {
-    return hostT(locale, "错误：飞书工具参数无效：{0} 需要 payload.path。", toolName);
+    return hostT(locale, "错误：工具参数无效：{0} 需要 payload.path。", toolName);
   }
   if (reason === "image_entries") {
-    return hostT(locale, "错误：飞书工具参数无效：{0} images 必须是路径字符串或 {path, caption} 对象。", toolName);
+    return hostT(locale, "错误：工具参数无效：{0} images 必须是路径字符串或 {path, caption} 对象。", toolName);
   }
   if (reason === "file_entries") {
-    return hostT(locale, "错误：飞书工具参数无效：{0} files 必须是路径字符串或 {path, caption} 对象。", toolName);
+    return hostT(locale, "错误：工具参数无效：{0} files 必须是路径字符串或 {path, caption} 对象。", toolName);
   }
-  return hostT(locale, "错误：飞书工具参数无效：{0} {1} 必须是字符串数组。", toolName, field ?? hostT(locale, "字段"));
+  return hostT(locale, "错误：工具参数无效：{0} {1} 必须是字符串数组。", toolName, field ?? hostT(locale, "字段"));
 }
 
 function effectiveCoreSendPathKind(kind: CoreSendPathKind, filePath: string): CoreSendPathKind {
@@ -1518,8 +1518,8 @@ function renderCoreFileDeliveryError(
       return hostT(locale, "文件未发送：本批次合计 {0}MB，超过 {1}MB 总量上限。请拆成多个批次后重发。", sizeMb ?? "?", batchCapMb);
     case "upload-failed":
       return name
-        ? hostT(locale, "文件未发送：上传被飞书拒绝（{0}），详细原因已记录到日志。", name)
-        : hostT(locale, "文件未发送：上传被飞书拒绝，详细原因已记录到日志。");
+        ? hostT(locale, "文件未发送：上传失败（{0}），详细原因已记录到日志。", name)
+        : hostT(locale, "文件未发送：上传失败，详细原因已记录到日志。");
     case "delivery-uncertain":
       return hostT(locale, "图片卡片的送达状态无法确认。为避免重复发送，未自动重试；如果没有收到，请让我重发。");
     default:

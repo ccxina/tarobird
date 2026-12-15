@@ -23,7 +23,7 @@ const pair=async(page,hub,name)=>{
  await page.getByLabel(anyReadmeLabel('Hub 地址')).fill(hub.url);
  await prepareReadmePairing(page,hub);
  await pairReadmeDevice(page,hub);
- await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+ await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
 };
 const appAction=async(page,name)=>{
  const target=page.getByRole('button',{name,exact:true}).filter({visible:true});
@@ -55,7 +55,7 @@ try{
    await appAction(page,anyReadmeLabel('连接另一台主机')); await pair(page,source,names.source);
    await page.getByLabel(anyReadmeLabel('筛选运行主机')).filter({visible:true}).first().selectOption({label:names.receiver});
    await readmePreferences(page,locale); await page.reload();
-   await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor();
+   await page.locator('.host-workspace:not([hidden]) .connection-pill.online').waitFor({ state: 'attached' }); // 1.10 keeps the pill in the DOM but not visible.
    // The standard settings button opens the unchanged product interface.
    const settings=page.getByRole('button',{name:label('设置'),exact:true}).filter({visible:true});
    if(!await settings.count())await page.getByRole('button',{name:label('更多聊天操作'),exact:true}).filter({visible:true}).click();

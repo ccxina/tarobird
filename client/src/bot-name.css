@@ -1,6 +1,40 @@
 .bot-name{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;vertical-align:middle;line-height:inherit}
 .bot-name-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bot-brand-icon{display:block;flex:0 0 14px;width:14px;height:14px;background:currentColor;mask:var(--brand-icon) center/contain no-repeat;-webkit-mask:var(--brand-icon) center/contain no-repeat}
+.bot-brand-icon{display:block;flex:0 0 14px;width:14px;height:14px;background:var(--mark-ink,currentColor);mask:var(--brand-icon) center/contain no-repeat;-webkit-mask:var(--brand-icon) center/contain no-repeat}
+/* Use the app's theme, even when it differs from the OS. Only the mark changes. */
+.bot-brand-icon {
+  --mark-ink: #000;
+  --pi-ink: #111;
+  --kimi-mark: var(--brand-icon);
+  --opencode-mark: var(--brand-icon);
+}
+:root:is([data-theme=dark],[data-palette=cli]) .bot-brand-icon {
+  --mark-ink: #fff;
+  --pi-ink: #f6f6f6;
+  --kimi-mark: url("./assets/model-brands/kimi-dark.svg");
+  --opencode-mark: url("./assets/model-brands/opencode-dark.svg");
+}
+@media (prefers-color-scheme:dark) {
+  :root[data-theme=system] .bot-brand-icon {
+    --mark-ink: #fff;
+    --pi-ink: #f6f6f6;
+    --kimi-mark: url("./assets/model-brands/kimi-dark.svg");
+    --opencode-mark: url("./assets/model-brands/opencode-dark.svg");
+  }
+}
+@media not all and (forced-colors: active) {
+  [data-model-brand=claude] > .bot-brand-icon { background: #d97757; }
+  [data-model-brand=deepseek] > .bot-brand-icon { background: #4d6bfe; }
+  [data-model-brand=pi] > .bot-brand-icon { background: var(--pi-ink); }
+  [data-model-brand=kimi] > .bot-brand-icon { --mark-art: var(--kimi-mark); }
+  [data-model-brand=opencode] > .bot-brand-icon { --mark-art: var(--opencode-mark); }
+  [data-model-brand=omp] > .bot-brand-icon { --mark-art: url("./assets/model-brands/omp-color.svg"); }
+  :is([data-model-brand=gemini],[data-model-brand=kimi],[data-model-brand=opencode],[data-model-brand=omp]) > .bot-brand-icon {
+    -webkit-mask: none;
+    mask: none;
+    background: var(--mark-art,var(--brand-icon)) center / contain no-repeat;
+  }
+}
 .bot-name-compact{gap:6px}
 .bot-name-compact .bot-brand-icon{flex-basis:12px;width:12px;height:12px}
 .mobile-home .mh-row-tag:has(.bot-name){display:inline-flex;align-items:center;padding:0;background:transparent}

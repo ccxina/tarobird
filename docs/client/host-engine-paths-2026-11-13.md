@@ -63,6 +63,20 @@ The layouts follow the upstream [nvm usage](https://github.com/nvm-sh/nvm#usage)
 and [fnm base directory order](https://github.com/Schniz/fnm/blob/master/src/directories.rs).
 This change upgrades no dependencies or engine CLIs.
 
+## DeepSeek Harness model catalogs
+
+If the model picker stops working after upgrading DSH to 0.3.0-rc.1, update
+the TaroBird Host on the computer running the Bot. Existing 0.2.2-rc.5 users
+can keep their CLI. When running DSH through Node, check the version required
+by that DSH package. The 0.3.0-rc.1 package specifies `^24.22.3 || >=26.13.1`.
+
+Authenticated DSH servers use `models/catalog` or the earlier
+`session/modelCatalog`. Discovery, session model selection and Host defaults
+share the same read. Only an HTTP 404 from that catalog route triggers a
+single attempt at the alternate route. A successful fallback is remembered
+for that connection. The legacy transport keeps its original request shape.
+Neither provider errors nor authentication failures trigger a route change.
+
 ## Windows DeepSeek Desktop discovery
 
 The shared `runtime/deepseek-executable.ts` policy is used by worker config,
@@ -119,6 +133,53 @@ Electron pipe inheritance.
 Before claiming Desktop-runtime acceptance, verify a real Windows Bot reply,
 an App tool call, and stop/restart/worker-termination cleanup. That runtime and
 installed-App acceptance remains separate from source and fixture validation.
+
+## Installed CLI updates
+
+In a desktop conversation workspace, the Host owner can open the update icon
+to the left of CPU and memory. The icon stays in place when the count drops
+to zero. The list shows installed and available versions on the selected Host.
+Opening the list, refreshing it and running `tarobird engines updates --json`
+with or without `--refresh` only check for updates.
+
+Choose **Update** beside a CLI to update that installation on the selected
+Host. The Host supports recognized global npm installs, selected native
+installers and Claude Code casks on macOS. Other installations and older
+Hosts with check-only support show manual guidance. The Host rechecks the
+installation, the published version and owner access before starting one
+update at a time. It runs the updater in a temporary directory and verifies
+the installed version afterwards. Running Bots are not forcibly restarted.
+
+On macOS the Host recognizes OpenAI's standalone Codex release through its
+active package links and manifest. It checks OpenAI's standalone release feed
+and runs the selected launcher's non-interactive updater. The npm installation
+continues to use npm. Claude Code's versioned native app bundles are recognized
+through the managed version link. A custom wrapper or a link pinned directly
+to a release stays manual.
+
+Native updaters can find the selected launcher on a restricted search path
+after the operating system tools. A shell profile or Bot workspace cannot add
+entries to that path. For npm 12 and newer, the installer grants postinstall
+permission only to the exact Claude, Kimi or OpenCode package being installed.
+Other supported npm update plans keep lifecycle scripts disabled.
+
+DeepSeek checks the publisher's distribution tags together. An installed
+release candidate newer than the default tag can follow a newer release
+candidate on the preview tag. An installation matching the default tag stays
+there. Stable versions never switch to a preview through this check.
+
+The Host checks the effective executable for each supported built-in command
+with `--version`, at most two at once. It consults fixed public HTTPS endpoints
+for npm distribution tags, standalone Codex, Claude Code, Homebrew casks and the
+Antigravity platform manifest. The requests identify the package or platform,
+without sending credentials, workspace data, executable paths or local version
+numbers. Claude Code honors its stable channel when applicable. Unknown
+launcher names, legacy Kimi installations and failed probes are omitted from
+the badge and reported as unavailable in CLI output.
+
+Clients share the Host's cached result for four hours. A partial result can
+be checked again after ten minutes. Manual checks are coalesced and throttled
+for fifteen seconds. Older Hosts and non-owner sessions do not show this control.
 
 ## Entry points and verification
 

@@ -6,7 +6,7 @@
   body { font: 12px -apple-system, "PingFang SC", sans-serif; }
   .badge { display: flex; gap: 8px; align-items: center; height: 26px; padding: 0 12px; border-radius: 13px; background: rgba(192, 57, 43, 0.92); color: #fff; white-space: nowrap; }
   .dot { width: 8px; height: 8px; border-radius: 4px; background: #fff; }
-  #label { overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+  #label { overflow: hidden; text-overflow: ellipsis; max-width: calc(100vw - 88px); }
   #clock { font-variant-numeric: tabular-nums; }
 </style>
 <div class="badge"><span class="dot"></span><span id="label"></span><span id="clock"></span></div>

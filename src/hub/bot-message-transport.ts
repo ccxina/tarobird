@@ -65,7 +65,7 @@ function exchange(route: Route, path: string, method: string, body?: Buffer, pas
 /** Probe routes without private data. Once a route proves the expected Hub key
  * on a pinned certificate, transmit exactly once. A lost response never causes
  * a fallback POST. */
-export async function exchangeBotMessage(host: NetworkHost, signed: SignedBotPassport, body: Buffer): Promise<unknown> {
+export async function exchangeBotMessage(host: NetworkHost, signed: SignedBotPassport, body: Buffer, beforeSend?: () => Promise<void>): Promise<unknown> {
   await pacePeer(host.publicKey);
   for (let attempt = 0; ; attempt++) {
     let chosen: Route | undefined, pin: string | undefined, cached = false;
@@ -74,6 +74,7 @@ export async function exchangeBotMessage(host: NetworkHost, signed: SignedBotPas
       catch { /* Probes contain no messages, credentials or files. */ }
     }
     if (!chosen) throw new HubError("bot_message_peer_unavailable_or_upgrade_required", 503);
+    await beforeSend?.();
     if (signed.passport.expiresAt <= Date.now()) throw new HubError("bot_message_passport_expired", 401);
     let reply: any;
     try { reply = await exchange(chosen, signed.passport.path, signed.passport.method, body, signed, pin ? { pin } : {}); }

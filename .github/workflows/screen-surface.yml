@@ -1,0 +1,23 @@
+name: Native screen surfaces
+on:
+  pull_request:
+    paths:
+      - 'client/src-desktop-native/**'
+      - 'client/electron/screen-surface-*.mjs'
+      - '.github/workflows/screen-surface.yml'
+permissions:
+  contents: read
+jobs:
+  windows-surface:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows capture and test texture sharing on software D3D11
+        working-directory: client/src-desktop-native
+        shell: bash
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/screen-target.noindex"
+          cargo build --locked --lib
+          cargo test --locked --no-default-features --lib surface_d3d11::share_synthetic_bgra -- --exact

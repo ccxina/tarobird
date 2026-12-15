@@ -8,7 +8,7 @@ import { coupleSockets } from "./socket-lifecycle.js";
 import type { ScreenUdpRelayMode } from "../client-protocol/screen-metrics.js";
 import type { ScreenRelayPeer } from "./screen-udp.js";
 
-export type ScreenUdpLease = { address: string; port: number; sender: ScreenRelayPeer; viewer: ScreenRelayPeer; close: () => void; selection?: { relayId: string; mode: ScreenUdpRelayMode } };
+export type ScreenUdpLease = { address: string; port: number; sender: ScreenRelayPeer; viewer: ScreenRelayPeer; close: () => void; isAlive?: () => boolean; selection?: { relayId: string; mode: ScreenUdpRelayMode } };
 
 export interface RelayTunnelOptions {
   host: string; port: number; servername: string; tls: Pick<ConnectionOptions, "ca" | "cert" | "key">;
@@ -62,13 +62,15 @@ export class RelayTunnel {
     }
     const keep = setInterval(() => sendFrame(socket, { type: "screen-udp-keep", id }), 25_000);
     keep.unref();
+    let active = true;
     const close = () => {
+      active = false;
       if (!this.udpLeases.delete(close)) return;
       clearInterval(keep);
       sendFrame(socket, { type: "screen-udp-release", id });
     };
     this.udpLeases.add(close);
-    return { ...endpoint, sender, viewer, close };
+    return { ...endpoint, sender, viewer, close, isAlive: () => active };
   }
   get online(): boolean { return this.connected; }
   start(): void { if (!this.stopped) return; this.stopped = false; this.connect(); }

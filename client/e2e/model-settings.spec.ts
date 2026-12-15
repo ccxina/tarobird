@@ -78,6 +78,7 @@ test("existing Bot model saves across phone and desktop without messages or sess
   const root = await mkdtemp(path.join(os.tmpdir(), "tarobot-model-ui-"));
   const hub = await HubServer.start({ stateDir: path.join(root, "hub"), clientDir: path.resolve("dist") });
   const stateDir = path.join(root, "bot"); await mkdir(stateDir);
+  await hub.profile.update({ name: "macmini", revision: (await hub.profile.read()).revision });
   const config = { engine: "codex", model: "gpt-5.6-sol", effort: "ultra", locale: "zh", workspacePath: "/preserved/workspace" };
   await writeFile(path.join(stateDir, "config.json"), JSON.stringify(config));
   await writeFile(path.join(stateDir, "session.json"), "preserved-session");
@@ -126,17 +127,46 @@ test("existing Bot model saves across phone and desktop without messages or sess
 
     // The new Astra preset persists its exact ID and extended effort across reopening.
     await phone!.getByRole("button", { name: "调整 Bot 模型", exact: true }).click();
-    await phone!.getByLabel("选择模型", { exact: true }).selectOption("gpt-6.2-astra");
+    await phone!.getByLabel("选择模型", { exact: true }).selectOption("gpt-6.3-astra");
     await phone!.getByLabel("模型思考强度", { exact: true }).selectOption("ultra");
     await phone!.getByRole("button", { name: "保存到此 Bot", exact: true }).click();
-    await expect(phone!.getByRole("status")).toContainText("已保存为 gpt-6.2-astra");
+    await expect(phone!.getByRole("status")).toContainText("已保存为 gpt-6.3-astra");
     await phone!.getByRole("button", { name: "关闭模型设置", exact: true }).click();
     await phone!.getByRole("button", { name: "调整 Bot 模型", exact: true }).click();
-    await expect(phone!.getByLabel("选择模型", { exact: true })).toHaveValue("gpt-6.2-astra");
+    await expect(phone!.getByLabel("选择模型", { exact: true })).toHaveValue("gpt-6.3-astra");
     await expect(phone!.getByLabel("模型思考强度", { exact: true })).toHaveValue("ultra");
-    await phone!.screenshot({ path: info.outputPath("codex62-astra-settings-phone.png"), animations: "disabled" });
-    expect(JSON.parse(await readFile(path.join(stateDir, "config.json"), "utf8"))).toMatchObject({ ...config, model: "gpt-6.2-astra", effort: "ultra" });
+    await phone!.screenshot({ path: info.outputPath("codex63-astra-settings-phone.png"), animations: "disabled" });
+    expect(JSON.parse(await readFile(path.join(stateDir, "config.json"), "utf8"))).toMatchObject({ ...config, model: "gpt-6.3-astra", effort: "ultra" });
     expect(await readFile(path.join(stateDir, "session.json"), "utf8")).toBe("preserved-session");
+    expect(engineCalls).toBe(0);
+
+    // Persistent is a GPT-6.3-Astra mode after ultra; other models never list it.
+    const effortValues = (page: typeof phone) => page!.getByLabel("模型思考强度", { exact: true }).locator("option").evaluateAll(nodes => nodes.map(node => (node as HTMLOptionElement).value));
+    expect(await effortValues(phone)).toEqual(["", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+    await phone!.getByLabel("选择模型", { exact: true }).selectOption("gpt-6.2-astra");
+    expect(await effortValues(phone)).not.toContain("persistent");
+    await phone!.getByLabel("选择模型", { exact: true }).selectOption("gpt-6.3-astra");
+    await phone!.getByLabel("模型思考强度", { exact: true }).selectOption("persistent");
+    await phone!.getByRole("button", { name: "保存到此 Bot", exact: true }).click();
+    await expect(phone!.getByRole("status")).toContainText("已保存为 gpt-6.3-astra");
+    await phone!.getByRole("button", { name: "关闭模型设置", exact: true }).click();
+    await expect(phone!.getByRole("button", { name: "调整 Bot 思考强度", exact: true })).toContainText("persistent");
+    await phone!.getByRole("button", { name: "调整 Bot 模型", exact: true }).click();
+    await expect(phone!.getByLabel("模型思考强度", { exact: true })).toHaveValue("persistent");
+    await phone!.mouse.move(0, 0);
+    await phone!.getByRole("dialog", { name: "模型设置" }).screenshot({ path: info.outputPath("codex63-persistent-settings-phone.png"), animations: "disabled" });
+    await desktop!.getByRole("button", { name: "调整 Bot 模型", exact: true }).click();
+    await expect(desktop!.getByLabel("选择模型", { exact: true })).toHaveValue("gpt-6.3-astra");
+    await expect(desktop!.getByLabel("模型思考强度", { exact: true })).toHaveValue("persistent");
+    expect(await effortValues(desktop)).toEqual(["", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+    await desktop!.mouse.move(0, 0);
+    await desktop!.getByRole("dialog", { name: "模型设置" }).screenshot({ path: info.outputPath("codex63-persistent-settings-desktop.png"), animations: "disabled" });
+    await desktop!.getByRole("button", { name: "关闭模型设置", exact: true }).click();
+    expect(JSON.parse(await readFile(path.join(stateDir, "config.json"), "utf8"))).toMatchObject({ ...config, model: "gpt-6.3-astra", effort: "persistent" });
+    // Back to ultra so the custom-ID checks below start from the same state as before.
+    await phone!.getByLabel("模型思考强度", { exact: true }).selectOption("ultra");
+    await phone!.getByRole("button", { name: "保存到此 Bot", exact: true }).click();
+    await expect(phone!.getByRole("status")).toContainText("已保存为 gpt-6.3-astra");
     expect(engineCalls).toBe(0);
     await phone!.getByRole("button", { name: "关闭模型设置", exact: true }).click();
 

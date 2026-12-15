@@ -9,6 +9,7 @@ import type { WorkbenchBroker } from "../../src/hub/workbench.js";
 import type { WorkbenchRequest, WorkbenchTarget } from "../../src/client-protocol/workbench.js";
 import { preparePairing } from "./fixtures/pairing-invite.js";
 import { selectConversation, showDisconnectedBots, waitForClientOnline } from "./fixtures/mobile.js";
+import { createFromStartPage } from "./fixtures/side-panel.js";
 
 test.use({ serviceWorkers: "block" });
 async function fixture(page: Page, secondConversation = false) {
@@ -29,12 +30,64 @@ async function fixture(page: Page, secondConversation = false) {
   return { hub, conversation, messages, targets, command, context: (messageId: string) => broker.contextForMessage("owner", messageId, conversation.id), close: async () => { await page.close(); await hub.close(); await rm(directory, { recursive: true, force: true }); } };
 }
 const panel = (page: Page) => page.getByRole("complementary", { name: "工作台", exact: true });
-async function open(page: Page) { await page.getByRole("button", { name: "工作台", exact: true }).click(); await expect(panel(page)).toBeVisible(); }
+async function open(page: Page) { await page.getByRole("button", { name: "侧边栏", exact: true }).click(); await expect(panel(page)).toBeVisible(); }
+
+test("manual reopen shows conversation-local previews and switching preserves the active draft and width", async ({ page }) => {
+  const f = await fixture(page, true);
+  const start = panel(page).locator(".side-panel-start");
+  const toggle = page.locator(".conversation-main .side-panel-trigger");
+  const recent = start.locator(".side-recent-file");
+  const input = panel(page).getByRole("textbox", { name: "笔记内容", exact: true });
+  const width = () => panel(page).evaluate(node => node.clientWidth);
+  try {
+    await open(page);
+    await expect(start).toBeVisible();
+    await expect(recent).toHaveCount(0);
+    const original = await width();
+    await panel(page).locator(".side-resize-handle").press("ArrowLeft");
+    await expect.poll(width).toBeGreaterThan(original);
+    const preferred = await width();
+    await createFromStartPage(page, "笔记");
+    await input.fill("# Alpine Road\n\n- [x] Review");
+    await selectConversation(page, "另一个对话");
+    await expect(panel(page)).toBeHidden();
+    await open(page);
+    await expect(start).toBeVisible();
+    await expect(recent).toHaveCount(0);
+    await expect.poll(width).toBe(preferred);
+    await selectConversation(page, f.conversation.title);
+    await expect(input).toHaveValue("# Alpine Road\n\n- [x] Review");
+    await expect.poll(width).toBe(preferred);
+    await toggle.click();
+    await expect(panel(page)).toBeHidden();
+    await open(page);
+    await expect(start).toBeVisible();
+    await expect(recent.locator("svg.side-panel-file-preview")).toContainText("Alpine Road");
+    await expect.poll(async () => (await f.targets()).map(item => item.activeTabId ?? null)).toEqual([null]);
+    await selectConversation(page, "另一个对话");
+    await expect(start).toBeVisible();
+    await expect(recent).toHaveCount(0);
+    await selectConversation(page, f.conversation.title);
+    await expect(start).toBeVisible();
+    await recent.click();
+    await expect(input).toHaveValue("# Alpine Road\n\n- [x] Review");
+    await panel(page).getByRole("tab", { name: "笔记.md", exact: true }).click({ button: "right" });
+    await page.getByRole("menu", { name: "标签选项", exact: true }).getByRole("button", { name: "关闭标签", exact: true }).click();
+    await expect(start).toBeVisible();
+    await expect(recent).toHaveCount(1);
+    await recent.click();
+    await expect(input).toHaveValue("# Alpine Road\n\n- [x] Review");
+    await panel(page).getByRole("button", { name: "新标签页", exact: true }).click();
+    await start.getByRole("button", { name: "搜索文件", exact: true }).click();
+    await expect(page.getByRole("searchbox", { name: "筛选文件" })).toBeFocused();
+    await expect.poll(() => page.locator(".conversation-side-panel:visible").evaluate(node => node.clientWidth)).toBe(preferred);
+  } finally { await f.close(); }
+});
 
 for (const phone of [false, true]) test(`workbench open state belongs to each conversation (${phone ? "phone" : "desktop"})`, async ({ page }, info) => {
   if (phone) await page.setViewportSize({ width: 390, height: 844 });
   const f = await fixture(page, true);
-  const toggle = page.getByRole("button", { name: "工作台", exact: true });
+  const toggle = page.getByRole("button", { name: phone ? "工作台" : "侧边栏", exact: true });
   const composer = page.locator(".conversation-main textarea").last();
   const select = async (title: string) => {
     // Navigate away without closing the phone's workbench first.
@@ -57,8 +110,8 @@ for (const phone of [false, true]) test(`workbench open state belongs to each co
     await composer.fill("B 的草稿"); await composer.blur();
     await page.screenshot({ path: info.outputPath("b-stays-closed.png") });
 
-    await open(page);
-    await expect(panel(page).getByRole("tab")).toHaveCount(0);
+    await toggle.click(); await expect(panel(page)).toBeVisible();
+    await expect(panel(page).locator("[role=tab][data-tab-id]")).toHaveCount(0);
     // The phone hides history under the workbench; close it to use B's message entry.
     await toggle.click();
     await page.locator(".message-scroll").getByRole("button", { name: "在工作台打开", exact: true }).click();
@@ -67,7 +120,7 @@ for (const phone of [false, true]) test(`workbench open state belongs to each co
 
     await select(f.conversation.title);
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await expect(panel(page).getByRole("tab")).toHaveCount(1);
+    await expect(panel(page).locator("[role=tab][data-tab-id]")).toHaveCount(1);
     await expect(panel(page).getByRole("tab", { name: "趋势图 1", exact: true })).toBeVisible();
     if (!phone) await expect(panel(page).getByRole("button", { name: "返回右侧", exact: true })).toBeVisible();
     await expect(composer).toHaveValue("A 的草稿");
@@ -76,9 +129,10 @@ for (const phone of [false, true]) test(`workbench open state belongs to each co
     await select("另一个对话");
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     await expect(panel(page)).toBeHidden(); await expect(composer).toHaveValue("B 的草稿");
-    await open(page);
-    await expect(panel(page).getByRole("tab")).toHaveCount(1);
+    await toggle.click(); await expect(panel(page)).toBeVisible();
+    await expect(panel(page).locator("[role=tab][data-tab-id]")).toHaveCount(1);
     await expect(panel(page).getByRole("tab", { name: "B 的图表", exact: true })).toBeVisible();
+    if (!phone) await expect(panel(page).locator(".side-panel-start")).toBeVisible();
     await select(f.conversation.title); await toggle.click();
     await select("另一个对话"); await expect(panel(page)).toBeVisible();
     await select(f.conversation.title); await expect(panel(page)).toBeHidden();
@@ -90,14 +144,14 @@ test("chart tabs split 1/2/3/4, maximize and dock without losing the main draft"
   try {
     const composer = page.locator(".conversation-main textarea").last(); await composer.fill("尚未发送的主对话草稿");
     await open(page);
-    await expect(panel(page).locator(".workbench-start").getByRole("heading", { name: "新建", exact: true })).toBeVisible();
+    await expect(panel(page).locator(".workbench-start").getByRole("heading").getByText("新建", { exact: true })).toBeVisible();
     await expect(panel(page).locator(".workbench-tabrow").getByRole("heading")).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("workbench-empty-title.png") });
     for (let index = 0; index < 4; index++) {
       await page.locator(".message-scroll").getByRole("button", { name: "在工作台打开", exact: true }).nth(index).click();
       await expect(panel(page).getByRole("tab", { name: `趋势图 ${index + 1}`, exact: true })).toBeVisible();
     }
-    const tabs = panel(page).getByRole("tab"); await expect(tabs).toHaveCount(4);
+    const tabs = panel(page).locator("[role=tab][data-tab-id]"); await expect(tabs).toHaveCount(4);
     await expect(panel(page).locator(".workbench-pane-header, .report-header, .workbench-status")).toHaveCount(0);
     const dock = await panel(page).evaluate(node => {
       const bounds = node.getBoundingClientRect(), main = document.querySelector(".conversation-main")!.getBoundingClientRect(), row = node.querySelector(".workbench-tabrow")!.getBoundingClientRect();
@@ -187,7 +241,7 @@ test("real Host commands edit and undo one saved board, freeze the target, and r
     await panel(page).getByRole("tab", { name: "流程白板", exact: true }).click();
     await page.locator(".conversation-main textarea").last().fill("在当前白板继续画审核步骤");
     await page.getByRole("button", { name: "发送消息", exact: true }).click();
-    await panel(page).getByRole("button", { name: "新建内容", exact: true }).click(); await panel(page).getByRole("button", { name: "新建白板", exact: true }).click();
+    await createFromStartPage(page, "白板");
     await expect.poll(async () => (await f.hub.store.db.get<{ id: string }>("SELECT id FROM messages WHERE conversation_id=? AND author_type='user' ORDER BY created_at DESC LIMIT 1", [f.conversation.id]))?.id).toBeTruthy();
     const sent = await f.hub.store.db.get<{ id: string }>("SELECT id FROM messages WHERE conversation_id=? AND author_type='user' ORDER BY created_at DESC LIMIT 1", [f.conversation.id]);
     expect(await f.context(sent!.id)).toMatchObject({ target: { tabId }, revision: baseRevision + 3 });
@@ -203,7 +257,7 @@ test("chart updates retain the tab and refuse invalid or deleted source data", a
     const tabId = (opened.result as { tabId: string }).tabId, target = { ...opened.target, tabId };
     const updatedSource = { messageId: f.messages[1].id, blockIndex: 0, version: f.messages[1].version };
     expect(await f.command({ requestId: "change-chart", operation: "chart.update", target, payload: { previousSource: source, source: updatedSource } })).toMatchObject({ status: "applied", saved: true, result: { tabId } });
-    await expect(panel(page).locator(".inline-report")).toHaveAttribute("aria-label", "趋势图 2"); await expect(panel(page).getByRole("tab")).toHaveCount(1);
+    await expect(panel(page).locator(".inline-report")).toHaveAttribute("aria-label", "趋势图 2"); await expect(panel(page).locator("[role=tab][data-tab-id]")).toHaveCount(1);
     expect(await f.command({ requestId: "wrong-source", operation: "chart.update", target, payload: { previousSource: updatedSource, source: { messageId: "missing", blockIndex: 0, version: 0 } } })).toMatchObject({ status: "not_executed" });
     await expect(panel(page).locator(".inline-report")).toHaveAttribute("aria-label", "趋势图 2");
     const failed = await f.hub.store.publishBotMessage("alpha", { conversationId: f.conversation.id, status: "complete", blocks: [widgetBlock({ title: "失败候选", summary: "验证错误回滚", html: "<main><h3>失败候选</h3><script>throw new Error('workbench-fixture-failure')</script></main>" })] });
@@ -227,9 +281,11 @@ test("one local board has only one writable window and reopens after the owner l
     expect(await f.command({ requestId: "owned-board", operation: "whiteboard.create", payload: { title: "同机白板" } })).toMatchObject({ status: "applied", saved: true });
     await expect(panel(page).locator(".workbench-canvas-status")).toContainText("已保存在本机");
     other = await context.newPage(); await other.goto(f.hub.url); await waitForClientOnline(other); await selectConversation(other, f.conversation.title); await open(other);
+    await panel(other).locator(".side-recents").getByRole("button", { name: "同机白板" }).click();
     await expect(panel(other).locator(".workbench-canvas-status")).toContainText("另一窗口正在编辑");
     await panel(page).getByRole("button", { name: "返回聊天", exact: true }).click(); await expect(panel(page)).toBeHidden();
     await other.reload(); await waitForClientOnline(other); await selectConversation(other, f.conversation.title); await open(other);
+    await panel(other).locator(".side-recents").getByRole("button", { name: "同机白板" }).click();
     await expect(panel(other).locator(".workbench-canvas-status")).toContainText("已保存在本机");
   } finally { await other?.close(); await f.close(); }
 });
@@ -238,7 +294,7 @@ test("phone single-page viewing preserves desktop split layout and the original 
   const f = await fixture(page);
   try {
     for (let index = 0; index < 2; index++) await page.locator(".message-scroll").getByRole("button", { name: "在工作台打开", exact: true }).nth(index).click();
-    await panel(page).getByRole("tab").first().click({ button: "right" }); await page.getByRole("menu", { name: "标签选项", exact: true }).getByRole("button", { name: "加入分屏", exact: true }).click();
+    await panel(page).locator("[role=tab][data-tab-id]").first().click({ button: "right" }); await page.getByRole("menu", { name: "标签选项", exact: true }).getByRole("button", { name: "加入分屏", exact: true }).click();
     await expect(panel(page).locator(".workbench-panes")).toHaveAttribute("data-count", "2");
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(panel(page).locator(".workbench-pane:visible")).toHaveCount(1); await expect(page.locator(".conversation-main .composer-wrap")).toBeVisible();
@@ -261,7 +317,7 @@ test("phone workbench stays aligned after returning from the conversation list",
     const composer = page.locator(".conversation-main textarea").last();
     await composer.fill("返回后仍保留的草稿");
     await composer.blur();
-    await open(page);
+    await page.getByRole("button", { name: "工作台", exact: true }).click();
     await panel(page).getByRole("button", { name: "白板", exact: true }).click();
     const board = panel(page).locator(".workbench-canvas");
     await expect(board).toHaveAttribute("data-board-saved", "true");

@@ -1,3 +1,4 @@
+import { TEAMWORK_PARTICIPANT_ROUTE } from "../client-protocol/teamwork-participant.js";
 import { GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT, GROUP_DISCUSSION_PEER_FILE_ROUTE, GROUP_DISCUSSION_PEER_LATE_REPLY_ROUTE, GROUP_DISCUSSION_PEER_ROUTE, groupDiscussionPeerFileResponseSchema, groupDiscussionPeerReceiptSchema, type GroupDiscussionPeerFileRequest, type GroupDiscussionPeerLateReply, type GroupDiscussionPeerRequest } from "../client-protocol/group-discussion-peer.js";
 import { GROUP_ROOM_TURN_RULES, GROUP_PROJECT_TASK_RULES } from "../client-protocol/group-handoff.js";
 import { retainGroupSettlement } from "./group-handoff-recovery.js";
@@ -244,8 +245,11 @@ function sendRouteHttp(
       const chunks: Buffer[] = [];
       let size = 0;
       res.on("data", (chunk: Buffer) => {
+        // A Teamwork file chunk can be larger than a slow link can carry
+        // in ten seconds. Bound idle time while the outer signal caps total time.
+        if (routePath === TEAMWORK_PARTICIPANT_ROUTE) timer.refresh();
         size += chunk.length;
-        if (size > (routePath === GROUP_DISCUSSION_PEER_FILE_ROUTE ? GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT : MAX_GROUP_MAIL_RESPONSE_BYTES)) {
+        if (size > (routePath === GROUP_DISCUSSION_PEER_FILE_ROUTE || routePath === TEAMWORK_PARTICIPANT_ROUTE ? GROUP_DISCUSSION_PEER_FILE_RESPONSE_LIMIT : MAX_GROUP_MAIL_RESPONSE_BYTES)) {
           res.destroy();
           finish(new HubError("group_peer_response_too_large", 502));
           return;
@@ -582,6 +586,23 @@ export class HubCrossHostGroups {
     });
 
     return peer;
+  }
+
+  /** Signed, replay-checked participant requests use the existing pinned peer transport. */
+  async teamworkRequest(key: string, request: unknown, signal: AbortSignal): Promise<unknown> {
+    const peer = await this.findPeerByPublicKey(key);
+    if (!peer) throw new HubError("teamwork_peer_not_paired", 403);
+    const isChunk = (request as { op?: { action?: unknown } } | undefined)?.op?.action === "file";
+    const response = await this.callPeer(peer, "POST", TEAMWORK_PARTICIPANT_ROUTE, request,
+      AbortSignal.any([signal, AbortSignal.timeout(isChunk ? 180_000 : 25_000)])).catch(error => {
+        signal.throwIfAborted();
+        if (error instanceof HubError && ![408, 429, 503, 504].includes(error.status)
+          && !(error.status === 502 && error.code === "tls_identity_unavailable")) throw error;
+        throw new HubError("teamwork_peer_unreachable", 503);
+      });
+    if (response.status === 200) return response.json;
+    if ([408, 429, 502, 503, 504].includes(response.status)) throw new HubError("teamwork_peer_unreachable", 503);
+    throw new HubError("teamwork_peer_refused", 409);
   }
 
   async exchangeDiscussionTurn(target: { hostId: string; publicKey: string }, input: GroupDiscussionPeerRequest) {

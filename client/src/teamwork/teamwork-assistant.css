@@ -1,22 +1,43 @@
-/* Teamwork edit assistant.
-   A floating card in the canvas's top-left corner, away from the run bar at the
-   bottom: the assistant edits the workflow, the run bar starts it. The root lets
-   pointer events through so only the card itself covers the canvas. */
+/* Teamwork edit assistant (#763 Scheme A).
+   Collapsed: compact launcher pill in the canvas's top-left corner.
+   Open: left-docked resizable chat panel (~420px default, 340..560px) sitting
+   cleanly above the bottom run bar on desktop, or a full-height sheet on mobile. */
 .teamwork-assistant {
   position: absolute;
-  top: 14px;
-  left: 14px;
+  top: 12px;
+  left: 12px;
   z-index: 13;
-  width: 312px;
-  max-width: calc(100% - 28px);
+  width: var(--assistant-width, 420px);
+  max-width: calc(100% - 24px);
   pointer-events: none;
+}
+.teamwork-assistant.is-collapsed {
+  width: auto;
+  max-width: min(360px, calc(100% - 24px));
+}
+.teamwork-assistant.is-collapsed.has-launcher-cue {
+  max-width: min(412px, calc(100% - 24px));
+}
+.teamwork-assistant.is-open {
+  max-height: calc(100% - var(--teamwork-command-height, 96px) - 38px);
+  display: flex;
+  flex-direction: column;
+}
+.teamwork-assistant.is-open.has-history {
+  bottom: calc(var(--teamwork-command-height, 96px) + 26px);
+}
+.teamwork-assistant:focus {
+  outline: none;
 }
 .teamwork-assistant > * {
   pointer-events: auto;
 }
-/* The open 交给 list may reach past the card, over the run bar and inspector. */
+/* The open 交给 list may reach past the panel, over the run bar and inspector. */
 .teamwork-assistant.is-picking {
   z-index: 18;
+}
+.teamwork-assistant.is-resizing {
+  user-select: none;
 }
 
 .teamwork-assistant-mark {
@@ -84,20 +105,238 @@
 .teamwork-assistant-launcher-state.is-error {
   color: var(--red, #dc2626);
 }
+.teamwork-assistant-launcher.has-unread-question {
+  border-color: color-mix(in srgb, var(--orange, #b45309) 46%, var(--border));
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.08), 0 0 0 1px color-mix(in srgb, var(--orange, #b45309) 14%, transparent);
+}
+.teamwork-assistant-launcher.has-unread-question:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--orange, #b45309) 68%, var(--border));
+}
+.teamwork-assistant-launcher.has-unread-applied {
+  border-color: color-mix(in srgb, var(--green, #1d7a45) 42%, var(--border));
+}
+.teamwork-assistant-launcher-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+.teamwork-assistant-launcher-cue.is-question {
+  background: var(--badge-pending-bg, #fdf2df);
+  color: var(--badge-pending-fg, #8c4f00);
+  border: 1px solid color-mix(in srgb, var(--orange, #b45309) 28%, transparent);
+}
+.teamwork-assistant-launcher-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--orange, #d97706);
+}
+.teamwork-assistant-launcher-cue.is-applied {
+  background: var(--green-soft, #e7f3eb);
+  color: var(--green, #1d7a45);
+  border: 1px solid color-mix(in srgb, var(--green, #1d7a45) 28%, transparent);
+}
 
-/* Open card */
+/* Open panel */
 .teamwork-assistant-card {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px;
+  box-sizing: border-box;
+  min-height: 0;
+  max-height: 100%;
+  flex: 1 1 auto;
+  padding: 13px 14px;
   border-radius: 14px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface, #fff) 96%, transparent);
-  backdrop-filter: blur(12px);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.11);
+  background: color-mix(in srgb, var(--surface, #fff) 97%, transparent);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.12);
   animation: teamwork-assistant-in 160ms ease-out;
+}
+.teamwork-assistant-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.teamwork-assistant-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted, #666);
+  font-size: 11px;
+  cursor: pointer;
+}
+.teamwork-assistant-text-btn:hover:not(:disabled) {
+  background: var(--hover, rgba(0, 0, 0, 0.05));
+  color: var(--text);
+}
+.teamwork-assistant-text-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.teamwork-assistant-context-note {
+  font-size: 11px;
+  color: var(--muted, #777);
+  font-weight: 400;
+}
+
+/* Scrollable chat timeline */
+.teamwork-assistant-messages {
+  flex: 1 1 120px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 6px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: color-mix(in srgb, var(--bg) 72%, var(--surface, #fff));
+  user-select: text;
+}
+.teamwork-assistant-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.teamwork-assistant-msg.is-user {
+  align-items: flex-end;
+}
+.teamwork-assistant-msg.is-bot {
+  align-items: flex-start;
+}
+.teamwork-assistant-msg-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted, #666);
+}
+.teamwork-assistant-msg-meta strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.teamwork-assistant-msg-avatar {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.teamwork-assistant-msg-bubble {
+  max-width: 94%;
+  padding: 8px 11px;
+  border-radius: 11px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.teamwork-assistant-msg.is-user .teamwork-assistant-msg-bubble {
+  background: color-mix(in srgb, var(--accent, #2563eb) 11%, var(--surface, #fff));
+  border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 24%, var(--border));
+}
+.teamwork-assistant-msg.is-bot .teamwork-assistant-msg-bubble {
+  background: var(--surface, #fff);
+  border: 1px solid var(--border);
+}
+.teamwork-assistant-msg.is-working .teamwork-assistant-msg-bubble {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted, #666);
+}
+.teamwork-assistant-applied-badge {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--green, #16a34a) 35%, var(--border));
+  background: color-mix(in srgb, var(--green, #16a34a) 10%, var(--surface, #fff));
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.teamwork-assistant-applied-badge svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--green, #16a34a);
+}
+.teamwork-assistant-error-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--red, #dc2626) 35%, var(--border));
+  background: color-mix(in srgb, var(--red, #dc2626) 9%, var(--surface, #fff));
+  color: var(--red, #dc2626);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.teamwork-assistant-error-card svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.teamwork-assistant-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
+.teamwork-assistant-resize {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  right: -5px;
+  width: 10px;
+  cursor: col-resize;
+  border-radius: 5px;
+}
+.teamwork-assistant-resize::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 3px;
+  height: 36px;
+  border-radius: 3px;
+  background: transparent;
+  transition: background 140ms ease;
+}
+.teamwork-assistant-resize:hover::after,
+.teamwork-assistant-resize:focus-visible::after,
+.teamwork-assistant.is-resizing .teamwork-assistant-resize::after {
+  background: color-mix(in srgb, var(--accent, #2563eb) 55%, var(--border));
 }
 
 .teamwork-assistant-progress {
@@ -124,6 +363,7 @@
   display: flex;
   align-items: flex-start;
   gap: 9px;
+  flex-shrink: 0;
 }
 .teamwork-assistant-heading {
   flex: 1;
@@ -163,8 +403,12 @@
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  min-height: 0;
   font-size: 11.5px;
   color: var(--muted, #666);
+}
+.teamwork-assistant-recipient {
+  flex-shrink: 0;
 }
 .teamwork-assistant-label-row {
   display: flex;
@@ -189,14 +433,17 @@
 }
 .teamwork-assistant-input {
   display: block;
-  min-height: 62px;
-  max-height: 168px;
-  padding: 7px 9px;
+  min-height: 44px;
+  max-height: min(220px, 28dvh);
+  padding: 8px 10px;
   resize: none;
   overflow-y: auto;
   overscroll-behavior: contain;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
+}
+.teamwork-assistant.has-history .teamwork-assistant-input {
+  max-height: min(160px, 24dvh);
 }
 .teamwork-assistant-input:focus {
   outline: none;
@@ -234,11 +481,8 @@
   margin-top: 2px;
 }
 .teamwork-assistant-status > span {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .teamwork-assistant-status.is-busy {
   color: var(--text);
@@ -289,6 +533,7 @@
   clip: rect(0 0 0 0);
   white-space: nowrap;
   border: 0;
+  pointer-events: none;
 }
 
 /* 交给 picker: a field-like button and a searchable list grouped by host.
@@ -638,13 +883,34 @@
   }
 }
 
-@media (max-width: 640px) {
-  .teamwork-assistant {
+@media (max-width: 760px) {
+  .teamwork-assistant,
+  .teamwork-assistant.is-collapsed,
+  .teamwork-assistant.is-collapsed.has-launcher-cue {
     top: 10px;
-    left: 10px;
-    right: 10px;
+    left: max(10px, var(--app-safe-left, 0px));
+    right: max(10px, var(--app-safe-right, 0px));
     width: auto;
     max-width: none;
+  }
+  .teamwork-assistant.is-open,
+  .teamwork-assistant.is-open.has-history {
+    top: 8px;
+    right: max(8px, var(--app-safe-right, 0px));
+    bottom: max(8px, var(--app-safe-bottom, 0px));
+    left: max(8px, var(--app-safe-left, 0px));
+    max-height: none;
+    z-index: 22;
+  }
+  .teamwork-assistant-card {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .teamwork-assistant-composer {
+    gap: 6px;
+  }
+  .teamwork-assistant-resize {
+    display: none;
   }
   .teamwork-assistant-launcher {
     height: 36px;
